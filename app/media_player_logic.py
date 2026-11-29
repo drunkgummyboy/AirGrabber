@@ -7,8 +7,8 @@ JUMP_BACK_MS / JUMP_FORWARD_MS, the next episode countdown COUNTDOWN_S long, sta
 credits marker or NO_CREDITS_MS before the end; libVLC's end event only counts as the end
 within END_SLACK_MS / END_SLACK_SHARE of it (`played_to_the_end`); the first window
 WIDTH_SHARE of the work area, 16:9, centred, at most MAX_HEIGHT_SHARE tall. The mini player
-(owner, 2026-11-14): MINI_SIZE in the bottom-right corner at first, tucked into a corner it is
-dropped near, kept 16:9, never below MINI_LEAST; Ctrl+H (`is_mini_key`). VLC's sync and speed
+(owner, 2026-11-14): MINI_SIZE in the bottom-right corner at first, flush against an edge it is
+dropped near (`tucked`), kept 16:9, never below MINI_LEAST nor above `mini_most`; Ctrl+H (`is_mini_key`). VLC's sync and speed
 keys (round 2, item 20): G / H the subtitles, J / K the sound SYNC_STEP_MS earlier / later,
 [ / ] through SPEEDS, = back to 1×; N / P the next / previous episode, A Fit / Fill, Ctrl+W
 closes (`is_close_key`; Esc only leaves full screen or the mini player). Round 3 (owner,
@@ -278,6 +278,10 @@ Rect = tuple[int, int, int, int]  # x, y, width, height (physical pixels)
 # room left to the work area's edges in a corner, and how near a corner a drop tucks it in.
 MINI_SIZE = (480, 270)
 MINI_LEAST = (400, 225)
+# The largest (owner, 2026-11-29): MINI_MOST, and never wider than MINI_MOST_SHARE of the work
+# area (a small screen), kept 16:9.
+MINI_MOST = (800, 450)
+MINI_MOST_SHARE = 0.5
 MINI_GAP = 16
 MINI_REACH = 48
 _CONTROL = 0x0004  # Tk's Control bit in an event's state
@@ -291,26 +295,41 @@ def first_mini(work: Rect, scale: float) -> Rect:
     return (left + width - w - gap, top + height - h - gap, w, h)
 
 
+def mini_most(work: Rect, scale: float) -> tuple[int, int]:
+    """The mini player's largest size in pixels: MINI_MOST, at most MINI_MOST_SHARE of the work
+    area's width, 16:9; never below MINI_LEAST."""
+    width = min(round(MINI_MOST[0] * scale), round(work[2] * MINI_MOST_SHARE))
+    width = max(width, round(MINI_LEAST[0] * scale))
+    return (width, round(width * 9 / 16))
+
+
 def tucked(rect: Rect, work: Rect, scale: float) -> Rect:
-    """`rect` dropped near a corner of the work area (within MINI_REACH of where it would sit
-    there, both ways): moved into that corner. Anywhere else: where it was dropped."""
+    """`rect` dropped near an edge of the work area (within MINI_REACH of it) or past it: moved
+    flush against that edge (owner, 2026-11-29: no gap), each way on its own, so near a corner
+    it sits in the corner. Anywhere else: where it was dropped."""
     x, y, w, h = rect
     left, top, width, height = work
-    gap, reach = round(MINI_GAP * scale), round(MINI_REACH * scale)
-    xs = (left + gap, left + width - w - gap)
-    ys = (top + gap, top + height - h - gap)
-    near_x = min(xs, key=lambda tucked_x: abs(x - tucked_x))
-    near_y = min(ys, key=lambda tucked_y: abs(y - tucked_y))
-    if abs(x - near_x) <= reach and abs(y - near_y) <= reach:
-        return (near_x, near_y, w, h)
-    return rect
+    reach = round(MINI_REACH * scale)
+
+    def flush(at: int, size: int, start: int, length: int) -> int:
+        low, high = start, start + length - size
+        if at <= low + reach:
+            return low
+        if at >= high - reach:
+            return high
+        return at
+
+    return (flush(x, w, left, width), flush(y, h, top, height), w, h)
 
 
 def mini_shape(
-    size: tuple[int, int], before: tuple[int, int], least: tuple[int, int]
+    size: tuple[int, int],
+    before: tuple[int, int],
+    least: tuple[int, int],
+    most: tuple[int, int] | None = None,
 ) -> tuple[int, int]:
     """A resized mini player back to 16:9, from the side that changed more since `before`
-    (the width when both did as much), at least `least`."""
+    (the width when both did as much), at least `least` and at most `most`."""
     width, height = size
     if abs(height - before[1]) > abs(width - before[0]):
         width = round(height * 16 / 9)
@@ -318,6 +337,8 @@ def mini_shape(
         height = round(width * 9 / 16)
     if width < least[0] or height < least[1]:
         return least
+    if most is not None and (width > most[0] or height > most[1]):
+        return most
     return (width, height)
 
 

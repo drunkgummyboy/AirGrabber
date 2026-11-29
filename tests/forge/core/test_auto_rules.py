@@ -40,6 +40,10 @@ from app.models.tmdb import TMDBTitle
 from tests.forge.core.journal_base import FakePosters
 from tests.forge.core.test_auto_renamer import NOON, Clock, RenamerTestCase, Tmdb
 
+# How long a folder step may take before its folder counts as unreachable, in the tests with a
+# share that never answers: the asleep share always runs into it, a real folder never may. At
+# 0.2 s a real folder's listing ran into it while the PC was busy (2026-11-29).
+STEP_LIMIT_S = 2.0
 SHOW = "VisionQuest.S01E02.Theseus.1080p.WEB.mkv"
 SORTED = Path("VisionQuest (2025)", "VisionQuest (2025) - Season 01", "VisionQuest (2025) - S01E02 - Theseus.mkv")
 
@@ -322,7 +326,7 @@ class RulesLookTest(RulesTestCase):
             return real(root, None)
 
         clock = Clock()
-        auto = AutoRenamer(self.parts, now=clock, step_timeout_s=0.2)
+        auto = AutoRenamer(self.parts, now=clock, step_timeout_s=STEP_LIMIT_S)
         self.addAsyncCleanup(auto.stop)
         statuses: list[str] = []
         auto.on_status = lambda status: statuses.append(status.state)
@@ -403,7 +407,7 @@ class IntakeTest(RulesTestCase):
     pending, and what waits as Manual once is stored (`ForgeSettings.manual_once`)."""
 
     def renamer(self, clock: Clock, notes: list[tuple[str, str]] | None = None) -> AutoRenamer:
-        auto = AutoRenamer(self.parts, now=clock, step_timeout_s=0.2)
+        auto = AutoRenamer(self.parts, now=clock, step_timeout_s=STEP_LIMIT_S)
         self.addAsyncCleanup(auto.stop)
         return auto
 

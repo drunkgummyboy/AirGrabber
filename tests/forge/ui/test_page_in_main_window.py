@@ -46,6 +46,15 @@ from tests.forge.ui.test_page import FakeDrops
 
 _real_client_init = httpx.AsyncClient.__init__
 
+# Forge starts and builds its page in a real main window here: 3.5-6 s on this PC while other
+# tests ran (2026-11-29), over pump_until's 5 s. Each wait still ends the moment its condition
+# holds; this limit only says when something hangs.
+STARTS_WITHIN_S = 30.0
+
+
+async def until(widget: tk.Misc, condition: Callable[[], object]) -> None:
+    await pump_until(widget, condition, within=STARTS_WITHIN_S)
+
 
 def _no_network(request: httpx.Request) -> httpx.Response:
     return httpx.Response(404)
@@ -118,7 +127,7 @@ class MainWindowCase(ForgeAsyncTestCase):
     async def on_page(self) -> ForgePage:
         """The switch's MediaForge, the queue built."""
         self.window._part_clicked(SwitchPart.FORGE)
-        await pump_until(self.window, lambda: self.page_ready())
+        await until(self.window, lambda: self.page_ready())
         await pump(self.window, 0.1)
         page: ForgePage | None = self.host.page
         assert page is not None
@@ -167,7 +176,7 @@ class SwitchTests(MainWindowCase):
         self.assertIs(window._band.part, SwitchPart.FORGE)
         self.assertEqual(window._forge_holder.winfo_manager(), "grid")
         self.assertEqual(window._movie_view.winfo_manager(), "")
-        await pump_until(window, self.page_ready)
+        await until(window, self.page_ready)
         window._select_mode(Mode.DOWNLOADS)
         self.assertIsNone(window._band.part)
         self.assertEqual(window._forge_holder.winfo_manager(), "")
@@ -196,7 +205,7 @@ class SwitchTests(MainWindowCase):
         for item in self.forge().queue.items:
             item.status = ItemStatus.NEEDS_CHOICE
         queue.refresh()
-        await pump_until(window, lambda: window._band.forge_count == 1)
+        await until(window, lambda: window._band.forge_count == 1)
         window._select_mode(Mode.SERIES)  # shown from every page
         self.assertEqual(window._band.forge_count, 1)
 
@@ -375,9 +384,9 @@ class NotReadyTests(MainWindowCase):
     async def test_the_page_says_why_and_try_again_restarts(self) -> None:
         window = self.window
         window._part_clicked(SwitchPart.FORGE)
-        await pump_until(window, lambda: self.host.page is not None)
+        await until(window, lambda: self.host.page is not None)
         page = self.host.page
-        await pump_until(window, lambda: page.try_again_button is not None)
+        await until(window, lambda: page.try_again_button is not None)
         await pump(window, 0.1)
         self.assertTrue(page.try_again_button.winfo_ismapped())
         self.assertTrue(window._band.compact)
@@ -400,14 +409,14 @@ class FailedTests(MainWindowCase):
 
         with mock.patch.object(ForgeServices, "create", side_effect=OSError("locked")):
             window._part_clicked(SwitchPart.FORGE)
-            await pump_until(window, lambda: self.services.forge.state is ForgeState.FAILED)
-            await pump_until(
+            await until(window, lambda: self.services.forge.state is ForgeState.FAILED)
+            await until(
                 window,
                 lambda: self.host.page is not None and self.host.page.try_again_button is not None,
             )
         page = self.host.page
         page.try_again_button.invoke()
-        await pump_until(window, self.page_ready)
+        await until(window, self.page_ready)
         self.assertIsNone(page.message)
 
 
@@ -530,7 +539,7 @@ class DropTests(MainWindowCase):
         window._select_mode(Mode.MOVIES)
         self.assertIsNone(self.host.page)  # Forge hasn't started: it waits for the page
         deliver([str(video)])
-        await pump_until(window, lambda: self.item_count() == 1)
+        await until(window, lambda: self.item_count() == 1)
         self.assertIs(window._mode, Mode.FORGE)
         self.assertEqual(self.forge().queue.items[0].path, video)
         self.assertEqual(self.host.page.view, "queue")
@@ -540,7 +549,7 @@ class DropTests(MainWindowCase):
         page = await self.on_page()
         window._toggle_forge_history()
         self.drops.targets[window.winfo_id()]([str(self.video())])
-        await pump_until(window, lambda: self.item_count() == 1)
+        await until(window, lambda: self.item_count() == 1)
         self.assertEqual(page.view, "queue")
         self.assertFalse(window._band._history_lit)
 
@@ -551,7 +560,7 @@ class DropTests(MainWindowCase):
         assert queue is not None
         queue._set_running(True, 1)
         self.drops.targets[window.winfo_id()]([str(self.video())])
-        await pump_until(window, lambda: self.item_count() == 1)
+        await until(window, lambda: self.item_count() == 1)
         self.assertEqual(queue.files_button.cget("state"), "disabled")  # it goes on
         queue._set_running(False)
 
@@ -572,7 +581,7 @@ class RealDropTests(MainWindowCase):
         video.write_bytes(b"v")
         window._select_mode(Mode.MOVIES)
         post_drop(window.winfo_id(), [str(video)])
-        await pump_until(window, lambda: self.item_count() == 1)
+        await until(window, lambda: self.item_count() == 1)
         self.assertIs(window._mode, Mode.FORGE)
         self.assertEqual(self.forge().queue.items[0].path, video)
         file_drops.set_native(self.drops)
@@ -597,9 +606,9 @@ class RequestTests(MainWindowCase):
                 self.set_state(state)
                 video = self.video(f"Film.{state}.2020.mkv")
                 self.host.handle(ForgeRequest(paths=(str(video),)))
-                await pump_until(window, lambda: window.state() == "zoomed", within=3)
+                await until(window, lambda: window.state() == "zoomed")
                 self.assertIs(window._mode, Mode.FORGE)
-                await pump_until(
+                await until(
                     window,
                     lambda: self.services.forge.services is not None
                     and any(i.path == video for i in self.forge().queue.items),
@@ -610,7 +619,7 @@ class RequestTests(MainWindowCase):
         window = self.window
         self.set_state("hidden")
         window.open_forge()  # the tray's Open MediaForge; the shortcut's plain `--forge` likewise
-        await pump_until(window, self.page_ready)
+        await until(window, self.page_ready)
         self.assertEqual(window.state(), "zoomed")  # always full-size
         self.assertIs(window._mode, Mode.FORGE)
 
@@ -632,7 +641,7 @@ class RequestTests(MainWindowCase):
                 self.host.handle(
                     ForgeRequest(paths=(str(self.video(f"Film.{state}.mkv")),), confirm=True)
                 )
-                await pump_until(window, lambda: self.host.confirm_windows, within=5)
+                await until(window, lambda: self.host.confirm_windows)
                 confirm = self.host.confirm_windows[0]
                 confirm.attributes("-alpha", 0.0)
                 self.assertEqual(window.state(), before)
@@ -647,13 +656,13 @@ class RequestTests(MainWindowCase):
         window = self.window
         self.set_state("hidden")
         self.host.handle(ForgeRequest(paths=(str(self.video()),), confirm=True))
-        await pump_until(window, lambda: self.host.confirm_windows, within=5)
+        await until(window, lambda: self.host.confirm_windows)
         confirm = self.host.confirm_windows[0]
         confirm.attributes("-alpha", 0.0)
         await confirm.loaded()
         with mock.patch.object(window, "quit_app") as quits:
             confirm.open_in_forge()
-            await pump_until(window, lambda: self.item_count() == 1)
+            await until(window, lambda: self.item_count() == 1)
         self.assertEqual(window.state(), "zoomed")  # always full-size
         self.assertIs(window._mode, Mode.FORGE)
         quits.assert_not_called()  # it stays: the window shows now
@@ -671,7 +680,7 @@ class ConfirmStartTests(MainWindowCase):
 
     async def confirm(self) -> Any:
         self.host.handle(ForgeRequest(paths=(str(self.video()),), confirm=True))
-        await pump_until(self.window, lambda: self.host.confirm_windows, within=5)
+        await until(self.window, lambda: self.host.confirm_windows)
         confirm = self.host.confirm_windows[0]
         confirm.attributes("-alpha", 0.0)
         return confirm
@@ -718,7 +727,7 @@ class PlainStartTests(MainWindowCase):
         window.withdraw()
         window.update()
         await window._forge_pump.run()  # the request this start carries (no mailbox: it ends)
-        await pump_until(window, self.page_ready)
+        await until(window, self.page_ready)
         self.assertEqual(window.state(), "zoomed")  # always full-size
         self.assertIs(window._mode, Mode.FORGE)
         self.assertFalse(
@@ -919,7 +928,7 @@ class RunDockTests(MainWindowCase):
         forge.run_progress.report("Renaming 1 of 1", 0.0, source=AUTO)
         await pump(self.window, 0.05)
         self.dock().canvas.event_generate("<Button-1>", x=40, y=20)
-        await pump_until(self.window, self.page_ready)
+        await until(self.window, self.page_ready)
         self.assertIs(self.window._mode, Mode.FORGE)
 
     async def test_its_cancel_cancels_the_pages_run(self) -> None:

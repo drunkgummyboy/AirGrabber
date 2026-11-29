@@ -273,6 +273,7 @@ INFO_LAYOUT_TITLE = N_("Info window")
 INFO_LAYOUT_TEXT = N_("Where a film's or series' info window shows its releases.")
 SPOTLIGHT_TITLE = N_("Spotlight")
 SPOTLIGHT_SWITCH = N_("Move the spotlight to the next title by itself")
+SPOTLIGHT_SHOWN_SWITCH = N_("Show the spotlight at the top of the window")
 
 LANGUAGE_TITLE = N_("Language")
 LANGUAGE_TEXT = N_("The language of AirGrabber's pages, buttons and messages.")
@@ -566,6 +567,7 @@ _FIELD_LABELS = {
     "text_size": TEXT_SIZE_TITLE,
     "info_layout": INFO_LAYOUT_TITLE,
     "spotlight_motion": SPOTLIGHT_TITLE,
+    "spotlight_shown": SPOTLIGHT_TITLE,
     "language": LANGUAGE_TITLE,
     "tmdb_api_key": TMDB_KEY_LABEL,
     "auto_update": AUTO_UPDATE_SWITCH,
@@ -786,6 +788,8 @@ class SettingsDialog(ctk.CTkToplevel):
             value=choice_name(INFO_LAYOUT_NAMES, current.info_layout)
         )
         self._spotlight_motion = ctk.BooleanVar(value=current.spotlight_motion)
+        self._spotlight_shown = ctk.BooleanVar(value=current.spotlight_shown)
+        self._spotlight_motion_switch: ctk.CTkSwitch | None = None  # greyed while it's hidden
         self._text_size = ctk.StringVar(value=t(TEXT_SIZE_NAMES[current.text_size]))
         self._language = ctk.StringVar(value=current.language.native_name)
         self._download_dir = ctk.StringVar(value=str(current.download_dir))
@@ -1850,13 +1854,28 @@ class SettingsDialog(ctk.CTkToplevel):
         spotlight.add(
             self._switch(
                 spotlight.body,
-                t(SPOTLIGHT_SWITCH),
-                self._spotlight_motion,
-                lambda: self._commit(spotlight, spotlight_motion=self._spotlight_motion.get()),
+                t(SPOTLIGHT_SHOWN_SWITCH),
+                self._spotlight_shown,
+                lambda: self._commit(spotlight, spotlight_shown=self._spotlight_shown.get()),
             ),
             sticky="w",
         )
+        self._spotlight_motion_switch = self._switch(
+            spotlight.body,
+            t(SPOTLIGHT_SWITCH),
+            self._spotlight_motion,
+            lambda: self._commit(spotlight, spotlight_motion=self._spotlight_motion.get()),
+        )
+        spotlight.add(self._spotlight_motion_switch, sticky="w")
+        self._show_spotlight_motion()
+        self._trace(self._spotlight_shown, lambda *_args: self._show_spotlight_motion())
         return True
+
+    def _show_spotlight_motion(self) -> None:
+        """Moving the spotlight on is greyed while it's hidden (there's nothing to move)."""
+        switch = self._spotlight_motion_switch
+        if switch is not None and switch.winfo_exists():
+            switch.configure(state="normal" if self._spotlight_shown.get() else "disabled")
 
     def _chosen_calendar_layout(self) -> CalendarLayout:
         return choice_from_name(
@@ -2576,6 +2595,7 @@ class SettingsDialog(ctk.CTkToplevel):
             (self._theme_mode, theme_name(current.theme_mode)),
             (self._info_layout, choice_name(INFO_LAYOUT_NAMES, current.info_layout)),
             (self._spotlight_motion, current.spotlight_motion),
+            (self._spotlight_shown, current.spotlight_shown),
             (self._text_size, t(TEXT_SIZE_NAMES[current.text_size])),
             (self._language, current.language.native_name),
             (self._auto_update, current.auto_update),

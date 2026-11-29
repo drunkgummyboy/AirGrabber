@@ -42,6 +42,7 @@ from app.media_player_logic import (
     Track,
     first_geometry,
     first_mini,
+    mini_most,
 )
 from app.media_protocol import (
     AlwaysPick,
@@ -846,6 +847,47 @@ class FlashTests(PlayerTestCase):
         self.pump(lambda: window.flashed == "", "the sign gone")
         window.press("space")
         self.assertEqual(window.flashed, PLAY_GLYPH)
+
+    def test_pause_sign_with_the_controls_hidden(self) -> None:
+        """The sign goes on screen before the controls come back, and its time starts once it
+        is drawn (owner, 2026-11-29: drawing them took most of it)."""
+        from app.media_player_window import FLASH_MS, PAUSE_GLYPH
+
+        window = self.start()
+        self.engine.duration = 3_600_000
+        self.playing(window, at=60_000)
+        self.clock.now += 60.0
+        window.refresh_controls()
+        self.assertFalse(window._controls_visible)
+        signs: list[str] = []
+        show = window._show_controls
+
+        def showing(on: bool) -> None:
+            signs.append(window.flashed)
+            show(on)
+
+        window._show_controls = showing
+        window._on_key(SimpleNamespace(keysym="space", state=0))
+        self.assertEqual(signs[:1], [PAUSE_GLYPH])  # the sign first, then the controls
+        self.assertTrue(window._controls_visible)
+        self.assertEqual(window.flashed, PAUSE_GLYPH)
+        self.root.update_idletasks()
+        self.assertTrue(window.flash_card.winfo_ismapped())
+        self.wait(FLASH_MS / 1000 * 0.6)
+        self.assertEqual(window.flashed, PAUSE_GLYPH)
+        self.pump(lambda: window.flashed == "", "the sign gone")
+
+    def test_the_sign_counts_from_when_it_is_drawn(self) -> None:
+        from app.media_player_window import FLASH_MS, PAUSE_GLYPH
+
+        window = self.start()
+        self.engine.duration = 3_600_000
+        self.playing(window, at=60_000)
+        window.press("space")
+        time.sleep(FLASH_MS / 1000 + 0.1)  # Tk busy drawing meanwhile: the time not yet running
+        self.root.update()
+        self.assertEqual(window.flashed, PAUSE_GLYPH)
+        self.pump(lambda: window.flashed == "", "the sign gone")
 
     def test_a_jump_shows_where_it_went(self) -> None:
         from app.media_player_window import BACK_GLYPH, FORWARD_GLYPH
@@ -1892,6 +1934,19 @@ class MiniTests(PlayerTestCase):
         self.ctrl_h(window)
         self.assertTrue(bool(window.attributes("-topmost")))
 
+    def test_mini_button_shows_picture_in_picture(self) -> None:
+        from app.media_player_window import MINI_ICON, mini_icon
+
+        window = self.start()
+        self.assertEqual(window.mini_button.cget("text"), "")
+        image = window.mini_button.cget("image")
+        self.assertIsNotNone(image)
+        wanted = round(MINI_ICON * self.scale(window))
+        self.assertEqual(image.cget("light_image").size, (wanted, wanted))  # the screen's pixels
+        alpha = mini_icon(40, "#ffffff").getchannel("A").tobytes()
+        self.assertGreater(alpha[24 * 40 + 26], 200)  # the small picture, filled
+        self.assertLess(alpha[18 * 40 + 12], 40)  # the screen's inside, empty
+
     def test_mini_button_and_escape(self) -> None:
         window = self.start()
         window.mini_button.invoke()
@@ -2060,12 +2115,21 @@ class MiniTests(PlayerTestCase):
     def test_tuck_into_the_corner(self) -> None:
         window = self.start()
         self.ctrl_h(window)
+        self.root.update()
         gap = round(MINI_GAP * self.scale(window))
-        window.geometry(f"+{5 + gap}+{5 + gap}")  # dropped just off the top-left corner
+        height = window.video.winfo_height()
+        window.geometry("+300+300")
+        self.root.update()
+        below = window.video.winfo_rooty() - 300  # the tests' window has Windows' title bar
+        # Dropped just off the bottom-left corner (not the top: Windows keeps a title bar below
+        # the screen's top; the real player has none).
+        window.geometry(f"+{5 + gap}+{WORK[3] - height - 5 - gap - below}")
         self.root.update()
         window.tuck()
         self.root.update()
-        self.assertEqual((window.video.winfo_rootx(), window.video.winfo_rooty()), (gap, gap))
+        self.assertEqual(
+            (window.video.winfo_rootx(), window.video.winfo_rooty() + height), (0, WORK[3])
+        )  # flush with both edges
         window.geometry("+600+400")  # in the middle: stays
         self.root.update()
         where = (window.video.winfo_rootx(), window.video.winfo_rooty())
@@ -2096,6 +2160,30 @@ class MiniTests(PlayerTestCase):
         self.assertNear((window.winfo_width(), window.winfo_height()), (900, 400))
         down[0] = False
         self.pump(lambda: abs(window.winfo_height() - 506) <= 1, "the shape once let go")
+
+    def test_mini_never_larger_than_its_most(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.ctrl_h(window)
+        most = mini_most(WORK, self.scale(window))
+        limit = window.wm_maxsize()
+        self.assertLessEqual(abs(limit[0] - most[0]), 1)  # Windows' own resize stops there
+        window._mini_size = (most[0] - 100, round((most[0] - 100) * 9 / 16))
+        from app.media_player_window import NO_MOST
+
+        window.maxsize(*NO_MOST)  # as if Windows had let it grow
+        self.resized(window, most[0] + 300, most[1] + 300)
+        window.reshape()
+        self.root.update()
+        self.assertNear((window.winfo_width(), window.winfo_height()), most)
+        self.ctrl_h(window)  # back to the window: no such limit
+        self.assertGreater(window.wm_maxsize()[0], most[0] * 2)
+
+    def test_saved_mini_larger_than_its_most_comes_back_at_most(self) -> None:
+        window = self.start()
+        window._mini_place = [100, 100, 3000, 1688]
+        self.ctrl_h(window)
+        most = mini_most(WORK, self.scale(window))
+        self.assertNear((window.winfo_width(), window.winfo_height()), most)
 
     def test_wheel_turns_the_volume(self) -> None:
         window = self.start()

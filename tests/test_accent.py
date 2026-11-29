@@ -34,6 +34,7 @@ from app.ui.quick_setup import (
 )
 from app.ui.settings_dialog import (
     INFO_LAYOUT_NAMES,
+    SPOTLIGHT_SHOWN_SWITCH,
     SPOTLIGHT_SWITCH,
     SettingsDialog,
     accent_needs_restart,
@@ -450,6 +451,29 @@ class SettingsLooksAccentTests(TkTestCase):
         self.assertIs(settings.current.info_layout, InfoLayout.SIDE)
         self.assertTrue(settings.current.spotlight_motion)
         self.assertEqual(list(INFO_LAYOUT_NAMES), [InfoLayout.SIDE, InfoLayout.TABS])
+
+    async def test_hiding_the_spotlight(self) -> None:
+        dialog, settings = self.dialog()
+        page = dialog.page(PAGE_PAGES)
+        self.assertIn(SPOTLIGHT_SHOWN_SWITCH, switch_texts(page))
+        self.assertTrue(dialog._spotlight_shown.get())
+        motion = find(page, dialog._spotlight_motion)
+        self.assertEqual(motion.cget("state"), "normal")
+        click(find(page, dialog._spotlight_shown))
+        await settle()
+        self.assertFalse(settings.current.spotlight_shown)
+        self.assertTrue(settings.current.spotlight_motion)  # kept for when it shows again
+        self.assertEqual(motion.cget("state"), "disabled")  # nothing to move
+        await settings.update(spotlight_shown=True)  # elsewhere, or undone
+        await settle()
+        self.assertTrue(dialog._spotlight_shown.get())
+        self.assertEqual(motion.cget("state"), "normal")
+
+    async def test_a_hidden_spotlight_opens_with_its_motion_greyed(self) -> None:
+        dialog, _settings = self.dialog(spotlight_shown=False)
+        self.assertFalse(dialog._spotlight_shown.get())
+        motion = find(dialog.page(PAGE_PAGES), dialog._spotlight_motion)
+        self.assertEqual(motion.cget("state"), "disabled")
 
     async def test_dutch_names(self) -> None:
         set_language(Language.NL)

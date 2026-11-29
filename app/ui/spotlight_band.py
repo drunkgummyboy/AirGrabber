@@ -25,6 +25,9 @@ and shows items. No picture, poster, tag, title or dots, and no turning while it
 another page the full band is there at once, its picture baked again only if something changed
 meanwhile (a new width, a look, new titles).
 
+Settings' `spotlight_shown` off (`set_shown`): the band is that top row on every page, on the same
+quiet ground (🕘 still only on MediaForge's page); the titles aren't shown and don't turn.
+
 The Series / Movies / MediaForge switch (`ModeSwitch`, below) is a canvas of its own at the right
 end of the tabs row under the band: a solid pill over a soft shadow on the page's background, with
 MediaForge's count of waiting files on its word (`set_count`).
@@ -185,7 +188,7 @@ class SpotlightBand(tk.Canvas):
     `select` when the page changes (whose titles show; None: the Downloads page), `set_compact`
     for MediaForge's page (`set_history_lit`: History shows there; a click on 🕘 calls
     `on_history`), `reload` when the library, a download or a setting changed, and `set_motion`
-    for Settings' `spotlight_motion`. `set_person` puts the selected person on the name button
+    for Settings' `spotlight_motion`, `set_shown` for its `spotlight_shown`. `set_person` puts the selected person on the name button
     (none until then); a click on it calls `on_person`. A click on the logo or "AirGrabber" calls
     `on_home`. `entry` is the search field's text box."""
 
@@ -197,6 +200,7 @@ class SpotlightBand(tk.Canvas):
         downloads: DownloadStatusService,
         images: ImageCache,
         motion: bool = True,
+        shown: bool = True,
         on_downloads: Callable[[], None],
         on_history: Callable[[], None],
         on_settings: Callable[[], None],
@@ -250,8 +254,9 @@ class SpotlightBand(tk.Canvas):
         self._side = SpotlightSide.SERIES  # whose titles show
         self._selected: SpotlightSide | None = SpotlightSide.SERIES  # None: ⬇ lit
         self._compact = False  # MediaForge's page: only the top row (`set_compact`)
+        self._hidden = not shown  # Settings' spotlight off: only the top row (`set_shown`)
         self._history_lit = False  # 🕘 lit: History shows there
-        self._scene_stale = False  # a picture was asked for while compact: baked when back
+        self._scene_stale = False  # a picture was asked for while quiet: baked when back
         self._ground_key: Hashable | None = None  # what the ground on the canvas was baked for
         self._ground_task: asyncio.Task[None] | None = None
         self._spotlights: dict[SpotlightSide, Spotlight] = {}
@@ -297,7 +302,9 @@ class SpotlightBand(tk.Canvas):
         def text(anchor: Literal["nw", "w", "center"] = "nw") -> int:
             return self.create_text(0, 0, anchor=anchor, text="")
 
-        self._scene_item = self.create_image(0, 0, anchor="nw")
+        self._scene_item = self.create_image(
+            0, 0, anchor="nw", state="hidden" if self._hidden else "normal"
+        )
         self._ground_item = self.create_image(0, 0, anchor="nw", state="hidden")  # compact's
         self._logo_item = self.create_image(0, 0, anchor="nw")
         self._word_items = (text("w"), text("w"))
@@ -355,7 +362,7 @@ class SpotlightBand(tk.Canvas):
         ctk.ScalingTracker.add_widget(self._rescaled, self)
         self._unsubscribe = downloads.subscribe(self._on_overview)
         self._unsubscribe_space = downloads.subscribe_space(self._on_low_space)
-        self.configure(height=self._px(BAND_HEIGHT))
+        self.configure(height=self._band_height())
 
     # -- what MainWindow tells it -------------------------------------------------------------
 
@@ -405,10 +412,39 @@ class SpotlightBand(tk.Canvas):
         the full band again, at once (see the module docstring)."""
         if compact == self._compact:
             return
+        quiet = self._quiet
         self._compact = compact
+        if not compact:
+            self._history_lit = False
+        self._quiet_changed(quiet)
+
+    def set_shown(self, shown: bool) -> None:
+        """Settings' `spotlight_shown`: the spotlight under the top row, or only that row on
+        every page (as on MediaForge's page, without 🕘)."""
+        if shown != self._hidden:
+            return
+        quiet = self._quiet
+        self._hidden = not shown
+        self._quiet_changed(quiet)
+
+    @property
+    def spotlight_shown(self) -> bool:
+        return not self._hidden
+
+    @property
+    def _quiet(self) -> bool:
+        """Only the top row: MediaForge's page, or the spotlight switched off."""
+        return self._compact or self._hidden
+
+    def _quiet_changed(self, was_quiet: bool) -> None:
+        """Lay the band out again after `set_compact` / `set_shown`: into the top row on its
+        ground, out to the full band, or (still quiet) only 🕘 coming or going."""
         self._hide_tip()
+        if self._quiet == was_quiet:
+            self._relayout()
+            return
         self.configure(height=self._band_height())
-        if compact:
+        if self._quiet:
             if self._show_task is not None and not self._show_task.done():
                 self._show_task.cancel()
                 self._scene_stale = True  # that picture hadn't come yet
@@ -418,7 +454,6 @@ class SpotlightBand(tk.Canvas):
             self._relayout()
             self._show_ground()
             return
-        self._history_lit = False
         if self._ground_task is not None:
             self._ground_task.cancel()
         self.itemconfigure(self._ground_item, state="hidden")
@@ -590,7 +625,7 @@ class SpotlightBand(tk.Canvas):
         if self._closed:
             return
         try:
-            if self.winfo_viewable() and not self._compact:
+            if self.winfo_viewable() and not self._quiet:
                 now = time.monotonic()
                 self._rotation.hover(self._pointer_inside(), now)
                 if self._rotation.due(now):
@@ -612,11 +647,11 @@ class SpotlightBand(tk.Canvas):
     # -- the picture ---------------------------------------------------------------------------
 
     def _show(self, *, fade: bool) -> None:
-        """Bake the current title's picture and show it (crossfading with `fade`); while compact
+        """Bake the current title's picture and show it (crossfading with `fade`); while quiet
         only the ground, the picture when the full band is back."""
         if not self._started:
             return
-        if self._compact:
+        if self._quiet:
             self._scene_stale = True
             self._show_ground()
             return
@@ -672,10 +707,10 @@ class SpotlightBand(tk.Canvas):
         return self._width, self._px(BAND_HEIGHT)
 
     def _band_height(self) -> int:
-        return self._px(COMPACT_HEIGHT if self._compact else BAND_HEIGHT)
+        return self._px(COMPACT_HEIGHT if self._quiet else BAND_HEIGHT)
 
     def _show_ground(self) -> None:
-        """The compact band's ground: the glow a band without a title has, at this size and in
+        """The quiet band's ground: the glow a band without a title has, at this size and in
         this look (kept while it stays the same: going in again only shows the item)."""
         if self._width <= 1:
             return
@@ -701,7 +736,7 @@ class SpotlightBand(tk.Canvas):
             return
         self._set_image(self._ground_item, "ground", image)
         self._ground_key = key
-        if self._compact:
+        if self._quiet:
             self.itemconfigure(self._ground_item, state="normal")
 
     def _palette(self) -> tuple[tuple[int, int, int], ...]:
@@ -813,7 +848,7 @@ class SpotlightBand(tk.Canvas):
         layout = band_layout(
             self._width / self._scale,
             word_width=self._fonts["word"].measure(APP_NAME),
-            dots=0 if self._compact else count,
+            dots=0 if self._quiet else count,
             current=self._rotation.index,
             person_width=self._person_width(),
             history=self._compact,
@@ -1199,7 +1234,7 @@ class SpotlightBand(tk.Canvas):
         if layout is None:
             return
         item = self.current
-        if item is None or self._compact:
+        if item is None or self._quiet:
             tag = title = line = ""
         else:
             tag = tag_text(item, self._clock())
@@ -1233,7 +1268,7 @@ class SpotlightBand(tk.Canvas):
         if layout is None:
             return None
         spotlight = self._spotlights.get(self._side)
-        items = len(spotlight.items) if spotlight is not None and not self._compact else 0
+        items = len(spotlight.items) if spotlight is not None and not self._quiet else 0
         return hit_target(layout, x / self._scale, y / self._scale, items=items)
 
     def _on_home_at(self, x: int, y: int) -> bool:

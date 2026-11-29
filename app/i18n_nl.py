@@ -186,6 +186,7 @@ NL: dict[str, str] = {
     "Spotlight": "Spotlight",
     "Move the spotlight to the next title by itself":
         "Spotlight wisselt vanzelf naar de volgende titel",
+    "Show the spotlight at the top of the window": "Spotlight bovenaan het venster tonen",
     "Look, download quality, card size and language, each with one click.":
         "Uiterlijk, downloadkwaliteit, kaartgrootte en taal, elk met één klik.",
     "New versions download in the background and are installed when AirGrabber closes.":
@@ -1674,6 +1675,13 @@ NL: dict[str, str] = {
         "Magnetlinks komen nu aan bij Download Station op een Synology-NAS.",
     "Library: a long title no longer makes its card taller than the others.":
         "Bibliotheek: een lange titel maakt zijn kaart niet meer hoger dan de andere.",
+    "Settings › Pages › Spotlight can hide the spotlight: only the top row with search and the buttons stays.":
+        "Instellingen › Pagina's › Spotlight kan de spotlight verbergen: alleen de bovenste rij met zoeken en de knoppen blijft.",
+    "The mini player stops growing at a sensible size and sits flush against the edge of the screen.":
+        "De minispeler groeit niet verder dan een redelijke maat en sluit precies aan op de rand van het scherm.",
+    "Pausing with the space bar shows the pause sign, also while the controls are hidden.":
+        "Pauzeren met de spatiebalk toont het pauzeteken, ook als de knoppen verborgen zijn.",
+    "The mini player button has a new icon.": "De knop van de minispeler heeft een nieuw pictogram.",
     "Your shows on a tablet: this week's episodes, the shows you follow and what's still missing.":
         "Je series op een tablet: de afleveringen van deze week, de series die je volgt en wat er nog ontbreekt.",
     "From the tablet you follow or stop following a show, switch its automatic downloads and fetch what's missing.":

@@ -122,6 +122,8 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "info_layout": "tabs",
     # The spotlight band turning by itself: the band follows it.
     "spotlight_motion": False,
+    # The spotlight shown or only the band's top row: the band follows it.
+    "spotlight_shown": False,
     # The accent colour applies at the next start.
     "accent": "ocean",
     # Who is selected: a switch reloads the pages itself (MainWindow._on_profiles_changed).
@@ -214,6 +216,25 @@ class SettingsAffectPagesTests(unittest.TestCase):
 
     def test_no_change(self) -> None:
         self.assertFalse(settings_affect_pages(Settings(), Settings()))
+
+
+class SpotlightSettingsTests(unittest.TestCase):
+    def test_the_band_follows_the_spotlights_switches(self) -> None:
+        calls: list[Any] = []
+        window: Any = SimpleNamespace(
+            _settings_seen=Settings(),
+            _band=SimpleNamespace(
+                set_motion=lambda on: calls.append(("motion", on)),
+                set_shown=lambda on: calls.append(("shown", on)),
+            ),
+            _reload_pages=lambda: calls.append("reload"),
+        )
+        MainWindow._on_settings_changed(window, Settings(spotlight_shown=False))
+        self.assertEqual(calls, [("shown", False)])
+        MainWindow._on_settings_changed(window, Settings(spotlight_shown=False))  # the same
+        self.assertEqual(calls, [("shown", False)])
+        MainWindow._on_settings_changed(window, Settings(spotlight_motion=False))
+        self.assertEqual(calls, [("shown", False), ("motion", False), ("shown", True)])
 
 
 class ClickOutsideTests(unittest.TestCase):

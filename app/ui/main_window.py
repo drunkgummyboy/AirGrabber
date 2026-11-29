@@ -207,6 +207,8 @@ _OFF_PAGE_SETTINGS = frozenset(
         "info_layout",
         # The spotlight band turning by itself: the band follows it (`set_motion`).
         "spotlight_motion",
+        # The spotlight shown or only the band's top row: the band follows it (`set_shown`).
+        "spotlight_shown",
         # The accent colour and the text size: applied at the next start (main.py), like the
         # language.
         "accent",
@@ -785,6 +787,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             downloads=services.download_status,
             images=services.images,
             motion=services.settings.current.spotlight_motion,
+            shown=services.settings.current.spotlight_shown,
             on_downloads=lambda: self._select_mode(Mode.DOWNLOADS),
             on_history=self._toggle_forge_history,  # 🕘, on MediaForge's page
             on_settings=self._open_settings,
@@ -1651,6 +1654,8 @@ class MainWindow(AsyncCTk, ctk.CTk):
             theme.apply_appearance(updated.theme_mode)
         if updated.spotlight_motion != previous.spotlight_motion:
             self._band.set_motion(updated.spotlight_motion)
+        if updated.spotlight_shown != previous.spotlight_shown:
+            self._band.set_shown(updated.spotlight_shown)
         if settings_affect_pages(previous, updated):
             self._reload_pages()
 

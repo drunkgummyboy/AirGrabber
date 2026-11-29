@@ -17,6 +17,7 @@ from app.media_player_logic import (
     fill_aspect,
     is_close_key,
     is_mini_key,
+    mini_most,
     mini_shape,
     next_speed,
     pick_track,
@@ -260,14 +261,24 @@ class MiniTests(unittest.TestCase):
             (100 + 1920 - 480 - 16, 1040 - 270 - 16, 480, 270),
         )
 
-    def test_tucked_near_a_corner(self) -> None:
-        self.assertEqual(tucked((30, 40, 720, 405), self.WORK, 1.5), (24, 24, 720, 405))
+    def test_tucked_flush_into_a_corner(self) -> None:
+        self.assertEqual(tucked((30, 40, 720, 405), self.WORK, 1.5), (0, 0, 720, 405))
         near = (2560 - 720 - 60, 1552 - 405 - 10, 720, 405)
-        self.assertEqual(tucked(near, self.WORK, 1.5), (2560 - 720 - 24, 1552 - 405 - 24, 720, 405))
+        self.assertEqual(tucked(near, self.WORK, 1.5), (2560 - 720, 1552 - 405, 720, 405))
 
-    def test_not_tucked_in_the_middle_or_along_one_edge(self) -> None:
-        for rect in ((900, 500, 720, 405), (30, 500, 720, 405)):
-            self.assertEqual(tucked(rect, self.WORK, 1.5), rect)
+    def test_tucked_flush_along_one_edge(self) -> None:
+        self.assertEqual(tucked((30, 500, 720, 405), self.WORK, 1.5), (0, 500, 720, 405))
+        self.assertEqual(tucked((900, 1552 - 405 - 50, 720, 405), self.WORK, 1.5), (900, 1552 - 405, 720, 405))
+
+    def test_past_an_edge_comes_back_flush(self) -> None:
+        self.assertEqual(tucked((-300, 500, 720, 405), self.WORK, 1.5), (0, 500, 720, 405))
+        self.assertEqual(tucked((2400, -50, 720, 405), self.WORK, 1.5), (2560 - 720, 0, 720, 405))
+        # A second screen to the left: its own work area.
+        self.assertEqual(tucked((-1900, 20, 720, 405), (-1920, 0, 1920, 1040), 1.0), (-1920, 0, 720, 405))
+
+    def test_not_tucked_in_the_middle(self) -> None:
+        rect = (900, 500, 720, 405)
+        self.assertEqual(tucked(rect, self.WORK, 1.5), rect)
 
     def test_mini_shape(self) -> None:
         least = (600, 338)
@@ -275,6 +286,17 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(mini_shape((720, 500), (720, 405), least), (889, 500))
         self.assertEqual(mini_shape((500, 200), (720, 405), least), (600, 338))
         self.assertEqual(mini_shape((720, 405), (720, 405), least), (720, 405))
+
+    def test_mini_shape_at_most(self) -> None:
+        least, most = (600, 338), (1200, 675)
+        self.assertEqual(mini_shape((1500, 700), (720, 405), least, most), most)
+        self.assertEqual(mini_shape((900, 900), (900, 506), least, most), most)
+        self.assertEqual(mini_shape((1000, 500), (720, 405), least, most), (1000, 562))
+
+    def test_mini_most(self) -> None:
+        self.assertEqual(mini_most(self.WORK, 1.5), (1200, 675))  # MINI_MOST at 150 %
+        self.assertEqual(mini_most((0, 0, 1366, 728), 1.0), (683, 384))  # half a small screen
+        self.assertEqual(mini_most((0, 0, 640, 480), 1.0), (400, 225))  # never below MINI_LEAST
 
     def test_ctrl_h(self) -> None:
         self.assertTrue(is_mini_key("h", 0x4))

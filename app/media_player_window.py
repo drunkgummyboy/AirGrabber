@@ -64,8 +64,9 @@ The mini player (Ctrl+H as VLC's minimal interface, the top band's button; `togg
 this same window made small, borderless all round and always on top, so the video plays on:
 only the picture, and on hover a round play / pause, back to the window, ✕ and a thin seek
 strip. It starts in the work area's bottom-right corner (`first_mini`), then where it was last
-left; dragged by its picture it tucks into a corner it is let go near (`tuck`), and resized by
-its edges it goes back to 16:9 once the mouse button is up (`reshape`). Esc, Ctrl+H, the button
+left; dragged by its picture it sits flush against an edge (or corner) it is let go near or past
+(`tuck`), and resized by its edges it goes back to 16:9 once the mouse button is up (`reshape`),
+never larger than `mini_most`. Esc, Ctrl+H, the button
 or a double click go back to the window; F goes to full screen and from there to the window.
 
 Threads: every engine call runs on the EngineWorker's thread; the stdin reader and libVLC's
@@ -90,7 +91,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import customtkinter as ctk
-from PIL import ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from app.media_preview import (
     PreviewFrame,
@@ -157,6 +158,7 @@ from app.media_player_logic import (
     is_close_key,
     is_mini_key,
     language_key,
+    mini_most,
     mini_shape,
     next_speed,
     pick_track,
@@ -200,6 +202,7 @@ LOOKING_S = 60.0  # "Looking for subtitles…" until the app answers, at most th
 VOLUME_STEP = 5
 END_ROOM_MS = 1_000  # a jump forward stops this far before the end
 MIN_WIDTH, MIN_HEIGHT = 480, 270
+NO_MOST = (1_000_000, 1_000_000)  # customtkinter's own "no largest size"
 SHAPE_MS = 300  # the mini player's shape put back this long after its last resize
 PREVIEW_WIDTH = 240  # the seek bar's picture, CTk units
 PICTURES_KEPT = 300  # one video's pictures kept (app/media_preview.py's STEPS)
@@ -233,7 +236,7 @@ VOLUME_GLYPH = ""
 MUTED_GLYPH = ""
 FULL_SCREEN_GLYPH = ""
 WINDOW_GLYPH = ""
-MINI_GLYPH = "\uee49"  # the mini player
+MINI_ICON = 20  # the mini player's picture-in-picture sign (`mini_icon`), CTk units
 BIG_GLYPH = "\uee47"  # back to the window
 CLOSE_GLYPH = "\ue711"
 MORE_GLYPH = "\ue712"  # More (⋯)
@@ -308,6 +311,25 @@ def _saved_place(saved: object, least: tuple[int, int]) -> list[int] | None:
     if saved[2] < least[0] or saved[3] < least[1]:
         return None
     return [int(n) for n in saved]
+
+
+def mini_icon(px: int, colour: str) -> Image.Image:
+    """The mini player button's sign, `px` square: a screen's outline with a small picture filled
+    in its bottom-right corner (picture in picture). Drawn four times larger, then made small, for
+    smooth edges; the stroke about as thick as the icon font's at that size."""
+    k = 4
+    unit = px * k / 20  # the drawing's 20 x 20 grid
+    big = Image.new("RGBA", (px * k, px * k), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(big)
+    stroke = max(k, round(1.05 * unit))
+    draw.rounded_rectangle(
+        (1.5 * unit, 3.5 * unit, 18.5 * unit, 16.5 * unit),
+        radius=2.5 * unit,
+        outline=colour,
+        width=stroke,
+    )
+    draw.rounded_rectangle((10 * unit, 10 * unit, 16 * unit, 14.5 * unit), radius=unit, fill=colour)
+    return big.resize((px, px), Image.Resampling.LANCZOS)
 
 
 def _left_button_down() -> bool:
@@ -858,8 +880,15 @@ class PlayerWindow(ctk.CTkToplevel):
         )
         self.full_screen_button.pack(side="right")
         self.mini_button, _tip = self._icon_button(
-            row, MINI_GLYPH, self.toggle_mini, look.text("mini_tip"), size=36
+            row, "", self.toggle_mini, look.text("mini_tip"), size=36
         )
+        # Picture in picture (owner's pick, 2026-11-29): Windows' icon font has no such sign, so
+        # it is drawn, at the screen's own pixels (`mini_icon`).
+        icon = mini_icon(self._px(MINI_ICON), look.foreground)
+        self._mini_icon = ctk.CTkImage(
+            light_image=icon, dark_image=icon, size=(MINI_ICON, MINI_ICON)
+        )
+        self.mini_button.configure(image=self._mini_icon)
         self.mini_button.pack(side="right")
         self.more_button, _tip = self._icon_button(
             row, SETTINGS_GLYPH, self.open_more_menu, look.text("more_tip"), size=36
@@ -1200,7 +1229,7 @@ class PlayerWindow(ctk.CTkToplevel):
             self.tuck()
 
     def tuck(self) -> None:
-        """The mini player let go near a corner of the work area: into that corner."""
+        """The mini player let go near or past an edge of the work area: flush against it."""
         if not self._mini or self._closed:
             return
         try:
@@ -1237,7 +1266,7 @@ class PlayerWindow(ctk.CTkToplevel):
             return
         scale = self._scale()
         least = (round(MINI_LEAST[0] * scale), round(MINI_LEAST[1] * scale))
-        width, height = mini_shape(size, self._mini_size or size, least)
+        width, height = mini_shape(size, self._mini_size or size, least, self._mini_most())
         if abs(width - size[0]) > 1 or abs(height - size[1]) > 1:
             self.geometry(f"{round(width / scale)}x{round(height / scale)}")
         self._mini_size = (width, height)
@@ -1616,15 +1645,20 @@ class PlayerWindow(ctk.CTkToplevel):
     # -- playing -------------------------------------------------------------------------------
 
     def toggle_pause(self) -> None:
+        """Play / pause. Its sign goes on screen before the controls come back (owner, 2026-11-29:
+        with the controls hidden, drawing them took most of the sign's time)."""
         if self._prompt:
+            self.activity()
             self.resume()
             return
         if not self._started:
+            self.activity()
             return
         if self._paused and self._cut is not None:
+            self.flash(PLAY_GLYPH)
+            self.activity()
             self._reopen()
             self._report()
-            self.flash(PLAY_GLYPH)
             return
         if self._paused:
             self._pending = self.worker.submit(lambda engine: engine.play())
@@ -1639,10 +1673,10 @@ class PlayerWindow(ctk.CTkToplevel):
         else:
             self.worker.submit(lambda engine: engine.pause())
             self._paused = True
+        self.flash(PAUSE_GLYPH if self._paused else PLAY_GLYPH)
+        self.activity()
         self._report()
         self._update_play_button()
-        self.activity()
-        self.flash(PAUSE_GLYPH if self._paused else PLAY_GLYPH)
 
     def jump(self, ms: int) -> None:
         if not self._started or self._ended:
@@ -2668,11 +2702,13 @@ class PlayerWindow(ctk.CTkToplevel):
             self._normal_geometry = self.geometry()
             self._mini = True
             self.minsize(*MINI_LEAST)
+            self._limit_mini()
             self.geometry(self._mini_geometry())
         else:
             self._mini_place = _place_of(self.geometry())
             self._mini = False
             self.minsize(MIN_WIDTH, MIN_HEIGHT)
+            self.maxsize(*NO_MOST)
             if self._normal_geometry:
                 self.geometry(self._normal_geometry)
         try:
@@ -2688,12 +2724,25 @@ class PlayerWindow(ctk.CTkToplevel):
         self._follow_later()
         self.activity()
 
+    def _mini_most(self) -> tuple[int, int]:
+        """The mini player's largest size here, in pixels (`mini_most`)."""
+        return mini_most(self._work_area(), self._scale())
+
+    def _limit_mini(self) -> None:
+        """Windows' own resize stops at the mini player's largest size (owner, 2026-11-29)."""
+        scale = self._scale()
+        width, height = self._mini_most()
+        self.maxsize(round(width / scale), round(height / scale))
+
     def _mini_geometry(self) -> str:
-        """Where the mini player was last left, while that is on a screen; else in the bottom
-        right corner of the work area (`first_mini`)."""
+        """Where the mini player was last left, while that is on a screen (no larger than
+        `mini_most`); else in the bottom right corner of the work area (`first_mini`)."""
         scale = self._scale()
         if self._mini_place is not None:
             x, y, width, height = self._mini_place
+            most_w, most_h = self._mini_most()
+            if round(width * scale) > most_w or round(height * scale) > most_h:
+                width, height = round(most_w / scale), round(most_h / scale)
             if self._on_screen((x, y, round(width * scale), round(height * scale))):
                 return f"{width}x{height}+{x}+{y}"
         x, y, width, height = first_mini(self._work_area(), scale)
@@ -2704,10 +2753,11 @@ class PlayerWindow(ctk.CTkToplevel):
         action = KEYS.get(keysym)
         if action is None:
             return
-        self.activity()
         if action == "pause":
-            self.toggle_pause()
-        elif action == "fullscreen":
+            self.toggle_pause()  # its sign before the controls (`toggle_pause`)
+            return
+        self.activity()
+        if action == "fullscreen":
             self.toggle_full_screen()
         elif action == "escape":
             # As in VLC: only out of full screen (the mini player: back to the window). In a
@@ -2976,6 +3026,17 @@ class PlayerWindow(ctk.CTkToplevel):
         self.flash_card.lift()
         self._flashed = glyph
         self._unschedule("flash")
+        if not self._closed:  # FLASH_MS from when it is drawn, not from when it was asked for
+            self._jobs["flash"] = self.after_idle(self._time_flash)
+
+    def _time_flash(self) -> None:
+        self._jobs.pop("flash", None)
+        try:
+            self.update_idletasks()  # the sign (and the controls coming back) drawn first
+        except tk.TclError:
+            return
+        if not self._flashed:
+            return
         self._schedule("flash", FLASH_MS, self._end_flash)
 
     def _end_flash(self) -> None:

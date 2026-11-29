@@ -20,6 +20,12 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.30.0": (
+        N_("Settings › Pages › Spotlight can hide the spotlight: only the top row with search and the buttons stays."),
+        N_("The mini player stops growing at a sensible size and sits flush against the edge of the screen."),
+        N_("Pausing with the space bar shows the pause sign, also while the controls are hidden."),
+        N_("The mini player button has a new icon."),
+    ),
     "3.29.0": (
         N_("Your shows on a tablet: this week's episodes, the shows you follow and what's still missing."),
         N_("From the tablet you follow or stop following a show, switch its automatic downloads and fetch what's missing."),

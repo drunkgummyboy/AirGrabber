@@ -497,6 +497,9 @@ class Settings(BaseModel):
     info_layout: Annotated[InfoLayout, _known(InfoLayout, InfoLayout.SIDE)] = InfoLayout.SIDE
     # The header's spotlight band moves on to the next title by itself (off: it stays put).
     spotlight_motion: bool = True
+    # The header's spotlight (picture, poster, title, dots) shows; off, only its top row stays:
+    # the logo, the search field and the buttons (app/ui/spotlight_band.py).
+    spotlight_shown: bool = True
     # Light, dark or like Windows (app/ui/theme.py); settings stored before there was a choice
     # follow Windows.
     theme_mode: Annotated[ThemeMode, BeforeValidator(_theme_mode)] = ThemeMode.SYSTEM

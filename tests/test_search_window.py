@@ -16,6 +16,7 @@ from app.i18n import Language
 from app.models import Movie, ShowSearchResult
 from app.ui.download_control import DownloadActions
 from app.ui.search import SearchResultsWindow
+from tests.forge.tk import press
 
 
 class FakeLibrary:
@@ -113,7 +114,10 @@ class SearchWindowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(old), 2)
         window.field.delete(0, "end")
         window.field.insert(0, "  alien ")
-        window.field._entry.event_generate("<Return>")
+        # Enter in the field. Not a bare event_generate: Tk hands a key only to the window with
+        # the keyboard focus, and the window's own focus_force (`_activate`) can lose it to
+        # another window during the settle (GitHub's runner, 3.29.0), dropping the key.
+        press(window.field._entry, "<Return>")
         await self.settle()
         self.assertTrue(all(task.cancelled() for task in old))
         self.assertEqual(window.query, "alien")
@@ -166,7 +170,7 @@ class SearchWindowTests(unittest.IsolatedAsyncioTestCase):
         window.field.select_clear()
         self.assertNotEqual(str(window.focus_get()), str(window.field._entry))
         self.assertFalse(window.field._entry.selection_present())
-        window.event_generate("<Control-f>")
+        press(window, "<Control-f>")  # the window keeps the focus it had to the key (see above)
         await self.settle()
         self.assertEqual(str(window.focus_get()), str(window.field._entry))
         self.assertTrue(window.field._entry.selection_present())

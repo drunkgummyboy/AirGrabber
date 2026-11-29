@@ -951,13 +951,16 @@ class BandTests(unittest.IsolatedAsyncioTestCase):
         band.set_phone(False)
         self.assertEqual(option(band, band._phone_glyph, "state"), "hidden")
 
-    def band(self, *, motion: bool = True, width: float = 1220) -> SpotlightBand:
+    def band(
+        self, *, motion: bool = True, shown: bool = True, width: float = 1220
+    ) -> SpotlightBand:
         band = SpotlightBand(
             self.root,
             spotlight=self.service,  # type: ignore[arg-type]
             downloads=self.status,  # type: ignore[arg-type]
             images=self.images,  # type: ignore[arg-type]
             motion=motion,
+            shown=shown,
             on_downloads=lambda: self.events.append("downloads"),
             on_history=lambda: self.events.append("history"),
             on_settings=lambda: self.events.append("settings"),
@@ -1137,6 +1140,85 @@ class BandTests(unittest.IsolatedAsyncioTestCase):
         layout = band.layout
         assert layout is not None
         self.assertEqual(layout.history.w, 0)
+
+    def assert_top_row_only(self, band: SpotlightBand, *, history: bool = False) -> None:
+        """The band as Settings' "Show the spotlight" off has it (and MediaForge's page)."""
+        self.assertEqual(int(band.cget("height")), band._px(COMPACT_HEIGHT))
+        self.assertEqual(option(band, band._scene_item, "state"), "hidden")
+        self.assertEqual(option(band, band._ground_item, "state"), "normal")
+        for item in (band._tag_item, band._title_item, band._sub_item):
+            self.assertEqual(self.text(band, item), "")
+        self.assertEqual(band._dot_items, [])
+        self.assertIsNone(band._hit_at(band._px(100), band._px(COMPACT_HEIGHT - 2)))
+        # The top row stays: the search field and every button.
+        for item in (band._entry_window, band._downloads_glyph, band._settings_icon):
+            self.assertNotEqual(option(band, item, "state"), "hidden")
+        self.assertNotEqual(option(band, band._logo_item, "state"), "hidden")
+        state = "normal" if history else "hidden"
+        self.assertEqual(option(band, band._history_glyph, "state"), state)
+
+    async def test_hidden_from_the_start_only_the_top_row(self) -> None:
+        band = self.band(shown=False)
+        self.assertFalse(band.spotlight_shown)
+        band.start()
+        await self.settle()
+        self.assert_top_row_only(band)
+        layout = band.layout
+        assert layout is not None
+        self.assertEqual(layout.history.w, 0)  # 🕘 is MediaForge's page's only
+        band.select(None)  # the Downloads page: ⬇ lit as ever
+        self.assertEqual(option(band, band._downloads_glyph, "fill"), theme.pick(theme.ON_ACCENT))
+        band.select(SpotlightSide.MOVIES)  # another side's titles: still nothing shows
+        await self.settle()
+        self.assert_top_row_only(band)
+
+    async def test_hidden_doesnt_turn(self) -> None:
+        band = self.band(shown=False)
+        band.start()
+        await self.settle()
+        rotation = band.rotation
+        index = rotation.index
+        rotation._since -= 100  # long due
+        band._tick()
+        self.assertEqual(rotation.index, index)
+
+    async def test_hiding_and_showing_again_while_it_runs(self) -> None:
+        band = self.band()
+        band.start()
+        await self.settle()
+        title = self.text(band, band._title_item)
+        self.assertTrue(title)
+        band.set_shown(False)
+        await self.settle()
+        self.assertFalse(band.spotlight_shown)
+        self.assert_top_row_only(band)
+        band.set_shown(True)
+        await self.settle()
+        self.assertEqual(int(band.cget("height")), band._px(BAND_HEIGHT))
+        self.assertEqual(option(band, band._scene_item, "state"), "normal")
+        self.assertEqual(option(band, band._ground_item, "state"), "hidden")
+        self.assertEqual(self.text(band, band._title_item), title)
+        self.assertTrue(band._dot_items)
+
+    async def test_hidden_on_mediaforges_page_and_back(self) -> None:
+        band = self.band(shown=False)
+        band.start()
+        await self.settle()
+        band.set_compact(True)  # MediaForge's page: 🕘 comes
+        await self.settle()
+        self.assert_top_row_only(band, history=True)
+        band.set_compact(False)  # another page: 🕘 goes, the band stays as it was
+        await self.settle()
+        self.assert_top_row_only(band)
+        # Shown again on MediaForge's page: still its top row, the picture when it's left.
+        band.set_compact(True)
+        band.set_shown(True)
+        await self.settle()
+        self.assert_top_row_only(band, history=True)
+        band.set_compact(False)
+        await self.settle()
+        self.assertEqual(option(band, band._scene_item, "state"), "normal")
+        self.assertTrue(self.text(band, band._title_item))
 
     async def test_compact_going_in_again_bakes_nothing(self) -> None:
         band = self.band()

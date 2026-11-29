@@ -14,7 +14,7 @@ import logging
 import os
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -90,6 +90,21 @@ class Tmdb:
 class NoTrailerTools:
     def tools_present(self) -> bool:
         return False
+
+
+async def until(condition: Callable[[], object], within: float = 30.0) -> None:
+    """Let the loop run until `condition()` holds: the renamer's own looks run as a background
+    task, as long as the disk takes (a busy PC: well over the half second once waited)."""
+    deadline = time.monotonic() + within
+    while not condition():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not reached")
+        await asyncio.sleep(0.01)
+
+
+def first_look_done(auto: AutoRenamer) -> Callable[[], bool]:
+    """The renamer's loop ended its first look (it plans the next one then)."""
+    return lambda: auto._next_look_at is not None
 
 
 class Clock:
@@ -498,10 +513,10 @@ class RenamerTest(RenamerTestCase):
         clock = Clock()
         auto = self.renamer(clock)
         auto.start()
-        await asyncio.sleep(0.2)
+        await until(first_look_done(auto))  # first sight
         clock.now += 300
         auto.look_soon()
-        await asyncio.sleep(0.5)
+        await until(lambda: len(self.queue.items) == 1)  # unchanged since: finished
         [item] = self.queue.items
         await self.use(automatic="off")
         auto.reconfigure()
@@ -515,7 +530,7 @@ class RenamerTest(RenamerTestCase):
         auto = AutoRenamer(self.parts, now=clock, interval_s=3600, second_look_s=3600, scan_look_s=0.01)
         self.addAsyncCleanup(auto.stop)
         auto.start()
-        await asyncio.sleep(0.1)
+        await until(first_look_done(auto))  # the timed look, before the download finishes
         self.folders.download("Dune.2021.2160p.WEB-DL.mkv")
         clock.now += 300
         result = await auto.scan_now()
@@ -556,11 +571,7 @@ class RenamerTest(RenamerTestCase):
 
         auto.look = counted  # type: ignore[method-assign]
         auto.start()
-        for _ in range(500):
-            if not file.exists():
-                break
-            await asyncio.sleep(0.01)
-        assert not file.exists()  # what was already there is renamed right after opening
+        await until(lambda: not file.exists())  # what was there is renamed right after opening
         assert looks == 2
         await asyncio.sleep(0.1)
         assert looks == 2  # from then on, the interval
@@ -748,7 +759,11 @@ class ThreadWatcher:
 class SilentFolderTest(RenamerTestCase):
     """A NAS that takes the connection but never answers (2026-11-14): a look still ends."""
 
-    LIMIT_S = 0.3
+    # The step limit: the silent share always runs into it, a real folder's step never may (at
+    # 0.3 s one did while the PC was busy, 2026-11-29). SLACK_S: the rest of a look on a slow disk;
+    # the silent share hangs 10 s, so a look that waited for it still runs past LIMIT_S + SLACK_S.
+    LIMIT_S = 1.0
+    SLACK_S = 6.0
 
     def hanging(self) -> threading.Event:
         free = threading.Event()
@@ -787,12 +802,12 @@ class SilentFolderTest(RenamerTestCase):
         ) as logs:
             began = time.monotonic()
             result = await auto.look()
-            assert time.monotonic() - began < self.LIMIT_S + 2
+            assert time.monotonic() - began < self.LIMIT_S + self.SLACK_S
             assert result.unreachable == [self.folders.downloads]
             assert statuses[-1] == ("unreachable", f"Can't reach {self.folders.downloads}")
             began = time.monotonic()
             result = await auto.look()  # its thread still hangs: the folder is skipped at once
-            assert time.monotonic() - began < self.LIMIT_S + 2  # slack for a slow disk; hang: 10 s
+            assert time.monotonic() - began < self.LIMIT_S + self.SLACK_S  # skipped: no 10 s hang
             assert result.unreachable == [self.folders.downloads] and len(calls) == 1
             free.set()  # the NAS answers again
             for _ in range(200):
@@ -846,7 +861,7 @@ class SilentFolderTest(RenamerTestCase):
         self.addAsyncCleanup(auto.stop)
         # Slack for a slow disk or guessit's first load; the hang itself never ends, so a look
         # that waited for it (the limit ignored) runs into this bound and fails.
-        bound = self.LIMIT_S + 2.0
+        bound = self.LIMIT_S + 30.0
         result = await asyncio.wait_for(auto.look(), bound)
         assert result.unreachable == []  # the folders themselves answered
         await asyncio.wait_for(auto.look(), bound)  # the earlier one still hangs: not asked again
