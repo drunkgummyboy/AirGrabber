@@ -7,8 +7,8 @@ that back, with the hidden switch (the owner, 2026-11-10): seven quick clicks on
 Settings → Updates & backup write or delete that file (`switch_here`); it counts from the next start,
 and the paired phones stay in the settings either way. While it is open the clicks do nothing.
 
-Off (the default) it does nothing: no port, no certificate. On, it runs the HTTPS server
-(app/services/phone/server.py) and a small UDP finder, which tells a phone that knows this PC's id
+Off (the default) it does nothing: no port, no certificate (but see the desktop app below). On,
+it runs the HTTPS server (app/services/phone/server.py) and a small UDP finder, which tells a phone that knows this PC's id
 where it is now, for when the PC's address changes. After the HTTPS server it starts the play
 link server (app/services/phone/play_links.py, plain http for the phone's player and TVs; a port
 in use there leaves the rest running). A start that fails never stops the app: it says why in one
@@ -44,6 +44,25 @@ afterward (`change_phone`); the server reads the phone at every request, so that
 The Plex token goes out only in `/v1/pair`'s and `/v1/hello`'s answers: never in the code, never
 in a log.
 
+The desktop app on this PC (docs/docker/2026-11-22-server-design.md, 6a) connects without
+pairing: each start of the phone server writes the handover file (this_pc.py) with a one-time
+local code, which `/v1/pair` takes as `local_code` from a loopback peer only (the TCP peer, never
+a header), as a library manager named "This PC". A wrong code, or one from anywhere else, gets the
+same 401 as a phone's wrong code. On an install that has the desktop app (`desktop_app_installed`:
+HKCU\\Software\\AirGrabber's `DesktopApp`) the phone server listens on 127.0.0.1 only while the
+phone connection is off (`local_only`): no finder, no play links, no phone-sized copies, and the
+page doesn't count it as running. Switched on, it listens on every address as before. Without
+the desktop app nothing listens while it's off, as before.
+
+A device that can't scan (a desktop app on another PC, docs/docker/2026-11-22-server-design.md,
+6) pairs with a typed invite code a library manager's device asked for (`POST
+/v1/devices/invite`, manage.py; invites.py): `/v1/pair` takes a proof of it bound to the
+certificate the device sees (`invite_proof`, never the code), and its answer adds
+`fingerprint_proof`. Such a device pairs as a viewer, except the first one: in the Docker
+image, a start with no device paired writes a lasting invite (until used or the next start) to
+`pairing-code.txt` in the data folder, deleted once any device has paired (`_first_device_code`).
+Managers also list, change and unpair devices there (manage.py), never leaving none of them.
+
 Nothing here logs a token, a code, an address or an exception's text.
 """
 
@@ -54,15 +73,18 @@ import errno
 import ipaddress
 import json
 import logging
+import os
 import socket
 import ssl
+import sys
 import uuid
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
 
 from app import __version__
-from app.config import AppPaths
+from app.config import AppPaths, in_image
 from app.i18n import N_, t
 from app.models import PairedPhone, Profile
 from app.services.phone.cast_stream import CastStreams
@@ -71,10 +93,14 @@ from app.services.phone.companion_app import app_update
 from app.services.phone.copies import PhoneCopies
 from app.services.phone.devices import DeviceStore, PairingCode
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
+from app.services.phone.invites import MAX_WRONG as MAX_WRONG_INVITES
+from app.services.phone.invites import InviteCode, fingerprint_short, server_proof
 from app.services.phone.library import PLEX_LIBRARY_TEXT as PLEX_LIBRARY_TEXT  # re-exported
+from app.services.phone.manage import DeviceRoutes
 from app.services.phone.play_links import PLAY_PORTS, PlayLinks
 from app.services.phone.sends import PhoneSends
 from app.services.phone.server import (
+    LOOPBACK,
     PORTS,
     AnyReply,
     PhoneServer,
@@ -83,8 +109,10 @@ from app.services.phone.server import (
     Route,
     error_reply,
     is_home_address,
+    is_loopback,
     knows_folders,
 )
+from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
 from app.services.library_source import LibrarySource, folders_on, library_source
 from app.services.plex import plex_connected, server_token
 from app.services.profiles import ProfileService
@@ -95,7 +123,20 @@ log = logging.getLogger(__name__)
 OPEN_TO_EVERYONE = True  # every copy has the phone connection, marker or not (False: only with the marker)
 ENABLED_MARKER = "phone-connection.enabled"  # a file directly in the data folder (AppPaths.root)
 
-API_VERSION = 1
+API_VERSION = 1  # a Companion refuses any other: new abilities are hello's keys, not a new version
+
+
+def server_details(run_mode: str) -> dict[str, str | bool]:
+    """hello's `server`: how this AirGrabber runs (`kind` "window" / "server"), on which system
+    (`platform` "windows" / "linux" / "macos" / "other"), whether inside a container image
+    (`in_image`: AIRGRABBER_IN_IMAGE=1), and its version."""
+    platform = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform, "other")
+    return {
+        "kind": run_mode,
+        "platform": platform,
+        "in_image": in_image(),
+        "version": __version__,
+    }
 FINDER_PORT = 58761
 FINDER_PORTS = (FINDER_PORT, 47761)  # listened on each that can be bound (one is enough)
 MAX_PHONE_NAME = 60  # what a phone calls itself; the request isn't signed in yet
@@ -153,6 +194,13 @@ NO_LIBRARY_TEXT = N_(
     "Settings → Plex & library or Settings → Folders."
 )
 PHONE_NAME_TEXT = N_("Phone")
+THIS_PC_NAME_TEXT = N_("This PC")  # the desktop app on this PC, paired by its local code
+PAIRING_FILE = "pairing-code.txt"  # in the data folder, in the Docker image (`_first_device_code`)
+# The file's second line: a file, like the log, so English (CLAUDE.md).
+PAIRING_FILE_HELP = (
+    "Type this code in AirGrabber's desktop app or the Companion app to pair the first device "
+    "with this server. It works once, until the server starts again."
+)
 
 # Windows says "access denied" for a port it keeps for itself (Hyper-V's ranges, for one).
 _PORT_ERRORS = frozenset({errno.EADDRINUSE, errno.EACCES, 10013})
@@ -237,6 +285,22 @@ def this_pcs_addresses() -> list[str]:
     return ranked_addresses(_default_route_address(), _host_addresses())
 
 
+def _write_pairing_file(target: Path, code: str) -> None:
+    """The code on its first line, how to use it on the next: a `.part` file, then
+    `os.replace`, readable by its owner only where the system has such modes."""
+    part = target.with_name(target.name + ".part")
+    part.unlink(missing_ok=True)  # one left from before would keep its own mode
+    handle = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+        file.write(f"{code}\n{PAIRING_FILE_HELP}\n")
+    os.replace(part, target)
+
+
+def _delete_pairing_file(target: Path) -> None:
+    target.with_name(target.name + ".part").unlink(missing_ok=True)
+    target.unlink(missing_ok=True)
+
+
 def _clean_name(name: str) -> str:
     """What a phone calls itself as shown in Settings: one line, of a sensible size."""
     printable = "".join(char if char.isprintable() else " " for char in name)
@@ -272,6 +336,7 @@ class PhoneService:
         profiles: ProfileService,
         routes_factory: Callable[[], Mapping[tuple[str, str], Route]],
         *,
+        library_free_routes: Callable[[], Mapping[tuple[str, str], Route]] = dict,
         port: int | Sequence[int] = PORTS,
         finder_port: int | Sequence[int] = FINDER_PORTS,
         addresses: Callable[[], list[str]] = this_pcs_addresses,
@@ -281,22 +346,33 @@ class PhoneService:
         play_port: int | Sequence[int] = PLAY_PORTS,
         cast: CastStreams | None = None,
         network_check: NetworkCheck | None = None,
+        this_pc: ThisPcHandover | None = None,
+        desktop_app: Callable[[], bool] = desktop_app_installed,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         """`routes_factory`: the routes of everything else the phone may ask (read at each
-        start). `play_links`: the play link server, run with the connection (the routes make
+        start), each answering only while there is a library (`_needs_library`);
+        `library_free_routes`: the ones that answer without one as well (My shows, shows.py). `play_links`: the play link server, run with the connection (the routes make
         its links). `port`, `finder_port`, `play_port`: the ports tried, in order (the server's
         after the one it got last time, `Settings.phone_port`). `network_check`: whether Windows
-        keeps phones out (firewall.py's `check_network`; none: never asked). `port`,
-        `finder_port`, `play_port`, `addresses`: for tests."""
+        keeps phones out (firewall.py's `check_network`; none: never asked). `this_pc`: the
+        handover file for the desktop app on this PC (this_pc.py; none: in %LOCALAPPDATA%).
+        `desktop_app`: whether this install has the desktop app (blocking, asked once in a
+        thread). `clock`: the typed invites' (invites.py; none: the real one). `port`,
+        `finder_port`, `play_port`, `addresses`, `clock`: for tests."""
         self._settings = settings
         self._paths = paths
         self._profiles = profiles
         self._routes_factory = routes_factory
+        self._library_free_routes = library_free_routes
         self._ports = _ports(port)
         self._finder_ports = _ports(finder_port)
         self._addresses = addresses
         self._network_check = network_check
         self._network: NetworkFacts | None = None  # the last check's word (None: none yet)
+        # "window", or "server" for a start without one (`main.py --server`, set before `run`):
+        # hello's `server.kind` (docs/docker/2026-11-22-server-design.md, 11).
+        self.run_mode = "window"
         self._checking: asyncio.Task[None] | None = None
         # What was sent to each phone and what it holds (its menu in Settings).
         self.sends = sends if sends is not None else PhoneSends(settings)
@@ -312,9 +388,17 @@ class PhoneService:
         self.can_switch = not OPEN_TO_EVERYONE
         self._devices = DeviceStore(settings)
         self._code = PairingCode()
+        # Typed invites (invites.py), the first device's in the image too: one at a time.
+        self._invites = InviteCode(clock) if clock is not None else InviteCode()
+        self._pairing_file: Path | None = None  # pairing-code.txt, while this start's is there
         self._server: PhoneServer | None = None
         self._finders: list[asyncio.DatagramTransport] = []
         self._fingerprint = ""  # of the certificate in use, once it runs
+        self._this_pc = this_pc if this_pc is not None else ThisPcHandover()
+        self._desktop_app_check = desktop_app
+        self._desktop_app: bool | None = None  # what `desktop_app` said (None: not asked yet)
+        self._local_only = False  # the server listens on 127.0.0.1 only (switched off)
+        self._local_problem: str | None = None  # why that didn't start (for the log, not the page)
         self._lock = asyncio.Lock()  # one start or stop at a time
         self._closed = False
         self._listeners: list[Callable[[], None]] = []
@@ -345,13 +429,19 @@ class PhoneService:
 
     @property
     def running(self) -> bool:
-        """Phones can connect now."""
-        return self._server is not None
+        """Phones can connect now (not while it listens for this PC only, `local_only`)."""
+        return self._server is not None and not self._local_only
+
+    @property
+    def local_only(self) -> bool:
+        """It is off, and the server listens on 127.0.0.1 only: for the desktop app on this PC,
+        never for phones."""
+        return self._server is not None and self._local_only
 
     @property
     def port(self) -> int | None:
-        """The port phones connect on now (None: not running)."""
-        return self._server.port if self._server is not None else None
+        """The port phones connect on now (None: not running, or for this PC only)."""
+        return self._server.port if self._server is not None and not self._local_only else None
 
     @property
     def network_hint(self) -> str | None:
@@ -457,21 +547,39 @@ class PhoneService:
             else:
                 await self._stop()
                 self.problem = None
+                if await self._wants_local():
+                    await self._start_local()
         self._notify()
 
     async def run(self, retry_s: float = RETRY_S) -> None:
         """For as long as the app runs: start it when the settings say on, and try again what
-        failed. Does nothing while it's off, and ends at once on a PC without the connection."""
+        failed. While it's off: only the 127.0.0.1 listener on an install with the desktop app,
+        nothing otherwise. Ends at once on a PC without the connection."""
         if not self.available:
             return
         while not self._closed:
-            if self.on and not self._fully_running:
+            if self.on:
+                if not self._fully_running:
+                    async with self._lock:
+                        # It may have been turned off while waiting for the lock.
+                        if self.on:
+                            await self._start()
+                    self._notify()
+            elif self._server is None and await self._wants_local():
                 async with self._lock:
-                    # It may have been turned off while waiting for the lock.
-                    if self.on:
-                        await self._start()
-                self._notify()
+                    if not self.on:
+                        await self._start_local()
             await asyncio.sleep(retry_s)
+
+    async def _wants_local(self) -> bool:
+        """This install has the desktop app (asked once; a registry that fails says no)."""
+        if self._desktop_app is None:
+            try:
+                self._desktop_app = await asyncio.to_thread(self._desktop_app_check)
+            except Exception as exc:
+                log.warning("Couldn't tell whether the desktop app is here: %s", type(exc).__name__)
+                self._desktop_app = False
+        return self._desktop_app
 
     async def aclose(self) -> None:
         """The app is closing: stop, and don't start again."""
@@ -488,6 +596,7 @@ class PhoneService:
     def _fully_running(self) -> bool:
         return (
             self._server is not None
+            and not self._local_only
             and bool(self._finders)
             and (self._play_links is None or self._play_links.running)
         )
@@ -496,6 +605,9 @@ class PhoneService:
         """Start what isn't running; `problem` says what didn't work out."""
         if self._closed or not self.available:
             return
+        if self._local_only:  # it listened for this PC only: phones need every address
+            await self._stop()
+        self._local_problem = None
         problem = None
         if self._server is None:
             problem = await self._start_server()
@@ -507,7 +619,14 @@ class PhoneService:
             problem = problem or links_problem
         self.problem = problem
 
-    async def _start_server(self) -> str | None:
+    async def _start_local(self) -> None:
+        """While it's off, on an install with the desktop app: the phone server on 127.0.0.1
+        only (no finder, no play links). A failure is logged; the page doesn't show it."""
+        if self._closed or not self.available or self._server is not None:
+            return
+        self._local_problem = await self._start_server(local_only=True)
+
+    async def _start_server(self, *, local_only: bool = False) -> str | None:
         try:
             cert, key, fingerprint = await asyncio.to_thread(ensure_certificate, self._paths)
         except ImportError as exc:  # the optional cryptography couldn't be installed
@@ -516,19 +635,19 @@ class PhoneService:
         except (OSError, ValueError) as exc:
             self._log_start_failure("No certificate for the phone connection", exc)
             return t(START_FAILED_TEXT)
-        await self._remember_identity(fingerprint)
+        await self._remember_identity(fingerprint, local_only=local_only)
         self._fingerprint = fingerprint
         others = {
             key: self._needs_library(handler) for key, handler in self._routes_factory().items()
         }
-        routes = {**others, **self._own_routes()}
+        routes = {**others, **self._library_free_routes(), **self._own_routes()}
         server = PhoneServer(routes, self._devices, cert, key)
         remembered = self._settings.current.phone_port
         ports = self._ports
         if remembered > 0:  # the one it got last time first: the phones know it
             ports = (remembered, *(one for one in ports if one != remembered))
         try:
-            await server.start(ports)
+            await server.start(ports, host=LOOPBACK if local_only else None)
         except ssl.SSLError as exc:
             # The key doesn't go with the certificate. Without the certificate the next try makes
             # a new pair (`notice` then tells about the phones paired before).
@@ -539,21 +658,30 @@ class PhoneService:
             self._log_start_failure("The phone connection can't start", exc)
             return t(PORT_BUSY_TEXT if exc.errno in _PORT_ERRORS else START_FAILED_TEXT)
         self._server = server
+        self._local_only = local_only
+        self._local_problem = None
         if server.port is not None and server.port != remembered:
             await self._settings.update(phone_port=server.port)
-        if self.copies is not None:
+        if server.port is not None and await self._wants_local():  # the desktop app is here
+            await self._this_pc.publish(
+                self._settings.current.phone_pc_id, server.port, fingerprint
+            )
+        if not local_only:
+            await self._first_device_code()
+        if self.copies is not None and not local_only:
             await self.copies.start()  # tries the card once: hello says what it found
             self.sends.resume_copies()  # sent phone-sized from the PC before a restart
         return None
 
-    async def _remember_identity(self, fingerprint: str) -> None:
+    async def _remember_identity(self, fingerprint: str, *, local_only: bool = False) -> None:
         """This PC's id, made once, and the certificate the paired phones trust. With phones
-        paired, another certificate than theirs stays unsaved: that's how `notice` knows."""
+        paired, another certificate than theirs stays unsaved: that's how `notice` knows. For
+        this PC only (`local_only`) just the id: `ever_started` stays about the network."""
         current = self._settings.current
         changes: dict[str, str] = {}
         if not current.phone_pc_id:
             changes["phone_pc_id"] = uuid.uuid4().hex
-        if not current.phone_fingerprint or not current.phone_devices:
+        if not local_only and (not current.phone_fingerprint or not current.phone_devices):
             changes["phone_fingerprint"] = fingerprint
         if changes:
             await self._settings.update(**changes)
@@ -594,17 +722,22 @@ class PhoneService:
     def _log_start_failure(self, what: str, exc: Exception) -> None:
         """The first time as a warning, not every time `run` tries again; never the exception's
         text, which holds a file's path."""
-        level = logging.WARNING if self.problem is None else logging.DEBUG
+        first = self.problem is None and self._local_problem is None
+        level = logging.WARNING if first else logging.DEBUG
         log.log(level, "%s: %s %s", what, type(exc).__name__, getattr(exc, "errno", None))
 
     async def _stop(self) -> None:
         self._code = PairingCode()  # a code shown before doesn't outlive the connection
+        self._invites.cancel()  # nor an invite (the first device's file gets a new one)
+        await self._drop_pairing_file()
         finders, self._finders = self._finders, []
         for finder in finders:
             finder.close()
         if self._play_links is not None:
             await self._play_links.stop()
         server, self._server = self._server, None
+        self._local_only = False
+        await self._this_pc.remove()
         if server is not None:
             await server.stop()
 
@@ -615,7 +748,7 @@ class PhoneService:
         PairingUnavailable when a phone couldn't connect anyway."""
         if not self.has_library:
             raise PairingUnavailable(t(NEEDS_LIBRARY_TEXT))
-        if self._server is None or self._server.port is None:
+        if self._server is None or self._server.port is None or self._local_only:
             raise PairingUnavailable(t(OFF_TEXT))
         hosts = self._addresses()
         if not hosts:
@@ -632,9 +765,10 @@ class PhoneService:
             separators=(",", ":"),
         )
 
-    async def disconnect(self, id: str) -> None:
-        """This phone's token stops working at once."""
-        await self._devices.remove(id)
+    async def disconnect(self, id: str, *, keep_a_manager: bool = False) -> None:
+        """This phone's token stops working at once. `keep_a_manager`: raise LastManager
+        (devices.py) instead when it is the last library manager's device."""
+        await self._devices.remove(id, keep_a_manager=keep_a_manager)
         self._notify()
 
     async def change_phone(
@@ -644,9 +778,11 @@ class PhoneService:
         name: str | None = None,
         manager: bool | None = None,
         profile_id: int | None = None,
+        keep_a_manager: bool = False,
     ) -> None:
         """A phone's new name (cleaned up as a phone's own is), role or person; None leaves
-        that as it is. A person who isn't there any more changes nothing."""
+        that as it is. A person who isn't there any more changes nothing. `keep_a_manager`:
+        raise LastManager (devices.py) instead of taking the last manager's tick away."""
         if profile_id is not None and self._profiles.get(profile_id) is None:
             profile_id = None
         await self._devices.change(
@@ -654,6 +790,7 @@ class PhoneService:
             name=_clean_name(name) if name is not None else None,
             manager=manager,
             profile_id=profile_id,
+            keep_a_manager=keep_a_manager,
         )
         self._notify()
 
@@ -674,9 +811,54 @@ class PhoneService:
         return guarded
 
     def _own_routes(self) -> dict[tuple[str, str], Route]:
-        return {("POST", "/v1/pair"): self._pair, ("GET", "/v1/hello"): self._hello}
+        """Pairing, hello and the devices (manage.py), with a library or without one: a fresh
+        server's first device is how one gets set up."""
+        devices = DeviceRoutes(self, self._profiles, self._new_invite).routes()
+        return {("POST", "/v1/pair"): self._pair, ("GET", "/v1/hello"): self._hello, **devices}
+
+    def _new_invite(self) -> tuple[str, str]:
+        """A new typed invite (it cancels the one before) and the fingerprint's short form."""
+        return self._invites.new(), fingerprint_short(self._fingerprint)
+
+    async def _first_device_code(self) -> None:
+        """In the Docker image, with no device paired: a lasting invite in pairing-code.txt in
+        the data folder (with one paired, a file left from before goes). Never the code in the
+        log."""
+        if not in_image():
+            return
+        if self._settings.current.phone_devices:
+            await self._drop_pairing_file(left_from_before=True)
+            return
+        code = self._invites.new(lasting=True)
+        target = self._paths.root / PAIRING_FILE
+        try:
+            await asyncio.to_thread(_write_pairing_file, target, code)
+        except OSError as exc:
+            self._invites.cancel()  # nobody can read it: none works
+            log.warning("The pairing code file couldn't be written: %s", type(exc).__name__)
+            return
+        self._pairing_file = target
+        log.info("A pairing code for the first device is in the data folder")
+
+    async def _drop_pairing_file(self, *, left_from_before: bool = False) -> None:
+        """pairing-code.txt goes, when this start wrote it (`left_from_before`: or not)."""
+        target, self._pairing_file = self._pairing_file, None
+        if target is None and left_from_before:
+            target = self._paths.root / PAIRING_FILE
+        if target is None:
+            return
+        try:
+            await asyncio.to_thread(_delete_pairing_file, target)
+        except OSError as exc:
+            log.warning("The pairing code file couldn't be deleted: %s", type(exc).__name__)
 
     async def _pair(self, request: Request) -> Reply:
+        """By the key sent: `local_code` (the desktop app on this PC), `invite_proof` (a typed code),
+        else `code` (the QR code a phone scanned)."""
+        if "local_code" in request.body:
+            return await self._pair_this_pc(request)
+        if "invite_proof" in request.body:
+            return await self._pair_invite(request)
         code = request.body.get("code")
         name = request.body.get("name")
         if not isinstance(code, str) or not isinstance(name, str):
@@ -689,6 +871,54 @@ class PhoneService:
         )
         # Someone is using this certificate now: the note about the earlier one has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
+        await self._drop_pairing_file()
+        self._notify()
+        return Reply(200, {"token": token, **self._about(phone)})
+
+    async def _pair_invite(self, request: Request) -> Reply:
+        """A typed invite (invites.py): a viewer, unless it is the first device (the image's
+        pairing-code.txt), which manages. A wrong, expired or used code gets what a phone's
+        wrong code gets; the first device's, tried wrong too often, is replaced in its file."""
+        typed = request.body.get("invite_proof")
+        name = request.body.get("name")
+        if not isinstance(typed, str) or not isinstance(name, str):
+            return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
+        was_lasting = self._invites.lasting
+        code = self._invites.take_proof(typed, self._fingerprint)
+        if code is None:
+            if was_lasting and not self._invites.alive:
+                log.warning(
+                    "The first device's pairing code was tried wrong %d times: replaced",
+                    MAX_WRONG_INVITES,
+                )
+                await self._first_device_code()
+            return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        first = not self._settings.current.phone_devices
+        phone, token = await self._devices.add(
+            _clean_name(name), self._profiles.current_id, manager=first
+        )
+        await self._settings.update(phone_fingerprint=self._fingerprint)
+        await self._drop_pairing_file()
+        log.info("Device %s paired with an invite code", phone.id)
+        self._notify()
+        proof = server_proof(code, self._fingerprint)
+        return Reply(200, {"token": token, **self._about(phone), "fingerprint_proof": proof})
+
+    async def _pair_this_pc(self, request: Request) -> Reply:
+        """The desktop app on this PC, with the handover file's code (this_pc.py): from a
+        loopback peer only, as a library manager named "This PC". A wrong code or another peer
+        gets what a phone's wrong code gets; another peer's doesn't count as a try."""
+        code = request.body.get("local_code")
+        if not isinstance(code, str):
+            return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
+        if not is_loopback(request.peer_address) or not await self._this_pc.take(code):
+            return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        phone, token = await self._devices.add(
+            t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True
+        )
+        # The desktop app pinned this certificate: as for a phone, the note has done its work.
+        await self._settings.update(phone_fingerprint=self._fingerprint)
+        await self._drop_pairing_file()
         self._notify()
         return Reply(200, {"token": token, **self._about(phone)})
 
@@ -714,6 +944,12 @@ class PhoneService:
             "cast_sound": self._cast is not None and self._cast.available,
             # Where the phone checks for and fetches a newer Companion (companion_app.py).
             "app_update": app_update(),
+            "events": True,  # `GET /v1/events` (app/services/notices.py): what AirGrabber did
+            "devices": True,  # `/v1/devices…` (manage.py): managers list, change and unpair
+            "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
+            "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
+            # What runs here: a window or a server without one, on which system.
+            "server": server_details(self.run_mode),
         }
         # The port the play links and Cast streams are served on, while that server runs
         # (missing like on an older PC otherwise: 58762).

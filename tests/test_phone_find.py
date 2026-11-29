@@ -24,6 +24,7 @@ from app.models import (
     MovieDetails,
     PairedPhone,
     SearchKind,
+    Show,
     TVDetails,
 )
 from app.models.folder_library import LibraryFile
@@ -480,34 +481,88 @@ class EpisodeListTests(FindCase):
         reply = await self.episodes(TMDB_SEVERANCE)
         self.assertEqual(reply.status, 200, reply.body)
 
-        def new(number: int, name: str, out: bool) -> dict[str, Any]:
-            return {"number": number, "name": name, "out": out, "state": "new"}
+        def new(number: int, name: str, out: bool, days: int) -> dict[str, Any]:
+            day = (TODAY + timedelta(days=days)).isoformat()
+            return {"number": number, "name": name, "out": out, "state": "new", "date": day}
 
         self.assertEqual(
             reply.body,
             {
                 "following": False,
+                # The show's own keys (the tablet's show page); old phones read none of them.
+                "overview": "",  # neither TMDB's search nor TVMaze said anything
+                "network": None,
+                "poster_url": f"https://image.tmdb.org/t/p/w342/{TMDB_SEVERANCE}.jpg",
+                "status": "unknown",  # TVMaze gave no status
+                "auto_download": None,  # not followed
                 "seasons": [
                     {
                         "number": 1,
                         "out": True,
                         "episodes": [
-                            new(1, "Good News About Hell", True),
-                            new(2, "Half Loop", True),
+                            new(1, "Good News About Hell", True, -400),
+                            new(2, "Half Loop", True, -393),
                         ],
                     },
                     {
                         "number": 2,
                         "out": True,
                         "episodes": [
-                            new(1, "Hello, Ms. Cobel", True),
-                            new(2, "Goodbye, Mrs. Selvig", False),
+                            new(1, "Hello, Ms. Cobel", True, -3),
+                            new(2, "Goodbye, Mrs. Selvig", False, 4),
                         ],
                     },
-                    {"number": 3, "out": False, "episodes": [new(1, "Unwritten", False)]},
+                    {"number": 3, "out": False, "episodes": [new(1, "Unwritten", False, 300)]},
                 ],
             },
         )
+
+    async def test_the_shows_own_keys_while_it_is_followed(self) -> None:
+        self.shows_found(tmdb_show(overview="Mark leads a team."))
+        await self.found()
+        followed = tvmaze_show().model_copy(
+            update={"status": "Running", "network": "Apple TV+", "summary": "TVMaze's words."}
+        )
+        await self.db.library.save_show(followed, EPISODES)
+        await self.db.library.track(TVMAZE_SEVERANCE, profile_id=self.person)
+        await self.db.library.set_auto_download(TVMAZE_SEVERANCE, True, profile_id=self.person)
+        body = (await self.episodes(TMDB_SEVERANCE)).body
+        self.assertEqual(
+            {key: body[key] for key in ("overview", "network", "status", "auto_download")},
+            {
+                "overview": "Mark leads a team.",  # TMDB's, before TVMaze's
+                "network": "Apple TV+",
+                "status": "continuing",
+                "auto_download": True,
+            },
+        )
+        await self.db.library.set_auto_download(TVMAZE_SEVERANCE, False, profile_id=self.person)
+        self.assertIs((await self.episodes(TMDB_SEVERANCE)).body["auto_download"], False)
+
+    async def test_an_episode_without_a_date_says_null(self) -> None:
+        self.tvmaze.get_show_with_episodes.return_value = (
+            tvmaze_show(),
+            [Episode(id=99, show_id=TVMAZE_SEVERANCE, season=4, number=1)],
+        )
+        body = (await self.episodes(TMDB_SEVERANCE)).body
+        self.assertIsNone(body["seasons"][0]["episodes"][0]["date"])
+
+    async def test_a_followed_series_has_its_episodes_without_being_found(self) -> None:
+        """The tablet's My shows opens a show by the TMDB id `/v1/shows` gave, after a restart
+        too: one the phone's person follows needs no search first (its overview TVMaze's)."""
+        self.restart()
+        followed = tvmaze_show().model_copy(update={"summary": "TVMaze's words."})
+        await self.db.library.save_show(followed, EPISODES)
+        await self.db.library.track(TVMAZE_SEVERANCE, profile_id=self.person)
+        self.tmdb.find_tv = mock.AsyncMock(return_value=TMDB_SEVERANCE)  # by its IMDb id
+        reply = await self.episodes(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertTrue(reply.body["following"])
+        self.assertEqual(reply.body["overview"], "TVMaze's words.")
+        self.assertIs(reply.body["auto_download"], False)
+        # Someone else's follow isn't the phone's person's: still never found.
+        other = await self.profiles.add("Sam", self.profiles.current.colour)
+        self.assertEqual((await self.episodes(TMDB_SEVERANCE, self.phone_of(other.id))).status, 410)
 
     async def test_in_library_beats_downloading_beats_new_for_a_show_nobody_follows(self) -> None:
         await self.db.library.save_show(tvmaze_show(), EPISODES)  # known here, followed by none
@@ -708,6 +763,32 @@ class FollowTests(FindCase):
             with self.subTest(body):
                 self.assertEqual((await self.follow_it(body)).status, 400)
 
+
+
+class FollowAgainTests(FindCase):
+    """The tablet's tracking pages reach a series without searching (My shows, the week, a show's
+    page): one they handed out this run can be followed again after an unfollow (2026-11-29)."""
+
+    async def test_a_series_the_tracking_pages_handed_out_is_followed_again(self) -> None:
+        handed = self.find.remembering(self.tmdb_id_of_severance)
+        self.assertEqual(await handed(tvmaze_show()), TMDB_SEVERANCE)  # e.g. /v1/shows listed it
+        reply = await self.follow_it({"id": TMDB_SEVERANCE})  # never found by a search
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(
+            reply.body, {"outcome": "following", "message": t(FOLLOWING, title="Severance")}
+        )
+        self.assertIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=self.person))
+        again = await self.follow_it({"id": TMDB_SEVERANCE})
+        self.assertEqual(again.body["outcome"], "already")
+
+    async def test_anything_else_is_still_no_longer_there(self) -> None:
+        handed = self.find.remembering(self.tmdb_id_of_severance)
+        await handed(tvmaze_show())
+        reply = await self.follow_it({"id": 777})  # neither found nor handed out
+        self.assertEqual((reply.status, reply.body["error"]), (410, "no_longer_there"))
+
+    async def tmdb_id_of_severance(self, one: Show) -> int | None:
+        return TMDB_SEVERANCE if one.id == TVMAZE_SEVERANCE else None
 
 class FoundFilmTests(FindCase):
     async def asyncSetUp(self) -> None:

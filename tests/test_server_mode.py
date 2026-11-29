@@ -1,0 +1,408 @@
+"""AirGrabber without a window (`main.py --server`, app/server_mode.py), the background work it
+shares with the window (app/services/background.py) and its notices (app/services/notices.py,
+`GET /v1/events`)."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import inspect
+import subprocess
+import sys
+import unittest
+from datetime import datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+from app.models import (
+    AutoDownloaded,
+    AutoError,
+    AutoGaveUp,
+    AutoMovieDownloaded,
+    AutoMovieGaveUp,
+    UpdateInfo,
+)
+from app.server_mode import End, ServerMode, seconds_until
+from app.services.background import TASK_NAMES, background_work
+from app.services.notices import Notices, auto_values
+from app.services.phone.server import Reply, Request
+from app.services.phone.service import server_details
+from app.services.updates import UpdateError
+from app.ui import gc_guard
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _request(**query: str) -> Request:
+    return Request("GET", "/v1/events", dict(query), {}, None)
+
+
+class NoticesTests(unittest.IsolatedAsyncioTestCase):
+    async def test_after_gives_what_came_later(self) -> None:
+        notices = Notices()
+        first = notices.post("forge", title="MediaForge", text="2 files renamed")
+        notices.post("update_ready", version="3.30.0")
+        self.assertEqual([n.kind for n in notices.after(first.id)], ["update_ready"])
+        self.assertEqual(len(notices.after(0)), 2)
+
+    async def test_an_id_from_another_run_gets_everything(self) -> None:
+        notices = Notices()
+        notices.post("forge", title="a", text="b")
+        self.assertEqual(len(notices.after(99)), 1)
+
+    async def test_keeps_only_the_newest(self) -> None:
+        notices = Notices(keep=3)
+        for number in range(5):
+            notices.post("forge", title=str(number), text="")
+        self.assertEqual([n.values["title"] for n in notices.after(0)], ["2", "3", "4"])
+        self.assertEqual(notices.last_id, 5)
+
+    async def test_wait_returns_a_new_one(self) -> None:
+        notices = Notices()
+        waiting = asyncio.create_task(notices.wait(0, 5.0))
+        await asyncio.sleep(0)
+        notices.post("update_available", version="3.30.0")
+        found = await asyncio.wait_for(waiting, 1.0)
+        self.assertEqual([n.kind for n in found], ["update_available"])
+
+    async def test_wait_times_out_empty(self) -> None:
+        self.assertEqual(await Notices().wait(0, 0.01), [])
+
+    async def test_route(self) -> None:
+        notices = Notices()
+        notices.post("auto_downloaded", label="Severance S02E04", quality="1080p")
+        handler = notices.routes()[("GET", "/v1/events")]
+        reply = await handler(_request(after="0", run=notices.run))
+        assert isinstance(reply, Reply)
+        self.assertEqual(reply.status, 200)
+        self.assertEqual(reply.body["run"], notices.run)
+        self.assertEqual(reply.body["last"], 1)
+        (event,) = reply.body["events"]
+        self.assertEqual(event["kind"], "auto_downloaded")
+        self.assertEqual(event["label"], "Severance S02E04")
+        self.assertEqual(event["quality"], "1080p")
+        self.assertEqual(event["id"], 1)
+        # Caught up: nothing more (no wait asked).
+        reply = await handler(_request(after="1", run=notices.run))
+        assert isinstance(reply, Reply)
+        self.assertEqual(reply.body["events"], [])
+
+    async def test_route_another_run_starts_over(self) -> None:
+        notices = Notices()
+        notices.post("forge", title="a", text="b")
+        notices.post("forge", title="c", text="d")
+        handler = notices.routes()[("GET", "/v1/events")]
+        reply = await handler(_request(after="2", run="not-this-run"))
+        assert isinstance(reply, Reply)
+        self.assertEqual(len(reply.body["events"]), 2)
+
+    async def test_route_refuses_nonsense(self) -> None:
+        handler = Notices().routes()[("GET", "/v1/events")]
+        for query in ({"after": "x"}, {"after": "-1"}, {"wait": "soon"}, {"wait": "nan"}):
+            reply = await handler(_request(**query))
+            assert isinstance(reply, Reply)
+            self.assertEqual(reply.status, 400, query)
+
+
+class AutoValuesTests(unittest.TestCase):
+    def test_every_event(self) -> None:
+        self.assertEqual(
+            auto_values(AutoDownloaded(label="X S01E01", quality="720p")),
+            ("auto_downloaded", {"label": "X S01E01", "quality": "720p"}),
+        )
+        self.assertEqual(auto_values(AutoGaveUp(label="X S01E02")), ("auto_gave_up", {"label": "X S01E02"}))
+        self.assertEqual(
+            auto_values(AutoMovieDownloaded(title="Dune")),
+            ("auto_movie_downloaded", {"title": "Dune", "quality": None}),
+        )
+        self.assertEqual(auto_values(AutoMovieGaveUp(title="Dune")), ("auto_movie_gave_up", {"title": "Dune"}))
+        self.assertEqual(auto_values(AutoError(message="No torrent program")), ("auto_error", {"message": "No torrent program"}))
+
+    def test_post_auto(self) -> None:
+        notices = Notices()
+        notices.post_auto(AutoGaveUp(label="X S01E02"))
+        (notice,) = notices.after(0)
+        self.assertEqual(notice.kind, "auto_gave_up")
+
+
+async def _forever() -> None:
+    await asyncio.Event().wait()
+
+
+class FakeGuard:
+    """The magnet guard's `run` and `subscribe` (app/services/program_guard.py)."""
+
+    def __init__(self, run: Any) -> None:
+        self.run = run
+        self.listeners: list[Any] = []
+
+    def subscribe(self, listener: Any) -> Any:
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
+
+
+def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
+    """What ServerMode and background_work use of Services, each loop recorded by name."""
+    names = started if started is not None else []
+
+    def loop_for(name: str) -> Any:
+        async def run(*_args: object, **_kwargs: object) -> None:
+            names.append(name)
+            await _forever()
+
+        return run
+
+    forge_ready: list[Any] = []
+
+    async def forge_start() -> None:
+        for callback in forge_ready:
+            callback(forge_services)
+
+    forge_services = SimpleNamespace(auto=SimpleNamespace(notify=lambda title, text: None))
+    return SimpleNamespace(
+        library=SimpleNamespace(run_periodic_sync=loop_for("library-sync")),
+        download_queue=SimpleNamespace(restore=loop_for("download-queue-restore")),
+        auto_download=SimpleNamespace(run_periodic=loop_for("auto-download")),
+        plex=SimpleNamespace(run_periodic=loop_for("plex")),
+        folder_library=SimpleNamespace(run=loop_for("folder-library")),
+        phone=SimpleNamespace(run=loop_for("phone"), run_mode="window"),
+        download_status=SimpleNamespace(run_periodic=loop_for("download-status")),
+        program_guard=FakeGuard(loop_for("program-guard")),
+        images=SimpleNamespace(prune=loop_for("poster-prune")),
+        media_tools=SimpleNamespace(run=loop_for("media-tools")),
+        forge=SimpleNamespace(when_ready=forge_ready.append, start=forge_start),
+        forge_services=forge_services,
+        prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr")),
+        notices=Notices(),
+        settings=SimpleNamespace(current=SimpleNamespace(auto_update=True)),
+        updates=SimpleNamespace(),
+    )
+
+
+class BackgroundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_names_and_order(self) -> None:
+        work = background_work(_fake_services())  # type: ignore[arg-type]
+        try:
+            self.assertEqual(tuple(name for name, _ in work), TASK_NAMES)
+        finally:
+            for _name, coroutine in work:
+                coroutine.close()
+
+    def test_the_window_starts_the_same_work(self) -> None:
+        from app.ui.main_window import MainWindow
+
+        source = inspect.getsource(MainWindow._start)
+        self.assertIn("start_background(", source)
+        for name in TASK_NAMES:  # no second copy of a loop left in the window
+            self.assertNotIn(f'name="{name}"', source)
+
+
+class Requests:
+    def __init__(self) -> None:
+        self.show = False
+        self.forge = False
+
+    def show_requested(self) -> bool:
+        return self.show
+
+    def forge_requested(self) -> bool:
+        return self.forge
+
+
+class ServerModeTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tasks: list[asyncio.Task[Any]] = []
+
+    async def asyncTearDown(self) -> None:
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    def _spawn(self, coroutine: Any, *, name: str | None = None) -> asyncio.Task[Any]:
+        task = asyncio.get_running_loop().create_task(coroutine, name=name)
+        self.tasks.append(task)
+        return task
+
+    def _server(self, services: SimpleNamespace, requests: Requests, **kwargs: Any) -> ServerMode:
+        options: dict[str, Any] = {
+            "forge_delay_s": 0.0,
+            "poll_s": 0.001,
+            "update_first_s": 3600.0,
+        } | kwargs
+        return ServerMode(services, requests, self._spawn, **options)  # type: ignore[arg-type]
+
+    async def test_starts_everything_and_leaves_for_the_window(self) -> None:
+        started: list[str] = []
+        services = _fake_services(started=started)
+        requests = Requests()
+        server = self._server(services, requests)
+        running = asyncio.create_task(server.run())
+        for _ in range(50):
+            await asyncio.sleep(0.001)
+        self.assertEqual(services.phone.run_mode, "server")
+        self.assertTrue(set(TASK_NAMES) <= set(started), started)
+        self.assertIn("prowlarr", started)
+        requests.show = True
+        self.assertIs(await asyncio.wait_for(running, 1.0), End.WINDOW)
+
+    async def test_a_hand_over_ends_it_for_the_window(self) -> None:
+        requests = Requests()
+        requests.forge = True
+        server = self._server(_fake_services(), requests)
+        self.assertIs(await asyncio.wait_for(server.run(), 1.0), End.FORGE)
+
+    async def test_stop_quits(self) -> None:
+        server = self._server(_fake_services(), Requests())
+        running = asyncio.create_task(server.run())
+        await asyncio.sleep(0.01)
+        server.stop()
+        server.stop(End.RESTART)  # the first reason wins
+        self.assertIs(await asyncio.wait_for(running, 1.0), End.QUIT)
+
+    async def test_forge_notifications_become_notices(self) -> None:
+        services = _fake_services()
+        server = self._server(services, Requests())
+        running = asyncio.create_task(server.run())
+        await asyncio.sleep(0.01)
+        services.forge_services.auto.notify("MediaForge", "3 files renamed")
+        (notice,) = services.notices.after(0)
+        self.assertEqual((notice.kind, notice.values["text"]), ("forge", "3 files renamed"))
+        server.stop()
+        await running
+
+    async def test_a_caught_program_becomes_a_notice(self) -> None:
+        from app.services.program_guard import CaughtProgram
+
+        services = _fake_services()
+        server = self._server(services, Requests())
+        running = asyncio.create_task(server.run())
+        await asyncio.sleep(0.01)
+        (listener,) = services.program_guard.listeners
+        listener(CaughtProgram("Gladiator II (2024)", "setup.exe", True, None, ()))
+        (notice,) = services.notices.after(0)
+        self.assertEqual(notice.kind, "program_caught")
+        self.assertEqual(
+            notice.values, {"title": "Gladiator II (2024)", "file_may_remain": True}
+        )  # the program's file name stays out
+        server.stop()
+        await running
+        self.assertEqual(services.program_guard.listeners, [])  # let go at the end
+
+    async def test_a_ready_update_restarts_at_the_hour(self) -> None:
+        services = _fake_services()
+        staged: list[bool] = []
+
+        async def check() -> UpdateInfo:
+            return UpdateInfo(current="3.28.0", latest="3.30.0", available=True, installable=True)
+
+        async def stage() -> str:
+            staged.append(True)
+            return "3.30.0"
+
+        services.updates = SimpleNamespace(check=check, stage=stage)
+        server = self._server(
+            services,
+            Requests(),
+            update_first_s=0.0,
+            clock=lambda: datetime(2026, 11, 22, 3, 59, 59, 990_000),
+        )
+        self.assertIs(await asyncio.wait_for(server.run(), 2.0), End.RESTART)
+        self.assertEqual(staged, [True])
+        self.assertEqual([n.kind for n in services.notices.after(0)], ["update_ready"])
+
+    async def test_update_without_auto_update_is_told_once(self) -> None:
+        services = _fake_services()
+        services.settings.current.auto_update = False
+        checks: list[int] = []
+
+        async def check() -> UpdateInfo:
+            checks.append(1)
+            return UpdateInfo(current="3.28.0", latest="3.30.0", available=True, installable=True)
+
+        services.updates = SimpleNamespace(check=check)
+        server = self._server(services, Requests(), update_first_s=0.0, update_every_s=0.001)
+        running = asyncio.create_task(server.run())
+        while len(checks) < 3:
+            await asyncio.sleep(0.001)
+        server.stop()
+        self.assertIs(await running, End.QUIT)
+        self.assertEqual([n.kind for n in services.notices.after(0)], ["update_available"])
+
+    async def test_a_failed_check_carries_on(self) -> None:
+        services = _fake_services()
+        checks: list[int] = []
+
+        async def check() -> UpdateInfo:
+            checks.append(1)
+            raise UpdateError("GitHub didn't answer")
+
+        services.updates = SimpleNamespace(check=check)
+        server = self._server(services, Requests(), update_first_s=0.0, update_every_s=0.001)
+        running = asyncio.create_task(server.run())
+        while len(checks) < 2:
+            await asyncio.sleep(0.001)
+        server.stop()
+        self.assertIs(await running, End.QUIT)
+        self.assertEqual(services.notices.after(0), [])
+
+
+class SecondsUntilTests(unittest.TestCase):
+    def test_later_today(self) -> None:
+        self.assertEqual(seconds_until(datetime(2026, 11, 22, 3, 0), 4), 3600.0)
+
+    def test_tomorrow_once_past(self) -> None:
+        self.assertEqual(seconds_until(datetime(2026, 11, 22, 4, 0), 4), 24 * 3600.0)
+        self.assertEqual(seconds_until(datetime(2026, 11, 22, 23, 0), 4), 5 * 3600.0)
+
+
+class GcOnTheLoopTests(unittest.TestCase):
+    def tearDown(self) -> None:
+        gc_guard.stop()
+
+    def test_collects_on_the_loops_timer(self) -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            gc_guard.start_on_loop(loop, tick_ms=1)
+            self.assertFalse(gc.isenabled())
+            before = gc.get_stats()[0]["collections"]
+            loop.run_until_complete(asyncio.sleep(0.05))
+            self.assertGreater(gc.get_stats()[0]["collections"], before)
+        finally:
+            loop.close()
+
+
+class HelloServerTests(unittest.TestCase):
+    def test_server_details(self) -> None:
+        details = server_details("server")
+        self.assertEqual(details["kind"], "server")
+        self.assertIn(details["platform"], ("windows", "linux", "macos", "other"))
+        self.assertIsInstance(details["in_image"], bool)
+
+
+class OptionsTests(unittest.TestCase):
+    def test_server_flag(self) -> None:
+        import main
+
+        self.assertTrue(main.parse_options(["--server"]).server)
+        self.assertFalse(main.parse_options([]).server)
+
+
+class NoTkTests(unittest.TestCase):
+    def test_the_server_path_imports_no_tk(self) -> None:
+        code = (
+            "import sys\n"
+            "import app.services, app.server_mode, app.ui.gc_guard, app.ui.tasks, app.ui.quit_watchdog\n"
+            "bad = sorted(m for m in sys.modules if m.split('.')[0] in "
+            "('tkinter', '_tkinter', 'customtkinter', 'async_tkinter_loop', 'pystray'))\n"
+            "print(','.join(bad))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stdout.strip(), "")
+
+
+if __name__ == "__main__":
+    unittest.main()

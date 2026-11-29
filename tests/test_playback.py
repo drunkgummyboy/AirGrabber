@@ -40,8 +40,10 @@ from app.services.playback import (
     next_episode,
     path_pairs,
     settings_folders,
+    own_file,
     windows_file,
 )
+from app.services import playback as playback_module
 from app.services.playback import EPISODES_TTL_S
 from app.services import plex as plex_module
 from app.services.plex import FAIL_FAST_S, PlexError, PlexUnreachable
@@ -353,6 +355,38 @@ class PathPairTests(unittest.TestCase):
         # A drive of its own on this PC (the share mapped as M:).
         (mapped,) = path_pairs([r"M:\Films"], [r"D:\Media\Films"])
         self.assertEqual(mapped.mapped(r"D:\Media\Series\x.mkv"), r"M:\Series\x.mkv")
+
+    def test_the_docker_images_folders(self) -> None:
+        """The server on the NAS: its folders are POSIX ones (/media/films), Plex's too."""
+        self.enterContext(mock.patch.object(playback_module, "WINDOWS", False))
+        pairs = path_pairs(["/media/films"], ["/volume1/video/films", "/volume1/video/series"])
+        self.assertEqual([(p.windows, p.server, p.root, p.names) for p in pairs],
+                         [(False, ("volume1", "video"), "/", ("media",))])
+        self.assertEqual(
+            pairs[0].mapped("/volume1/video/series/The Ark/Season 01/e1.mkv"),
+            "/media/series/The Ark/Season 01/e1.mkv",
+        )
+        self.assertIsNone(pairs[0].mapped(r"D:\Media\e1.mkv"))  # not a POSIX path
+        # The same folders as Plex's (Plex in the same container's mounts): nothing to map.
+        self.assertEqual(path_pairs(["/media/films"], ["/media/films"]), [])
+        found = local_candidates("/data/movies/Dune (2021)/Dune.mkv", ["/data/movies"], "/media/films")
+        self.assertEqual(found[0], "/media/films/Dune (2021)/Dune.mkv")  # below the library's
+        self.assertTrue(all(place.startswith("/media/films/") for place in found), found)
+
+    def test_on_windows_a_slash_folder_stays_a_windows_one(self) -> None:
+        """As 3.28.1: on Windows "/x" is no POSIX root (no extra pair, no candidate change)."""
+        with mock.patch.object(playback_module, "WINDOWS", True):
+            self.assertEqual(path_pairs(["/media/films"], ["/volume1/video/films"]), [])
+            found = local_candidates("/data/movies/Dune/Dune.mkv", ["/data/movies"], "/media/films")
+            self.assertTrue(all("\\" in place for place in found), found)
+
+    def test_a_file_this_machine_opens_as_it_is(self) -> None:
+        with mock.patch.object(playback_module, "WINDOWS", False):
+            self.assertTrue(own_file("/media/films/Dune.mkv"))
+            self.assertFalse(own_file(r"D:\Media\Dune.mkv"))
+        with mock.patch.object(playback_module, "WINDOWS", True):
+            self.assertTrue(own_file(r"D:\Media\Dune.mkv"))
+            self.assertFalse(own_file("/volume1/video/Dune.mkv"))
 
     def test_several_pairs(self) -> None:
         pairs = path_pairs(

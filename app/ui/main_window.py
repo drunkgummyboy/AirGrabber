@@ -63,12 +63,13 @@ from app.models import (
     UpdateInfo,
 )
 from app.models.plex import PlexTitle
-from app.services import Services, UpdateError, open_with
+from app.services import Services, UpdateError, open_with, server_move
 from app.services.search import UPGRADE_KEY
 from app.services.library_source import folders_on, library_source
 from app.services.plex import plex_connected
 from app.services.download_queue import QueuedDownload
 from app.services.profiles import ProfileChange
+from app.services.background import start_background
 from app.services.program_guard import CaughtProgram, caught_notice
 from app.services.stuck_downloads import StuckWatch
 from app.services.missing import MAX_PER_RUN
@@ -161,6 +162,7 @@ _OFF_PAGE_SETTINGS = frozenset(
         "phone_shortlist_version",
         "phone_orders",  # what was sent to a phone and what it holds: its own window shows them
         "phone_contents",
+        "client_only",  # read at the start only
         "prowlarr_url",
         "prowlarr_api_key",
         "prowlarr_seeded_url",
@@ -347,6 +349,10 @@ _AUTO_STATUS_MS = 10_000  # how long an automatic download's line stays in the s
 _GIVEN_UP_STATUS_MS = 60_000  # a give-up's line, with its "Show"
 _OLD_FORGE_STATUS_MS = 15_000  # the old MediaForge's notice and its removal's outcome
 _FORGE_STATUS_MS = 10_000  # what MediaForge's queue says (a run's summary, "Put back 1 file")
+_CLIENT_ONLY_STATUS_MS = 20_000  # "This PC's background work is off" at the start
+CLIENT_ONLY_TEXT = N_(
+    "This PC's background work is off: the server does it (Settings → Updates & backup)."
+)
 AUTO_ERROR_INTERVAL_S = 3600.0  # at most one "Automatic download didn't work" per hour
 
 
@@ -1208,30 +1214,18 @@ class MainWindow(AsyncCTk, ctk.CTk):
         self._show_library_part()
         self._go_home()
         spawn(self._show_library_summary(), name="library-summary")
-        spawn(
-            self._services.library.run_periodic_sync(progress=self._on_sync_progress),
-            name="library-sync",
-        )
-        # The downloads that waited at the last quit (an update's restart too) queue again.
-        spawn(self._services.download_queue.restore(), name="download-queue-restore")
-        # Its events arrive in _on_auto_event.
-        spawn(self._services.auto_download.run_periodic(), name="auto-download")
-        # What is in Plex: checked now, then every 30 minutes (a change reloads the pages).
-        spawn(self._services.plex.run_periodic(), name="plex")
-        # The folder library (without Plex, once switched on): read now, then every 6 hours;
-        # nothing while off. The start doesn't wait for a folder.
-        spawn(self._services.folder_library.run(), name="folder-library")
+        # The work every start runs, with a window or without (`main.py --server`): the
+        # calendar's sync, the queue's restore, the automatic downloads (their events arrive in
+        # _on_auto_event), Plex, the folders, the phone, the downloads' status, the magnet guard
+        # (_on_program_caught), the posters, the video tools (app/services/background.py).
+        # Not on a PC whose work moved to a server (Settings → Updates & backup): its window
+        # stays for the player and Explorer's extras, the server does the rest.
+        client_only = self._services.settings.current.client_only
+        if not client_only:
+            start_background(self._services, spawn, sync_progress=self._on_sync_progress)
+        else:
+            self._report(t(CLIENT_ONLY_TEXT), _CLIENT_ONLY_STATUS_MS)
         spawn(self._keep_tray_today(), name="tray-today")
-        spawn(self._services.phone.run(), name="phone")  # does nothing while off, or without its marker
-        # The Downloads page's progress and the header badge (they listen to it themselves).
-        spawn(self._services.download_status.run_periodic(), name="download-status")
-        # Magnets sent to the torrent program, watched until their files are known (those of
-        # the last 24 hours picked up again first).
-        spawn(self._services.program_guard.run(), name="program-guard")
-        spawn(self._services.images.prune(), name="poster-prune")
-        # The video tools (ffmpeg, yt-dlp) when this copy lacks them (an update from before):
-        # fetched once in the background, tried again later on a failure; nothing when there.
-        spawn(self._services.media_tools.run(), name="media-tools")
         self._band.start()  # its titles, its pictures and their turning
         spawn(self._note_version(), name="version-notice")
         spawn(self._services.updates.register_install(), name="installed-apps-entry")
@@ -1243,7 +1237,8 @@ class MainWindow(AsyncCTk, ctk.CTk):
         spawn(self._set_up_prowlarr(), name="prowlarr-setup")
         spawn(self._first_run(), name="first-run")
         self.tray.start()
-        spawn(self._start_forge_later(), name="forge-start")
+        if not client_only:
+            spawn(self._start_forge_later(), name="forge-start")
         self._attach_drops()
         spawn(self._forge_pump.run(), name="forge-requests")  # this start's own request first
 
@@ -1999,6 +1994,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             forge=self._services.forge,
             folder_library=self._services.folder_library,
             problem_reports=self._services.problem_reports,
+            server_move=server_move.shown(self._services.server_move),  # None: hidden
             section=section,
         )
         if section is not None and spot is not None:

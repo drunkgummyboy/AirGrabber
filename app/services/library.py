@@ -146,6 +146,7 @@ class LibraryService:
         self._settings = settings
         self._listeners: list[LibraryListener] = []
         self._follow_listeners: list[LibraryListener] = []  # `on_followed`
+        self._follows_listeners: list[LibraryListener] = []  # `on_follows_changed`
         # Held while saving-then-tracking a show and while pruning (which deletes untracked
         # shows), so a show can't be pruned between being saved and being tracked.
         self._tracking = asyncio.Lock()
@@ -193,6 +194,24 @@ class LibraryService:
 
     def _followed(self) -> None:
         for listener in list(self._follow_listeners):
+            _invoke(listener)
+        self._follows_changed()
+
+    def on_follows_changed(self, listener: LibraryListener) -> Callable[[], None]:
+        """Call `listener` whenever someone's followed shows change: a show newly followed (as
+        `on_followed`), unfollowed (`untrack`, `remove_ended`) or its automatic-download switch
+        flipped (`set_auto_download`); not for a sync or a Plex check. The phone connection's
+        `shows_changed` notice. Returns a function that unsubscribes it."""
+        self._follows_listeners.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in self._follows_listeners:
+                self._follows_listeners.remove(listener)
+
+        return unsubscribe
+
+    def _follows_changed(self) -> None:
+        for listener in list(self._follows_listeners):
             _invoke(listener)
 
     @property
@@ -543,6 +562,7 @@ class LibraryService:
         marks stay while anyone follows it). Returns the follow as it was, for `restore`."""
         record = await self._library.untrack(show_id, profile_id=profile_id)
         self._notify()
+        self._follows_changed()
         return record
 
     async def restore(self, record: FollowRecord) -> bool:
@@ -563,6 +583,7 @@ class LibraryService:
             "on" if on else "off", show_id, profile_id,
         )
         self._notify()
+        self._follows_changed()
 
     async def given_up(self, limit: int) -> list[tuple[CalendarEntry, datetime]]:
         """The episodes the automatic downloads gave up on after trying (still followed with
@@ -579,6 +600,7 @@ class LibraryService:
         removed = await self._library.untrack_ended(profile_id=profile_id)
         if removed:
             self._notify()
+            self._follows_changed()
         return removed
 
     async def track(self, show_id: int, *, profile_id: int) -> Show:

@@ -35,6 +35,7 @@ from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.companion_app import PHONE_APP_URL
 from app.services.phone.server import PORTS, Handler, Reply, Request, is_home_address
 from app.services.phone.service import (
+    server_details,
     CERTIFICATE_REMADE_TEXT,
     FINDER_BUSY_TEXT,
     FINDER_PORTS,
@@ -234,6 +235,11 @@ class PairingTests(ServiceCase):
                     ),
                     "apk_url": PHONE_APP_URL,
                 },
+                "events": True,  # `GET /v1/events` (app/services/notices.py)
+                "devices": True,  # `/v1/devices…` (manage.py)
+                "invites": True,  # typed invite codes (invites.py)
+                "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
+                "server": server_details("window"),  # a start with the window
                 # No "play_port": no play link server here (an older PC's answer: 58762).
             },
         )
@@ -417,6 +423,37 @@ class PairingTests(ServiceCase):
         await self.settings.update(plex_token=PLEX_TOKEN)
         status, _ = await self.ask("GET", "/v1/thing", token=paired["token"])
         self.assertEqual(status, 200)
+
+    async def test_library_free_routes_answer_without_a_library_too(self) -> None:
+        """My shows' list, switch and unfollowing (shows.py): paired devices only, as ever."""
+
+        async def handler(request: Request) -> Reply:
+            return Reply(200, {"ok": True})
+
+        await self.service.set_on(False)
+        service = PhoneService(
+            self.settings,
+            self.paths,
+            self.profiles,
+            routes_factory=lambda: {("GET", "/v1/thing"): handler},
+            library_free_routes=lambda: {("GET", "/v1/shows"): handler},
+            port=self.port,
+            finder_port=self.finder_port,
+            addresses=lambda: [HOME],
+            network_check=self.fake_network_check,
+        )
+        self.addAsyncCleanup(service.aclose)
+        await service.set_on(True)
+        self.service = service
+        _, paired = await self.pair()
+        await self.settings.update(plex_token="")
+        self.assertEqual(
+            await self.ask("GET", "/v1/shows", token=paired["token"]), (200, {"ok": True})
+        )
+        status, _ = await self.ask("GET", "/v1/thing", token=paired["token"])
+        self.assertEqual(status, 409)
+        status, _ = await self.ask("GET", "/v1/shows")  # not paired
+        self.assertEqual(status, 401)
 
 
 CAN_FOLDERS = {"X-Companion-Can": "folder-library"}

@@ -1,0 +1,10 @@
+# AirGrabber's server in the Docker image (docker/Dockerfile): requirements.txt without what only
+# a window needs (customtkinter, async-tkinter-loop, pystray, pywebview, python-vlc). The same
+# versions as requirements.txt (tests/test_docker_files.py checks this).
+aiosqlite>=0.20
+pydantic>=2.9
+httpx>=0.27
+Pillow>=10.0
+guessit>=4.4
+cryptography>=43
+segno>=1.6

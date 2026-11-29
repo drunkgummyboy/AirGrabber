@@ -22,6 +22,10 @@ plays it and leaves once the player closes, unless it stays in the tray (D5's ru
 turns it on for a new install; app/forge/context_menu.py, which leaves another program's menu
 alone) and exits: no window, no single-instance lock; the exit code says how it went (`EXIT_*`
 there).
+`--server` runs AirGrabber without a window (app/server_mode.py; docs/docker/): all the background
+work, MediaForge and the phone connection, nothing on screen. A plain start of AirGrabber then
+takes over as the window (the server leaves, that start runs); a hand-over (`--forge`, `--play`)
+ends it too and starts the window hidden to take the request. Another `--server` start exits.
 `--fetch-tools` only fetches the video tools (ffmpeg, ffprobe, yt-dlp; app/services/media_tools.py)
 unless they are there, and exits: install.ps1 runs it once the packages are in. No window, no lock;
 exit code 0 when they are there now, 1 when not (the app tries again after its start).
@@ -45,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 # Stdlib-only imports up here: the third-party packages may not be installed until ensure_requirements().
 from app import __version__
 from app.bootstrap import ensure_requirements
-from app.config import AppPaths, configure_logging, store_python
+from app.config import AppPaths, configure_logging, in_image, store_python
 from app.i18n import set_language, t
 from app.identity import set_process_app_id
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, show_running
@@ -70,6 +74,7 @@ class Options:
     forge_menu: str | None = None  # "on" / "off": only change the right-click menu, then exit
     play: str | None = None  # a video to play in AirGrabber's player (Explorer's "Open with")
     fetch_tools: bool = False  # only fetch the video tools (install.ps1), then exit
+    server: bool = False  # no window: the background work and the phone connection only
 
     @property
     def forge_request(self) -> ForgeRequest | None:
@@ -104,6 +109,7 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument("--forge-menu", nargs="?", const="")  # alone: "" (not on / off)
     parser.add_argument("--play", nargs="?", const="")  # alone: nothing to play
     parser.add_argument("--fetch-tools", action="store_true")
+    parser.add_argument("--server", action="store_true")
     parser.add_argument("paths", nargs="*")
     namespace, _unknown = parser.parse_known_intermixed_args(_joined_preset(argv))
     preset = namespace.preset
@@ -117,6 +123,7 @@ def parse_options(argv: Sequence[str]) -> Options:
         forge_menu=namespace.forge_menu,
         play=namespace.play or None,
         fetch_tools=bool(namespace.fetch_tools),
+        server=bool(namespace.server),
     )
 
 
@@ -142,7 +149,7 @@ def main() -> int:
     only_setup = (
         options.setup_qbittorrent or options.forge_menu is not None or options.fetch_tools
     )
-    request = None if only_setup else options.request
+    request = None if only_setup or options.server else options.request
     if request is not None:
         # Before logging and the package check: Explorer starts one process per selected file.
         try:
@@ -175,6 +182,9 @@ def main() -> int:
     if instance is None:
         instance = InstanceLock(data_dir=paths.root)
         if not instance.acquire():
+            if options.server:
+                log.info("AirGrabber is already running: no server started")
+                return 0
             # A copy that is closing doesn't answer: then this start waits it out and runs.
             taken_over = show_running(instance, lambda: InstanceLock(data_dir=paths.root))
             if taken_over is None:
@@ -188,12 +198,15 @@ def main() -> int:
             _relaunch(sys.argv[1:])  # this process still has the left version loaded
             return 0
         try:
-            if not ensure_requirements(paths):
+            # The Docker image's packages come with it (docker/requirements-server.txt).
+            if not in_image() and not ensure_requirements(paths):
                 return 1
         except Exception:
             log.exception("Package check failed")
             _show_fatal_error(paths)
             return 1
+        if options.server:
+            return _run_server(paths, instance)
         return _run(paths, instance, start_hidden=options.tray, forge_request=request)
     finally:
         instance.release()
@@ -282,6 +295,80 @@ def _run(
         if restart:
             instance.release()  # else the new copy would find this one still running
             _relaunch()
+
+
+def _guard_image_databases(paths: AppPaths) -> None:
+    """The Docker image: each database copied before this version migrates it, or put back
+    from such a copy when it is newer than this version (app/image_guard.py)."""
+    from app import image_guard
+    from app.database import MIGRATIONS
+    from app.forge.db.database import SCHEMA_VERSION as FORGE_SCHEMA
+
+    image_guard.guard(
+        paths.root, {paths.database: len(MIGRATIONS), paths.forge / "forge.db": FORGE_SCHEMA}
+    )
+
+
+def _run_server(paths: AppPaths, instance: InstanceLock) -> int:
+    """AirGrabber without a window (`--server`, app/server_mode.py): the same services and
+    background work as `_run`, the same shutdown, then what ended it decides what starts next."""
+    from app.server_import import import_bundle
+    from app.server_mode import End, ServerMode, stop_on_signals
+    from app.services import Services
+    from app.ui import gc_guard, quit_watchdog, tasks
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    services: Services | None = None
+    end = End.QUIT
+    try:
+        # The move to a server (app/server_import.py): a bundle put in <data>/import is taken in
+        # once, before anything opens the databases (the image guard included). Raises nothing.
+        import_bundle(paths.root)
+        if in_image():  # no self-update there, so no update_guard: its own way back
+            _guard_image_databases(paths)
+        services = loop.run_until_complete(Services.create(paths))
+        set_language(services.settings.current.language)  # the notices' and replies' texts
+        loop.call_later(CONFIRM_AFTER_S, confirm_started, _install_dir(), __version__)
+        # No Tk, but the same rule: automatic collection off, the loop's thread collects.
+        gc_guard.start_on_loop(loop)
+        server = ServerMode(services, instance, tasks.spawn)
+        put_back = stop_on_signals(loop, server)
+        try:
+            end = loop.run_until_complete(server.run())
+        finally:
+            put_back()
+        confirm_started(_install_dir(), __version__)
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        log.exception("Fatal error")
+        return 1
+    finally:
+        quit_watchdog.arm()
+        if services is not None:
+            loop.run_until_complete(_close_forge(services))
+        loop.run_until_complete(tasks.cancel_all())
+        if services is not None:
+            loop.run_until_complete(services.aclose())
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        try:
+            if isinstance(loop, asyncio.BaseEventLoop):
+                loop.run_until_complete(loop.shutdown_default_executor(timeout=2.0))
+        except Exception:
+            log.exception("Stopping the worker threads failed")
+        loop.close()
+        quit_watchdog.disarm()
+        _apply_staged_update(paths)
+        log.info("=== AirGrabber stopped (server mode) ===")
+        if end is End.FORGE:
+            instance.release()
+            _relaunch(["--tray"])  # the window, hidden: the handed-over request decides
+        elif end is End.RESTART:
+            instance.release()
+            _relaunch(["--server"])
+        # End.WINDOW: the start that asked runs once this lock is gone (main's `finally`).
 
 
 async def _close_player(window: MainWindow) -> None:

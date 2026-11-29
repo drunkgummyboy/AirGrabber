@@ -18,7 +18,7 @@ from app.models import PairedPhone, Settings
 from app.services import SettingsService
 from app.services.backup import replace_changes, settings_for_backup
 from app.services.phone.certificate import ensure_certificate
-from app.services.phone.devices import DeviceStore, PairingCode
+from app.services.phone.devices import DeviceStore, LastManager, PairingCode
 
 NOW = datetime(2026, 11, 6, 12, 0, tzinfo=UTC)
 
@@ -82,6 +82,29 @@ class DeviceStoreTests(unittest.IsolatedAsyncioTestCase):
         )
         names = {phone.name for phone in self.settings.current.phone_devices}
         self.assertEqual(names, {"Second", "Third"})
+
+    async def test_keep_a_manager_refuses_leaving_none(self) -> None:
+        sam, _ = await self.store.add("Sam", 1, manager=True)
+        kim, _ = await self.store.add("Kim", 1)
+        with self.assertRaises(LastManager):
+            await self.store.change(sam.id, manager=False, keep_a_manager=True)
+        with self.assertRaises(LastManager):
+            await self.store.remove(sam.id, keep_a_manager=True)
+        self.assertEqual(self.settings.current.phone_devices, (sam, kim))
+        await self.store.remove(kim.id, keep_a_manager=True)  # a viewer: fine
+        await self.store.change(sam.id, manager=False)  # the PC window's Settings may
+        self.assertFalse(self.settings.current.phone_devices[0].manager)
+
+    async def test_two_managers_stepping_down_at_once_leave_one(self) -> None:
+        sam, _ = await self.store.add("Sam", 1, manager=True)
+        kim, _ = await self.store.add("Kim", 1, manager=True)
+        results = await asyncio.gather(
+            self.store.change(sam.id, manager=False, keep_a_manager=True),
+            self.store.change(kim.id, manager=False, keep_a_manager=True),
+            return_exceptions=True,
+        )
+        self.assertEqual(sum(isinstance(one, LastManager) for one in results), 1)
+        self.assertEqual(sum(phone.manager for phone in self.settings.current.phone_devices), 1)
 
     async def test_older_settings_load_without_phone_fields(self) -> None:
         async with self.db.transaction() as conn:

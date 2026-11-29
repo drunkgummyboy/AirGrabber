@@ -75,6 +75,7 @@ import contextlib
 import ipaddress
 import logging
 import re
+import sys
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import PurePosixPath, PureWindowsPath
@@ -377,17 +378,27 @@ def _windows_parts(folder: str) -> list[str]:
 
 
 def _server_parts(location: str) -> tuple[list[str], str]:
-    """A library folder's names as the server writes them, and its separator."""
+    """A folder's names (a Windows path's or a POSIX one's, whichever it is), and its
+    separator: a library folder as the server writes it, or one of this machine's."""
     if "\\" in location or re.match(r"^[A-Za-z]:", location):
         return _windows_parts(location), "\\"
     return [name for name in PurePosixPath(location).parts[1:] if name], "/"
 
 
+WINDOWS = sys.platform == "win32"  # how this machine writes its folders (tests switch it)
+
+
+def _local_parts(folder: str) -> list[str]:
+    """One of this machine's folders' names: Windows' way on Windows (as 3.28.1), else the
+    way it is written (the Docker image's POSIX folders)."""
+    return _windows_parts(folder) if WINDOWS else _server_parts(folder)[0]
+
+
 def plex_folder(folder: str, locations: Sequence[tuple[str, str]]) -> tuple[str, str] | None:
-    """Where `folder` (as Windows sees it) is on the Plex server: (library key, the server's
-    path), found by the longest ending of a library's folder that `folder` holds in one piece;
+    """Where `folder` (as this machine sees it: a Windows path, or a POSIX one in the Docker
+    image) is on the Plex server: (library key, the server's path), found by the longest ending of a library's folder that `folder` holds in one piece;
     None when no library's folder fits, or two fit equally well with only their last name."""
-    names = [name.casefold() for name in _windows_parts(folder)]
+    names = [name.casefold() for name in _local_parts(folder)]
     best: list[tuple[int, str, str]] = []
     for key, location in locations:
         parts, separator = _server_parts(location)
@@ -398,7 +409,7 @@ def plex_folder(folder: str, locations: Sequence[tuple[str, str]]) -> tuple[str,
                 (i for i in range(len(names) - size + 1) if names[i : i + size] == ending), None
             )
             if found is not None:
-                rest = _windows_parts(folder)[found + size :]
+                rest = _local_parts(folder)[found + size :]
                 path = separator.join([location.rstrip("/\\"), *rest])
                 best.append((size, key, path))
                 break

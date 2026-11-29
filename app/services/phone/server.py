@@ -9,7 +9,9 @@ A handler answers with a `Reply` (JSON), a `FileReply`: a file sent in pieces (a
 copy, gigabytes), `Range: bytes=N-` giving 206 from byte N (`file_range`, `range_start`), so a
 broken copy resumes; or a `DataReply`: bytes already read (a subtitle).
 
-`Request.local_address` is the address the phone reached this PC on (play links are made on it).
+`Request.local_address` is the address the phone reached this PC on (play links are made on it);
+`Request.peer_address` is the TCP peer's own (the connection's, never a header): `is_loopback`
+tells a program on this PC (this_pc.py's handover).
 The play link server (play_links.py) shares the reading of a request's head (`parse_head`),
 `range_span` (exact `bytes=N-M`, as TVs ask), `file_head`, `send_file`, `close_writer` and
 `listen`.
@@ -18,6 +20,8 @@ Ports (docs/companion/2026-11-21-portability-contract.md): PORTS in order, 58760
 older phones know), then 47760 (outside Windows' dynamic range, which Hyper-V, WSL2 and Docker
 reserve pieces of: a bind there fails with "access denied"), then a free port Windows picks (0).
 `listen` takes the first that can be bound; the service remembers it and tries it first next time.
+`start(host=LOOPBACK)` listens on 127.0.0.1 only (the same-PC desktop app while the phone
+connection is off, docs/docker/2026-11-22-server-design.md, 6a).
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ log = logging.getLogger(__name__)
 
 PORT = 58760
 PORTS = (PORT, 47760, 0)  # tried in this order (0: a free port Windows picks)
+LOOPBACK = "127.0.0.1"  # `start(host=LOOPBACK)`: reachable from this PC only
 READ_TIMEOUT = 10.0  # seconds for a whole request to arrive; also for its answer to leave
 TLS_TIMEOUT = 10.0  # seconds for the TLS greeting and goodbye, each
 LINGER_TIME = 2.0  # seconds to wait for what's still coming after an early answer
@@ -93,6 +98,8 @@ ErrorCode = Literal[
     "tmdb_key_refused",  # the actor and title pages: TMDB refuses the key in Settings
     "no_ffmpeg",  # Cast sound streams: MediaForge's ffmpeg isn't on this PC (cast_stream.py)
     "folder_timeout",  # 504: a folder (a share asleep) didn't answer in time; try again
+    "last_manager",  # 409: it would leave no library manager's device (manage.py)
+    "not_following",  # 404: the phone's person doesn't follow that show (shows.py)
 ]
 
 
@@ -107,6 +114,7 @@ class Request:
     phone: PairedPhone | None
     headers: Mapping[str, str] = field(default_factory=dict)  # lowercase names (Range)
     local_address: str = ""  # this PC's address the phone reached it on (the connection's own)
+    peer_address: str = ""  # the TCP peer's address (the connection's own, never a header)
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +254,17 @@ def is_home_address(ip: str) -> bool:
     return any(address in network for network in _HOME_NETWORKS)
 
 
+def is_loopback(ip: str) -> bool:
+    """`ip` is this PC's own: 127.0.0.0/8 or ::1, also written as IPv4-mapped IPv6."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_loopback
+
+
 Opener = Callable[[str | None, int], Awaitable[asyncio.Server]]  # (host, port) -> listening
 
 
@@ -254,16 +273,21 @@ def bound_port(server: asyncio.Server) -> int:
     return int(server.sockets[0].getsockname()[1])
 
 
-async def listen(open_on: Opener, ports: Sequence[int]) -> tuple[asyncio.Server, int]:
-    """Listen on every address of this PC on the first of `ports` that can be bound (0: a free
-    port Windows picks, the same one for IPv4 and IPv6): the server and its port. Raises the last
-    OSError when none can be."""
+async def listen(
+    open_on: Opener, ports: Sequence[int], host: str | None = None
+) -> tuple[asyncio.Server, int]:
+    """Listen on every address of this PC (`host` None; else on that address only) on the first
+    of `ports` that can be bound (0: a free port Windows picks, the same one for IPv4 and IPv6):
+    the server and its port. Raises the last OSError when none can be."""
     failed: OSError | None = None
     for port in ports:
         try:
             if port == 0:
+                if host is not None:  # one address: one free port, nothing to match
+                    server = await open_on(host, 0)
+                    return server, bound_port(server)
                 return await _on_a_free_port(open_on)
-            return await open_on(None, port), port
+            return await open_on(host, port), port
         except OSError as exc:
             failed = exc
     raise failed if failed is not None else OSError(errno.EADDRINUSE, "no port to try")
@@ -492,9 +516,10 @@ class PhoneServer:
     def running(self) -> bool:
         return self._server is not None
 
-    async def start(self, ports: int | Sequence[int] = PORTS) -> None:
-        """Listen on every address of this PC, on the first of `ports` that can be bound
-        (`listen`). Raises OSError when none can be (each in use, or kept by Windows)."""
+    async def start(self, ports: int | Sequence[int] = PORTS, *, host: str | None = None) -> None:
+        """Listen on every address of this PC (`host` None; LOOPBACK: this PC only), on the
+        first of `ports` that can be bound (`listen`). Raises OSError when none can be (each in
+        use, or kept by Windows)."""
         if self._server is not None:
             return
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -508,7 +533,7 @@ class PhoneServer:
             )
 
         self._server, self.port = await listen(
-            open_on, (ports,) if isinstance(ports, int) else ports
+            open_on, (ports,) if isinstance(ports, int) else ports, host
         )
         log.info("Phone connection listening on port %d", self.port)
 
@@ -576,7 +601,7 @@ class PhoneServer:
             writer.transport.abort()
             raise
         try:
-            answer = await self._answer(reader, _local_address(writer))
+            answer = await self._answer(reader, _local_address(writer), _peer_address(writer))
             if answer is not None:
                 async with asyncio.timeout(READ_TIMEOUT):
                     writer.write(answer.data)
@@ -589,10 +614,12 @@ class PhoneServer:
         finally:
             await close_writer(writer)
 
-    async def _answer(self, reader: asyncio.StreamReader, local_address: str) -> _Answer | None:
+    async def _answer(
+        self, reader: asyncio.StreamReader, local_address: str, peer_address: str = ""
+    ) -> _Answer | None:
         """What to send back, or None when the other side went away before finishing."""
         try:
-            return await self._answer_request(reader, local_address)
+            return await self._answer_request(reader, local_address, peer_address)
         except Refused as refused:
             return _Answer(_as_http(_bad_request(refused.status)), _MAX_DISCARD)
         except asyncio.LimitOverrunError:
@@ -606,7 +633,7 @@ class PhoneServer:
             return _Answer(_as_http(_failed()), _MAX_DISCARD)
 
     async def _answer_request(
-        self, reader: asyncio.StreamReader, local_address: str
+        self, reader: asyncio.StreamReader, local_address: str, peer_address: str = ""
     ) -> _Answer:
         deadline = asyncio.get_running_loop().time() + READ_TIMEOUT
         async with asyncio.timeout_at(deadline):
@@ -632,7 +659,7 @@ class PhoneServer:
         if body is None:
             return _Answer(_as_http(_bad_request(400)))
         query = dict(parse_qsl(query_text, keep_blank_values=True)) | path_values
-        request = Request(method, path, query, body, phone, headers, local_address)
+        request = Request(method, path, query, body, phone, headers, local_address, peer_address)
         try:
             reply = await handler(request)
             if isinstance(reply, FileReply):
@@ -657,6 +684,12 @@ def _local_address(writer: asyncio.StreamWriter) -> str:
     """This PC's address the connection came in on ("" when it can't be told)."""
     own = writer.get_extra_info("sockname")
     return str(own[0]) if isinstance(own, tuple) and own else ""
+
+
+def _peer_address(writer: asyncio.StreamWriter) -> str:
+    """The TCP peer's address ("" when it can't be told)."""
+    peer = writer.get_extra_info("peername")
+    return str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
 
 def _log_failure(where: str, exc: Exception) -> None:

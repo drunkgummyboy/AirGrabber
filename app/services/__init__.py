@@ -30,6 +30,7 @@ from app.services.folder_library.service import FolderLibraryService
 from app.services.images import ImageCache
 from app.services.library import LibraryService
 from app.services.media_tools import MediaTools, tools_folder
+from app.services.notices import Notices
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.collection import FilmSeries
 from app.services.phone.coming_up import ComingUp, GrabbedFilms
@@ -48,9 +49,11 @@ from app.services.phone.server import Route
 from app.services.phone.service import PhoneService
 from app.services.phone.settings import PhoneSettings
 from app.services.phone.shortlist import Shortlist
+from app.services.phone.shows import PhoneShows
 from app.services.phone.suggestions import Suggestions
 from app.services.local_files import PLACES_FILE, LocalPlaces
 from app.services.problem_report import ProblemReports
+from app.services.server_move import ServerMoveService
 from app.services.program_guard import ProgramGuard
 from app.services.playback import (
     PlaybackService,
@@ -101,6 +104,7 @@ class Services:
         "playback",
         "local_places",
         "problem_reports",
+        "server_move",
         "plex_scans",
         "plex_library",
         "plex_posters",
@@ -109,6 +113,7 @@ class Services:
         "_http",
         "airdates",
         "auto_download",
+        "notices",
         "backup",
         "discovery",
         "folder_library",
@@ -201,6 +206,12 @@ class Services:
         self.auto_download = AutoDownloadService(
             db.library, self.quick_download, settings, watchlist=self.watchlist
         )
+        # What a window would have said (automatic downloads, MediaForge, updates), kept for
+        # the phone connection's `GET /v1/events`; the window tells them its own way as well.
+        self.notices = Notices()
+        self.auto_download.subscribe(self.notices.post_auto)
+        # Followed, unfollowed, a show's switch flipped (a phone's or the PC's): `shows_changed`.
+        library.on_follows_changed(self.notices.post_shows_changed)
         # Previews the shows followed on airdates.tv (import goes through library.import_shows).
         self.airdates = AirdatesImportService(AirdatesClient(http), library)
         self.updates = updates
@@ -271,6 +282,9 @@ class Services:
         self.local_places = LocalPlaces(paths.root / PLACES_FILE)
         # Settings → Updates' "Report a problem": the logs in one zip on the desktop.
         self.problem_reports = ProblemReports(paths.logs, paths.root, __version__)
+        # Settings → Updates' "Move to a server…": this PC's data in one file for the server.
+        # MediaForge's folders only while it runs (a client-only PC doesn't start it).
+        self.server_move = ServerMoveService(paths, settings, forge_folders(forge, start=False))
         # Import Shows → From Sonarr (a one-off read; nothing of it is stored).
         self.sonarr = SonarrClient(http)
         # What MediaForge moves into a library folder, Plex scans soon after (once Forge runs).
@@ -351,6 +365,12 @@ class Services:
             probe=cast.quick_probe,  # a play link's codecs, by the video tools' ffprobe
         )
         self.phone_forge = PhoneForge(forge, self.profiles)  # closed in aclose()
+        # The tablet's My shows (shows.py), by TMDB id: the list, the switch and unfollowing
+        # answer without a library too; "Download missing" needs one (`_needs_library`).
+        # What the tracking pages hand out is remembered by find, so /v1/follow can follow it again.
+        shows = PhoneShows(
+            library, self.download_queue, self.profiles, find.remembering(discovery.show_tmdb_id)
+        )
         phone_routes: dict[tuple[str, str], Route] = {
             **ComingUp(
                 library,
@@ -361,6 +381,7 @@ class Services:
                 self.download_queue,
                 self.profiles,
                 grabbed_films,
+                tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
             ).routes(),
             **PhoneDownloads(
                 library,
@@ -385,6 +406,8 @@ class Services:
             **self.phone_forge.routes(),
             **FilmSeries(discovery.film_series).routes(),
             **phone_library.routes(),
+            **self.notices.routes(),
+            **shows.missing_routes(),
         }
         phone_routes = {**phone_routes, **copies.routes(), **cast.routes()}
         self.phone = PhoneService(
@@ -392,6 +415,7 @@ class Services:
             paths,
             self.profiles,
             routes_factory=lambda: phone_routes,
+            library_free_routes=shows.library_free_routes,
             sends=self.phone_sends,
             copies=copies,
             play_links=play_links,

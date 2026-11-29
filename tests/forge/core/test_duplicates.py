@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from app.forge.core import duplicates as duplicates_module
@@ -175,3 +176,33 @@ class FindTests(HistoryTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MountedLibraryTests(unittest.TestCase):
+    """The Docker image: a library folder mounted into the container (`/media/films`) has the
+    container's own disk beside it, so it is a root: its copies go to a chosen place."""
+
+    def mounted(self, *, posix: bool = True) -> Any:
+        def is_mount(text: str) -> bool:
+            return text.replace("\\", "/") == "/media/films"
+
+        return mock.patch.multiple(duplicates_module, POSIX=posix, _is_mount=is_mount)
+
+    def test_a_mounted_library_folder_is_a_root(self) -> None:
+        films = Path("/media/films")
+        with self.mounted():
+            self.assertTrue(duplicates_module.is_root(films))
+            self.assertTrue(duplicates_module.needs_a_place([films]))
+            self.assertIsNone(duplicates_module.aside_folder(films, None))
+            self.assertIsNone(duplicates_module.quarantine_target(films / "Dune.mkv", [films]))
+            place = Path("/media/aside")
+            self.assertEqual(
+                duplicates_module.quarantine_target(films / "Dune.mkv", [films], place),
+                place / "films" / "Dune.mkv",
+            )
+            series = Path("/data/series")  # not a mount: Duplicates beside it, as on Windows
+            self.assertFalse(duplicates_module.is_root(series))
+
+    def test_on_windows_mounts_are_not_asked(self) -> None:
+        with self.mounted(posix=False):
+            self.assertFalse(duplicates_module.is_root(Path("/media/films")))

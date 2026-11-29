@@ -5,6 +5,8 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import sys
+import unittest
 from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
@@ -110,6 +112,12 @@ class FsopsTest(ForgeTestCase):
         )
         assert stamp(deep / "Some Very Long Series Name (2026) - S01E01 - Pilot.mkv")[0] == 5
 
+    def test_long_path_away_from_windows_is_the_path(self) -> None:
+        with mock.patch.object(fsops, "WINDOWS", False):  # the Docker image
+            file = self.tmp / "S01E01.mkv"  # absolute: Windows' form would get the prefix
+            assert long_path(file) == str(file)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows' paths")
     def test_long_path_prefixes(self) -> None:
         assert long_path(Path(r"\\nas\share\a")) == r"\\?\UNC\nas\share\a"
         assert long_path(Path(r"C:\a\b")) == r"\\?\C:\a\b"

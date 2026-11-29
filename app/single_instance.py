@@ -17,8 +17,10 @@ elevated sender can't open the event; its file still arrives), then reads and de
 oldest first (`take_requests`); requests older than two minutes are dropped. `hand_over` is the
 sender's whole part, including the running copy that is shutting down (lock held, nobody polling).
 
-Stdlib only: main.py uses this before logging and the package check. Elsewhere than Windows the
-lock and the events are a no-op and `acquire` always succeeds; the mailbox folder works anywhere.
+Stdlib only: main.py uses this before logging and the package check. Elsewhere than Windows (the
+Docker image) the lock is an `fcntl.flock` on `<data folder>/airgrabber.lock`, so two containers on
+one data volume never both run (two auto-downloaders); the events are a no-op there (a container
+has no second start to show a window to), and the mailbox folder works anywhere.
 """
 
 from __future__ import annotations
@@ -34,7 +36,7 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +53,7 @@ SHOW_ANSWER_S = 5.0  # how long a plain second start waits for the running copy 
 CLOSING_WAIT_S = 75.0  # then how long for a closing copy to let go (quitting ends within a minute)
 CLOSING_POLL_S = 0.25
 _REQUEST_SUFFIX = ".json"
+LOCK_FILE = "airgrabber.lock"  # in the data folder, away from Windows
 _PART_SUFFIX = ".part"
 _FORMAT_VERSION = 1
 
@@ -98,6 +101,7 @@ class InstanceLock:
         self._event: int | None = None
         self._forge_event: int | None = None
         self._shown_event: int | None = None
+        self._lock_fd: int | None = None  # away from Windows: the flock'd lock file
 
     @property
     def forge_event_name(self) -> str:
@@ -106,10 +110,20 @@ class InstanceLock:
     def acquire(self) -> bool:
         """Claim the lock. False: another AirGrabber holds it (call `signal_show`, then exit).
 
-        True outside Windows, and also when Windows refuses to create the objects: two copies
-        running beats none starting.
+        Away from Windows a lock file in the data folder (none given: True). True also when
+        the system refuses to make the lock: two copies running beats none starting.
         """
         if sys.platform != "win32":
+            if self._data_dir is None:
+                return True
+            try:
+                import fcntl
+            except ImportError:  # a system without it (none AirGrabber runs on today)
+                return True
+            fd = posix_lock(self._data_dir / LOCK_FILE, fcntl)
+            if fd == LOCK_HELD:
+                return False
+            self._lock_fd = fd
             return True
         kernel32 = _kernel32()
         # The events first, so a second start that finds the mutex taken can always reach them.
@@ -172,6 +186,9 @@ class InstanceLock:
     def release(self) -> None:
         """Let a new copy start (at exit, and before a restart). Safe to call more than once."""
         if sys.platform != "win32":
+            fd, self._lock_fd = self._lock_fd, None
+            if fd is not None and fd >= 0:
+                os.close(fd)  # closing lets go of the flock
             return
         mutex, self._mutex = self._mutex, None
         event, self._event = self._event, None
@@ -186,6 +203,45 @@ class InstanceLock:
         if sys.platform != "win32" or event is None:
             return False
         return bool(_kernel32().WaitForSingleObject(event, 0) == _WAIT_OBJECT_0)
+
+
+LOCK_HELD = -2  # posix_lock: another process holds it
+_NO_LOCK = -1  # posix_lock: the system made none (start anyway)
+
+
+class _Flock(Protocol):
+    """What posix_lock uses of `fcntl` (Linux only; tests pass a fake)."""
+
+    LOCK_EX: int
+    LOCK_NB: int
+
+    def flock(self, fd: int, operation: int, /) -> None: ...
+
+
+def posix_lock(path: Path, fcntl: _Flock) -> int:
+    """Take the lock file's exclusive flock without waiting: its open descriptor (kept open
+    while running; closing it lets go), LOCK_HELD when another process has it, or _NO_LOCK when
+    the file can't be made or locked (logged by its kind only, never the path)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        log.warning(
+            "Could not make the single-instance lock (%s); starting anyway", type(exc).__name__
+        )
+        return _NO_LOCK
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return LOCK_HELD
+    except OSError as exc:
+        os.close(fd)
+        log.warning(
+            "Could not take the single-instance lock (%s); starting anyway", type(exc).__name__
+        )
+        return _NO_LOCK
+    return fd
 
 
 def handover_folder(data_dir: Path) -> Path:

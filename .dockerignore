@@ -1,0 +1,13 @@
+# What docker/Dockerfile never needs: only main.py, requirements*.txt and app/ go in.
+**/__pycache__
+**/*.pyc
+.git
+.github
+.mypy_cache
+docs
+tests
+tools
+screenshots
+*.html
+airgrabber.py
+install.ps1

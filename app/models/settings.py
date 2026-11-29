@@ -636,6 +636,11 @@ class Settings(BaseModel):
     phone_shortlist_version: int = 0  # moves with every change to it
     phone_orders: tuple[PhoneOrder, ...] = ()  # sent to a phone from the PC, not done yet
     phone_contents: tuple[PhoneContents, ...] = ()  # each phone's last word on what it holds
+    # "Move to a server…" (app/services/server_move.py): this PC's background work (the syncs,
+    # automatic downloads, checks, MediaForge's watching) moved to the server; the window still
+    # opens for the player and Explorer's extras. Read at the start. This PC's own, never in a
+    # backup (app/services/backup.py).
+    client_only: bool = False
 
     @property
     def remote_configured(self) -> bool:

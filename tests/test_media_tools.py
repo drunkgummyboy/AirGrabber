@@ -13,11 +13,13 @@ import unittest
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 
 from app.config import AppPaths
 from app.i18n import t
+from app.services import media_tools
 from app.services.media_tools import (
     FFMPEG_SUMS_URL,
     FFMPEG_URL,
@@ -28,7 +30,9 @@ from app.services.media_tools import (
     MediaTools,
     ToolInstallError,
     fetch_once,
+    ffmpeg_bin,
     tools_folder,
+    ytdlp_asset,
 )
 
 WEB = "https://tools.example"
@@ -195,6 +199,63 @@ class MediaToolsTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(url.startswith("https://github.com/yt-dlp/"))
 
 
+class AwayFromWindowsTests(unittest.IsolatedAsyncioTestCase):
+    """The Docker image: ffmpeg is the system's, only yt-dlp (its Linux build) is fetched."""
+
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.tools = self.root / "forge" / "tools"
+        self.system_bin = self.root / "usr-bin"
+        self.web = FakeWeb()
+        self.http = httpx.AsyncClient(transport=httpx.MockTransport(self.web.handle))
+        self.addAsyncCleanup(self.http.aclose)
+        for patcher in (mock.patch.object(media_tools, "WINDOWS", False),):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def system_ffmpeg(self) -> None:
+        self.system_bin.mkdir()
+        for name in (media_tools.FFMPEG, media_tools.FFPROBE):
+            (self.system_bin / name).write_bytes(b"system")
+
+    def which(self, name: str) -> str | None:
+        found = self.system_bin / name
+        return str(found) if found.exists() else None
+
+    def test_the_release_file_for_each_system(self) -> None:
+        self.assertEqual(ytdlp_asset(windows=True, machine="AMD64"), "yt-dlp.exe")
+        self.assertEqual(ytdlp_asset(windows=False, machine="x86_64"), "yt-dlp_linux")
+        self.assertEqual(ytdlp_asset(windows=False, machine="aarch64"), "yt-dlp_linux_aarch64")
+        self.assertEqual(ytdlp_asset(windows=False, machine="arm64"), "yt-dlp_linux_aarch64")
+
+    def test_ffmpeg_is_the_systems(self) -> None:
+        self.system_ffmpeg()
+        with mock.patch("shutil.which", self.which):
+            self.assertEqual(ffmpeg_bin(self.tools), self.system_bin)
+        with mock.patch("shutil.which", lambda _name: None):
+            self.assertEqual(ffmpeg_bin(self.tools), media_tools.SYSTEM_BIN)
+
+    async def test_only_ytdlp_is_fetched_and_made_runnable(self) -> None:
+        self.system_ffmpeg()
+        with mock.patch("shutil.which", self.which):
+            media = MediaTools(self.tools, self.http, **URLS)
+            self.assertFalse(media.present())  # no yt-dlp yet
+            self.assertTrue(await media.ensure())
+            self.assertTrue(media.present())
+        self.assertNotIn("/f/ff.zip", self.web.paths)  # ffmpeg never fetched
+        self.assertEqual(media.ytdlp.read_bytes(), EXE)
+        self.assertFalse((self.tools / "ffmpeg").exists())
+
+    async def test_without_a_system_ffmpeg_it_says_so_and_keeps_nothing(self) -> None:
+        with mock.patch("shutil.which", self.which):
+            media = MediaTools(self.tools, self.http, **URLS)
+            with self.assertRaises(ToolInstallError):
+                await media.ensure()
+        self.assertFalse(media.ytdlp.exists())
+
+
 class WiringTests(unittest.IsolatedAsyncioTestCase):
     async def test_tools_that_came_later_make_the_waiting_copies(self) -> None:
         from app.services import _tools_arrived
@@ -224,9 +285,14 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
         from app.services import Services
         from app.ui.main_window import MainWindow
 
+        from app.services.background import TASK_NAMES, background_work
+
         self.assertIn("media_tools", Services.__slots__)
-        # Spawned with the start's other background work, once the loop runs.
-        self.assertIn("spawn(self._services.media_tools.run()", inspect.getsource(MainWindow._start))
+        # Spawned with the start's other background work, once the loop runs: the work every
+        # start runs, the window's and the server's (app/services/background.py).
+        self.assertIn("start_background(", inspect.getsource(MainWindow._start))
+        self.assertIn("media-tools", TASK_NAMES)
+        self.assertIn("services.media_tools.run()", inspect.getsource(background_work))
 
 
 class FetchOnceTests(unittest.IsolatedAsyncioTestCase):

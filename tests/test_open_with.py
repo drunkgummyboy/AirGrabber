@@ -8,6 +8,7 @@ from __future__ import annotations
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
+from unittest import mock
 
 from app.services import open_with
 from app.services.local_files import VIDEO_SUFFIXES
@@ -126,6 +127,17 @@ class RealRegistryTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             real.associations_changed()
 
+
+
+class AwayFromWindowsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_apply_does_nothing_without_windows(self) -> None:
+        """The Docker image: no Explorer, no registry; the registry is never reached."""
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch.object(open_with, "refresh", side_effect=AssertionError("reached")),
+        ):
+            self.assertFalse(open_with.available())
+            await open_with.apply(True)
 
 if __name__ == "__main__":
     unittest.main()

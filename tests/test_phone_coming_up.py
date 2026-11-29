@@ -148,6 +148,28 @@ class ComingUpTests(PhoneCase):
             clock=lambda: self.seconds,
         )
 
+    async def test_an_episode_says_its_shows_tmdb_id_and_its_name(self) -> None:
+        """The tablet opens the show's page by its TMDB id (tracking contract, 2026-11-23); one
+        lookup per show."""
+        asked: list[int] = []
+
+        async def tmdb_id_of(one: Show) -> int | None:
+            asked.append(one.id)
+            return 95396 if one.id == SEVERANCE else None
+
+        self.service._tmdb_id_of = tmdb_id_of
+        named = Episode(
+            id=901, show_id=SEVERANCE, season=2, number=4, air_date=date(2026, 11, 20),
+            name="Woe's Hollow",
+        )
+        unnamed = episode(902, date(2026, 11, 21), number=5)
+        await self.follow(named, unnamed)
+        window = {"from": "2026-11-07", "days": "21"}
+        items = [item for item in await self.items(**window) if item["kind"] == "episode"]
+        self.assertEqual([item["tmdb_id"] for item in items], [95396, 95396])
+        self.assertEqual([item["episode_name"] for item in items], ["Woe's Hollow", None])
+        self.assertEqual(asked, [SEVERANCE])
+
     async def items(self, **query: str) -> list[dict[str, Any]]:
         reply = await self.ask(**query)
         self.assertEqual(reply.status, 200, reply.body)
@@ -182,6 +204,8 @@ class ComingUpTests(PhoneCase):
                 "season": 2,
                 "episode": 1,
                 "title": "Severance",
+                "tmdb_id": None,  # no TMDB lookup given here
+                "episode_name": None,
                 "code": "S02E01",
                 "date": "2026-11-08",
                 "poster_url": f"https://static.tvmaze.com/{SEVERANCE}.jpg",

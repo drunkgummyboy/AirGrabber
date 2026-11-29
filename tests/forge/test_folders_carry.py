@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any
+from unittest import mock
 
 from app.forge.core.folders_carry import carry_library_folders, same_folder
 from app.forge.models.settings import ForgeSettings
@@ -130,3 +131,18 @@ class CarryTests(ForgeAsyncTestCase):
         self.assertTrue(same_folder(r"D:\Films", "d:/films/"))
         self.assertTrue(same_folder(r"\\NAS\Video", r"\\nas\video\\"))
         self.assertFalse(same_folder(r"D:\Films", r"D:\Films2"))
+
+    def test_same_folder_the_posix_way(self) -> None:
+        """The Docker image's folders: slashes and a trailing one don't count, case does."""
+        from app.forge.core import folders_carry
+        from app.ui import folders_page
+        from app.ui.folders_page import same_folder as page_same_folder
+
+        for module in (folders_carry, folders_page):  # as on Linux (the image)
+            self.enterContext(mock.patch.object(module, "POSIX", True))
+
+        for same in (same_folder, page_same_folder):  # the twins agree
+            self.assertTrue(same("/media/films/", "/media//films"))
+            self.assertFalse(same("/media/Films", "/media/films"))
+            self.assertFalse(same("/media/films", "/media/films2"))
+            self.assertTrue(same("//NAS/video", r"\\nas\video"))  # still a Windows share

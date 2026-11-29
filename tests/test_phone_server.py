@@ -624,6 +624,10 @@ class HandlerTests(ServerCase):
         self.assertEqual(answer.status, 200)
 
 
+def bound_port_of(listening: asyncio.Server) -> int:
+    return int(listening.sockets[0].getsockname()[1])
+
+
 class LifetimeTests(ServerCase):
     async def test_running_follows_start_and_stop(self) -> None:
         self.assertFalse(self.server.running)
@@ -640,6 +644,22 @@ class LifetimeTests(ServerCase):
         await self.server.stop()
         await self.server.start(self.port)
         self.assertEqual((await self._call("GET", "/v1/hello", token=self.token)).status, 200)
+
+    async def test_loopback_listens_on_127_0_0_1_only(self) -> None:
+        for ports in (self.port, (0,)):  # a set port, and a free one Windows picks
+            await self.server.start(ports, host=server_module.LOOPBACK)
+            listening = self.server._server
+            assert listening is not None
+            bound = {str(sock.getsockname()[0]) for sock in listening.sockets}
+            self.assertEqual(bound, {"127.0.0.1"})
+            self.assertEqual(self.server.port, bound_port_of(listening))
+            await self.server.stop()
+
+    async def test_a_request_carries_its_peer_address(self) -> None:
+        await self._start()
+        answer = await self._call("GET", "/v1/hello", token=self.token)
+        self.assertEqual(answer.status, 200)
+        self.assertEqual(self.seen[-1].peer_address, "127.0.0.1")
 
     async def test_port_in_use_raises_and_stays_off(self) -> None:
         with socket.socket() as taken:

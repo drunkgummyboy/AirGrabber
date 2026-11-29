@@ -6,6 +6,9 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
 ## Commands
 - Run: `python main.py` or `pythonw main.py` (data in `%LOCALAPPDATA%\AirGrabber`; override with env
   `AIRGRABBER_DATA_DIR`). Missing/outdated `requirements.txt` packages are pip-installed at launch.
+- Server: `python main.py --server` runs AirGrabber without a window (`app/server_mode.py`; plan in `docs/docker/`):
+  the phone connection is its only way in; it ends on Ctrl+C / SIGTERM. A plain start takes over as the window, a
+  hand-over restarts it as the hidden window; a ready update is installed at 04:00.
 - Tests: `python -m unittest discover -s tests -t .` (stdlib unittest; no pytest)
 - Types: `python -m mypy` (config in `mypy.ini`, strict) — must report no issues
 - Import 1.x JSON data: `python -m tools.import_legacy [LEGACY_DIR] [--db PATH]`
@@ -15,6 +18,14 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   is green on `candidate`. Users install with `install.ps1` (one-liner in README.md) and update from Settings.
   Its notes (`app/whats_new.py`): a big feature = a `Feature` + a picture drawn in `tools/whats_new_art.py`, no
   words; smaller = a line. Only the newest release's pictures stay in `app/assets/whats_new`, older Features go with them.
+- Docker image: `docker/` (Dockerfile; requirements-server.txt = requirements.txt minus the window's packages, checked by
+  tests/test_docker_files.py; compose.yaml) and `.dockerignore`, built from the root (`docker build -f docker/Dockerfile .`).
+  `tools/sync_repo` publishes them, `APP_ENTRIES` doesn't (installed copies never see them). In the image
+  (`AIRGRABBER_IN_IMAGE=1`, `config.in_image()`) there is no package check at start. The image workflow
+  (`.github/workflows/server.yml`) isn't in the repository yet: publishing to ghcr waits for the owner's OK. In the
+  image the app never updates itself (`updates.installable` False; the phones hear "update the container"), and
+  `app/image_guard.py` keeps each database's copy in `<data>/.previous` before a migration and puts the right one back
+  when an older image starts.
 
 ## Rules
 - `main.py`'s top-level imports, `app/__init__.py`, `app/config.py`, `app/bootstrap.py`, `app/update_guard.py`,
@@ -54,6 +65,22 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   for good in `Font.__del__` (every search and grab froze). Never turn automatic GC back on; keep Tk images made and dropped on the loop.
 - Settings (`app/ui/settings_dialog.py`, pages in `app/ui/settings_pages_registry.py`, opens on Overview's cards,
   `app/ui/settings_overview.py`, which never start Forge): every change stores itself (`app/ui/settings_commit.py`).
+- The background loops are listed once, in `app/services/background.py` (`TASK_NAMES`, `start_background`), used by
+  both the window's `_start` and the server: add new loops there, not in `_start`. What a window would have said goes
+  to `services.notices` too (`GET /v1/events`, long-poll, the last 200, in memory only). Nothing on the `--server`
+  path imports tkinter, customtkinter, async_tkinter_loop or pystray (tests/test_server_mode.py checks it); there
+  gc_guard runs as `start_on_loop`. The phone API's `api_version` stays 1 (the Companion refuses any other): new
+  abilities are hello keys.
+- Linux (the Docker image): Windows-only calls stay behind `sys.platform` checks; this machine's POSIX folders are
+  understood by `pc_path`, `plex_folder`, playback's path pairs and `same_folder`; the single-instance lock is an flock
+  on `<data>/airgrabber.lock`.
+- Move to a server (docs/docker design 5), hidden for everyone until the Docker image is ready (`SERVER_MOVE_SHOWN =
+  False` in `app/services/server_move.py`, owner 2026-11-22; Settings gets it through `server_move.shown()`, so neither
+  "Move to a server…" nor "This PC's background work" shows while it is False): `server_move.py` makes
+  `<data>/server-move-*.zip` (manifest, both databases without `plex_*` / `client_only`, the phone identity, optional
+  posters). `app/server_import.py` takes `<data>/import/*.zip` in at a `--server` start, before anything opens the
+  databases and never over an existing one, rewriting this PC's paths through `server_paths.to_server`; logs give
+  counts only. `Settings.client_only` (this PC's, off by default): the window starts no background work.
 - UI code starts coroutines only via `app.ui.tasks.spawn` / `async_command` (they log + report failures).
   Nothing may spawn before the loop runs (see `MainWindow.async_mainloop`).
 - Layers: `app/ui` → `app/services` → repositories (`app/database.py`) and API clients.
@@ -70,8 +97,10 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   (`tests/forge/base.py`). Its Dutch is the second catalog, `app/i18n_nl_forge.py`. yt-dlp / ffmpeg go
   to `AppPaths.forge / "tools"`, never under `app/`. They come with AirGrabber (`app/services/media_tools.py`, owner's
   decision 2026-11-21): install.ps1 runs `main.py --fetch-tools`, and a start that lacks them fetches them in the
-  background (`MediaTools.run`, spawned from `MainWindow._start`, retried hourly), checksum-verified; the trailers' fetch
-  is the same one (one lock per tools folder). Explorer drops (`app/forge/ui/file_drops.py`, attached to
+  background (`MediaTools.run`, started from `app/services/background.py`, retried hourly), checksum-verified; the trailers' fetch
+  is the same one (one lock per tools folder). Their names are `media_tools.FFMPEG` / `FFPROBE` / `YTDLP` only; away
+  from Windows ffmpeg / ffprobe are the system's (`ffmpeg_bin`: the image's own) and only yt-dlp's Linux build
+  (`yt-dlp_linux` / `_aarch64`) is fetched. Explorer drops (`app/forge/ui/file_drops.py`, attached to
   the main window at its start) are ctypes on the Tk thread behind a seam (tests: fakes). Its Series / Movies
   folders are marked in Settings → Folders' lists (carried once, `folders_carry.py`).
 - The bridges between AirGrabber and Forge (phase 2): no SQL across `airgrabber.db` and `forge.db`.
@@ -133,7 +162,7 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   (`app/services/torrent_files.py`, `ProgramInTorrent`): malware dressed up as a video. Magnets can't be read first,
   so a release caught once is remembered by its info hash (`Settings.refused_hashes`) and never sent again.
   Magnets sent to the remote program (REMOTE's, FOLDER's fallback) are watched by `app/services/program_guard.py`
-  (`DownloadService.subscribe_magnets`, spawned from `MainWindow._start`; 2 s for 2 min, 10 s to 30 min, 60 s to 24 h;
+  (`DownloadService.subscribe_magnets`, started from `app/services/background.py`; 2 s for 2 min, 10 s to 30 min, 60 s to 24 h;
   the last 24 h's grabs picked up after a restart). When the task's file list (`RemoteTaskFiles.file_names`) holds a
   program (`torrent_files.program_suffix`), it removes the task with its files (`remove_with_files`; Download Station
   keeps a finished file and the notice says so), adds the hash to `refused_hashes`, takes the grab out of the history
@@ -211,9 +240,29 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   together, each video played from where it is (`is_folder_video`): the folder copy where both have
   one, Plex's copy when the folder's isn't there. Tests: temporary folders and fakes, never a real
   NAS, Plex or TMDB.
+- Pairing without a QR code (docs/docker design 6 / 6a). The desktop app on this PC pairs without a code
+  (`app/services/phone/this_pc.py`): on an install with the desktop app only, each start of the phone server writes `%LOCALAPPDATA%\AirGrabber\this-pc.json`
+  (wherever AIRGRABBER_DATA_DIR points; never off Windows, in the image or under the Store's Python) with the PC id,
+  port, fingerprint and a one-time 128-bit `secrets` code, renewed after each use or 5 wrong tries, deleted when the
+  server stops; `/v1/pair`'s `local_code` is taken only from a loopback TCP peer (`Request.peer_address`, never a
+  header) and pairs a manager named "This PC". A device that can't scan pairs with a typed invite (`invites.py`:
+  `XXXX-XXXX`, Crockford base32, 40 bits, single use, 5 minutes, 5 tries; `POST /v1/devices/invite`, managers only):
+  the code never travels, only `invite_proof` (HMAC keyed with it over "device:" + the fingerprint the device sees),
+  answered with `fingerprint_proof` (over "server:"). In the image, a start with no device paired writes a lasting
+  invite to `<data>/pairing-code.txt` (0o600), deleted once a device has paired. `GET /v1/devices`, `PATCH` /
+  `DELETE /v1/devices/{id}` (`manage.py`) are managers only; the last manager is never removed or demoted (409
+  `last_manager`). hello gains `devices` / `invites`. No code, token, path or port is logged.
+- Tracking on the tablet (contract docs/companion/2026-11-23-tracking-contract.md): `GET /v1/shows`, `PATCH` / `DELETE
+  /v1/shows/{id}`, `POST /v1/shows/{id}/missing` (`{queued, left}`; `app/services/phone/shows.py`), with TMDB ids only
+  (shows without one left out). They answer without a library (`library_free_routes`), except …/missing (409
+  `no_library`). find/series/{id} also answers a show the phone's person follows, not only one found this run;
+  coming-up's episodes carry `tmdb_id` and `episode_name`. Notices gain `shows_changed`; hello gains `tracking`.
 - The phone connection (`app/services/phone/`, page `app/ui/phone_settings.py`, for the Companion app; design in
   `docs/companion/`): open to everyone since 3.23.0 (`OPEN_TO_EVERYONE` in `app/services/phone/service.py`, owner's
-  decision 2026-11-20): every copy has its Settings page, but nothing listens until `phone_connection_on` (off at first).
+  decision 2026-11-20): every copy has its Settings page, but nothing listens until `phone_connection_on` (off at first),
+  except on an install with the desktop app (HKCU\Software\AirGrabber `DesktopApp`, read only by `this_pc.py`'s
+  `desktop_app_installed`): there the phone server alone listens on 127.0.0.1 while it is off (no finder, no play
+  links; `PhoneService.local_only`, owner's OK 2026-11-22).
   Before, it was only on a PC whose data folder held `phone-connection.enabled` (`ENABLED_MARKER`); setting the constant
   back to False brings that back, with the hidden switch (seven quick clicks on Settings → Updates & backup's
   "Version …" write or delete that file, `switch_here`; while open, the clicks aren't bound: `can_switch`). The Companion
@@ -239,7 +288,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   what the phone may fetch, without what is had (Plex's or the folders'); its genres are always in English with compound names split
   (`_TWO_GENRES`), since the phone joins them to Plex's by name. `/v1/shortlist` is tonight's shared list, this PC's own;
   a tap fetches by the row's id only, never by its text. `/v1/find` (`find.py`) searches TMDB by name; only what it found
-  this run (TMDB ids, a film with `found: true`, a single episode as `found_episode`) can be fetched or followed, and its log never gets the text, a
+  this run (TMDB ids, a film with `found: true`, a single episode as `found_episode`) can be fetched or followed (`/v1/follow` also follows a series the tracking pages handed out this run,
+  `PhoneFind.remembering`, by its TVMaze id), and its log never gets the text, a
   title or a TMDB id; `/v1/person` (`person.py`) lists an actor's credits as find's results (found too, logged as counts only),
   and `downloading` items' `progress` reads only `DownloadStatusService.latest` (`progress.py`). No library, no phone app (owner, 2026-11-08; Plex or the
   user's own folders, `library_source`): without one the page is one line and no code is made, and every route but
@@ -257,7 +307,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   Phone-sized copies (`copies.py`, contract in the Companion's docs/2026-11-09-phone-sized-copies.md): a 4K film fetched
   from Plex into `<data>\phone-copies` (a folder library film's made straight from the PC's own file, `local_source`)
   and made 1080p HEVC with the video tools' ffmpeg on the first encoder that makes a tiny picture (`hevc_nvenc`,
-  `hevc_qsv`, `hevc_amf`, else the processor's `libx265`; a card that fails a film falls back to `libx265`), one at a time; Send to phone takes
+  `hevc_qsv`, `hevc_amf`, else the processor's `libx265`; away from Windows (the image) NVENC, Quick Sync
+  (`-qsv_device`), VAAPI (`/dev/dri/renderD128`; `devices: /dev/dri` in compose.yaml), then `libx265`; a card that fails a film falls back to `libx265`), one at a time; Send to phone takes
   a folder video's key (`movie:<tmdb>`, `episode:<tmdb>:<s>:<e>`; `_PHONE_KEY`), the copies a Plex ratingKey or `movie:<tmdb>` only (`_film_key`), logged only as its kind (`_logged`); `hello`'s `phone_copies` says whether any encoder works. Send to phone's Phone-sized tick (4K films) starts one from
   the PC at once (`phone_sized` in the order; cancelling drops it; `resume_copies` after a restart). The file goes out as a `FileReply` (server.py, Range).
   ffmpeg runs as a subprocess of the loop (no threads); its output holds paths: never logged. Tests fake Plex and ffmpeg.

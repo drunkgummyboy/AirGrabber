@@ -480,6 +480,7 @@ class WaysInTests(SettingsWindowCase):
             phone=None,
             folder_library=None,
             problem_reports=None,
+            server_move=None,
             forge=forge,
         )
         window: Any = SimpleNamespace(

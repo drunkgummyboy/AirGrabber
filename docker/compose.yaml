@@ -1,0 +1,34 @@
+# AirGrabber's server on a NAS: copy this file, change the folders on the left of each volume
+# to the NAS's own, then `docker compose up -d` (or add it in the NAS's Container Manager).
+services:
+  airgrabber:
+    image: ghcr.io/drunkgummyboy/airgrabber:latest
+    # The phones find the server by a broadcast on the home network, and only home addresses
+    # are answered: the container shares the NAS's network for both to work.
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TZ: Etc/UTC  # your time zone (e.g. Europe/Brussels): a ready update installs at 04:00
+    volumes:
+      - ./airgrabber-data:/data            # the databases, settings, posters, yt-dlp
+      - /volume1/video/series:/media/series
+      - /volume1/video/films:/media/films
+      - /volume1/downloads:/downloads      # where the torrent program puts finished files
+    # Intel / AMD graphics for the phone-sized copies (faster than the processor):
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # Folders that belong to another user on the NAS: that user's ids.
+    # user: "1026:100"
+
+  # Optional: a torrent program of its own (AirGrabber talks to it over its Web UI; in
+  # AirGrabber's Settings choose qBittorrent at http://<the NAS's address>:8080).
+  # qbittorrent:
+  #   image: lscr.io/linuxserver/qbittorrent:latest
+  #   network_mode: host
+  #   restart: unless-stopped
+  #   environment:
+  #     WEBUI_PORT: "8080"
+  #     TZ: Etc/UTC
+  #   volumes:
+  #     - ./qbittorrent-config:/config
+  #     - /volume1/downloads:/downloads

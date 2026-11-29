@@ -20,6 +20,7 @@ from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parent.parent
 PUBLISHED_FILES = (
+    ".dockerignore",
     ".gitattributes",
     ".gitignore",
     "CLAUDE.md",
@@ -31,7 +32,7 @@ PUBLISHED_FILES = (
     "mypy.ini",
     "requirements.txt",
 )
-PUBLISHED_DIRS = (".github", "app", "screenshots", "tests", "tools")
+PUBLISHED_DIRS = (".github", "app", "docker", "screenshots", "tests", "tools")
 _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".mypy_cache")
 
 

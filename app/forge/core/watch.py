@@ -16,8 +16,10 @@ when it lets go.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -125,6 +127,44 @@ def candidates(
 
 def exclusive_open(path: Path) -> bool:
     """Whether `path` can be opened with nobody else reading or writing it."""
+    if sys.platform == "win32":
+        return _windows_exclusive_open(path)
+    import fcntl  # Linux (the Docker image)
+
+    return posix_exclusive_open(path, fcntl)
+
+
+class _Fcntl(Protocol):
+    """What posix_exclusive_open uses of `fcntl` (Linux only; tests pass a fake)."""
+
+    F_SETLEASE: int
+    F_WRLCK: int
+    F_UNLCK: int
+
+    def fcntl(self, fd: int, cmd: int, arg: int, /) -> int: ...
+
+
+def posix_exclusive_open(path: Path, fcntl: _Fcntl) -> bool:
+    """Linux has no share modes: a write lease is refused (EAGAIN) while anybody else has the
+    file open. Where no lease can be had (not the file's owner, or a folder from the network
+    that has none) the watcher's other signs decide: the same size and time twice, quiet for
+    QUIET_S."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        except OSError as exc:
+            return exc.errno not in (errno.EAGAIN, errno.EBUSY)
+        fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_UNLCK)
+        return True
+    finally:
+        os.close(fd)
+
+
+def _windows_exclusive_open(path: Path) -> bool:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     create = kernel32.CreateFileW
     create.restype = ctypes.c_void_p

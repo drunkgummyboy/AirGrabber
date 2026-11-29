@@ -39,7 +39,9 @@ import contextlib
 import logging
 import ntpath
 import os
+import posixpath
 import re
+import sys
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from pathlib import Path
@@ -141,14 +143,23 @@ def ask_text(downloads: AirGrabberDownloads) -> str:
 # -- the pure part ----------------------------------------------------------------------------------
 
 
+WINDOWS = sys.platform == "win32"  # what "this machine's path" looks like (tests switch it)
+
+
 def _same(a: str, b: str) -> bool:
     return os.path.normcase(a.rstrip("\\/")) == os.path.normcase(b.rstrip("\\/"))
 
 
 def pc_path(value: str) -> str:
     """`value` as a full Windows path (a drive letter, or `\\\\server\\share`), normalised; ""
-    when it is empty or isn't one (a NAS path such as "/downloads/tv", or a relative one)."""
+    when it is empty or isn't one (a NAS path such as "/downloads/tv", or a relative one).
+    Away from Windows (the Docker image) this machine's paths are POSIX ones: "/downloads/tv"
+    is one there, and a Windows path isn't."""
     value = value.strip()
+    if not WINDOWS:
+        if not value.startswith("/"):
+            return ""
+        return posixpath.normpath(value).rstrip("/") or "/"
     drive, rest = ntpath.splitdrive(value)
     if drive[:2] in ("\\\\", "//"):
         if len([p for p in re.split(r"[\\/]+", drive) if p]) < 2:  # a server without a share
@@ -161,7 +172,10 @@ def pc_path(value: str) -> str:
 
 def nas_path(remote_url: str, destination: str) -> str:
     """Download Station's download folder ("video/tv": a shared folder and below) as the NAS
-    shows it to this PC (`\\\\<host>\\video\\tv`); "" without a host or a folder."""
+    shows it to this PC (`\\\\<host>\\video\\tv`); "" without a host or a folder, and away
+    from Windows (a share path means nothing there: the owner says which folder it is)."""
+    if not WINDOWS:
+        return ""
     try:
         host = urlsplit(remote_url).hostname or ""
     except ValueError:

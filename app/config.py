@@ -12,6 +12,13 @@ from pathlib import Path
 from app import APP_NAME
 
 DATA_DIR_ENV = "AIRGRABBER_DATA_DIR"
+IN_IMAGE_ENV = "AIRGRABBER_IN_IMAGE"  # "1" in the Docker image (docker/Dockerfile)
+
+
+def in_image() -> bool:
+    """Running in AirGrabber's Docker image: its packages and tools come with it (no package
+    check, no self-update)."""
+    return os.environ.get(IN_IMAGE_ENV) == "1"
 
 
 @dataclass(frozen=True, slots=True)

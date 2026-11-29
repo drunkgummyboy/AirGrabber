@@ -131,6 +131,8 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "phone_shortlist_version",
         "phone_orders",
         "phone_contents",
+        # This PC's background work moved to a server ("Move to a server…").
+        "client_only",
     }
 )
 # Where downloads go: kept as on this PC when either PC uses its own qBittorrent that AirGrabber

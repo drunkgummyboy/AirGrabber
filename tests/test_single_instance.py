@@ -17,11 +17,14 @@ from unittest import mock
 
 from app.single_instance import (
     HANDOVER_FOLDER,
+    LOCK_FILE,
+    LOCK_HELD,
     REQUEST_MAX_AGE_S,
     ForgeRequest,
     InstanceLock,
     hand_over,
     handover_folder,
+    posix_lock,
     send_request,
     show_running,
     take_requests,
@@ -440,6 +443,94 @@ class NotWindowsTests(_TempDataDir):
             self.assertEqual(lock.take_requests(), [REQUEST])
             self.assertIs(hand_over(self.data_dir, REQUEST, lock_factory=lambda: lock), lock)
             lock.release()
+
+
+
+class FakeFlock:
+    """Linux's flock: one holder per file (by path), shared by every fake like the kernel's."""
+
+    LOCK_EX = 2
+    LOCK_NB = 4
+    held: dict[str, int] = {}
+
+    def __init__(self, error: OSError | None = None) -> None:
+        self.error = error
+
+    def flock(self, fd: int, operation: int, /) -> None:
+        assert operation == self.LOCK_EX | self.LOCK_NB  # never waits
+        if self.error is not None:
+            raise self.error
+        key = os.path.realpath(_fd_path(fd))
+        holder = self.held.get(key)
+        if holder is not None and holder != fd and _open(holder):  # (a number reused: let go)
+            raise BlockingIOError(11, "held")
+        self.held[key] = fd
+
+
+def _fd_path(fd: int) -> str:
+    return _PATHS[fd]
+
+
+def _open(fd: int) -> bool:
+    try:
+        os.fstat(fd)
+    except OSError:
+        return False
+    return True
+
+
+_PATHS: dict[int, str] = {}
+
+
+class PosixLockTests(_TempDataDir):
+    """The Docker image's single-instance lock: a flock on <data>/airgrabber.lock."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        FakeFlock.held = {}
+        real_open = os.open
+
+        def remembering_open(path: Any, *args: Any) -> int:
+            fd = real_open(path, *args)
+            _PATHS[fd] = str(path)
+            return fd
+
+        patcher = mock.patch("os.open", remembering_open)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_the_first_holds_it_and_a_second_is_refused_until_it_lets_go(self) -> None:
+        path = self.data_dir / LOCK_FILE
+        first = posix_lock(path, FakeFlock())
+        self.assertGreaterEqual(first, 0)
+        self.assertEqual(posix_lock(path, FakeFlock()), LOCK_HELD)
+        os.close(first)
+        second = posix_lock(path, FakeFlock())
+        self.assertGreaterEqual(second, 0)
+        os.close(second)
+
+    def test_a_system_that_refuses_starts_anyway(self) -> None:
+        with self.assertLogs("app.single_instance", "WARNING") as logs:
+            fd = posix_lock(self.data_dir / LOCK_FILE, FakeFlock(OSError(38, "no locks")))
+        self.assertLess(fd, 0)
+        self.assertNotEqual(fd, LOCK_HELD)
+        self.assertNotIn(str(self.data_dir), "".join(logs.output))  # never the path
+
+    def test_acquire_and_release_away_from_windows(self) -> None:
+        with (
+            mock.patch("sys.platform", "linux"),
+            mock.patch.dict(sys.modules, {"fcntl": FakeFlock()}),
+        ):
+            first = InstanceLock(data_dir=self.data_dir)
+            self.assertTrue(first.acquire())
+            self.assertTrue((self.data_dir / LOCK_FILE).exists())
+            self.assertFalse(InstanceLock(data_dir=self.data_dir).acquire())
+            first.release()
+            first.release()  # twice is fine
+            again = InstanceLock(data_dir=self.data_dir)
+            self.assertTrue(again.acquire())
+            again.release()
+            self.assertTrue(InstanceLock().acquire())  # no data folder: nothing to lock
 
 
 if __name__ == "__main__":

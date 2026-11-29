@@ -41,6 +41,13 @@ class PlexFolderTests(unittest.TestCase):
         found = plex_folder(SERIES + "\\Show", [("1", "/tv"), ("2", "/movies")])
         self.assertEqual(found, ("1", "/tv/Show"))
 
+    def test_the_docker_images_own_folder(self) -> None:
+        """The server on the NAS: its folders are POSIX ones, Plex's too (or Windows')."""
+        found = plex_folder("/media/series/The Ark (2023)", [("1", "/volume1/video/series")])
+        self.assertEqual(found, ("1", "/volume1/video/series/The Ark (2023)"))
+        found = plex_folder("/media/TV/Show", [("4", r"D:\Media\TV")])
+        self.assertEqual(found, ("4", r"D:\Media\TV\Show"))
+
     def test_unsure_or_unknown_folders_are_left_alone(self) -> None:
         self.assertIsNone(plex_folder(SERIES + "\\Show", [("1", "/a/TV"), ("2", "/b/TV")]))
         self.assertIsNone(plex_folder("\\\\Alex-NAS\\video\\Films\\X", [("1", "/volume1/video/TV")]))

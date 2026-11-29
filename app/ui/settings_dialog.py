@@ -80,12 +80,14 @@ from app.services.folder_library.service import FolderLibraryService
 from app.services.phone.service import PhoneService
 from app.services.plex import PlexService
 from app.services.problem_report import ProblemReports
+from app.services.server_move import ServerMoveService
 from app.services.tmdb import TMDBError
 from app.ui import theme
 from app.ui.accent_picker import AccentSwatches
 from app.ui.borderless import make_borderless
 from app.ui.branding import set_window_icon
 from app.ui.backup_dialog import LoadBackupDialog, SaveBackupDialog, load_backup
+from app.ui.server_move_dialog import ServerMoveDialog
 from app.ui.calendar_layout_picture import CalendarLayoutPicture
 from app.ui.card_preview import CardSizePreview
 from app.ui.card_scale import CARD_SIZE_LABEL, CARD_SIZE_LABELS, CARD_SIZE_TIP, size_from_label
@@ -331,6 +333,17 @@ BACKUP_TEXT = N_(
 SAVE_BACKUP_BUTTON = N_("Save a backup…")
 LOAD_BACKUP_BUTTON = N_("Load a backup…")
 _BACKUP_BUTTON_WIDTH = 190
+SERVER_MOVE_TITLE = N_("Move to a server")
+SERVER_MOVE_TEXT = N_(
+    "AirGrabber on a NAS or another PC, doing the automatic downloads and the sorting for "
+    "everyone. This makes the file that moves your things there."
+)
+SERVER_MOVE_BUTTON = N_("Move to a server…")
+BACKGROUND_WORK_SWITCH = N_("This PC's background work")
+BACKGROUND_WORK_NOTE = N_(
+    "Off when a server does it: no syncs, automatic downloads or sorting here. Takes effect at "
+    "the next start."
+)
 
 # -- sizes (logical, unscaled CTk units) ---------------------------------------------------------
 
@@ -667,6 +680,7 @@ class SettingsDialog(ctk.CTkToplevel):
         forge: ForgeRuntime | None = None,
         folder_library: FolderLibraryService | None = None,
         problem_reports: ProblemReports | None = None,
+        server_move: ServerMoveService | None = None,
     ) -> None:
         """`on_restart`: restarts
         AirGrabber (the Language box's "Restart now"; without it only the note shows).
@@ -676,7 +690,8 @@ class SettingsDialog(ctk.CTkToplevel):
         their boxes on other pages) show when it is given. `section`: the page it opens at
         (Overview when not given or not shown). `plex` / `folder_library`: Plex & library shows
         when either is given (Plex's boxes, Playing's too, with `plex`; the folders' on Folders).
-        `problem_reports`: the "Something not working?" box shows when it is given."""
+        `problem_reports`: the "Something not working?" box shows when it is given.
+        `server_move`: the "Move to a server" box shows when it is given."""
         super().__init__(master, fg_color=theme.BG)
         # The pages' width, decided once for the screen it opens on (logical units): as wide as
         # it fits, so that the whole window fits a 1366 x 768 screen at 150 % too. Every page,
@@ -702,6 +717,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self._plex = plex  # Plex & library shows when it or `folder_library` is given
         self._folder_library = folder_library
         self._problem_reports = problem_reports
+        self._server_move = server_move
+        self._server_move_dialog: ServerMoveDialog | None = None
+        self._server_move_box: _Box | None = None
         self.report_button: ctk.CTkButton | None = None
         self.report_result: ctk.CTkLabel | None = None
         self.plex_box: PlexBox | None = None
@@ -783,6 +801,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self._unknown_disabled = tuple(n for n in current.disabled_indexers if n not in known)
         self._prowlarr_key = ctk.StringVar(value=current.prowlarr_api_key.get_secret_value())
         self._auto_update = ctk.BooleanVar(value=current.auto_update)
+        self._background_work = ctk.BooleanVar(value=not current.client_only)
         self._keep_in_tray = ctk.BooleanVar(value=current.keep_in_tray)
         # The real shortcut, not the setting: it may have been removed by hand.
         self._start_with_windows = ctk.BooleanVar(value=self._startup.is_enabled())
@@ -829,6 +848,7 @@ class SettingsDialog(ctk.CTkToplevel):
             "version": self._build_version,
             "go-back": self._build_go_back,
             "backup": self._build_backup,
+            "server-move": self._build_server_move,
             "report": self._build_report,
         }
         # All of them first: a part may put boxes on a later page (Plex's on Playing).
@@ -2143,6 +2163,48 @@ class SettingsDialog(ctk.CTkToplevel):
         ).pack(side="left", padx=(12, 0))
         return True
 
+    def _build_server_move(self, page: _Page) -> bool:
+        """"Move to a server…" and the switch for this PC's background work (on: not
+        `client_only`), which can be switched back here any time."""
+        if self._server_move is None:
+            return False
+        box = self._server_move_box = page.box(t(SERVER_MOVE_TITLE), t(SERVER_MOVE_TEXT))
+        line = box.frame_row()
+        secondary_button(
+            line, t(SERVER_MOVE_BUTTON), self._open_server_move, width=_BACKUP_BUTTON_WIDTH
+        ).pack(side="left")
+        variable = self._background_work
+        box.add(
+            self._switch(
+                box.body,
+                t(BACKGROUND_WORK_SWITCH),
+                variable,
+                lambda: self.set_client_only(not variable.get()),
+            ),
+            sticky="w",
+        )
+        box.add(box.text(t(BACKGROUND_WORK_NOTE)), gap=0, sticky="w")
+        return True
+
+    def _open_server_move(self) -> None:
+        dialog = self._server_move_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.lift()
+            return
+        if self._server_move is not None:
+            self._server_move_dialog = ServerMoveDialog(
+                self,
+                service=self._server_move,
+                client_only=self._settings.current.client_only,
+                on_client_only=self.set_client_only,
+            )
+
+    def set_client_only(self, on: bool) -> asyncio.Task[bool]:
+        """Store whether this PC's background work is off (the box's switch, the dialog's)."""
+        box = self._server_move_box
+        assert box is not None  # both are made with the box
+        return self._commit(box, client_only=on)
+
     # -- Plex & library, Playing, Phone connection ---------------------------------------------
 
     def _build_plex(self, page: _Page) -> bool:
@@ -2517,6 +2579,7 @@ class SettingsDialog(ctk.CTkToplevel):
             (self._text_size, t(TEXT_SIZE_NAMES[current.text_size])),
             (self._language, current.language.native_name),
             (self._auto_update, current.auto_update),
+            (self._background_work, not current.client_only),
             (self._keep_in_tray, current.keep_in_tray),
             (self._start_with_windows, self._startup.is_enabled()),  # the real shortcut
             (self._auto_new_shows, current.auto_download_new_shows),

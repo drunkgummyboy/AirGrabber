@@ -27,13 +27,16 @@ from app.forge.core.settings import ForgeSettingsService
 from app.forge.models.plan import PlannedTrailer
 from app.i18n import t
 from app.services.media_tools import (
+    FFMPEG,
     FFMPEG_SUMS_URL,
     FFMPEG_URL,
+    YTDLP,
     YTDLP_SUMS_URL,
     YTDLP_URL,
     MediaTools,
     Progress,
     ToolInstallError,
+    ffmpeg_bin,
     sha256_for,
 )
 from app.services.tmdb import TMDBError
@@ -107,18 +110,18 @@ class TrailerService:
 
     @property
     def _ytdlp(self) -> Path:
-        return self._tools / "yt-dlp.exe"
+        return self._tools / YTDLP
 
     @property
     def _ffmpeg_bin(self) -> Path:
-        return self._tools / "ffmpeg" / "bin"
+        return ffmpeg_bin(self._tools)
 
     def _base_command(self) -> list[str]:
         return self._command or [str(self._ytdlp)]
 
     def tools_present(self) -> bool:
         has_ytdlp = self._command is not None or self._ytdlp.exists()
-        return has_ytdlp and (self._ffmpeg_bin / "ffmpeg.exe").exists()
+        return has_ytdlp and (self._ffmpeg_bin / FFMPEG).exists()
 
     # --- first-use install ----------------------------------------------------------------
 
@@ -197,7 +200,7 @@ class TrailerService:
         stem = trailer.target_stem
         if await asyncio.to_thread(self._existing, stem):
             return None
-        has_ffmpeg = (self._ffmpeg_bin / "ffmpeg.exe").exists()
+        has_ffmpeg = (self._ffmpeg_bin / FFMPEG).exists()
         args = ["--no-playlist", "--newline"]
         if has_ffmpeg:
             args += ["-f", FORMAT, "--merge-output-format", "mp4"]

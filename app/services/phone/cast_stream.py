@@ -50,7 +50,7 @@ from urllib.parse import parse_qsl
 from app.i18n import N_, t
 from app.models.plex import LibraryKind, PlexTitle, PlexVideo
 from app.services.folder_library.playing import canonical_item, logged_key
-from app.services.media_tools import TOOLS_COMING_TEXT
+from app.services.media_tools import FFMPEG, FFPROBE, TOOLS_COMING_TEXT
 from app.services.phone.library import TIMED_OUT
 from app.services.phone.play_links import (
     PAUSE_S,
@@ -383,8 +383,8 @@ class CastStreams:
         real ffmpeg)."""
         self._plex = plex
         self._playback = playback
-        self._ffmpeg = tools / "ffmpeg.exe"
-        self._ffprobe = tools / "ffprobe.exe"
+        self._ffmpeg = tools / FFMPEG
+        self._ffprobe = tools / FFPROBE
         self._own_file = own_file
         self._missing_text = missing_text
         self._start = start

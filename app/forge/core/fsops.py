@@ -29,11 +29,15 @@ NAME_TAKEN = N_("Something already has this name")  # an OSError's text: t() it 
 PARTIAL_SUFFIX = ".mediaforge-partial"  # a copy between shares that isn't whole yet
 _PREFIX = "\\\\?\\"
 _UNC_PREFIX = "\\\\?\\UNC\\"
+WINDOWS = os.name == "nt"  # where long_path adds its prefix (tests switch it)
 
 
 def long_path(path: Path) -> str:
-    r"""The extended-length form (\\?\C:\... or \\?\UNC\server\share\...) of an absolute path."""
+    r"""The extended-length form (\\?\C:\... or \\?\UNC\server\share\...) of an absolute path.
+    Away from Windows (the Docker image) paths have no such limit: the path as it is."""
     text = str(path)
+    if not WINDOWS:
+        return text
     if text.startswith("\\\\?\\") or not path.is_absolute():
         return text
     text = os.path.normpath(text)

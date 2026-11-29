@@ -30,6 +30,14 @@ def _same(left: str, right: str) -> bool:
     return hmac.compare_digest(left.encode(), right.encode())
 
 
+class LastManager(Exception):
+    """The change would leave no library manager's device (`keep_a_manager`)."""
+
+
+def _has_a_manager(phones: tuple[PairedPhone, ...]) -> bool:
+    return any(phone.manager for phone in phones)
+
+
 class DeviceStore:
     """The paired phones, kept in the settings (`phone_devices`)."""
 
@@ -67,11 +75,16 @@ class DeviceStore:
                 return phone
         return None
 
-    async def remove(self, id: str) -> None:
+    async def remove(self, id: str, *, keep_a_manager: bool = False) -> None:
         """Disconnect a phone; its token stops working at once, and what was sent to it and
-        what it said it holds go with it. An unknown id changes nothing."""
+        what it said it holds go with it. An unknown id changes nothing. `keep_a_manager`:
+        raise LastManager instead when it is the last library manager's device."""
         async with self._lock:
             current = self._settings.current
+            if keep_a_manager:
+                left = tuple(phone for phone in current.phone_devices if phone.id != id)
+                if _has_a_manager(current.phone_devices) and not _has_a_manager(left):
+                    raise LastManager
             await self._settings.update(
                 phone_devices=tuple(phone for phone in current.phone_devices if phone.id != id),
                 phone_orders=tuple(order for order in current.phone_orders if order.phone_id != id),
@@ -88,9 +101,11 @@ class DeviceStore:
         name: str | None = None,
         manager: bool | None = None,
         profile_id: int | None = None,
+        keep_a_manager: bool = False,
     ) -> PairedPhone | None:
         """A phone's new name, role or person (None: as it was); None for an unknown phone.
-        The server reads the phone at every request, so a new role counts at once."""
+        The server reads the phone at every request, so a new role counts at once.
+        `keep_a_manager`: raise LastManager instead of taking the last manager's tick away."""
         changes: dict[str, object] = {}
         if name is not None:
             changes["name"] = name
@@ -105,9 +120,10 @@ class DeviceStore:
                 return None
             changed = found.model_copy(update=changes)
             if changed != found:
-                await self._settings.update(
-                    phone_devices=tuple(changed if phone.id == id else phone for phone in phones)
-                )
+                after = tuple(changed if phone.id == id else phone for phone in phones)
+                if keep_a_manager and _has_a_manager(phones) and not _has_a_manager(after):
+                    raise LastManager
+                await self._settings.update(phone_devices=after)
                 log.info("Changed phone %s", id)
             return changed
 

@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
@@ -49,6 +49,7 @@ from app.models import (
     MediaType,
     Movie,
     PairedPhone,
+    Show,
     WatchlistEntry,
 )
 from app.models.plex import PlexFilms
@@ -189,9 +190,13 @@ class ComingUp:
         *,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         clock: Callable[[], float] = time.monotonic,
+        tmdb_id_of: Callable[[Show], Awaitable[int | None]] | None = None,
     ) -> None:
         """`now`: an aware instant, whose time zone decides which day "today" is; `clock`:
-        seconds. Both for tests."""
+        seconds. Both for tests. `tmdb_id_of`: a (TVMaze) show's TMDB id
+        (DiscoveryService.show_tmdb_id): an episode's `tmdb_id`, which the tablet opens the show's
+        page by (the tracking contract, 2026-11-23); without it, or without one, null."""
+        self._tmdb_id_of = tmdb_id_of
         self._library = library
         self._watchlist = watchlist
         self._status = status
@@ -245,10 +250,15 @@ class ComingUp:
         page = self._page()
         progress = progress_now(self._status)
         items = []
+        tmdb_ids: dict[int, int | None] = {}  # one lookup per show (it caches too)
         for entry in entries:
             episode = entry.episode
             if episode.number is None:
                 continue
+            if entry.show.id not in tmdb_ids:
+                tmdb_ids[entry.show.id] = (
+                    await self._tmdb_id_of(entry.show) if self._tmdb_id_of is not None else None
+                )
             target = GrabTarget(
                 media_type=MediaType.TV,
                 media_id=entry.show.id,
@@ -270,6 +280,8 @@ class ComingUp:
                 "season": episode.season,
                 "episode": episode.number,
                 "title": entry.show.name,
+                "tmdb_id": tmdb_ids[entry.show.id],  # the show's (added 2026-11-23)
+                "episode_name": episode.name or None,  # added 2026-11-23
                 "code": episode.code,
                 "date": episode.air_date.isoformat() if episode.air_date else None,
                 "poster_url": safe_poster(entry.show.poster_url),

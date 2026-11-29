@@ -45,6 +45,8 @@ import asyncio
 import functools
 import logging
 import ntpath
+import posixpath
+import sys
 import tkinter as tk
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -153,13 +155,19 @@ class FolderRow:
 
 def same_folder(a: str, b: str) -> bool:
     """Whether `a` and `b` are the same folder as Windows compares them (case, slashes, a
-    trailing separator)."""
+    trailing separator); a POSIX one (the Docker image's) as Linux does."""
     # Twin of app/forge/core/folders_carry.py's `same_folder` (this module may not import
     # Forge): change both together.
     return _key(a) == _key(b)
 
 
+POSIX = sys.platform != "win32"  # where "/x" is a POSIX folder (tests switch it)
+
+
 def _key(folder: str) -> str:
+    folder = folder.strip()
+    if POSIX and folder.startswith("/") and not folder.startswith("//"):  # the image's
+        return posixpath.normpath(folder).rstrip("/") or "/"  # its case counts there
     return ntpath.normcase(ntpath.normpath(folder.strip())).rstrip("\\/")
 
 

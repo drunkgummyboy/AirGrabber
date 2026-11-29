@@ -78,6 +78,7 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "phone_contents": (
         PhoneContents(phone_id="p", items=(), reported_at=datetime(2026, 11, 8, tzinfo=UTC)),
     ),
+    "client_only": True,
     "prowlarr_url": "http://127.0.0.1:9696",
     "prowlarr_api_key": "0123456789abcdef0123456789abcdef",
     "prowlarr_seeded_url": "http://127.0.0.1:9696",

@@ -35,14 +35,15 @@ def path_key(path: Path | str) -> str:
 
 def _below(folder: Path) -> tuple[str, str]:
     r"""The `path_key` range of everything below `folder`: keys from `c:\lib\` up to (not
-    including) `c:\lib]` (']' follows '\' in code-point order, which SQLite's BINARY keeps)."""
-    prefix = path_key(folder).rstrip("\\/") + "\\"
-    return prefix, prefix[:-1] + "]"
+    including) `c:\lib]` (']' follows '\' in code-point order, which SQLite's BINARY keeps);
+    in the Docker image `/lib/` up to `/lib0` ('0' follows '/')."""
+    prefix = path_key(folder).rstrip("\\/") + os.sep
+    return prefix, prefix[:-1] + chr(ord(os.sep) + 1)
 
 
 def _like_below(folder: Path) -> str:
     """A LIKE pattern (escape '!') for the paths below `folder` as stored."""
-    prefix = str(folder).rstrip("\\/") + "\\"
+    prefix = str(folder).rstrip("\\/") + os.sep
     for special in "!%_":  # '!' first: the escapes added after it stay single
         prefix = prefix.replace(special, "!" + special)
     return prefix + "%"

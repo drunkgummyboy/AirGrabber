@@ -17,7 +17,9 @@ thread under a time limit), its progress starting at FETCH_SHARE. A copy's file 
 
 The encoder: the first of ENCODERS that makes a tiny real picture (`_probe`, once at the start and
 once more when the video tools arrive later): NVIDIA's NVENC, Intel's Quick Sync, AMD's AMF, else
-the processor (libx265, `-preset fast`: slower, often about the film's length or more, but it needs
+the processor. Away from Windows (the Docker image on a NAS) AMF is not tried; VAAPI (Intel and
+AMD graphics through DRI_DEVICE, `devices: /dev/dri` in compose.yaml) is, after Quick Sync, which
+is pointed at the same device there. Then (libx265, `-preset fast`: slower, often about the film's length or more, but it needs
 only ffmpeg). Each is also tried at 10 bits; a 10-bit film goes to the first that does them (the
 processor always does), so HDR10 stays HDR10.
 
@@ -58,7 +60,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from app.i18n import N_, t
 from app.models.plex import PlexFilmFile
 from app.services.folder_library.playing import canonical_item, parse_item
-from app.services.media_tools import TOOLS_COMING_TEXT
+from app.services.media_tools import FFMPEG, FFPROBE, TOOLS_COMING_TEXT
 from app.services.phone.server import (
     FileReply,
     Reply,
@@ -76,8 +78,11 @@ log = logging.getLogger(__name__)
 
 FOLDER = "phone-copies"  # in the data folder
 STALE_DAYS = 3
-Encoder = Literal["nvenc", "qsv", "amf", "x265"]
-ENCODERS: tuple[Encoder, ...] = ("nvenc", "qsv", "amf", "x265")  # tried in this order
+Encoder = Literal["nvenc", "qsv", "amf", "vaapi", "x265"]
+WINDOWS_ENCODERS: tuple[Encoder, ...] = ("nvenc", "qsv", "amf", "x265")  # tried in this order
+LINUX_ENCODERS: tuple[Encoder, ...] = ("nvenc", "qsv", "vaapi", "x265")  # the Docker image's
+ENCODERS = WINDOWS_ENCODERS if sys.platform == "win32" else LINUX_ENCODERS
+DRI_DEVICE = "/dev/dri/renderD128"  # the graphics' render device on Linux (VAAPI, Quick Sync)
 PROCESSOR: Encoder = "x265"
 X265_PRESET = "fast"
 CLEAN_EVERY_S = 3600.0
@@ -100,8 +105,25 @@ _PIXELS: dict[Encoder, tuple[str, str]] = {
     "nvenc": ("yuv420p", "p010le"),
     "qsv": ("nv12", "p010le"),
     "amf": ("nv12", "p010le"),
+    "vaapi": ("nv12", "p010le"),  # then uploaded to the card (`_upload`)
     "x265": ("yuv420p", "yuv420p10le"),
 }
+
+
+def device_args(encoder: Encoder, *, windows: bool = sys.platform == "win32") -> list[str]:
+    """What goes before the input for `encoder`'s card: VAAPI's device, and on Linux Quick
+    Sync's (the same render device); nothing for the others."""
+    if encoder == "vaapi":
+        return ["-vaapi_device", DRI_DEVICE]
+    if encoder == "qsv" and not windows:
+        return ["-qsv_device", DRI_DEVICE]
+    return []
+
+
+def _pixels_filter(encoder: Encoder, ten_bit: bool) -> str:
+    """The picture's format for `encoder`, uploaded to the card for VAAPI."""
+    pixels = _PIXELS[encoder][1 if ten_bit else 0]
+    return f"format={pixels},hwupload" if encoder == "vaapi" else f"format={pixels}"
 
 State = Literal["waiting", "fetching", "converting", "ready", "failed"]
 
@@ -217,6 +239,8 @@ def encoder_args(encoder: Encoder, ten_bit: bool) -> list[str]:
         return ["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", *rate, *profile]
     if encoder == "qsv":  # a peak above the rate: Quick Sync's VBR
         return ["-c:v", "hevc_qsv", "-preset", "slow", *rate, *profile]
+    if encoder == "vaapi":
+        return ["-c:v", "hevc_vaapi", "-rc_mode", "VBR", *rate, *profile]
     if encoder == "amf":
         return [
             "-c:v", "hevc_amf", "-usage", "transcoding", "-quality", "quality",
@@ -247,14 +271,14 @@ def ffmpeg_args(
     args = [str(ffmpeg), "-hide_banner", "-nostdin", "-y", "-nostats", "-progress", "pipe:1"]
     if on_card:
         args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    args += device_args(encoder)
     args += ["-i", str(source)]
     args += ["-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?"]
     args += ["-map_metadata", "0", "-map_chapters", "0"]
     if on_card:
         args += ["-vf", f"scale_cuda=w={width}:h={height}"]
     else:
-        pixels = _PIXELS[encoder][1 if ten else 0]
-        args += ["-vf", f"scale=w={width}:h={height}:flags=lanczos,format={pixels}"]
+        args += ["-vf", f"scale=w={width}:h={height}:flags=lanczos,{_pixels_filter(encoder, ten)}"]
     args += encoder_args(encoder, ten)
     for option, value in (
         ("-color_primaries", info.primaries),
@@ -427,8 +451,8 @@ class PhoneCopies:
         rest: for tests."""
         self._plex = plex
         self._folder = folder
-        self._ffmpeg = tools / "ffmpeg.exe"
-        self._ffprobe = tools / "ffprobe.exe"
+        self._ffmpeg = tools / FFMPEG
+        self._ffprobe = tools / FFPROBE
         self._run = run
         self._convert = convert
         self._clock = clock
@@ -530,11 +554,10 @@ class PhoneCopies:
                 return
 
     async def _encodes(self, encoder: Encoder, *, ten_bit: bool) -> bool:
-        pixels = _PIXELS[encoder][1 if ten_bit else 0]
         code, _ = await self._run(
             [
-                str(self._ffmpeg), "-hide_banner", "-nostdin", "-f", "lavfi",
-                "-i", "color=c=black:s=256x144:d=0.2", "-vf", f"format={pixels}",
+                str(self._ffmpeg), "-hide_banner", "-nostdin", *device_args(encoder), "-f", "lavfi",
+                "-i", "color=c=black:s=256x144:d=0.2", "-vf", _pixels_filter(encoder, ten_bit),
                 *encoder_args(encoder, ten_bit), "-f", "null", "-",
             ],
             PROBE_TIMEOUT_S,

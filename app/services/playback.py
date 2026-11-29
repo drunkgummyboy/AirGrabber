@@ -58,6 +58,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -210,12 +211,12 @@ def settings_folders(current: Callable[[], Settings]) -> OwnFolders:
     return of
 
 
-def forge_folders(runtime: ForgeRuntime) -> FolderLookup:
-    """MediaForge's library folders, read when asked (Forge started first when it hasn't yet);
-    None while it is off."""
+def forge_folders(runtime: ForgeRuntime, *, start: bool = True) -> FolderLookup:
+    """MediaForge's library folders, read when asked (Forge started first when it hasn't yet;
+    without `start`, None until it runs); None while it is off."""
 
     async def current() -> LibraryFolders | None:
-        services = runtime.services or await runtime.start()
+        services = runtime.services or (await runtime.start() if start else None)
         if services is None:
             return None
         settings = services.settings.current
@@ -225,6 +226,24 @@ def forge_folders(runtime: ForgeRuntime) -> FolderLookup:
 
 
 # -- the pure part ---------------------------------------------------------------------------------
+
+
+WINDOWS = sys.platform == "win32"  # what a file this machine opens looks like (tests switch it)
+
+
+def _posix_folder(folder: str) -> bool:
+    """One of this machine's folders the POSIX way ("/media/films": the Docker image's), not a
+    Windows one ("D:\\Media", "\\\\nas\\video", or "//nas/video")."""
+    folder = folder.strip()
+    # Only away from Windows: there "/x" stays what it was in 3.28.1 (a Windows path).
+    return not WINDOWS and folder.startswith("/") and not folder.startswith("//")
+
+
+def _join(folder: str, names: Sequence[str]) -> str:
+    """`names` below one of this machine's folders, the way that folder is written."""
+    if _posix_folder(folder):
+        return str(PurePosixPath(folder.strip(), *names))
+    return str(PureWindowsPath(folder, *names))
 
 
 def _windows_server(path: str) -> bool:
@@ -251,7 +270,9 @@ def _safe(names: Sequence[str]) -> bool:
 
 def _windows_names(folder: str) -> list[str]:
     """A Windows folder's names, a network path's share first (its server left out), as
-    app/services/plex.py's `plex_folder` reads them."""
+    app/services/plex.py's `plex_folder` reads them (a POSIX folder's: all its names)."""
+    if _posix_folder(folder):
+        return [name for name in PurePosixPath(folder.strip()).parts[1:] if name]
     path = PureWindowsPath(folder)
     share = [path.drive.rstrip("\\").split("\\")[-1]] if path.drive.startswith("\\\\") else []
     return [name for name in [*share, *path.parts[1:]] if name]
@@ -291,7 +312,7 @@ def local_candidates(server_file: str, locations: Iterable[str], folder: str) ->
     for rest in [below, _below_shared_ending(names, folder), *tails]:
         if rest is None or not _safe(rest):
             continue
-        path = str(PureWindowsPath(folder, *rest))
+        path = _join(folder, rest)
         if path not in found:
             found.append(path)
     return found
@@ -320,8 +341,15 @@ class PathPair:
         return self.windows, _folded(self.server), self.root.casefold(), _folded(self.names)
 
     @property
+    def _separator(self) -> str:
+        return "/" if self.root == "/" else "\\"
+
+    @property
     def same_place(self) -> bool:
-        """The PC sees the server's path as it is (Plex on this PC): nothing to map."""
+        """The PC sees the server's path as it is (Plex on this PC, or the same folders as the
+        Docker image): nothing to map."""
+        if self.root == "/":
+            return not self.windows and self.server == self.names
         pc = self.root + "\\".join(self.names)
         return self.windows and "\\".join(self.server).casefold() == pc.rstrip("\\").casefold()
 
@@ -337,12 +365,16 @@ class PathPair:
         rest = names[size:]
         if not _safe(rest):
             return None
-        return self.root + "\\".join([*self.names, *rest])
+        return self.root + self._separator.join([*self.names, *rest])
 
 
 def _pc_parts(folder: str) -> tuple[str, list[str]] | None:
     """A Windows folder's root ("C:\\", "\\\\nas\\": a share's name is then the first name) and
-    names; None for one that isn't a full path."""
+    names; None for one that isn't a full path. A POSIX folder (the Docker image's): "/" and
+    its names."""
+    if _posix_folder(folder):
+        names = [name for name in PurePosixPath(folder.strip()).parts[1:] if name]
+        return ("/", names) if names else None
     path = PureWindowsPath(folder.strip())
     if not path.drive or not path.root:
         return None
@@ -489,6 +521,15 @@ def windows_file(path: str) -> bool:
         return False
     windows = PureWindowsPath(path)
     return bool(windows.drive) and windows.is_absolute()
+
+
+def own_file(path: str) -> bool:
+    """A file name this machine can open as it is: a Windows one on Windows (`windows_file`),
+    a full POSIX one elsewhere (the Docker image: Plex on the same NAS may name its files the
+    way the image sees them)."""
+    if WINDOWS:
+        return windows_file(path)
+    return _posix_folder(path)
 
 
 def _hit(task: asyncio.Future[int | None]) -> int | None:
@@ -991,7 +1032,7 @@ class PlaybackService:
         ]
         known = [folder for folder in known if folder.strip()]
         groups: list[tuple[str, list[str]]] = []
-        if windows_file(video.file):
+        if own_file(video.file):
             groups.append(("Plex's own path", [video.file]))
         pairs: list[PathPair] = []
         if folders or known:

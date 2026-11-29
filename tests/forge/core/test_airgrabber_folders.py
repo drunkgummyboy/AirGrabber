@@ -96,6 +96,13 @@ def forge(*folders: AirGrabberFolder, **changes: Any) -> ForgeSettings:
 
 
 class PathTests(ForgeTestCase):
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(module, "WINDOWS", True)  # Windows' paths, on any system
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_pc_paths(self) -> None:
         self.assertEqual(pc_path(r"  D:\Films\ "), r"D:\Films")
         self.assertEqual(pc_path("D:/Films/New"), r"D:\Films\New")
@@ -116,7 +123,25 @@ class PathTests(ForgeTestCase):
         self.assertEqual(nas_path("http://[bad", "video"), "")
 
 
+    def test_away_from_windows_this_machines_paths_are_posix_ones(self) -> None:
+        with mock.patch.object(module, "WINDOWS", False):  # the Docker image
+            self.assertEqual(pc_path(" /downloads/tv/ "), "/downloads/tv")
+            self.assertEqual(pc_path("/media//films/./new"), "/media/films/new")
+            self.assertEqual(pc_path("/"), "/")
+            for not_one in ("", r"D:\Films", r"\\NAS\video", "video/tv"):
+                with self.subTest(value=not_one):
+                    self.assertEqual(pc_path(not_one), "")
+            self.assertEqual(nas_path(NAS_URL, "video/tv"), "")  # no share paths there
+
+
 class DerivedFoldersTests(ForgeTestCase):
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.object(module, "WINDOWS", True)  # Windows' paths, on any system
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     """`derived_folders` for every download mode."""
 
     def test_folder_mode_watches_where_finished_downloads_end_up(self) -> None:

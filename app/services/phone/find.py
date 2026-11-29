@@ -9,14 +9,20 @@
   error.
 - `GET /v1/find/series/{id}`: a found series' numbered episodes by season (no specials), through
   its TVMaze counterpart (`DiscoveryService.resolve`) and `LibraryService.show_details` (a show
-  nobody follows is fetched from TVMaze and kept in memory, nothing stored).
+  nobody follows is fetched from TVMaze and kept in memory, nothing stored). Besides `following`
+  and `seasons` (each episode with its air `date`, null when unknown): the show's `overview`
+  (TMDB's, else TVMaze's), `network`, `poster_url`, `status` (as `/v1/shows`: shows.py's
+  `show_status`) and `auto_download` (its switch while followed, else null); old phones read
+  none of these (docs/companion/2026-11-23-tracking-contract.md).
 - `POST /v1/follow {"id"}`: follow a found (or suggested) series for the phone's own person.
 
 Every `id` is a **TMDB id**. Only what was found can be fetched: what `/v1/find` answered is
 remembered for this run (per kind, by TMDB id, the newest FOUND_KEEP each), and an episode list, a
 follow or a download (`PhoneDownloads`: a found film, a found series' `season` or
-`found_episode`) asks for one of those, or for a series the suggestions offered. Anything else is
-410: after a restart the phone searches again. Nothing is ever searched for by text a phone sent
+`found_episode`) asks for one of those, or for a series the suggestions offered, or (an episode
+list, a series' download) for one the phone's person follows (the tablet's My shows, shows.py:
+its TMDB id as `DiscoveryService.show_tmdb_id` says). Anything else is 410: after a restart the
+phone searches again. Nothing is ever searched for by text a phone sent
 to a download, or any phone could download anything by naming it.
 
 States. Film: `in_library` (Plex or the folders) beats `downloading` (AirGrabber grabbed it)
@@ -44,7 +50,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Generic, Literal, TypeGuard, TypeVar
@@ -70,6 +76,7 @@ from app.services.library_source import folders_on
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.progress import progress_now
 from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
+from app.services.phone.shows import show_status, tmdb_id_in
 from app.services.phone.suggestions import (
     Suggestions,
     as_entry,
@@ -90,7 +97,6 @@ FIND_LIMIT = 10  # of each kind
 FOUND_KEEP = 500  # of each kind, the newest
 SHORTEST = 2
 LONGEST = 100
-_ID_DIGITS = 10  # longer is no TMDB id (and int() refuses the longest texts)
 _MOST_EPISODES = 100  # a file named "S01E01-E99" covers at most this many
 _POSTER_SIZE = "w342"
 
@@ -265,6 +271,23 @@ class PhoneFind:
         self._now = now
         self._films: _Newest[Movie] = _Newest()
         self._shows: _Newest[DiscoverShow] = _Newest()
+        # Series the tracking pages handed out this run (My shows, the week, a show's page): their
+        # TMDB id → TVMaze id, so /v1/follow can follow one again after an unfollow (2026-11-29).
+        self._handed: _Newest[int] = _Newest()
+
+    def remembering(
+        self, lookup: Callable[[Show], Awaitable[int | None]]
+    ) -> Callable[[Show], Awaitable[int | None]]:
+        """`lookup` (a TVMaze show's TMDB id), keeping each answer as a series handed out this
+        run: what shows.py and coming_up.py give the phone."""
+
+        async def tmdb_id_of(show: Show) -> int | None:
+            tmdb_id = await lookup(show)
+            if tmdb_id is not None:
+                self._handed.keep(tmdb_id, show.id)
+            return tmdb_id
+
+        return tmdb_id_of
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -466,17 +489,42 @@ class PhoneFind:
         """A series found in this run or offered by the suggestions: its TVMaze counterpart with
         its episodes, as the person sees it (`show_details`). A Reply when it wasn't found (410)
         or can't be found out just now (502)."""
+        found = await self._series_of(tmdb_id, person)
+        return found if isinstance(found, Reply) else found[1]
+
+    async def _series_of(
+        self, tmdb_id: int, person: int
+    ) -> tuple[DiscoverShow | None, ShowDetails] | Reply:
+        """`series`, with TMDB's show when it was found or offered (None: one the person
+        follows, known by its TVMaze show alone)."""
         show = await self._show(tmdb_id, person)
         if isinstance(show, Reply):
-            return show
+            followed = await self._followed_show(tmdb_id, person)
+            if followed is None:
+                return show
+            details = await self._details(followed.id, followed.name, person)
+            return details if isinstance(details, Reply) else (None, details)
         match = await self._counterpart(show, cant_find)
         if isinstance(match, Reply):
             return match
+        details = await self._details(match.id, show.name, person)
+        return details if isinstance(details, Reply) else (show, details)
+
+    async def _details(self, show_id: int, name: str, person: int) -> ShowDetails | Reply:
         try:
-            return await self._library.show_details(match.id, profile_id=person, now=self._now())
+            return await self._library.show_details(show_id, profile_id=person, now=self._now())
         except TVMazeError as exc:
             log.info("Phone find: no episodes from TVMaze: %s", type(exc).__name__)
-            return no_lookup(show.name)
+            return no_lookup(name)
+
+    async def _followed_show(self, tmdb_id: int, person: int) -> Show | None:
+        """The show the person follows whose TMDB id this is (as shows.py names them); None
+        when none is."""
+        for entry in await self._library.tracked(profile_id=person):
+            if await self._discovery.show_tmdb_id(entry.show) == tmdb_id:
+                self._handed.keep(tmdb_id, entry.show.id)
+                return entry.show
+        return None
 
     async def _show(self, tmdb_id: int, person: int) -> DiscoverShow | Reply:
         found = self._shows.get(tmdb_id)
@@ -503,13 +551,13 @@ class PhoneFind:
         if problem is not None:
             return problem
         assert request.phone is not None
-        raw = request.query.get("id", "")
-        if not (raw.isascii() and raw.isdigit()) or len(raw) > _ID_DIGITS:
+        tmdb_id = tmdb_id_in(request.query.get("id", ""))
+        if tmdb_id is None:
             return bad_request()
-        tmdb_id = int(raw)
-        details = await self.series(tmdb_id, request.phone.profile_id)
-        if isinstance(details, Reply):
-            return details
+        found = await self._series_of(tmdb_id, request.phone.profile_id)
+        if isinstance(found, Reply):
+            return found
+        tmdb_show, details = found
         had = await self._had(tmdb_id, details)
         now = self._now()
         progress = progress_now(self._status)
@@ -528,15 +576,23 @@ class PhoneFind:
                 "name": episode.name,
                 "out": episode.has_aired(now),
                 "state": state,
+                "date": episode.air_date.isoformat() if episode.air_date else None,
             }
             if state == "downloading":
                 item["progress"] = progress.episode(details.show.id, episode.season, number)
             seasons.setdefault(episode.season, []).append(item)
         log.info("Phone find: a series' episodes, %d seasons", len(seasons))
+        show = details.show
+        poster = tmdb_show.poster_url(_POSTER_SIZE) if tmdb_show is not None else None
         return Reply(
             200,
             {
                 "following": details.tracked,
+                "overview": (tmdb_show.overview if tmdb_show is not None else "") or show.summary,
+                "network": show.network,
+                "poster_url": safe_poster(poster or show.poster_url),
+                "status": show_status(show),
+                "auto_download": details.auto_download if details.tracked else None,
                 "seasons": [
                     {
                         "number": number,
@@ -561,7 +617,10 @@ class PhoneFind:
             return bad_request()
         show = await self._show(tmdb_id, person)
         if isinstance(show, Reply):
-            return show
+            handed = self._handed.get(tmdb_id)
+            if handed is None:
+                return show
+            return await self._follow_handed(handed, person)
         match = await self._counterpart(show, _cant_follow)
         if isinstance(match, Reply):
             return match
@@ -579,6 +638,25 @@ class PhoneFind:
         log.info("Phone find: a series followed")
         message = t("You follow {title} now.", title=show.name)
         return Reply(200, {"outcome": "following", "message": message})
+
+    async def _follow_handed(self, show_id: int, person: int) -> Reply:
+        """Follow a series the tracking pages handed out this run, by its TVMaze id (the same
+        answers as a found one's)."""
+        cached = (await self._library.cached_shows([show_id])).get(show_id)
+        name = cached.name if cached is not None else ""
+        if show_id in await self._library.tracked_ids(profile_id=person):
+            log.info("Phone find: a series followed already")
+            message = t("You already follow {title}.", title=name)
+            return Reply(200, {"outcome": "already", "message": message})
+        try:
+            show = await self._library.track(show_id, profile_id=person)
+        except TVMazeError as exc:
+            log.info("Phone find: a series not followed: %s", type(exc).__name__)
+            return no_lookup(name)
+        log.info("Phone find: a series followed again from the tracking pages")
+        return Reply(
+            200, {"outcome": "following", "message": t("You follow {title} now.", title=show.name)}
+        )
 
 
 def _not_searched(*results: object) -> Reply:

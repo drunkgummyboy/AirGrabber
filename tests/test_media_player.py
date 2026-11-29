@@ -81,6 +81,8 @@ class FakeEngine:
         self.chapter_list: list[tuple[int, str]] = []
         self.hang: threading.Event | None = None
         self.hanging = threading.Event()
+        # False: a seek is recorded but the position stays (libVLC that hasn't applied it yet).
+        self.seek_moves = True
         self._ended: Callable[[], None] | None = None
 
     def load(self, path: str) -> None:
@@ -94,7 +96,8 @@ class FakeEngine:
 
     def seek(self, ms: int) -> None:
         self.calls.append(("seek", ms))
-        self.position = ms
+        if self.seek_moves:
+            self.position = ms
 
     def position_ms(self) -> int:
         if self.hang is not None:
@@ -373,6 +376,7 @@ class StartTests(PlayerTestCase):
     def test_zero_right_after_a_later_start_is_passed_over(self) -> None:
         window = self.start()
         self.engine.duration = 5_520_000
+        self.engine.seek_moves = False  # not even for a poll before the test's 0
         self.stdin.feed(play(start_ms=95_000))
         self.pump(self.called("play"), "play")
         self.engine.position = 0  # libVLC hasn't applied the start time yet
@@ -390,6 +394,7 @@ class StartTests(PlayerTestCase):
         # A slow open (4K on a sleeping NAS) says 0 for long: never Plex's place.
         window = self.start()
         self.engine.duration = 5_520_000
+        self.engine.seek_moves = False  # not even for a poll before the test's 0
         self.stdin.feed(play(start_ms=95_000))
         self.pump(self.called("play"), "play")
         self.engine.position = 0
@@ -403,6 +408,7 @@ class StartTests(PlayerTestCase):
 
     def test_a_failed_open_closes_where_it_would_start(self) -> None:
         window = self.start()
+        self.engine.seek_moves = False  # not even for a poll before the test's 0
         self.stdin.feed(play(start_ms=95_000))
         self.pump(self.called("play"), "play")
         self.engine.position = 0  # libVLC never opened it: always 0, no length

@@ -33,6 +33,7 @@ import customtkinter as ctk
 from app import windows_user
 from app.forge.ui import file_drops
 from app.services import open_with, playback
+from app.services.phone import this_pc
 from app.ui import borderless, media_player
 
 
@@ -90,6 +91,12 @@ open_with.apply = _no_open_with
 # What Windows says about the user (app/windows_user.py) never comes from this PC: the
 # Downloads folder is %USERPROFILE%\Downloads unless a test fakes it.
 windows_user._known_downloads = lambda: None
+
+# The desktop app's handover (app/services/phone/this_pc.py): never written to this PC's
+# %LOCALAPPDATA% (a test passes a folder of its own), and the registry's DesktopApp is never
+# there (a test passes a reader of its own), so a phone service listens as on a window-only install.
+this_pc._local_app_data = lambda: None
+this_pc._read_value = lambda key, name: None
 
 
 REAL_ICONBITMAP = tk.Wm.wm_iconbitmap

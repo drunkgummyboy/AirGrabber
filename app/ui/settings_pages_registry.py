@@ -109,7 +109,7 @@ PAGES: dict[str, PageSpec] = {
     PAGE_UPDATES: PageSpec(
         "⟳",
         N_("New versions, going back, and keeping your things safe."),
-        ("version", "go-back", "backup", "report"),
+        ("version", "go-back", "backup", "server-move", "report"),
     ),
 }
 

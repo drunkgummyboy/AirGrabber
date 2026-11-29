@@ -6,7 +6,9 @@ background after its start (`MediaTools.run`, spawned from the main window), try
 RETRY_AFTER_S while it runs, and at the next start. When they are there, nothing happens.
 
 They live in `AppPaths.forge / "tools"` (never under `app/`): `yt-dlp.exe`, and `ffmpeg/bin/`
-(ffmpeg.exe, ffprobe.exe and their DLLs). Each comes from its published HTTPS source on GitHub
+(ffmpeg.exe, ffprobe.exe and their DLLs). Away from Windows (the Docker image) ffmpeg and ffprobe
+come with the system (the image's own, pinned when it is built: `ffmpeg_bin`), and only yt-dlp,
+which goes stale fast, is fetched there: its Linux build, checked the same way. Each comes from its published HTTPS source on GitHub
 (yt-dlp's own releases; yt-dlp's FFmpeg-Builds, the shared GPL build), about 110 MB together, and
 is kept only when it matches its published SHA-256 sum (INTEGRATION.md D12). MediaForge's trailers
 (app/forge/clients/trailers.py), the phone-sized copies and the Cast streams use them. The
@@ -21,7 +23,10 @@ import asyncio
 import hashlib
 import logging
 import os
+import platform
 import shutil
+import stat
+import sys
 import zipfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path, PurePosixPath
@@ -38,7 +43,26 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 TOOLS_FOLDER = "tools"  # under AppPaths.forge
-YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+WINDOWS = sys.platform == "win32"  # where ffmpeg is fetched too (tests switch it)
+# The programs' file names, here only (Windows' have .exe; the Docker image's none).
+_SUFFIX = ".exe" if WINDOWS else ""
+FFMPEG = "ffmpeg" + _SUFFIX
+FFPROBE = "ffprobe" + _SUFFIX
+YTDLP = "yt-dlp" + _SUFFIX
+_YTDLP_LATEST = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
+SYSTEM_BIN = Path("/usr/bin")  # where the image's ffmpeg is when nothing on PATH says otherwise
+
+
+def ytdlp_asset(*, windows: bool, machine: str) -> str:
+    """yt-dlp's release file for this system: Windows', or the Linux build (x86-64 / ARM)."""
+    if windows:
+        return "yt-dlp.exe"
+    if machine.lower() in ("aarch64", "arm64"):
+        return "yt-dlp_linux_aarch64"
+    return "yt-dlp_linux"
+
+
+YTDLP_URL = _YTDLP_LATEST + ytdlp_asset(windows=WINDOWS, machine=platform.machine())
 YTDLP_SUMS_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
 FFMPEG_URL = (
     "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/"
@@ -75,8 +99,12 @@ def tools_folder(paths: AppPaths) -> Path:
 
 
 def ffmpeg_bin(tools: Path) -> Path:
-    """ffmpeg's bin folder (ffmpeg.exe, ffprobe.exe) in a tools folder."""
-    return tools / "ffmpeg" / "bin"
+    """ffmpeg's bin folder (FFMPEG, FFPROBE): in a tools folder on Windows, else the system's
+    (the folder of the ffmpeg on PATH; SYSTEM_BIN when there is none)."""
+    if WINDOWS:
+        return tools / "ffmpeg" / "bin"
+    found = shutil.which(FFMPEG)
+    return Path(found).parent if found else SYSTEM_BIN
 
 
 def sha256_for(sums_text: str, filename: str) -> str | None:
@@ -106,6 +134,11 @@ def _extract_bin(zip_path: Path, target: Path) -> None:
                 with z.open(info) as src, part.open("wb") as dst:
                     shutil.copyfileobj(src, dst)
                 os.replace(part, target / parts[2])
+
+
+def _make_runnable(path: Path) -> None:
+    """The fetched yt-dlp, runnable by its owner (Linux: a download is never executable)."""
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IRUSR)
 
 
 # One lock per tools folder (and loop): the trailers' fetch and the background one never at once.
@@ -158,7 +191,7 @@ class MediaTools:
 
     @property
     def ytdlp(self) -> Path:
-        return self._tools / "yt-dlp.exe"
+        return self._tools / YTDLP
 
     @property
     def ffmpeg_bin(self) -> Path:
@@ -168,8 +201,8 @@ class MediaTools:
         """yt-dlp, ffmpeg and ffprobe are all there."""
         return (
             self.ytdlp.is_file()
-            and (self.ffmpeg_bin / "ffmpeg.exe").is_file()
-            and (self.ffmpeg_bin / "ffprobe.exe").is_file()
+            and (self.ffmpeg_bin / FFMPEG).is_file()
+            and (self.ffmpeg_bin / FFPROBE).is_file()
         )
 
     @property
@@ -277,6 +310,12 @@ class MediaTools:
         try:
             try:
                 await self._fetch_verified(ytdlp_url, ytdlp_sums, self.ytdlp, "yt-dlp", on_progress)
+                if not WINDOWS:
+                    await asyncio.to_thread(_make_runnable, self.ytdlp)
+                    if not await asyncio.to_thread(self.present):  # ffmpeg is the system's
+                        raise ToolInstallError(t("ffmpeg isn't installed on this system."))
+                    log.info("Video tools fetched")
+                    return
                 zip_path = self._tools / "ffmpeg.zip"
                 try:
                     await self._fetch_verified(
@@ -292,7 +331,8 @@ class MediaTools:
         except ToolInstallError:
             log.warning("Video tools couldn't be fetched")
             self.ytdlp.unlink(missing_ok=True)
-            shutil.rmtree(self._tools / "ffmpeg", ignore_errors=True)
+            if WINDOWS:  # elsewhere ffmpeg is the system's: never removed
+                shutil.rmtree(self._tools / "ffmpeg", ignore_errors=True)
             raise
         log.info("Video tools fetched")
 

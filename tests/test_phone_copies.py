@@ -7,6 +7,7 @@ import asyncio
 import json
 import tempfile
 import unittest
+from unittest import mock
 from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,11 @@ from app.models.plex import PlexFilmFile
 from app.services.phone.copies import (
     CONVERT_FAILED_TEXT,
     DOLBY_VISION_TEXT,
+    DRI_DEVICE,
     ENCODERS,
+    LINUX_ENCODERS,
     NOT_POSSIBLE_TEXT,
+    WINDOWS_ENCODERS,
     FETCH_SHARE,
     NO_ROOM_TEXT,
     NOT_THERE_TEXT_FOLDERS,
@@ -26,6 +30,7 @@ from app.services.phone.copies import (
     PhoneCopies,
     SourceInfo,
     _logged,
+    device_args,
     ffmpeg_args,
     fit,
     progress_seconds,
@@ -330,7 +335,8 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(copies.available)
 
     async def test_the_encoders_are_tried_in_order(self) -> None:
-        self.assertEqual(ENCODERS, ("nvenc", "qsv", "amf", "x265"))
+        self.enterContext(mock.patch("app.services.phone.copies.ENCODERS", WINDOWS_ENCODERS))
+        self.assertEqual(WINDOWS_ENCODERS, ("nvenc", "qsv", "amf", "x265"))
         nv, qsv, amf, x265 = "hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265"
         cases: list[tuple[str, set[tuple[str, bool]], list[tuple[str, bool]], str | None]] = [
             ("nvidia", {(nv, False), (nv, True)}, [(nv, False), (nv, True)], "nvenc"),
@@ -826,3 +832,31 @@ class OwnFileTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NasGraphicsTests(unittest.TestCase):
+    """The Docker image on a NAS: VAAPI (Intel / AMD graphics through /dev/dri) and Quick Sync's
+    Linux form; whichever makes the probe's picture is used, as on Windows."""
+
+    def test_the_order_on_each_system(self) -> None:
+        self.assertEqual(LINUX_ENCODERS, ("nvenc", "qsv", "vaapi", "x265"))
+        self.assertNotIn("vaapi", WINDOWS_ENCODERS)
+        self.assertIn(ENCODERS, (WINDOWS_ENCODERS, LINUX_ENCODERS))
+
+    def test_the_devices(self) -> None:
+        self.assertEqual(device_args("vaapi"), ["-vaapi_device", DRI_DEVICE])
+        self.assertEqual(device_args("qsv", windows=False), ["-qsv_device", DRI_DEVICE])
+        self.assertEqual(device_args("qsv", windows=True), [])
+        self.assertEqual(device_args("x265", windows=False), [])
+
+    def test_a_vaapi_conversion(self) -> None:
+        for ten_bit, pixels, profile in ((False, "nv12", "main"), (True, "p010le", "main10")):
+            with self.subTest(ten_bit=ten_bit):
+                info = SourceInfo(width=3840, height=2160, ten_bit=ten_bit, duration_s=60)
+                args = ffmpeg_args(FFMPEG, Path("in"), Path("out"), info, encoder="vaapi")
+                self.assertLess(args.index("-vaapi_device"), args.index("-i"))  # before the input
+                self.assertIn(f"scale=w=1920:h=1080:flags=lanczos,format={pixels},hwupload", args)
+                joined = " ".join(args)
+                self.assertIn("-c:v hevc_vaapi -rc_mode VBR", joined)
+                self.assertIn(f"-profile:v {profile}", joined)
+                self.assertNotIn("-hwaccel", joined)  # the processor decodes

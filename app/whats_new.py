@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.29.0": (
+        N_("Your shows on a tablet: this week's episodes, the shows you follow and what's still missing."),
+        N_("From the tablet you follow or stop following a show, switch its automatic downloads and fetch what's missing."),
+        N_("To see it, update the app on your tablet once it offers its new version."),
+    ),
     "3.28.1": (
         N_("Magnet downloads are now watched while they run, also on your NAS's torrent program."),
         N_("One that turns out to hold a program is removed with its files, and that release is never used again."),

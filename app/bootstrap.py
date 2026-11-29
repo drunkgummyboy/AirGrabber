@@ -27,14 +27,19 @@ import site
 import subprocess
 import sys
 import time
-import tkinter as tk
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from tkinter import messagebox, ttk
+from typing import TYPE_CHECKING
 
 from app import APP_NAME
 from app.config import AppPaths
+
+if TYPE_CHECKING:
+    import tkinter as tk
+
+# tkinter is imported only where a window opens: a start without one (`main.py --server`, a
+# server image without Tk) reaches `version_tuple` through app/services/updates.py.
 
 log = logging.getLogger(__name__)
 
@@ -445,6 +450,10 @@ def _install(
     installer = Installer(commands, log_file, optional)
     try:
         try:
+            import tkinter as tk
+        except ImportError:  # no Tk at all (a server image): the console
+            return _run_in_console(installer)
+        try:
             window = _ProgressWindow(installer, problems)
         except tk.TclError:
             return _run_in_console(installer)
@@ -469,6 +478,9 @@ class _ProgressWindow:
     """Plain-tkinter window that drives an Installer and shows pip's latest line."""
 
     def __init__(self, installer: Installer, problems: Sequence[Problem]) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+
         self._installer = installer
         self._cancelled = False
         self._after_id: str | None = None
@@ -571,6 +583,11 @@ def _report_failure(problems: Sequence[Problem], log_file: Path) -> None:
     )
     if sys.stderr is not None:
         print(message, file=sys.stderr)
+    try:
+        import tkinter as tk
+        from tkinter import messagebox
+    except ImportError:  # no Tk at all: the console line above is all there is
+        return
     try:
         root = tk.Tk()
         root.withdraw()

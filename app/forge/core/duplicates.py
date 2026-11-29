@@ -128,9 +128,19 @@ def find_duplicates(series: Path | None, movies: Path | None) -> list[Duplicate]
     return _groups(found)
 
 
+# Away from Windows (the Docker image) a library folder is often a volume mounted into the
+# container (`/media/films`): beside it is the container's own disk, which a restart throws away,
+# so it counts as a root too. Tests switch these.
+POSIX = os.name != "nt"
+_is_mount: Callable[[str], bool] = os.path.ismount
+
+
 def is_root(folder: Path) -> bool:
-    """A share or drive root (`//NAS/Movies`, `M:/`): nothing beside it to put copies in."""
-    return folder.parent == folder or folder.name == ""
+    """A share or drive root (`//NAS/Movies`, `M:/`), or away from Windows a mount point (a
+    container's volume): nothing beside it to put copies in."""
+    if folder.parent == folder or folder.name == "":
+        return True
+    return POSIX and _is_mount(str(folder))
 
 
 def needs_a_place(roots: Sequence[Path]) -> bool:

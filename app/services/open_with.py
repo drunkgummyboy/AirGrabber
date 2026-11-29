@@ -161,9 +161,17 @@ def _assoc_changed() -> None:
         ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
 
 
+def available() -> bool:
+    """Explorer's "Open with" exists only on Windows."""
+    return sys.platform == "win32"
+
+
 async def apply(on: bool) -> None:
     """`refresh` from the loop (in a thread: the registry blocks), in the app's language; a
-    registry that refuses is logged, never raised."""
+    registry that refuses is logged, never raised. Nothing away from Windows (the Docker image:
+    no Explorer, no registry)."""
+    if not available():
+        return
     name = t(NAME_TEXT)
     try:
         await asyncio.to_thread(refresh, on, name=name)

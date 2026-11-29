@@ -1271,6 +1271,7 @@ NL: dict[str, str] = {
     "Download failed: the archive is unexpectedly large.":
         "Downloaden mislukt: het archief is onverwacht groot.",
     "Download failed: could not reach GitHub.": "Downloaden mislukt: GitHub is niet bereikbaar.",
+    "ffmpeg isn't installed on this system.": "ffmpeg is niet geïnstalleerd op dit systeem.",
     "The download is version {version}, which is not newer than {current}.":
         "De download is versie {version}, die niet nieuwer is dan {current}.",
     "Could not clear the folder {folder}; delete it and try again.":
@@ -1599,6 +1600,44 @@ NL: dict[str, str] = {
         "Eén bestand met je gevolgde series, je kijklijst, je downloadgeschiedenis en je instellingen. Laad het op deze pc of een andere: je ziet eerst wat erin zit, voor er iets verandert.",
     "Save a backup…": "Back-up opslaan…",
     "Load a backup…": "Back-up laden…",
+    # app/ui/settings_dialog.py, app/ui/server_move_dialog.py, app/services/server_move.py,
+    # app/ui/main_window.py (Move to a server)
+    "Move to a server": "Naar een server verhuizen",
+    "AirGrabber on a NAS or another PC, doing the automatic downloads and the sorting for everyone. This makes the file that moves your things there.":
+        "AirGrabber op een NAS of een andere pc, die de automatische downloads en het sorteren voor iedereen doet. Dit maakt het bestand dat je spullen daarheen verhuist.",
+    "Move to a server…": "Naar een server verhuizen…",
+    "This PC's background work": "Achtergrondwerk van deze pc",
+    "Off when a server does it: no syncs, automatic downloads or sorting here. Takes effect at the next start.":
+        "Uit als een server het doet: hier dan geen synchronisatie, automatische downloads of sorteren. Werkt vanaf de volgende start.",
+    "This makes one file to copy into the server's import folder. The server moves your shows, watchlists, history and settings in at its first start, and your phones keep working.":
+        "Dit maakt één bestand om naar de importmap van de server te kopiëren. De server neemt je series, kijklijsten, geschiedenis en instellingen over bij zijn eerste start, en je telefoons blijven werken.",
+    "Where does the server find each folder? Fill in its path there, like /media/series. Leave a folder empty when the server doesn't have it.":
+        "Waar vindt de server elke map? Vul het pad daar in, zoals /media/series. Laat een map leeg als de server ze niet heeft.",
+    "On this PC": "Op deze pc",
+    "On the server": "Op de server",
+    "/media/…": "/media/…",
+    "Looking at your folders…": "Je mappen bekijken…",
+    "No folders found. Add the ones the server has.": "Geen mappen gevonden. Voeg die toe die de server heeft.",
+    "Add a folder…": "Map toevoegen…",
+    "Posters too (bigger file)": "Ook de posters (groter bestand)",
+    "Make the file": "Bestand maken",
+    "Making the file…": "Bestand maken…",
+    "The file is ready": "Het bestand is klaar",
+    "Open the data folder": "Gegevensmap openen",
+    "Next:": "Daarna:",
+    "1. Copy the file into the server's import folder (with Docker: the data folder's import folder).":
+        "1. Kopieer het bestand naar de importmap van de server (met Docker: de map import in de gegevensmap).",
+    "2. Start or restart the server.": "2. Start de server, of start hem opnieuw.",
+    "3. At its first start the server moves it all in.": "3. Bij zijn eerste start neemt de server alles over.",
+    "Turn this PC's background work off": "Achtergrondwerk van deze pc uitzetten",
+    "The server then does the automatic downloads and the sorting; this PC keeps the player and Explorer's extras. Takes effect at the next start; switch it back in Settings → Updates & backup.":
+        "De server doet dan de automatische downloads en het sorteren; deze pc houdt de speler en de extra's in Verkenner. Werkt vanaf de volgende start; zet het terug in Instellingen → Updates en back-up.",
+    "Fill in where the server has at least one folder, like /media/series.":
+        "Vul in waar de server minstens één map heeft, zoals /media/series.",
+    "The file couldn't be made. Is there enough free space?":
+        "Het bestand kon niet gemaakt worden. Is er genoeg vrije ruimte?",
+    "This PC's background work is off: the server does it (Settings → Updates & backup).":
+        "Het achtergrondwerk van deze pc staat uit: de server doet het (Instellingen → Updates en back-up).",
     # app/ui/welcome_dialog.py (Backup)
     "Moving from another PC? Load a backup": "Kom je van een andere pc? Laad een back-up",
     # app/services/profiles.py, app/ui/people.py, app/ui/people_dialogs.py (people)
@@ -1635,6 +1674,12 @@ NL: dict[str, str] = {
         "Magnetlinks komen nu aan bij Download Station op een Synology-NAS.",
     "Library: a long title no longer makes its card taller than the others.":
         "Bibliotheek: een lange titel maakt zijn kaart niet meer hoger dan de andere.",
+    "Your shows on a tablet: this week's episodes, the shows you follow and what's still missing.":
+        "Je series op een tablet: de afleveringen van deze week, de series die je volgt en wat er nog ontbreekt.",
+    "From the tablet you follow or stop following a show, switch its automatic downloads and fetch what's missing.":
+        "Vanaf de tablet volg je een serie of stop je ermee, zet je de automatische downloads aan of uit en haal je op wat ontbreekt.",
+    "To see it, update the app on your tablet once it offers its new version.":
+        "Werk daarvoor de app op je tablet bij zodra die de nieuwe versie aanbiedt.",
     "Magnet downloads are now watched while they run, also on your NAS's torrent program.":
         "Magnetdownloads worden nu in de gaten gehouden terwijl ze lopen, ook in het torrentprogramma op je NAS.",
     "One that turns out to hold a program is removed with its files, and that release is never used again.":
@@ -2047,6 +2092,12 @@ NL: dict[str, str] = {
     "AirGrabber couldn't read that code, so scan it again.":
         "AirGrabber kon die code niet lezen, dus scan hem opnieuw.",
     "Phone": "Telefoon",
+    "This PC": "Deze pc",
+    # app/services/phone/manage.py
+    "This is the last library manager's device, so make another device a library manager first.":
+        "Dit is het laatste apparaat van een bibliotheekbeheerder, dus maak eerst een ander apparaat bibliotheekbeheerder.",
+    "That device isn't connected to AirGrabber any more.":
+        "Dat apparaat is niet meer met AirGrabber verbonden.",
     "Phone connection": "Telefoonverbinding",
     "Windows may ask whether “Python” may use your network: that's AirGrabber, so choose Allow.":
         "Windows vraagt misschien of “Python” je netwerk mag gebruiken: dat is AirGrabber, dus kies Toestaan.",
@@ -2197,6 +2248,9 @@ NL: dict[str, str] = {
         "AirGrabber kon nu niet zoeken, dus probeer het zo nog eens.",
     "You already follow {title}.": "Je volgt {title} al.",
     "You follow {title} now.": "Je volgt {title} nu.",
+    # app/services/phone/shows.py
+    "You don't follow that show, so follow it first.":
+        "Je volgt die serie niet, dus volg hem eerst.",
     "AirGrabber couldn't find {name} on TMDB.": "AirGrabber kon {name} niet vinden op TMDB.",
     "AirGrabber couldn't find that title on TMDB.":
         "AirGrabber kon die titel niet vinden op TMDB.",

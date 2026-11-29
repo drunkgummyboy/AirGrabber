@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import os
+import sys
+import unittest
 from pathlib import Path
 
 from app.forge.core.watch import QUIET_S, Settling, Watcher, candidates, is_sample
@@ -118,6 +121,7 @@ class WatchTest(ForgeTestCase):
         with self.assertRaises(OSError):
             candidates(self.tmp / "not-there")
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows' share modes")
     def test_exclusive_open_sees_a_file_in_use(self) -> None:
         from app.forge.core.watch import exclusive_open
 
@@ -203,3 +207,49 @@ class WatchTest(ForgeTestCase):
         clock.now += 300  # it stopped: written 305 s ago, unchanged since the last look
         assert w.finished([file]) == []
         assert w.settling == Settling(1, clock.now - 305 + QUIET_S)
+
+
+class FakeFcntl:
+    """Linux's fcntl leases: `refuse` is the errno a write lease fails with (None: granted)."""
+
+    F_SETLEASE = 1024
+    F_WRLCK = 1
+    F_UNLCK = 2
+
+    def __init__(self, refuse: int | None = None) -> None:
+        self.refuse = refuse
+        self.calls: list[int] = []
+
+    def fcntl(self, fd: int, cmd: int, arg: int, /) -> int:
+        self.calls.append(arg)
+        if arg == self.F_WRLCK and self.refuse is not None:
+            raise OSError(self.refuse, os.strerror(self.refuse))
+        return 0
+
+
+class PosixExclusiveOpenTest(ForgeTestCase):
+    """The Docker image's form of "nobody else has it open" (app/forge/core/watch.py)."""
+
+    def test_a_lease_granted_means_free_and_is_given_back(self) -> None:
+        from app.forge.core.watch import posix_exclusive_open
+
+        fake = FakeFcntl()
+        assert posix_exclusive_open(video(self.tmp / "ep.mkv"), fake)
+        assert fake.calls == [FakeFcntl.F_WRLCK, FakeFcntl.F_UNLCK]
+
+    def test_a_lease_refused_because_it_is_open_means_busy(self) -> None:
+        from app.forge.core.watch import posix_exclusive_open
+
+        for refused in (errno.EAGAIN, errno.EBUSY):
+            assert not posix_exclusive_open(video(self.tmp / "ep.mkv"), FakeFcntl(refused))
+
+    def test_no_lease_to_be_had_leaves_it_to_the_other_signs(self) -> None:
+        from app.forge.core.watch import posix_exclusive_open
+
+        for refused in (errno.EACCES, errno.EPERM, errno.EINVAL):  # not the owner, a share
+            assert posix_exclusive_open(video(self.tmp / "ep.mkv"), FakeFcntl(refused))
+
+    def test_a_file_that_is_gone_is_not_free(self) -> None:
+        from app.forge.core.watch import posix_exclusive_open
+
+        assert not posix_exclusive_open(self.tmp / "gone.mkv", FakeFcntl())

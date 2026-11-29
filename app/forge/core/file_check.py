@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from app.forge.core import fsops
+from app.services import media_tools
 from app.i18n import N_, t
 from app.models.settings import SUBTITLE_LANGUAGES
 
@@ -35,7 +36,6 @@ log = logging.getLogger(__name__)
 
 PROBE_TIMEOUT_S = 20.0
 SMALLER_SHARE = 0.8  # a picture under this share of the promised height is a different one
-FFPROBE = Path("ffmpeg") / "bin" / "ffprobe.exe"  # under the trailer tools' folder
 
 AUDIO_ONLY = N_("{name}: the audio is {language}")
 AUDIO_FIRST = N_("{name}: plays {language} first; {wanted} is there too")
@@ -164,7 +164,8 @@ class FileCheck:
     """Probes renamed videos with the trailer tools' ffprobe."""
 
     def __init__(self, tools_dir: Path, understood: Callable[[], Iterable[str]]) -> None:
-        self._ffprobe = tools_dir / FFPROBE
+        # In the trailer tools' folder (or the system's ffmpeg away from Windows).
+        self._ffprobe = media_tools.ffmpeg_bin(tools_dir) / media_tools.FFPROBE
         self._understood = understood
 
     def available(self) -> bool:
