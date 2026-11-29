@@ -2145,21 +2145,22 @@ class MiniTests(PlayerTestCase):
     def test_shape_back_to_16_9(self) -> None:
         window = self.start(button_down=lambda: False)
         self.ctrl_h(window)
-        self.resized(window, 900, 400)  # above MINI_LEAST at 150 % too (600 x 337)
+        # Above MINI_LEAST at 150 % too (600 x 337), below MINI_MOST at 100 % (800 x 450).
+        self.resized(window, 720, 400)
         window.reshape()
         self.root.update()
-        self.assertNear((window.winfo_width(), window.winfo_height()), (900, 506))
+        self.assertNear((window.winfo_width(), window.winfo_height()), (720, 405))
 
     def test_shape_waits_for_the_button(self) -> None:
         down = [True]
         window = self.start(button_down=lambda: down[0])
         self.ctrl_h(window)
-        self.resized(window, 900, 400)
+        self.resized(window, 720, 400)
         window.reshape()
         self.root.update()
-        self.assertNear((window.winfo_width(), window.winfo_height()), (900, 400))
+        self.assertNear((window.winfo_width(), window.winfo_height()), (720, 400))
         down[0] = False
-        self.pump(lambda: abs(window.winfo_height() - 506) <= 1, "the shape once let go")
+        self.pump(lambda: abs(window.winfo_height() - 405) <= 1, "the shape once let go")
 
     def test_mini_never_larger_than_its_most(self) -> None:
         window = self.start(button_down=lambda: False)
