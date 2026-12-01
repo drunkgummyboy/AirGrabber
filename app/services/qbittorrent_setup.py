@@ -575,6 +575,28 @@ class QBittorrentSetup:
             return None
         return state is Look.ON
 
+    def set_save_path(self, folder: str) -> SetupResult:
+        """qBittorrent's default save folder (SAVE_PATH_KEYS, as qBittorrent writes a path: with
+        forward slashes) set to `folder` (Set up my library, app/services/library_setup.py; the
+        owner's OK, 2026-12-01), unless qBittorrent runs (RUNNING). Never raises; the folder is
+        never logged."""
+        value = escape(PureWindowsPath(folder).as_posix())
+        try:
+            if self._running():
+                log.info("qBittorrent runs: its save folder was left alone")
+                return SetupResult.RUNNING
+            original = self._read()
+            current = [raw_value(original, key) if original is not None else None for key in SAVE_PATH_KEYS]
+            wanted = PureWindowsPath(folder)
+            if all(found is not None and PureWindowsPath(found.strip()) == wanted for found in current):
+                return SetupResult.ALREADY
+            self._write(original, {key: value for key in SAVE_PATH_KEYS})
+        except OSError as exc:
+            log.warning("Couldn't change qBittorrent's save folder (%s)", type(exc).__name__)
+            return SetupResult.FAILED
+        log.info("qBittorrent's save folder changed")
+        return SetupResult.DONE
+
     def set_look(self, on: bool) -> SetupResult:
         """Turn AirGrabber's look on (its files copied, its path and the switch set; also over a
         theme of the user's own that is turned off) or off (only the switch, and only when it is

@@ -116,6 +116,7 @@ from app.media_player import (
     Tick,
     TrackLists,
     VideoEnded,
+    is_link,
     load_settings,
     read_input,
     save_settings,
@@ -223,6 +224,51 @@ BAR_LEAST = 640
 PILL_RADIUS = 18
 CLOSE_HOVER = "#C42B1C"  # ✕ under the pointer, as Windows' own
 KEY_COLOUR = "#010203"  # the overlay's see-through colour (nothing else uses it)
+# Beam's glow (owner, 2026-12-01: the mock-up's picks at 33 %): the seek bar's watched part and knob, a soft halo
+# round the knob, a warm hover on the buttons, a faint warm edge on the sign in the middle (the countdown's ring was
+# taken out again, owner 2026-12-01: the words count down).
+GLOW = "#ff8a00"
+GLOW_STRENGTH = 0.33
+KNOB_HALO_ALPHA = 0.25 + 0.45 * GLOW_STRENGTH
+KNOB_HALO_SPREAD = 2 + 3 * GLOW_STRENGTH  # px at 100 %, beyond the knob
+HOVER_TINT = 0.10 + 0.22 * GLOW_STRENGTH  # the glow's share of a button under the pointer
+SIGN_EDGE_TINT = 0.12 + 0.30 * GLOW_STRENGTH  # the sign's edge (Tk can't blur over the picture)
+SEEK_HEIGHT = 30  # the window's seek bar (room for the knob's halo; the mini player's stays 18)
+# Beam's buttons (owner, 2026-12-01: the cards as the control bar): the primary an orange-edged pill with a faint
+# orange fill, the quiet one the bar's own (no fill, the warm hover). No AirGrabber blue anywhere in Beam.
+PRIMARY_FILL = 0.16  # the glow's share of the primary's fill
+PRIMARY_HOVER = 0.38  # brighter than the pill's top (PRIMARY_TOP)
+CURRENT_FILL = 0.22  # the Episodes panel's current episode
+CURRENT_EDGE = 0.45  # its soft edge
+CARD_TEXT_SIZE = 13  # the cards' words: the control bar's time labels'
+# Beam's glass (owner, 2026-12-01: "a bit more translucent / glassy"): the panels drawn on a layer of their own under
+# the controls (`_Glass`, GLASS_ALPHA see-through), the controls' own window fully opaque with holes where the panels
+# are, so the picture shows through the panels while the words and icons stay solid. Tk can't blur, and Windows'
+# acrylic would blur the whole layered overlay (it spans the video), so it is see-through, not frosted. Off when
+# Windows' "Transparency effects" are (`glass_wanted`): today's opaque panels.
+GLASS_ALPHA = 0.72
+GLASS_EDGE = 0.30  # the panels' faint light edge: the foreground's share
+# Beam's pop-ups with depth (owner, 2026-12-01: "a bit flat"): one rule for every pop-up (Up next, Resume, the notice,
+# the Episodes panel, the keys' list): a gentle vertical gradient (the top a touch lighter), a 1 px light top edge and a
+# soft shadow under it; the primary buttons a top-lit orange pill, glowing from inside (a soft glow round them came
+# out as dots: one alpha per layer); the Episodes list an inset well. Drawn on the glass layer as pictures
+# (`depth_image`); the shadow's last pixels are a dither of the see-through key (`_dither`), not partial alpha.
+DEPTH_TOP_LIGHT = 0.08  # the gradient's top: the foreground's share over the surface
+DEPTH_BOTTOM_DARK = 0.06  # its bottom: black's share
+DEPTH_HIGHLIGHT = 0.34  # the top edge
+DEPTH_EDGE = 0.12  # the other edges
+SHADOW_SIZE = 8  # px at 100 %: how far the shadow reaches
+SHADOW_DROP = 3  # px at 100 %: how far it sits below the panel
+SHADOW_STRENGTH = 0.85
+SHADOW_BLUR = 1.6  # px at 100 %: tight, so the dither only shows in its last pixels
+SHADOW_COLOUR = "#08090b"  # not black: black is how a picture of the key comes back (and it is near the key)
+PRIMARY_TOP = 0.30  # the primary pill's gradient: the glow's share at the top, at the bottom
+PRIMARY_BOTTOM = 0.12
+PRIMARY_LIT = 0.60  # the light line inside the primary's top edge (its glow: from inside, not dots round it)
+WELL_DARK = 0.22  # the Episodes list's well: black's share
+WELL_RIM = 0.45  # its top inner edge
+_BAYER = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)  # 4 x 4 ordered dither
+TRANSPARENCY_KEY = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 
 # Segoe Fluent Icons (Windows 11) / Segoe MDL2 Assets (Windows 10): the media glyphs.
 ICON_FONTS = ("Segoe Fluent Icons", "Segoe MDL2 Assets")
@@ -284,6 +330,160 @@ _SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Ctrl+W", "key_close"),
     ("? / F1", "key_list"),
 )
+
+
+def halo_image(
+    size: int, core: float, sigma: float, alpha: float, glow: str, background: str, hole: str | None = None
+) -> Image.Image:
+    """A soft round glow `size` px square: `glow` at `alpha` over a disc of radius `core`, blurred by `sigma`,
+    on `background` (opaque: Tk can't draw see-through pixels, so it is mixed with what lies under it). `hole`:
+    where the glow has faded out the picture is that colour instead (the see-through key over Beam's glass)."""
+    from PIL import ImageFilter
+
+    mask = Image.new("L", (size, size), 0)
+    middle = (size - 1) / 2
+    ImageDraw.Draw(mask).ellipse(
+        (middle - core, middle - core, middle + core, middle + core), fill=round(255 * alpha)
+    )
+    if sigma > 0:
+        mask = mask.filter(ImageFilter.GaussianBlur(sigma))
+    picture = Image.new("RGB", (size, size), background)
+    picture.paste(Image.new("RGB", (size, size), glow), mask=mask)
+    if hole is not None:
+        faded = mask.point(lambda value: 255 if value < 8 else 0)
+        picture.paste(Image.new("RGB", (size, size), hole), mask=faded)
+    return picture
+
+
+def _dither(mask: Image.Image) -> Image.Image:
+    """`mask` (L, how strongly each pixel is covered) as on / off pixels (255 / 0) by a 4 x 4 ordered dither: the
+    share of pixels on follows the cover, so a layer with one alpha still looks soft."""
+    from PIL import ImageChops
+
+    width, height = mask.size
+    tile = Image.new("L", (4, 4))
+    tile.putdata([round((value + 0.5) * 16) for value in _BAYER])
+    threshold = Image.new("L", (width, height))
+    for y in range(0, height, 4):
+        for x in range(0, width, 4):
+            threshold.paste(tile, (x, y))
+    return ImageChops.subtract(mask, threshold).point(lambda value: 255 if value > 0 else 0)
+
+
+def _soft(size: tuple[int, int], box: tuple[float, float, float, float], radius: float, sigma: float,
+          strength: float) -> Image.Image:
+    """A blurred rounded box's cover (L) at `strength`."""
+    from PIL import ImageFilter
+
+    mask = Image.new("L", size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle(box, radius=radius, fill=round(255 * strength))
+    return mask.filter(ImageFilter.GaussianBlur(sigma)) if sigma > 0 else mask
+
+
+def depth_image(
+    kind: str, width: int, height: int, radius: float, scale: float, surface: str, foreground: str
+) -> tuple[Image.Image, int]:
+    """A pop-up's picture with depth for Beam's glass (RGBA, every pixel either solid or empty), and how far it
+    reaches beyond the widget on each side. `kind`: "raised" (a pop-up: gradient, light top edge, soft shadow),
+    "primary" (a top-lit orange pill, a light line inside its top; the button draws its own orange edge over it) or "well"
+    (the Episodes list: an inset, darker well with a dark top rim)."""
+    pad = round(SHADOW_SIZE * scale) if kind == "raised" else 0
+    size = (width + 2 * pad, height + 2 * pad)
+    box = (pad, pad, pad + width - 1, pad + height - 1)
+    r = max(0.0, min(radius, width / 2, height / 2))
+    picture = Image.new("RGBA", size, (0, 0, 0, 0))
+    body = Image.new("L", size, 0)
+    ImageDraw.Draw(body).rounded_rectangle(box, radius=r, fill=255)
+    if kind == "raised":
+        drop = round(SHADOW_DROP * scale)
+        shadow = _soft(size, (box[0], box[1] + drop, box[2], box[3] + drop), r, SHADOW_BLUR * scale,
+                       SHADOW_STRENGTH)
+        picture.paste(Image.new("RGBA", size, SHADOW_COLOUR), mask=_dither(shadow))
+        top, bottom = _mix(surface, foreground, DEPTH_TOP_LIGHT), _mix(surface, "#000000", DEPTH_BOTTOM_DARK)
+    elif kind == "primary":
+        top, bottom = _mix(surface, GLOW, PRIMARY_TOP), _mix(surface, GLOW, PRIMARY_BOTTOM)
+    else:
+        top = bottom = _mix(surface, "#000000", WELL_DARK)
+    gradient = Image.new("RGBA", size)
+    shade = ImageDraw.Draw(gradient)
+    for y in range(size[1]):
+        share = min(1.0, max(0.0, (y - pad) / max(1, height - 1)))
+        shade.line([(0, y), (size[0], y)], fill=_mix(top, bottom, share))
+    picture.paste(gradient, mask=body)
+    lines = ImageDraw.Draw(picture)
+    if kind == "raised":
+        lines.rounded_rectangle(box, radius=r, outline=_mix(surface, foreground, DEPTH_EDGE), width=1)
+        light = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(light).rounded_rectangle(box, radius=r, outline=_mix(surface, foreground, DEPTH_HIGHLIGHT),
+                                                width=1)
+        upper = Image.new("L", size, 0)  # the light edge along the top and round its corners only
+        ImageDraw.Draw(upper).rectangle((0, 0, size[0], pad + max(r, 1)), fill=255)
+        picture.paste(light, mask=_multiply(light.getchannel("A"), upper))
+    elif kind == "primary":  # lit from inside: a light line just inside the button's own orange edge, at the top
+        inner = (box[0] + 1, box[1] + 1, box[2] - 1, box[3] - 1)
+        light = Image.new("RGBA", size, (0, 0, 0, 0))
+        ImageDraw.Draw(light).rounded_rectangle(inner, radius=max(0.0, r - 1), outline=_mix(surface, GLOW, PRIMARY_LIT),
+                                                width=1)
+        upper = Image.new("L", size, 0)
+        ImageDraw.Draw(upper).rectangle((0, 0, size[0], box[1] + max(r, 1) // 2), fill=255)
+        picture.paste(light, mask=_multiply(light.getchannel("A"), upper))
+    elif kind == "well":
+        lines.arc((box[0], box[1], box[0] + 2 * r, box[1] + 2 * r), 180, 270, fill=_mix(surface, "#000000", WELL_RIM))
+        lines.line((box[0] + r, box[1], box[2] - r, box[1]), fill=_mix(surface, "#000000", WELL_RIM))
+        lines.arc((box[2] - 2 * r, box[1], box[2], box[1] + 2 * r), 270, 360, fill=_mix(surface, "#000000", WELL_RIM))
+    return picture, pad
+
+
+def _multiply(first: Image.Image, second: Image.Image) -> Image.Image:
+    """Two masks multiplied (where both cover)."""
+    from PIL import ImageChops
+
+    return ImageChops.multiply(first, second)
+
+
+def glass_wanted() -> bool:
+    """Whether Beam's panels are glass: Windows' "Transparency effects" on (Settings → Personalisation → Colours;
+    on when Windows doesn't say). Never away from Windows (no see-through key there)."""
+    if sys.platform != "win32":
+        return False
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, TRANSPARENCY_KEY) as key:
+            value, _kind = winreg.QueryValueEx(key, "EnableTransparency")
+    except OSError:
+        return True
+    return bool(value != 0)
+
+
+def _round_box(
+    canvas: tk.Canvas, left: float, top: float, right: float, bottom: float, radius: float, fill: str, edge: str
+) -> None:
+    """A rounded box on `canvas` from circles and rectangles (Tk's smoothed polygon rounds far less than asked), with
+    a 1 px `edge`; tagged "panel" once (its body) and "part" for the rest."""
+    r = max(0.0, min(radius, (right - left) / 2, (bottom - top) / 2))
+    d = 2 * r
+    canvas.create_rectangle(left + r, top, right - r, bottom, fill=fill, outline="", tags="panel")
+    canvas.create_rectangle(left, top + r, right, bottom - r, fill=fill, outline="", tags="part")
+    corners = ((left, top, 90), (right - d, top, 0), (right - d, bottom - d, 270), (left, bottom - d, 180))
+    for x, y, start in corners:
+        if r > 0:
+            canvas.create_oval(x, y, x + d, y + d, fill=fill, outline="", tags="part")
+            canvas.create_arc(x, y, x + d, y + d, start=start, extent=90, style="arc", outline=edge, tags="part")
+    for x0, y0, x1, y1 in (
+        (left + r, top, right - r, top),
+        (right, top + r, right, bottom - r),
+        (left + r, bottom, right - r, bottom),
+        (left, top + r, left, bottom - r),
+    ):
+        canvas.create_line(x0, y0, x1, y1, fill=edge, tags="part")
+
+
+def window_title(name: str, title: str, line: str) -> str:
+    """The title bar's (and the taskbar's) words: "Beam — The Bear · S05E01 · Name"; the name alone
+    without a title."""
+    video = " · ".join(part for part in (title, line) if part)
+    return f"{name} — {video}" if video else name
 
 
 def _mix(first: str, second: str, share: float) -> str:
@@ -355,7 +555,7 @@ _GWL_EXSTYLE, _WS_EX_TOPMOST = -20, 0x0008
 _GW_HWNDPREV = 3
 _SWP_NOSIZE, _SWP_NOMOVE, _SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
 _DWMWA_WINDOW_CORNER_PREFERENCE = 33  # Windows 11
-_DWMWCP_DONOTROUND, _DWMWCP_ROUND = 1, 2
+_DWMWCP_DONOTROUND, _DWMWCP_ROUND, _DWMWCP_ROUNDSMALL = 1, 2, 3
 
 
 def _wrapper(window: tk.Misc) -> int:
@@ -411,12 +611,12 @@ def _just_above(user32: Any, hwnd: int, owner: int) -> None:
     user32.SetWindowPos(hwnd, after, 0, 0, 0, 0, _SWP_NOSIZE | _SWP_NOMOVE | _SWP_NOACTIVATE)
 
 
-def _round_corners(window: tk.Misc, on: bool) -> None:
-    """Windows 11's rounded corners on (a window) or off (full screen: square to the screen)."""
+def _round_corners(window: tk.Misc, on: bool, *, small: bool = False) -> None:
+    """Windows 11's rounded corners on (a window; `small`: a menu's) or off (full screen: square to the screen)."""
     if sys.platform != "win32":
         return
     try:
-        value = ctypes.c_int(_DWMWCP_ROUND if on else _DWMWCP_DONOTROUND)
+        value = ctypes.c_int((_DWMWCP_ROUNDSMALL if small else _DWMWCP_ROUND) if on else _DWMWCP_DONOTROUND)
         ctypes.WinDLL("dwmapi").DwmSetWindowAttribute(
             ctypes.c_void_p(_wrapper(window)),
             _DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -448,6 +648,10 @@ class _Overlay(tk.Toplevel):
         return tk.Toplevel.wm_attributes(self, *args, **kwargs)
 
     attributes = wm_attributes
+
+
+class _Glass(_Overlay):
+    """Beam's glass: the panels' shapes on a see-through layer of its own, under the controls' window."""
 
 
 class DropSeam(Protocol):
@@ -482,8 +686,10 @@ class PlayerWindow(ctk.CTkToplevel):
         sound: SoundWatchSeam | None = None,
         thumbs: ThumbButtonsSeam | None = None,
         wall: Callable[[], float] = time.time,
+        glass: bool | None = None,
     ) -> None:
         super().__init__(master, fg_color=look.background)
+        self._glass_on = glass_wanted() if glass is None else glass  # Beam's glass panels see-through
         self._drops = drops
         self._media_keys = media_keys
         self._sound = sound
@@ -725,13 +931,97 @@ class PlayerWindow(ctk.CTkToplevel):
         self.video.place(x=0, y=0, relwidth=1.0, relheight=1.0)
 
     def _layers(self) -> tuple[_Overlay, ...]:
-        """The controls' windows over the video: the overlay (the floating bar's look has no
-        separate title window)."""
-        return (self.overlay,)
+        """The controls' windows over the video, the lowest first: Beam's glass when it is on, then the overlay
+        (the floating bar's look has no separate title window)."""
+        return (self.overlay,) if self.glass is None else (self.glass, self.overlay)
+
+    def _glass_panel(self, panel: tk.Misc, radius: float, kind: str = "flat") -> None:
+        """`panel` drawn on Beam's glass while it is shown (with `radius` corners at 100 %): "flat" (the bar, the
+        title, the buttons over the video), "raised" (a pop-up), "primary" (a primary button) or "well" (the Episodes
+        list): `depth_image`."""
+        if self.glass is None:
+            return
+        self._glass_panels.append((panel, radius, kind))
+        for event in ("<Configure>", "<Map>", "<Unmap>"):
+            panel.bind(event, lambda _event: self._glass_later(), add="+")
+
+    def _glass_later(self) -> None:
+        if self.glass is not None and "glass" not in self._jobs and not self._closed:
+            self._jobs["glass"] = self.after_idle(self._draw_glass)
+
+    def _draw_glass(self) -> None:
+        """The shown panels' shapes on the glass, where they are on the overlay: the surface with a faint light
+        edge (the layer's GLASS_ALPHA makes both see-through)."""
+        self._jobs.pop("glass", None)
+        canvas = self._glass_canvas
+        if canvas is None:
+            return
+        look = self.look
+        edge = _mix(look.surface, look.foreground, GLASS_EDGE)
+        try:
+            canvas.delete("all")
+            left, top = self.overlay.winfo_rootx(), self.overlay.winfo_rooty()
+            scale = self._scale()
+            # Over the video first (the bar, the title, Skip intro), then the pop-ups, then what sits in them.
+            order = {"flat": 0, "floating": 0, "raised": 1, "well": 2, "primary": 3}
+            for panel, radius, kind in sorted(self._glass_panels, key=lambda item: order[item[2]]):
+                if not panel.winfo_ismapped() or not panel.winfo_viewable():
+                    continue
+                x, y = panel.winfo_rootx() - left, panel.winfo_rooty() - top
+                width, height = panel.winfo_width(), panel.winfo_height()
+                if width <= 1 or height <= 1:
+                    continue
+                if kind == "flat":
+                    _round_box(canvas, x, y, x + width - 1, y + height - 1, radius * scale, look.surface, edge)
+                    continue
+                photo, pad = self._depth(
+                    "primary" if kind == "floating" else kind, width, height, round(radius * scale)
+                )
+                canvas.create_image(
+                    x - pad, y - pad, anchor="nw", image=photo, tags="panel" if kind == "raised" else "part"
+                )
+        except tk.TclError:
+            pass
+
+    def _depth(self, kind: str, width: int, height: int, radius: int) -> tuple[ImageTk.PhotoImage, int]:
+        """`depth_image` as a Tk picture, made once per size on Tk's thread and kept (the newest 48)."""
+        key = (kind, width, height, radius)
+        found = self._depths.get(key)
+        if found is None:
+            if len(self._depths) >= 48:
+                self._depths.clear()  # sizes while a window is resized: no need to keep them all
+            image, pad = depth_image(kind, width, height, radius, self._scale(), self.look.surface,
+                                     self.look.foreground)
+            found = self._depths[key] = (ImageTk.PhotoImage(image, master=self), pad)
+        return found
+
+    def _on_glass_press(self, event: Any) -> None:
+        """A press on a panel's see-through part (the overlay lets it through to the glass): the title pill's
+        moves the window, as a press on its words does; anything else is nothing."""
+        band = self.top_band
+        try:
+            x, y = int(event.x_root), int(event.y_root)
+            inside = (
+                band.winfo_ismapped()
+                and band.winfo_rootx() <= x < band.winfo_rootx() + band.winfo_width()
+                and band.winfo_rooty() <= y < band.winfo_rooty() + band.winfo_height()
+            )
+        except tk.TclError:
+            return
+        if inside:
+            self._on_press_band(event)
+
+    @property
+    def glass_shapes(self) -> int:
+        """How many panels the glass shows now (tests)."""
+        canvas = self._glass_canvas
+        return 0 if canvas is None else len(canvas.find_withtag("panel"))
 
     def _on_overlay_resize(self, event: Any) -> None:
         if event.widget is self.overlay and self._controls_visible and not self._mini:
             self._size_bar()
+        if event.widget is self.overlay:
+            self._glass_later()
 
     def _go_borderless(self) -> None:
         """Windows' title bar off (borderless.py's way, without its close button: the ✕ is in
@@ -748,17 +1038,41 @@ class PlayerWindow(ctk.CTkToplevel):
     def _build_overlay(self) -> None:
         look = self.look
         surface = look.surface
-        self._hover = _mix(surface, look.foreground, 0.14)
+        self._hover = _mix(surface, GLOW, HOVER_TINT)  # Beam's warm hover
         self._quiet = _mix(surface, look.foreground, 0.08)
         self._track = _mix(surface, look.foreground, 0.22)
-        self._progress = _mix(look.accent, look.foreground, 0.35)  # the accent, lit for the dark
+        self._progress = GLOW  # the watched part and the knob: Beam's orange
+        self._halos: dict[tuple[int, int], ImageTk.PhotoImage | None] = {}  # the knob's, by (radius, height)
         self._icon_font = ctk.CTkFont(family=_icon_family(self), size=17)
+        # The panels are drawn on the glass layer under the overlay (their depth too): see-through (GLASS_ALPHA) with
+        # Windows' Transparency effects, else as solid as the overlay used to be (OVERLAY_ALPHA). Where Tk can't
+        # make a colour see-through (not Windows) there is no glass: the panels are the overlay's own surface.
+        self._glass_panels: list[tuple[tk.Misc, float, str]] = []  # (panel, radius at 100 %, kind)
+        self._depths: dict[tuple[str, int, int, int], tuple[ImageTk.PhotoImage, int]] = {}
+        self.glass: _Glass | None = None
+        self._glass_canvas: tk.Canvas | None = None
+        glass = _Glass(self, bg=KEY_COLOUR, highlightthickness=0)
+        glass.withdraw()
+        glass.overrideredirect(True)  # owned by this window, the overlay by it (`_follow`)
+        try:
+            glass.attributes("-transparentcolor", KEY_COLOUR)
+            glass.see_through(GLASS_ALPHA if self._glass_on else OVERLAY_ALPHA)
+        except tk.TclError:
+            glass.destroy()
+        else:
+            self.glass = glass
+            canvas = self._glass_canvas = tk.Canvas(glass, bg=KEY_COLOUR, highlightthickness=0)
+            canvas.pack(fill="both", expand=True)
+            canvas.bind("<ButtonPress-1>", self._on_glass_press)
+        # The panels' colour on the overlay: the see-through key over the glass (the glass draws them), else the
+        # surface itself.
+        self._panel = KEY_COLOUR if self.glass is not None else surface
         overlay = self.overlay = _Overlay(self, bg=KEY_COLOUR, highlightthickness=0)
         overlay.withdraw()
         overlay.overrideredirect(True)  # owned by this window in `_follow` (`_own`)
         try:
             overlay.attributes("-transparentcolor", KEY_COLOUR)
-            overlay.see_through(OVERLAY_ALPHA)
+            overlay.see_through(1.0 if self.glass is not None else OVERLAY_ALPHA)  # over glass: solid words
         except tk.TclError:
             pass  # not on Windows: the overlay is opaque
         overlay.bind("<Configure>", self._on_overlay_resize, add="+")
@@ -766,6 +1080,24 @@ class PlayerWindow(ctk.CTkToplevel):
         self._build_bottom_band()
         self._build_mini_controls()
         self._build_floating()
+        for panel, radius, kind in (
+            (self.top_band, PILL_RADIUS, "flat"),
+            (self.close_button, 20, "flat"),
+            (self.bottom_band, BAR_RADIUS, "flat"),
+            (self.mini_play_button, 28, "flat"),
+            (self.mini_window_button, 18, "flat"),
+            (self.mini_close_button, 18, "flat"),
+            (self.mini_strip, 0, "flat"),
+            (self.flash_card, 18, "flat"),
+            (self.countdown_card, BAR_RADIUS, "raised"),
+            (self.prompt_card, BAR_RADIUS, "raised"),
+            (self.notice_label, BAR_RADIUS, "raised"),
+            (self.skip_button, 22, "floating"),
+            (self.credits_button, 22, "floating"),
+            (self.play_now_button, 20, "primary"),
+            (self.resume_button, 22, "primary"),
+        ):
+            self._glass_panel(panel, radius, kind)
 
     def _icon_button(
         self, master: Any, glyph: str, command: Callable[[], None], tip: str, *, size: int = 40
@@ -784,19 +1116,26 @@ class PlayerWindow(ctk.CTkToplevel):
         )
         return button, add_tooltip(button, tip)
 
+    def _primary_fill(self) -> str:
+        """A primary button's fill: a hole onto its top-lit pill on the glass, else the flat orange tint."""
+        return KEY_COLOUR if self.glass is not None else _mix(self.look.surface, GLOW, PRIMARY_FILL)
+
     def _text_button(
         self, master: Any, text: str, command: Callable[[], None], *, primary: bool = False
     ) -> ctk.CTkButton:
         look = self.look
+        surface = look.surface
         return ctk.CTkButton(
             master,
             text=text,
-            font=theme.font(15, bold=primary),
+            font=theme.font(14, bold=primary),
             width=40,
             height=40,
-            corner_radius=8,
-            fg_color=look.accent if primary else self._quiet,
-            hover_color=look.accent_hover if primary else self._hover,
+            corner_radius=20,  # a pill, as the bar's and the title's
+            border_width=1 if primary else 0,
+            border_color=GLOW if primary else surface,
+            fg_color=self._primary_fill() if primary else "transparent",
+            hover_color=_mix(surface, GLOW, PRIMARY_HOVER) if primary else self._hover,
             text_color=look.foreground,
             command=command,
         )
@@ -807,7 +1146,7 @@ class PlayerWindow(ctk.CTkToplevel):
         2026-11-21: docs/player/2026-11-21-floating-bar-design.md)."""
         look = self.look
         pill = self.top_band = ctk.CTkFrame(
-            self.overlay, fg_color=look.surface, corner_radius=PILL_RADIUS
+            self.overlay, fg_color=self._panel, corner_radius=PILL_RADIUS
         )
         self.title_label = ctk.CTkLabel(
             pill, text=look.title, font=theme.font(15, bold=True), text_color=look.foreground
@@ -823,7 +1162,7 @@ class PlayerWindow(ctk.CTkToplevel):
             self.overlay, CLOSE_GLYPH, self.close, look.text("close_tip")
         )
         self.close_button.configure(
-            width=40, height=40, corner_radius=20, fg_color=look.surface, hover_color=CLOSE_HOVER
+            width=40, height=40, corner_radius=20, fg_color=self._panel, hover_color=CLOSE_HOVER
         )
 
     def _build_bottom_band(self) -> None:
@@ -832,7 +1171,7 @@ class PlayerWindow(ctk.CTkToplevel):
         Settings, the mini player and full screen."""
         look = self.look
         band = self.bottom_band = ctk.CTkFrame(
-            self.overlay, fg_color=look.surface, corner_radius=BAR_RADIUS, height=BAR_HEIGHT,
+            self.overlay, fg_color=self._panel, corner_radius=BAR_RADIUS, height=BAR_HEIGHT,
             width=BAR_LEAST,
         )
         band.pack_propagate(False)
@@ -927,7 +1266,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self.mute_button.pack(side="right")
         self.remaining_label = ctk.CTkLabel(row, text="", anchor="w", **label)
         self.remaining_label.pack(side="right", padx=(0, 6))
-        self.seek_bar = self._seek_canvas(row, height=22)
+        self.seek_bar = self._seek_canvas(row, height=SEEK_HEIGHT)
         self.seek_bar.pack(side="left", fill="x", expand=True, padx=6)
 
     def _size_bar(self) -> None:
@@ -951,7 +1290,7 @@ class PlayerWindow(ctk.CTkToplevel):
 
         def floating(glyph: str, command: Callable[[], None], tip: str) -> ctk.CTkButton:
             button, _tip = self._icon_button(overlay, glyph, command, tip, size=36)
-            button.configure(fg_color=look.surface)
+            button.configure(fg_color=self._panel)
             return button
 
         self.mini_play_button, self._mini_play_tip = self._icon_button(
@@ -960,14 +1299,14 @@ class PlayerWindow(ctk.CTkToplevel):
         self.mini_play_button.configure(
             height=56,
             corner_radius=28,
-            fg_color=look.surface,
+            fg_color=self._panel,
             font=ctk.CTkFont(family=family, size=24),
         )
         self.mini_window_button = floating(
             BIG_GLYPH, self.toggle_mini, look.text("back_to_window_tip")
         )
         self.mini_close_button = floating(CLOSE_GLYPH, self.close, look.text("close_mini_tip"))
-        strip = self.mini_strip = ctk.CTkFrame(overlay, fg_color=look.surface, corner_radius=0)
+        strip = self.mini_strip = ctk.CTkFrame(overlay, fg_color=self._panel, corner_radius=0)
         self.mini_time_label = ctk.CTkLabel(
             strip, text="0:00", font=theme.font(13), text_color=look.muted, height=20
         )
@@ -980,7 +1319,7 @@ class PlayerWindow(ctk.CTkToplevel):
         bar = tk.Canvas(
             master,
             height=self._px(height),
-            bg=self.look.surface,
+            bg=self._panel,
             highlightthickness=0,
             cursor="hand2",
         )
@@ -998,13 +1337,13 @@ class PlayerWindow(ctk.CTkToplevel):
         self.skip_button = ctk.CTkButton(
             overlay,
             text=look.text("skip_intro"),
-            font=theme.font(16, bold=True),
+            font=theme.font(15, bold=True),
             height=44,
-            corner_radius=8,
+            corner_radius=22,
             border_width=1,
-            border_color=_mix(look.surface, look.foreground, 0.4),
-            fg_color=look.surface,
-            hover_color=look.accent,
+            border_color=GLOW,
+            fg_color=self._primary_fill(),
+            hover_color=_mix(look.surface, GLOW, PRIMARY_HOVER),
             text_color=look.foreground,
             command=self.skip_intro,
         )
@@ -1012,24 +1351,34 @@ class PlayerWindow(ctk.CTkToplevel):
         self.credits_button = ctk.CTkButton(
             overlay,
             text=look.text("skip_credits"),
-            font=theme.font(16, bold=True),
+            font=theme.font(15, bold=True),
             height=44,
-            corner_radius=8,
+            corner_radius=22,
             border_width=1,
-            border_color=_mix(look.surface, look.foreground, 0.4),
-            fg_color=look.surface,
-            hover_color=look.accent,
+            border_color=GLOW,
+            fg_color=self._primary_fill(),
+            hover_color=_mix(look.surface, GLOW, PRIMARY_HOVER),
             text_color=look.foreground,
             command=self.skip_credits,
         )
 
-        card = self.countdown_card = ctk.CTkFrame(overlay, fg_color=look.surface, corner_radius=12)
-        self.countdown_label = ctk.CTkLabel(
-            card, text="", font=theme.font(16, bold=True), text_color=look.foreground
+        card = self.countdown_card = ctk.CTkFrame(
+            overlay, fg_color=self._panel, corner_radius=BAR_RADIUS
         )
-        self.countdown_label.pack(anchor="w", padx=18, pady=(14, 10))
+        heading = ctk.CTkFrame(card, fg_color="transparent")
+        heading.pack(anchor="w", padx=16, pady=(14, 10))
+        # "Next episode " · "S05E03" · " in 7…": the bar's time labels' words, the code the one emphasis.
+        words: dict[str, Any] = {"font": theme.font(CARD_TEXT_SIZE), "text_color": look.muted}
+        self.countdown_label = ctk.CTkLabel(heading, text="", **words)
+        self.countdown_label.pack(side="left")
+        self.countdown_code = ctk.CTkLabel(
+            heading, text="", font=theme.font(CARD_TEXT_SIZE, bold=True), text_color=look.foreground
+        )
+        self.countdown_code.pack(side="left")
+        self.countdown_after = ctk.CTkLabel(heading, text="", **words)
+        self.countdown_after.pack(side="left")
         buttons = ctk.CTkFrame(card, fg_color="transparent")
-        buttons.pack(fill="x", padx=18, pady=(0, 16))
+        buttons.pack(fill="x", padx=16, pady=(0, 14))
         self.play_now_button = self._text_button(
             buttons, look.text("play_now"), self.want_next, primary=True
         )
@@ -1039,20 +1388,28 @@ class PlayerWindow(ctk.CTkToplevel):
         self.cancel_button.configure(width=110)
         self.cancel_button.pack(side="left", padx=(8, 0))
 
-        prompt = self.prompt_card = ctk.CTkFrame(overlay, fg_color=look.surface, corner_radius=14)
+        prompt = self.prompt_card = ctk.CTkFrame(
+            overlay, fg_color=self._panel, corner_radius=BAR_RADIUS
+        )
         self.resume_button = self._text_button(
             prompt, look.text("resume", time="0:00"), self.resume, primary=True
         )
-        self.resume_button.configure(width=260, height=46)
+        self.resume_button.configure(width=260, height=44, corner_radius=22)
         self.resume_button.pack(fill="x", padx=20, pady=(20, 10))
         self.start_over_button = self._text_button(
             prompt, look.text("start_over"), self.start_over
         )
-        self.start_over_button.configure(width=260, height=46)
+        self.start_over_button.configure(width=260, height=44, corner_radius=22)
         self.start_over_button.pack(fill="x", padx=20, pady=(0, 20))
 
         # The sign in the middle for play / pause, a jump and the sound (`flash`, owner 2026-11-20).
-        flash = self.flash_card = ctk.CTkFrame(overlay, fg_color=look.surface, corner_radius=18)
+        flash = self.flash_card = ctk.CTkFrame(
+            overlay,
+            fg_color=self._panel,
+            corner_radius=18,
+            border_width=2,
+            border_color=_mix(look.surface, GLOW, SIGN_EDGE_TINT),  # Beam's glow, faint
+        )
         self.flash_glyph = ctk.CTkLabel(
             flash,
             text="",
@@ -1069,8 +1426,8 @@ class PlayerWindow(ctk.CTkToplevel):
             text="",
             font=theme.font(15),
             text_color=look.foreground,
-            fg_color=look.surface,
-            corner_radius=8,
+            fg_color=self._panel,
+            corner_radius=BAR_RADIUS,
             height=38,
         )
 
@@ -1091,10 +1448,15 @@ class PlayerWindow(ctk.CTkToplevel):
             width, height = max(1, video.winfo_width()), max(1, video.winfo_height())
             x, y = video.winfo_rootx(), video.winfo_rooty()
             if self._win32:  # first: put above its owner after the move, it undid the move
-                _own(self.overlay, self)
-            self.overlay.geometry(f"{width}x{height}+{x}+{y}")
-            if self.overlay.state() == "withdrawn":
-                self.overlay.deiconify()
+                if self.glass is not None:  # the glass right above the player, the overlay above it
+                    _own(self.glass, self)
+                    _own(self.overlay, self.glass)
+                else:
+                    _own(self.overlay, self)
+            for layer in self._layers():
+                layer.geometry(f"{width}x{height}+{x}+{y}")
+                if layer.state() == "withdrawn":
+                    layer.deiconify()
             self._take_thumbs()
         except tk.TclError:
             pass
@@ -1435,7 +1797,7 @@ class PlayerWindow(ctk.CTkToplevel):
         if isinstance(message, Play):
             self.play(message)
         elif isinstance(message, LoadSubtitle):
-            self._load_subtitle(message.path)
+            self._load_subtitle(message.path, message.language)
         elif isinstance(message, Notice):
             self.show_notice(message.text)
 
@@ -1471,7 +1833,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self._loaded_subtitle = self._loaded_id = None
         self._unschedule("hold")
         self._held = None
-        self.title(message.title or self.look.title)
+        self.title(window_title(self.look.title, message.title, message.line))
         self.title_label.configure(text=message.title)
         self.line_label.configure(text=message.line)
         path, generation = message.file, self._generation
@@ -1779,10 +2141,27 @@ class PlayerWindow(ctk.CTkToplevel):
         if left <= 0:
             self.want_next()
             return
-        self.countdown_label.configure(
-            text=self.look.text("next_episode", label=message.next_label, n=left)
-        )
+        self._set_countdown_text(message.next_label, left)
         self._show_countdown(True)
+
+    def _set_countdown_text(self, code: str, left: int) -> None:
+        """The countdown's words in three labels, the episode's code bold between them."""
+        marker = "\ue000"  # a private-use sign no translation holds
+        whole = self.look.text("next_episode", label=marker, n=left)
+        before, found, after = whole.partition(marker)
+        if not found:  # a translation without {label}
+            before, code, after = whole, "", ""
+        self.countdown_label.configure(text=before)
+        self.countdown_code.configure(text=code)
+        self.countdown_after.configure(text=after)
+
+    @property
+    def countdown_text(self) -> str:
+        """The countdown's words as one line (tests)."""
+        return "".join(
+            label.cget("text")
+            for label in (self.countdown_label, self.countdown_code, self.countdown_after)
+        )
 
     def want_next(self, *, by_hand: bool = False) -> None:
         """The countdown reached 0, or Play now (or N / ⏭: `by_hand`): the app sends the next
@@ -2025,7 +2404,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self._finding = language
         self.show_notice(self.look.text("looking"), seconds=LOOKING_S)
 
-    def _load_subtitle(self, path: str) -> None:
+    def _load_subtitle(self, path: str, language: str = "") -> None:
         self.hide_notice()
         if self._play is None:
             return
@@ -2033,7 +2412,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self._loaded_subtitle = path
         self._applied.add("subtitles")
         self._new_subtitle = True
-        self._picked_subtitles = self._finding
+        self._picked_subtitles = language or self._finding
         self._say_tracks()
 
     def _language_of(self, track: Track) -> str:
@@ -2284,8 +2663,9 @@ class PlayerWindow(ctk.CTkToplevel):
     def _build_episodes(self) -> ctk.CTkFrame:
         look = self.look
         card = self._episodes_card = ctk.CTkFrame(
-            self.overlay, fg_color=look.surface, corner_radius=14, width=380
+            self.overlay, fg_color=self._panel, corner_radius=BAR_RADIUS, width=380
         )
+        self._glass_panel(card, BAR_RADIUS, "raised")
         card.pack_propagate(False)
         header = ctk.CTkFrame(card, fg_color="transparent")
         header.pack(fill="x", padx=10, pady=(10, 4))
@@ -2301,6 +2681,7 @@ class PlayerWindow(ctk.CTkToplevel):
             card, fg_color="transparent", scrollbar_button_color=self._track
         )
         self._episodes_list.pack(fill="both", expand=True, padx=6, pady=(0, 10))
+        self._glass_panel(self._episodes_list, 10, "well")
         return card
 
     def _seasons(self) -> list[int]:
@@ -2343,7 +2724,9 @@ class PlayerWindow(ctk.CTkToplevel):
                 font=theme.font(14, bold=current),
                 height=34,
                 corner_radius=8,
-                fg_color=look.accent if current else "transparent",
+                fg_color=_mix(look.surface, GLOW, CURRENT_FILL) if current else "transparent",
+                border_width=1 if current else 0,
+                border_color=_mix(look.surface, GLOW, CURRENT_EDGE),
                 hover_color=self._hover,
                 text_color=look.foreground if current or not watched else look.muted,
                 command=functools.partial(self.want_episode, index),
@@ -2401,7 +2784,10 @@ class PlayerWindow(ctk.CTkToplevel):
 
     def _build_shortcuts(self) -> ctk.CTkFrame:
         look = self.look
-        card = self._shortcuts = ctk.CTkFrame(self.overlay, fg_color=look.surface, corner_radius=14)
+        card = self._shortcuts = ctk.CTkFrame(
+            self.overlay, fg_color=self._panel, corner_radius=BAR_RADIUS
+        )
+        self._glass_panel(card, BAR_RADIUS, "raised")
         title = ctk.CTkLabel(
             card, text=look.text("shortcuts_title"), font=theme.font(17, bold=True),
             text_color=look.foreground,
@@ -2637,6 +3023,36 @@ class PlayerWindow(ctk.CTkToplevel):
         # Upwards first, kept on the screen: the controls are a strip at the video's bottom,
         # often the screen's (a long list of subtitles went off it, downwards).
         self._menu = PopupMenu(anchor, entries, bounds=self._work_area(), above=True)
+        self._beam_menu(self._menu)
+
+    def _beam_menu(self, menu: PopupMenu) -> None:
+        """A menu in Beam's colours: the player's surface, a quiet edge, the warm hover, an orange ✓ (PopupMenu
+        paints AirGrabber's blue; it closes on a theme switch, so this holds for its life)."""
+        look = self.look
+        edge = _mix(look.surface, look.foreground, 0.16)
+        try:
+            menu._top.configure(bg=edge)
+            for part in menu._top.winfo_children():
+                if isinstance(part, ctk.CTkFrame):
+                    part.configure(fg_color=look.surface)
+                    for inner in part.winfo_children():
+                        if isinstance(inner, tk.Frame) and not isinstance(inner, ctk.CTkBaseClass):
+                            inner.configure(bg=edge if int(inner.cget("height")) <= 1 else look.surface)
+            for button in menu.buttons:
+                button.configure(hover_color=self._hover)
+            for mark in menu.checks:
+                mark.configure(text_color=GLOW)
+            boxes = [part for part in menu._top.winfo_children() if isinstance(part, ctk.CTkFrame)]
+            if boxes:
+                children = boxes[0].winfo_children()
+                light = tk.Frame(boxes[0], height=1, bg=_mix(look.surface, look.foreground, DEPTH_HIGHLIGHT))
+                if children:
+                    light.pack(fill="x", before=children[0])
+                else:
+                    light.pack(fill="x")
+            _round_corners(menu._top, True, small=True)  # Windows 11 draws its shadow round them
+        except tk.TclError:
+            pass
 
     def _menu_open(self) -> bool:
         return self._menu is not None and self._menu.is_open
@@ -3101,6 +3517,9 @@ class PlayerWindow(ctk.CTkToplevel):
         else:
             fraction = 0.0
         x = left + (right - left) * fraction
+        halo = self._knob_halo(radius, height)
+        if halo is not None:
+            bar.create_image(x, middle, image=halo, tags="halo")
         bar.create_line(left, middle, right, middle, fill=self._track, width=thick, capstyle="round")
         if fraction > 0:
             bar.create_line(
@@ -3112,13 +3531,31 @@ class PlayerWindow(ctk.CTkToplevel):
                 if 0 < start < self._duration:
                     at = left + (right - left) * start / self._duration
                     bar.create_line(
-                        at, middle - thick, at, middle + thick, fill=self.look.surface, width=gap,
+                        at, middle - thick, at, middle + thick, fill=self._panel, width=gap,
                         tags="chapter",
                     )
         bar.create_oval(
             x - radius, middle - radius, x + radius, middle + radius,
-            fill=self.look.foreground, outline="",
+            fill=self._progress, outline="", tags="knob",
         )
+
+    def _knob_halo(self, radius: int, height: int) -> ImageTk.PhotoImage | None:
+        """The knob's soft glow, as big as the bar's height lets it fade out (None: no room). Made once per size
+        on Tk's thread (a few hundred pixels) and kept."""
+        key = (radius, height)
+        if key in self._halos:
+            return self._halos[key]
+        core = radius + self._px(KNOB_HALO_SPREAD)
+        room = height / 2 - core
+        picture: ImageTk.PhotoImage | None = None
+        if room >= 2:
+            image = halo_image(
+                2 * (height // 2), core, room / 2.5, KNOB_HALO_ALPHA, GLOW, self.look.surface,
+                hole=KEY_COLOUR if self.glass is not None else None,
+            )
+            picture = ImageTk.PhotoImage(image, master=self)
+        self._halos[key] = picture
+        return picture
 
     def _fraction_at(self, bar: tk.Misc, x: int) -> float:
         radius = self._px(6)
@@ -3169,8 +3606,8 @@ class PlayerWindow(ctk.CTkToplevel):
         """The picture of the place under the pointer in the time tip: kept, or asked for (the
         tip keeps the picture before until it comes)."""
         play, previews = self._play, self._previews
-        if play is None or previews is None or not self._started:
-            return
+        if play is None or previews is None or not self._started or is_link(play.file):
+            return  # no pictures for a play link: they would fetch the video a second time
         place = place_of(ms, self._duration)
         self._hover_place = place
         if place in self._pictures:
@@ -3331,6 +3768,7 @@ def start_player(
     sound: SoundWatchSeam | None = None,
     thumbs: ThumbButtonsSeam | None = None,
     wall: Callable[[], float] = time.time,
+    glass: bool | None = None,
 ) -> PlayerWindow:
     """The window, its engine thread and its stdin reader running; Ready said."""
     window = PlayerWindow(
@@ -3350,6 +3788,7 @@ def start_player(
         sound=sound,
         thumbs=thumbs,
         wall=wall,
+        glass=glass,
     )
     worker, events = window.worker, window.events
     engine.on_end(lambda: events.put(VideoEnded(worker.generation)))

@@ -110,6 +110,12 @@ class InstallArchiveTests(InstallDirTestCase):
         self.assertFalse((self.dir / "airgrabber.exe").exists())
         self.assertFalse((self.dir / updates.STAGING_DIR).exists())
 
+    def test_refused_while_a_player_is_open(self) -> None:
+        with mock.patch.object(update_guard, "player_open", return_value=True):
+            with self.assertRaises(updates.UpdateError):
+                install_archive(archive(release()), self.dir)
+        self.assert_untouched()
+
     def test_a_leftover_read_only_staging_folder_is_cleared(self) -> None:
         leftover = self.dir / updates.STAGING_DIR / "old" / "app"
         leftover.mkdir(parents=True)
@@ -203,6 +209,16 @@ class StageAndApplyTests(InstallDirTestCase):
         self.assertEqual(self.read("notes.txt"), "mine\n")
         self.assertFalse(self.staging.exists())
         self.assertIsNone(apply_staged(self.dir))  # nothing left to apply
+
+    def test_a_staged_update_waits_while_a_player_is_open(self) -> None:
+        stage_archive(archive(release()), self.dir, newer_than="2.0.0")
+        with mock.patch.object(update_guard, "player_open", return_value=True):
+            with self.assertLogs(updates.log, "INFO"):
+                self.assertIsNone(apply_staged(self.dir))
+        self.assert_untouched()
+        self.assertEqual((self.staging / READY_FILE).read_text(encoding="utf-8"), "2.1.0")  # kept
+        with mock.patch.object(update_guard, "player_open", return_value=False):
+            self.assertEqual(apply_staged(self.dir), "2.1.0")
 
     def test_nothing_staged(self) -> None:
         self.assertIsNone(apply_staged(self.dir))
@@ -392,8 +408,10 @@ class UpdateServiceTests(InstallDirTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_check_finds_a_newer_version(self) -> None:
         self.routes[VERSION_URL] = httpx.Response(200, text='__version__ = "2.1.0"\n')
-        info = await self.service().check()
+        service = self.service()
+        info = await service.check()
         self.assertEqual((info.current, info.latest, info.available, info.installable), ("2.0.0", "2.1.0", True, True))
+        self.assertEqual(service.last_check, info)  # kept for the desktop app's badge (2026-11-30)
 
     async def test_check_passes_over_the_version_gone_back_from(self) -> None:
         (self.dir / update_guard.SKIPPED_FILE).write_text("2.1.0", encoding="utf-8")
@@ -439,6 +457,32 @@ class UpdateServiceTests(InstallDirTestCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(steps, ["Downloading update…", "Installing update…"])
         self.assertEqual(self.read("main.py"), "print('new main')\n")
 
+    async def test_an_update_waits_for_its_desktop_app(self) -> None:
+        self.routes[ARCHIVE_URL] = httpx.Response(200, content=archive(release()))
+        seen: list[bytes] = []
+
+        async def cant(data: bytes) -> None:
+            seen.append(data)
+            raise OSError("offline")
+
+        service = self.service()
+        service.before_staging = cant
+        with self.assertLogs(updates.log, "WARNING"), self.assertRaises(updates.UpdateError):
+            await service.stage()
+        with self.assertLogs(updates.log, "WARNING"), self.assertRaises(updates.UpdateError):
+            await service.install()
+        self.assertEqual(len(seen), 2)
+        self.assertFalse((self.dir / STAGING_DIR).exists())  # nothing staged without it
+        self.assert_untouched()
+
+        async def fetched(data: bytes) -> None:
+            seen.append(data)
+
+        service.before_staging = fetched
+        with self.assertLogs(updates.log, "INFO"):
+            self.assertEqual(await service.stage(), "2.1.0")
+        self.assertEqual(seen[-1], archive(release()))
+
     async def test_install_reports_http_errors(self) -> None:
         self.routes[ARCHIVE_URL] = httpx.Response(503)
         with self.assertRaisesRegex(UpdateError, "503"):
@@ -470,8 +514,10 @@ class UpdateServiceTests(InstallDirTestCase, unittest.IsolatedAsyncioTestCase):
 
     async def test_stage_downloads_and_unpacks_without_swapping(self) -> None:
         self.routes[ARCHIVE_URL] = httpx.Response(200, content=archive(release()))
+        service = self.service()
         with self.assertLogs(updates.log, "INFO"):
-            self.assertEqual(await self.service().stage(), "2.1.0")
+            self.assertEqual(await service.stage(), "2.1.0")
+        self.assertEqual(service.ready_version, "2.1.0")  # the badge's "Restart to update"
         self.assert_untouched()
         self.assertTrue((self.dir / STAGING_DIR / READY_FILE).exists())
         self.assertEqual(apply_staged(self.dir), "2.1.0")

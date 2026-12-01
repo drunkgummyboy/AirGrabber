@@ -8,7 +8,7 @@ from __future__ import annotations
 
 NL: dict[str, str] = {
     # Each Forge file's texts under its own "# app/forge/<file>" comment, added below this line.
-    # app/forge/ui/queue_rows.py
+    # app/forge/core/queue_rows.py
     "Same folder": "Zelfde map",
     "Needs you": "Wacht op jou",
     "Done today": "Vandaag klaar",
@@ -682,6 +682,7 @@ NL: dict[str, str] = {
     "Ignored": "Genegeerd",
     "Nothing ignored.": "Niets genegeerd.",
     "Stop ignoring": "Niet meer negeren",
+    "That isn't in the list any more.": "Dat staat niet meer in de lijst.",
     # A preset per band (app/forge/ui/queue_view.py)
     "Only {name}. Other cards keep their own preset.": "Alleen {name}. Andere kaarten houden hun eigen voorinstelling.",
     "For all {n} shows. A card's chip changes just that one.": "Voor alle {n} series. De chip van een kaart verandert alleen die ene.",
@@ -859,7 +860,7 @@ NL: dict[str, str] = {
     "Rule {n} can't be saved yet. Its row says why.":
         "Regel {n} kan nog niet worden opgeslagen. Zijn rij zegt waarom.",
     "Rule {n}: {why}": "Regel {n}: {why}",
-    # app/forge/ui/rule_rows.py
+    # app/forge/core/rule_rows.py
     "Everything from {folder}": "Alles uit {folder}",
     "Shows from {folder}": "Series uit {folder}",
     "Films from {folder}": "Films uit {folder}",
@@ -983,4 +984,89 @@ NL: dict[str, str] = {
         "Gesorteerde bestanden van de lijst halen (Ongedaan maken staat in Geschiedenis)",
     "Files and folders Sorting leaves alone.": "Bestanden en mappen die Sorteren met rust laat.",
     "OpenSubtitles": "OpenSubtitles",
+    # What the app's "Move now" says (app/forge/core/owner_waits.py)
+    "Moved {n} file.": "{n} bestand verplaatst.",
+    "Moved {n} files.": "{n} bestanden verplaatst.",
+    "{n} file waits: its name is taken there already. Sort it out on the PC.":
+        "{n} bestand wacht: de naam is daar al bezet. Regel het op de pc.",
+    "{n} files wait: their names are taken there already. Sort them out on the PC.":
+        "{n} bestanden wachten: de namen zijn daar al bezet. Regel het op de pc.",
+    "{n} file couldn't be moved. The log has the details.":
+        "{n} bestand kon niet worden verplaatst. Het logboek heeft de details.",
+    "{n} files couldn't be moved. The log has the details.":
+        "{n} bestanden konden niet worden verplaatst. Het logboek heeft de details.",
+    # The app's rules page (app/forge/core/rules_page.py)
+    "That setting can't be changed here.": "Die instelling kan hier niet worden gewijzigd.",
+    "That value isn't one this setting can have.":
+        "Die waarde kan deze instelling niet hebben.",
+    "These rules don't fit the ones on the PC any more. Open the page again.":
+        "Deze regels passen niet meer bij die op de pc. Open de pagina opnieuw.",
+    "AirGrabber's own rule can't be removed. Switch it off instead.":
+        "De eigen regel van AirGrabber kan niet weg. Zet hem in plaats daarvan uit.",
+    # The app's History (app/forge/core/history_page.py)
+    "Put {n} file back.": "{n} bestand teruggezet.",
+    "Put {n} files back.": "{n} bestanden teruggezet.",
+    "{n} file stayed where it is.": "{n} bestand bleef waar het is.",
+    "{n} files stayed where they are.": "{n} bestanden bleven waar ze zijn.",
+    "Nothing left to undo here.": "Hier valt niets meer ongedaan te maken.",
+    "Those files aren't in this run.": "Die bestanden horen niet bij deze ronde.",
+    # Adding without the window (app/forge/core/adding.py)
+    "No new videos there: nothing was added.": "Daar staan geen nieuwe video's: er is niets toegevoegd.",
+    "That preset isn't there any more. Choose another.":
+        "Die voorinstelling bestaat niet meer. Kies een andere.",
+    "Only full folder or file paths can be added.":
+        "Alleen volledige paden van mappen of bestanden kunnen worden toegevoegd.",
+    "Those folders didn't answer in time, so nothing was added. Try again.":
+        "Die mappen reageerden niet op tijd, dus er is niets toegevoegd. Probeer het opnieuw.",
+    # The app's queue of files added by hand (app/forge/core/hand_queue.py)
+    "Renamed {n} file.": "{n} bestand hernoemd.",
+    "Renamed {n} files.": "{n} bestanden hernoemd.",
+    "{n} file had the right name already.": "{n} bestand had al de juiste naam.",
+    "{n} files had the right name already.": "{n} bestanden hadden al de juiste naam.",
+    "{n} file couldn't be renamed. The log has the details.":
+        "{n} bestand kon niet worden hernoemd. Het logboek heeft de details.",
+    "{n} files couldn't be renamed. The log has the details.":
+        "{n} bestanden konden niet worden hernoemd. Het logboek heeft de details.",
+    "{n} file waits: choose its library folder first.":
+        "{n} bestand wacht: kies eerst de bibliotheekmap.",
+    "{n} files wait: choose their library folder first.":
+        "{n} bestanden wachten: kies eerst de bibliotheekmap.",
+    "Nothing is ready to rename.": "Er is niets klaar om te hernoemen.",
+    "That preset doesn't name this kind of file.":
+        "Die voorinstelling geeft dit soort bestand geen naam.",
+    # The app's naming page (app/forge/core/naming_page.py)
+    "Keep at least one preset.": "Houd minstens één voorinstelling.",
+    "That language isn't one MediaForge offers.": "Die taal biedt MediaForge niet aan.",
+    "That match isn't remembered any more.": "Die keuze wordt niet meer onthouden.",
+    # The app's Fix my library and duplicates (app/forge/core/library_tools.py)
+    "Choose your Series and Movies folders first.": "Kies eerst je mappen Series en Films.",
+    "Your library folders didn't answer in time. Try again.":
+        "Je bibliotheekmappen reageerden niet op tijd. Probeer het opnieuw.",
+    "Look for duplicates again: the list has changed.":
+        "Zoek opnieuw naar dubbele bestanden: de lijst is veranderd.",
+    "Choose the folder the extra copies go to.":
+        "Kies de map waar de extra exemplaren naartoe gaan.",
+    "Nothing was moved.": "Er is niets verplaatst.",
+    # The app's CC ▾ (app/forge/core/subtitle_requests.py)
+    "Subtitles can't be fetched in this version.":
+        "Ondertitels ophalen kan niet in deze versie.",
+    "Choose one of your subtitle languages.": "Kies een van je ondertitelingstalen.",
+    "No renamed video here to get subtitles for.":
+        "Hier is geen hernoemde video om ondertitels voor op te halen.",
+    # The app's "Leave it alone ▾" (app/forge/core/leave_alone.py)
+    "MediaForge leaves {n} file alone from now on.":
+        "MediaForge laat {n} bestand voortaan met rust.",
+    "MediaForge leaves {n} files alone from now on.":
+        "MediaForge laat {n} bestanden voortaan met rust.",
+    "MediaForge leaves the folder {name} alone from now on.":
+        "MediaForge laat de map {name} voortaan met rust.",
+    "These files aren't in one folder of a watched folder.":
+        "Deze bestanden staan niet in één map van een bewaakte map.",
+    "Wait until the renaming is done.": "Wacht tot het hernoemen klaar is.",
+    # The app's preset card (app/forge/core/hand_queue.py)
+    "Those files aren't in the queue any more.": "Die bestanden staan niet meer in de wachtrij.",
+    "Choose a preset first.": "Kies eerst een voorinstelling.",
+    "Give the preset a name.": "Geef de voorinstelling een naam.",
+    "AirGrabber doesn't know that extra, so update the app.":
+        "AirGrabber kent die extra niet, dus werk de app bij.",
 }

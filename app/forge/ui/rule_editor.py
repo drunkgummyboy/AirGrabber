@@ -14,7 +14,7 @@ that reason in red under the questions. Delete calls `on_delete`, Cancel changes
   what it had, hidden.
 - At its foot, the live check: the folder read as a look reads it (`peek`, app/forge/core/
   rule_check.py's: a thread under the look's time limit, None when it can't be reached) and
-  explained (`rule_check.explain`, words from app/forge/ui/rule_rows.py). It runs again 300 ms
+  explained (`rule_check.explain`, words from app/forge/core/rule_rows.py). It runs again 300 ms
   after a change of the folder (read again) or of subfolders, take or quality (what was read
   explained again: a NAS asleep isn't asked again for each click); an answer arriving after a
   newer look started or after the window closed is dropped. AirGrabber's rule: one check per
@@ -46,8 +46,8 @@ from app.forge.models.rules import Rule, RuleQuality, RuleTake, RuleTarget
 from app.forge.models.settings import ForgeSettings
 from app.forge.ui.look import app_look
 from app.forge.ui.queue_parts import OPTION_LABELS, fits
-from app.forge.ui.queue_rows import Kind
-from app.forge.ui.rule_rows import check_lines, last_name, made_name, name_of
+from app.forge.core.queue_rows import Kind
+from app.forge.core.rule_rows import check_lines, last_name, made_name, name_of
 from app.forge.ui.settings_naming import (
     SAMPLE_EPISODE,
     SAMPLE_EXTENSION,

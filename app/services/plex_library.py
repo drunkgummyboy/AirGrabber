@@ -329,17 +329,20 @@ class PlexLibraryService:
         films = tuple(title for title in titles if title.kind == "movie")
         return LibraryContents(shows=shows, films=films, checked_at=checked_at)
 
-    async def continue_watching(self, shelf: Shelf | None = None) -> list[PlexContinue]:
+    async def continue_watching(
+        self, shelf: Shelf | None = None, *, profile_id: int | None = None
+    ) -> list[PlexContinue]:
         """The shelf's Continue watching row: Plex's (PlexService.continue_watching), or on
-        Downloaded the folder library's for the selected person; none for a shelf that isn't
-        on. Raises PlexError."""
+        Downloaded the folder library's for `profile_id` (a device's person; without it the
+        selected person); none for a shelf that isn't on. Raises PlexError."""
         chosen = self._shelf(shelf)
         if chosen == "plex":
             return await self._plex.continue_watching()
         folders = self._folder_library()
         if chosen != "downloaded" or folders is None:
             return []
-        return await folders.continue_watching(profile_id=self._person())
+        person = profile_id if profile_id is not None else self._person()
+        return await folders.continue_watching(profile_id=person)
 
     async def follow(self, title: PlexTitle, *, profile_id: int) -> bool:
         """Follow a show from Plex; whether it was added. A show AirGrabber didn't know yet has

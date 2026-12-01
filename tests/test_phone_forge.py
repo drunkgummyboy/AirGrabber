@@ -129,6 +129,16 @@ class Profiles:
         return None if self.gone else object()
 
 
+class FakeOwnerWaits:
+    """OwnerWaits' `waiting` (app/forge/core/owner_waits.py): what waits for the owner."""
+
+    def __init__(self) -> None:
+        self.files: list[Any] = []
+
+    async def waiting(self) -> list[Any]:
+        return list(self.files)
+
+
 class ForgeOverPhoneCase(RenamerTestCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -152,6 +162,7 @@ class ForgeOverPhoneCase(RenamerTestCase):
             rules=self.rules,
             aside_place=None,
             band_naming={},
+            owner_waits=FakeOwnerWaits(),
         )
         self.runtime = SimpleNamespace(services=self.forge_services, reason="")
         self.profiles = Profiles()
@@ -210,13 +221,29 @@ class ForgeOverPhoneCase(RenamerTestCase):
 
 
 class ListTest(ForgeOverPhoneCase):
+    async def test_ready_lists_what_waits_for_the_owner(self) -> None:
+        from app.forge.core.owner_waits import WaitingFile
+        from app.forge.models.media import MediaKind
+
+        self.forge_services.owner_waits.files = [
+            WaitingFile(
+                id=7, key="k" * 32, file_name="Heat.1995.mkv", title="Heat (1995)",
+                kind=MediaKind.MOVIE, why="manual", rule_id=2, rule_name="", moves=True,
+                folders=("Movies", "Heat (1995)"), new_name="Heat (1995).mkv",
+            )
+        ]
+        (row,) = (await self.listing())["ready"]
+        self.assertEqual((row["id"], row["path_key"], row["why"]), (7, "k" * 32, "manual"))
+        self.assertNotIn("key", row)
+        self.assertEqual(row["folders"], ["Movies", "Heat (1995)"])
+
     async def test_only_watched_items_are_listed(self) -> None:
         dropped = await self.dropped(SHOW_NAME)
         self.assertIs(dropped.status, ItemStatus.NEEDS_CHOICE)
         other = await self.dropped(SHOW_NAME_2)
         self.queue.hold(other.id, "held by hand")
         body = await self.listing()
-        self.assertEqual(body, {"state": "ready", "waiting": [], "elsewhere": []})
+        self.assertEqual(body, {"state": "ready", "ready": [], "waiting": [], "elsewhere": []})
 
     async def test_needs_choice_goes_in_waiting_and_held_or_error_in_elsewhere(self) -> None:
         waiting, held, failed, ready = await self.watched(
@@ -269,7 +296,7 @@ class ListTest(ForgeOverPhoneCase):
     async def test_forge_not_started_says_starting(self) -> None:
         self.runtime.services = None
         self.assertEqual(
-            await self.listing(), {"state": "starting", "waiting": [], "elsewhere": []}
+            await self.listing(), {"state": "starting", "waiting": [], "elsewhere": [], "ready": []}
         )
         for reply in (await self.search(1), await self.choose("1", kind="movie", path_key="x")):
             self.assertEqual(reply.status, 503)

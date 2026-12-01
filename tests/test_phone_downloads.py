@@ -15,8 +15,11 @@ from unittest import mock
 from app.config import AppPaths
 from app.indexers.base import BaseIndexer
 from app.models import (
+    CalendarEntry,
     DownloadRecord,
     DownloadState,
+    Episode,
+    GivenUp,
     GrabOutcome,
     GrabResult,
     GrabTarget,
@@ -36,7 +39,7 @@ from app.services.phone.suggestions import Suggestions
 from app.services.quick_download import SEARCH_TIMEOUT, QuickDownloadService
 from app.services.remote import RemoteError
 from app.services.search import TorrentSearchService
-from tests.test_phone_coming_up import DUNE, NOW, SEVERANCE, TODAY, PhoneCase, episode, film
+from tests.test_phone_coming_up import DUNE, NOW, SEVERANCE, TODAY, PhoneCase, episode, film, show
 from tests.test_search import MIB, fake, release
 
 SENT = GrabResult(outcome=GrabOutcome.SENT, message="Sent to qBittorrent")
@@ -295,6 +298,51 @@ class FoundTests(DownloadsCase):
         self.grabs.grab.assert_not_awaited()
 
 
+class GivenUpTests(DownloadsCase):
+    """The Downloads page's "Couldn't find automatically" Choose… (2026-11-30): whoever's list it is on."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        other_show = show(id=777, name="Gold Rush")
+        aired = Episode(id=501, show_id=777, season=17, number=1, air_date=date(2026, 11, 1))
+        items = (
+            GivenUp(label="Gold Rush S17E01", episode=CalendarEntry(show=other_show, episode=aired, is_tracked=True)),
+            GivenUp(label="Dune (2021)", movie=film()),
+        )
+
+        async def listing() -> tuple[GivenUp, ...]:
+            return items
+
+        self.listing = listing
+        self.use_sources(self.good("Gold.Rush.S17E01.1080p.WEB.x264-GROUP", h=1))
+
+    def use_indexers(self, *indexers: BaseIndexer, timeout: float = SEARCH_TIMEOUT) -> None:
+        super().use_indexers(*indexers, timeout=timeout)
+        if hasattr(self, "listing"):
+            self.service._given_up = self.listing
+
+    async def test_choose_lists_the_titles_releases(self) -> None:
+        reply = await self.post("/v1/releases", {"kind": "given_up", "key": "episode:501"})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual([item["title"] for item in reply.body["releases"]],
+                         ["Gold.Rush.S17E01.1080p.WEB.x264-GROUP"])
+        ref = reply.body["releases"][0]["ref"]
+        grabbed = await self.post("/v1/grab", {"kind": "given_up", "key": "episode:501", "ref": ref})
+        self.assertEqual(grabbed.status, 200, grabbed.body)
+        self.assertEqual(
+            self.grabs.grab.await_args.args[1],
+            GrabTarget(media_type=MediaType.TV, media_id=777, season=17, episode=1),
+        )
+
+    async def test_a_film_and_a_key_thats_gone(self) -> None:
+        self.use_sources(self.good("Dune.2021.1080p.BluRay.x264-GROUP", h=2))
+        film_reply = await self.post("/v1/releases", {"kind": "given_up", "key": f"movie:{DUNE}"})
+        self.assertEqual(film_reply.status, 200, film_reply.body)
+        gone = await self.post("/v1/releases", {"kind": "given_up", "key": "episode:999"})
+        self.assertEqual((gone.status, gone.body["error"]), (410, "no_longer_there"))
+        self.assertEqual((await self.post("/v1/releases", {"kind": "given_up", "key": 5})).status, 400)
+
+
 class ChoosingTests(DownloadsCase):
     async def choose(self) -> list[dict[str, Any]]:
         reply = await self.post("/v1/releases", EPISODE_BODY)
@@ -312,7 +360,10 @@ class ChoosingTests(DownloadsCase):
         for secret in ("SECRET", "magnet", "http", "btih", "a" * 40):
             self.assertNotIn(secret, text)
         for item in reply.body["releases"]:
-            self.assertEqual(set(item), {"ref", "title", "source", "size_bytes", "seeders"})
+            self.assertEqual(
+                set(item) - {"reason"},  # the ★ one also says why (2026-12-01)
+                {"ref", "title", "source", "size_bytes", "seeders", "leechers", "published_at", "recommended"},
+            )
 
     async def test_they_come_in_pick_best_order_best_first(self) -> None:
         best = self.good(h=1, seeders=5)
@@ -339,6 +390,19 @@ class ChoosingTests(DownloadsCase):
             [item["title"] for item in await self.choose()],
             [GOOD, "Severance.S02E01-E02.1080p.WEB.x264-PACK"],
         )
+
+    async def test_the_windows_star_and_site_chips(self) -> None:
+        """2026-11-30 (hello's `title_more`): ★ on what a tap would take; each source's chip."""
+        best = self.good(h=1, seeders=50, leechers=7)
+        self.use_sources(best, self.good("Severance.S02E01.720p.WEB.x264-GROUP", h=2, seeders=900))
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        first, second = reply.body["releases"]
+        self.assertEqual((first["recommended"], first["leechers"]), (True, 7))
+        self.assertEqual(first["reason"], "1080p, lots of seeders, normal size")  # the window's words
+        self.assertFalse(second["recommended"])
+        self.assertNotIn("reason", second)
+        (site,) = reply.body["sites"]
+        self.assertEqual((site["name"], site["state"], site["count"]), ("one", "found", 2))
 
     async def test_nothing_found_says_so(self) -> None:
         self.use_sources()

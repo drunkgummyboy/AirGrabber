@@ -300,6 +300,48 @@ NL: dict[str, str] = {
     "Install Prowlarr": "Prowlarr installeren",
     "Use Prowlarr": "Prowlarr gebruiken",
     "Open Prowlarr": "Prowlarr openen",
+    # app/services/library_setup.py, app/ui/library_setup_dialog.py (Set up my library)
+    'Media': 'Media',
+    'The Downloads, Series and Movies folders are there.': 'De mappen Downloads, Series en Films staan klaar.',
+    "AirGrabber couldn't make the folders there, so choose another place.":
+        'AirGrabber kon de mappen daar niet maken, dus kies een andere plek.',
+    'Finished downloads: the Downloads folder.': 'Klaar met downloaden: de map Downloads.',
+    "Settings › Folders counts what's in Series and Movies.": 'Instellingen › Mappen telt wat er in Series en Films staat.',
+    "Series and Movies couldn't be read yet, so they aren't counted yet.":
+        'Series en Films konden nog niet worden gelezen, dus ze tellen nog niet mee.',
+    "MediaForge sorts what lands in Downloads: series into Series, films into Movies. What's there already waits for you on MediaForge's page.":
+        'MediaForge sorteert wat in Downloads binnenkomt: series naar Series, films naar Films. Wat er al staat, wacht op je op de pagina van MediaForge.',
+    "MediaForge can't run ({reason}), so nothing is sorted automatically.":
+        'MediaForge kan niet draaien ({reason}), dus er wordt niets vanzelf gesorteerd.',
+    'not available': 'niet beschikbaar',
+    'qBittorrent saves its downloads in the Downloads folder.': 'qBittorrent bewaart zijn downloads in de map Downloads.',
+    "Close qBittorrent to finish: AirGrabber sets its download folder as soon as it's closed.":
+        'Sluit qBittorrent om af te ronden: AirGrabber stelt zijn downloadmap in zodra het gesloten is.',
+    "qBittorrent's download folder couldn't be changed: set it to {folder} in qBittorrent, Tools › Options › Downloads.":
+        'De downloadmap van qBittorrent kon niet worden aangepast: stel die in op {folder} in qBittorrent, Extra › Opties › Downloads.',
+    "Set {program}'s download folder to {folder} in {program} itself (its Options or Preferences, under Downloads).":
+        'Stel de downloadmap van {program} in op {folder} in {program} zelf (bij Opties of Voorkeuren, onder Downloads).',
+    '{program} runs on another device: set its download folder there to {folder} (as that device sees it).':
+        '{program} draait op een ander apparaat: stel daar de downloadmap in op {folder} (zoals dat apparaat hem ziet).',
+    "AirGrabber saves the .torrent files in Downloads. Set your torrent program's download folder to {folder} too.":
+        'AirGrabber bewaart de .torrent-bestanden in Downloads. Stel de downloadmap van je torrentprogramma ook in op {folder}.',
+    'your torrent program': 'je torrentprogramma',
+    'Set up my library': 'Mijn bibliotheek instellen',
+    'Set up my library…': 'Mijn bibliotheek instellen…',
+    'AirGrabber makes three folders in one place and sets everything up to use them: downloads arrive in Downloads, and MediaForge sorts them into Series and Movies. Folders that are there already are used as they are.':
+        'AirGrabber maakt drie mappen op één plek en stelt alles in om ze te gebruiken: downloads komen in Downloads, en MediaForge sorteert ze naar Series en Films. Mappen die er al zijn, worden gebruikt zoals ze zijn.',
+    'Where': 'Waar',
+    '{size} free': '{size} vrij',
+    'Choose a place for your library.': 'Kies een plek voor je bibliotheek.',
+    'What will be there:': 'Wat er komt:',
+    'Set up': 'Instellen',
+    'Setting up your library…': 'Je bibliotheek wordt ingesteld…',
+    'Start with one folder': 'Begin met één map',
+    'New to this? AirGrabber makes Downloads, Series and Movies in one place, and sets them up here, in MediaForge and in your torrent program.':
+        'Nieuw hiermee? AirGrabber maakt Downloads, Series en Films op één plek, en stelt ze hier, in MediaForge en in je torrentprogramma in.',
+    'New to this? Let AirGrabber make your folders.': 'Nieuw hiermee? Laat AirGrabber je mappen maken.',
+    'Settings › Folders › Set up my library… makes Downloads, Series and Movies in one place and sets everything up.':
+        'Instellingen › Mappen › Mijn bibliotheek instellen… maakt Downloads, Series en Films op één plek en regelt de rest.',
     # app/ui/torrent_app_status.py
     "✓ {name} found": "✓ {name} gevonden",
     "Use qBittorrent instead": "In plaats daarvan qBittorrent gebruiken",
@@ -1275,6 +1317,29 @@ NL: dict[str, str] = {
     "Downloading update…": "Update downloaden…",
     "Installing update…": "Update installeren…",
     "Could not unpack the update.": "Kon de update niet uitpakken.",
+    "Close {player} first, then try again.": "Sluit eerst {player} en probeer het dan opnieuw.",
+    # The desktop app's download (app/services/desktop_app.py, stage 5).
+    "The AirGrabber app's download doesn't match its checksum.": (
+        "De download van de AirGrabber-app klopt niet met zijn controlesom."
+    ),
+    "The AirGrabber app couldn't be unpacked.": "De AirGrabber-app kon niet worden uitgepakt.",
+    "The AirGrabber app couldn't be downloaded (HTTP {status}).": (
+        "De AirGrabber-app kon niet worden gedownload (HTTP {status})."
+    ),
+    "The AirGrabber app's download is too large.": "De download van de AirGrabber-app is te groot.",
+    "The AirGrabber app couldn't be downloaded.": "De AirGrabber-app kon niet worden gedownload.",
+    "The AirGrabber app's download was cut short.": (
+        "De download van de AirGrabber-app is afgebroken."
+    ),
+    "The AirGrabber app's download has an unexpected layout.": (
+        "De download van de AirGrabber-app is anders opgebouwd dan verwacht."
+    ),
+    "The AirGrabber app's download contains unsafe paths.": (
+        "De download van de AirGrabber-app bevat onveilige paden."
+    ),
+    "The update's AirGrabber app couldn't be downloaded, so it is tried again later.": (
+        "De AirGrabber-app van de update kon niet worden gedownload, dus het wordt later opnieuw geprobeerd."
+    ),
     "Download failed: GitHub answered HTTP {status}.":
         "Downloaden mislukt: GitHub antwoordde met HTTP {status}.",
     "Download failed: the archive is unexpectedly large.":
@@ -1469,10 +1534,8 @@ NL: dict[str, str] = {
     "Libraries:": "Bibliotheken:",
     "Server:": "Server:",
     "Play in": "Afspelen in",
-    "AirGrabber's player": "De speler van AirGrabber",
-    "AirGrabber player": "AirGrabber-speler",
-    "Offer AirGrabber's player in Explorer's \"Open with\" for any video":
-        "Bied de speler van AirGrabber aan bij \"Openen met\" in Verkenner, voor elke video",
+    "Offer {player} in Explorer's \"Open with\" for any video":
+        "Bied {player} aan bij \"Openen met\" in Verkenner, voor elke video",
     "That video isn't there any more.": "Die video is er niet meer.",
     "Finding the file…": "Het bestand wordt gezocht…",
     "That isn't a video file.": "Dat is geen videobestand.",
@@ -1690,6 +1753,9 @@ NL: dict[str, str] = {
     "Pausing with the space bar shows the pause sign, also while the controls are hidden.":
         "Pauzeren met de spatiebalk toont het pauzeteken, ook als de knoppen verborgen zijn.",
     "The mini player button has a new icon.": "De knop van de minispeler heeft een nieuw pictogram.",
+    "The player has its own name and look: Beam.": "De speler heeft een eigen naam en uiterlijk: Beam.",
+    "Beam's controls and pop-ups are see-through glass with a warm orange touch.":
+        "De bediening en pop-ups van Beam zijn doorzichtig glas met een warm oranje accent.",
     "Find subtitles… now also works for a video you opened from Windows Explorer.":
         "Ondertitels vinden… werkt nu ook voor een video die je vanuit Windows Verkenner opende.",
     "Settings › Torrent program can use qBittorrent instead of another program, such as Deluge, so Downloads follows them.":
@@ -2081,12 +2147,12 @@ NL: dict[str, str] = {
     "Pick shows to follow…": "Kies series om te volgen…",
     "+ Pick shows…": "+ Series kiezen…",
     # The phone connection (app/services/phone)
-    "AirGrabber couldn't read that request, so try again or update the Companion app.":
-        "AirGrabber kon dat verzoek niet lezen, dus probeer het opnieuw of werk de Companion-app bij.",
+    "AirGrabber couldn't read that request, so try again or update the AirGrabber app.":
+        "AirGrabber kon dat verzoek niet lezen, dus probeer het opnieuw of werk de AirGrabber-app bij.",
     "This phone isn't connected to AirGrabber any more, so connect it again from AirGrabber's Settings.":
         "Deze telefoon is niet meer verbonden met AirGrabber, dus verbind hem opnieuw via de instellingen van AirGrabber.",
-    "AirGrabber doesn't know that request, so update AirGrabber and the Companion app.":
-        "AirGrabber kent dat verzoek niet, dus werk AirGrabber en de Companion-app bij.",
+    "AirGrabber doesn't know that request, so update AirGrabber here and the app on your phone.":
+        "AirGrabber kent dat verzoek niet, dus werk AirGrabber hier en de app op je telefoon bij.",
     "Something went wrong in AirGrabber, so try again in a moment.":
         "Er ging iets mis in AirGrabber, dus probeer het zo opnieuw.",
     "Windows wouldn't give the phone connection a network port, so restart your PC and try again.":
@@ -2135,9 +2201,9 @@ NL: dict[str, str] = {
     "Connect a phone": "Telefoon verbinden",
     "On {phone}": "Op {phone}",
     "Last heard from this phone: {when}.": "Laatst gehoord van deze telefoon: {when}.",
-    "Not heard from this phone yet. It checks in when the Companion app is open at home.": "Nog niets gehoord van deze telefoon. Hij meldt zich als de Companion-app thuis openstaat.",
+    "Not heard from this phone yet. It checks in when the AirGrabber app is open at home.": "Nog niets gehoord van deze telefoon. Hij meldt zich als de AirGrabber-app thuis openstaat.",
     "Waiting to go": "Wacht om te gaan",
-    "The phone copies these from Plex the next time the Companion app is open at home.": "De telefoon kopieert deze uit Plex zodra de Companion-app weer thuis openstaat.",
+    "The phone copies these from Plex the next time the AirGrabber app is open at home.": "De telefoon kopieert deze uit Plex zodra de AirGrabber-app weer thuis openstaat.",
     "On the phone": "Op de telefoon",
     "Nothing on this phone yet. Send episodes and films from the Library page.": "Nog niets op deze telefoon. Stuur afleveringen en films vanaf de pagina Bibliotheek.",
     "Copying {percent}%": "Kopiëren {percent}%",
@@ -2182,13 +2248,13 @@ NL: dict[str, str] = {
     "No phone is connected": "Er is geen telefoon verbonden",
     "To": "Naar",
     "To {phone} ({person})": "Naar {phone} ({person})",
-    "The phone copies it from Plex the next time the Companion app is open at home.": "De telefoon kopieert het uit Plex zodra de Companion-app weer thuis openstaat.",
-    "The phone copies it from this PC the next time the Companion app is open at home.":
-        "De telefoon kopieert het van deze pc zodra de Companion-app weer thuis openstaat.",
+    "The phone copies it from Plex the next time the AirGrabber app is open at home.": "De telefoon kopieert het uit Plex zodra de AirGrabber-app weer thuis openstaat.",
+    "The phone copies it from this PC the next time the AirGrabber app is open at home.":
+        "De telefoon kopieert het van deze pc zodra de AirGrabber-app weer thuis openstaat.",
     "Already on this phone or on its way.": "Staat al op deze telefoon of is onderweg.",
     "Phone-sized: about 5 GB in 1080p instead of the whole 4K film": "Telefoonformaat: zo'n 5 GB in 1080p in plaats van de hele 4K-film",
-    "This PC makes the smaller copy now, and the phone copies it from here the next time the Companion app is open at home.":
-        "Deze pc maakt de kleinere kopie nu, en de telefoon kopieert die van hier zodra de Companion-app weer thuis openstaat.",
+    "This PC makes the smaller copy now, and the phone copies it from here the next time the AirGrabber app is open at home.":
+        "Deze pc maakt de kleinere kopie nu, en de telefoon kopieert die van hier zodra de AirGrabber-app weer thuis openstaat.",
     "Making it phone-sized {percent}%": "Telefoonformaat maken {percent}%",
     "Phone-sized, ready": "Telefoonformaat, klaar",
     "Phone-sized": "Telefoonformaat",
@@ -2201,9 +2267,9 @@ NL: dict[str, str] = {
     "Get the phone app": "De telefoonapp downloaden",
     "Later": "Later",
     "Get the phone app…": "Telefoonapp downloaden…",
-    "Point your phone's camera at this code to download the Companion app, then open the file to install it. Your phone may warn that the app isn't from the Play Store: that's expected.":
-        "Richt de camera van je telefoon op deze code om de Companion-app te downloaden, en open het bestand om hem te installeren. Je telefoon waarschuwt misschien dat de app niet uit de Play Store komt: dat hoort zo.",
-    "Open this link on your phone to download the Companion app:": "Open deze link op je telefoon om de Companion-app te downloaden:",
+    "Point your phone's camera at this code to download the AirGrabber app, then open the file to install it. Your phone may warn that the app isn't from the Play Store: that's expected.":
+        "Richt de camera van je telefoon op deze code om de AirGrabber-app te downloaden, en open het bestand om hem te installeren. Je telefoon waarschuwt misschien dat de app niet uit de Play Store komt: dat hoort zo.",
+    "Open this link on your phone to download the AirGrabber app:": "Open deze link op je telefoon om de AirGrabber-app te downloaden:",
     "Reading the episodes from Plex…": "De afleveringen uit Plex lezen…",
     "Plex didn't answer, so try again in a moment.": "Plex antwoordde niet, dus probeer het zo nog eens.",
     "Plex has no episodes of this show.": "Plex heeft geen afleveringen van deze serie.",
@@ -2223,13 +2289,13 @@ NL: dict[str, str] = {
     "Follow": "Volgen",
     "Following": "Volgend",
     "Check now": "Nu controleren",
-    "Scan this with the Companion app": "Scan dit met de Companion-app",
+    "Scan this with the AirGrabber app": "Scan dit met de AirGrabber-app",
     "That code has expired, so click Connect a phone for a new one.":
         "Die code is verlopen, dus klik op Telefoon verbinden voor een nieuwe.",
     "Connected phones": "Verbonden telefoons",
     "No phones are connected yet.": "Er zijn nog geen telefoons verbonden.",
-    "The Companion app on your phone reaches AirGrabber over your home network, never from outside it.":
-        "De Companion-app op je telefoon bereikt AirGrabber via je thuisnetwerk, nooit van buitenaf.",
+    "The AirGrabber app on your phone reaches AirGrabber over your home network, never from outside it.":
+        "De AirGrabber-app op je telefoon bereikt AirGrabber via je thuisnetwerk, nooit van buitenaf.",
     "The person this phone follows was removed from AirGrabber, so connect the phone again from AirGrabber's Settings.":
         "De persoon die deze telefoon volgt is uit AirGrabber verwijderd, dus verbind de telefoon opnieuw via de Instellingen van AirGrabber.",
     "The shortlist is full, so clear it first.":
@@ -2254,8 +2320,8 @@ NL: dict[str, str] = {
         "AirGrabber biedt die kwaliteit niet aan, dus kies een andere.",
     "Choose at least one subtitle language that AirGrabber offers.":
         "Kies minstens één ondertiteltaal die AirGrabber aanbiedt.",
-    "AirGrabber couldn't read that pause time, so try again or update the Companion app.":
-        "AirGrabber kon die pauzetijd niet lezen, dus probeer het opnieuw of werk de Companion-app bij.",
+    "AirGrabber couldn't read that pause time, so try again or update the AirGrabber app.":
+        "AirGrabber kon die pauzetijd niet lezen, dus probeer het opnieuw of werk de AirGrabber-app bij.",
     "That person isn't in AirGrabber any more, so choose someone else.":
         "Die persoon staat niet meer in AirGrabber, dus kies iemand anders.",
     "AirGrabber couldn't use that setting, so try another one.":
@@ -2273,11 +2339,44 @@ NL: dict[str, str] = {
         "Er is niets gevonden met die naam, dus probeer andere woorden.",
     "AirGrabber couldn't search just now, so try again in a moment.":
         "AirGrabber kon nu niet zoeken, dus probeer het zo nog eens.",
+    # app/services/phone/settings.py (the size limits)
+    "A size is a number of GB above 0, and the smallest can't be more than the largest.":
+        "Een grootte is een aantal GB boven 0, en de kleinste mag niet groter zijn dan de grootste.",
+    # app/services/phone/downloads.py (Library's Upgrade)
+    "That film isn't below 1080p in your library any more, so refresh the Library.":
+        "Die film staat niet meer onder 1080p in je bibliotheek, dus ververs de Bibliotheek.",
+    # app/services/phone/pc_settings.py
+    "Tick at least one preset for the menu.": "Vink minstens één voorinstelling aan voor het menu.",
+    "The right-click menu couldn't be changed, so try again.":
+        "Het rechtsklikmenu kon niet worden aangepast, dus probeer het nog eens.",
+    "Only AirGrabber on a Windows PC has this setting.":
+        "Alleen AirGrabber op een Windows-pc heeft deze instelling.",
+    # app/services/phone/discover.py
+    "AirGrabber couldn't reach TMDB just now, so try again in a moment.":
+        "AirGrabber kon TMDB nu niet bereiken, dus probeer het zo nog eens.",
     "You already follow {title}.": "Je volgt {title} al.",
     "You follow {title} now.": "Je volgt {title} nu.",
     # app/services/phone/shows.py
     "You don't follow that show, so follow it first.":
         "Je volgt die serie niet, dus volg hem eerst.",
+    "There's nothing to undo for that show any more.":
+        "Er valt voor die serie niets meer ongedaan te maken.",
+    "That show isn't in your library any more, so refresh the Library.":
+        "Die serie staat niet meer in je bibliotheek, dus vernieuw de Bibliotheek.",
+    "AirGrabber can't use qBittorrent instead here, so change the torrent program in Settings.":
+        "AirGrabber kan hier geen qBittorrent gebruiken, dus kies het torrentprogramma in Instellingen.",
+    "Only AirGrabber's player on this PC can ask for that.":
+        "Alleen de speler van AirGrabber op deze pc kan daarom vragen.",
+    "Subtitles for a file from Explorer can only be found on Windows.":
+        "Ondertitels voor een bestand uit Verkenner kunnen alleen op Windows worden gezocht.",
+    "That's a lot of subtitle searches at once, so wait a minute.":
+        "Dat zijn veel ondertitelzoekacties tegelijk, dus wacht even.",
+    "MediaForge isn't running, so subtitles can't be found right now.":
+        "MediaForge draait niet, dus er kunnen nu geen ondertitels worden gezocht.",
+    "Windows couldn't open that folder, so try again.":
+        "Windows kon die map niet openen, dus probeer het opnieuw.",
+    "AirGrabber can't use that choice, so pick another.":
+        "AirGrabber kan die keuze niet gebruiken, dus kies een andere.",
     "AirGrabber couldn't find {name} on TMDB.": "AirGrabber kon {name} niet vinden op TMDB.",
     "AirGrabber couldn't find that title on TMDB.":
         "AirGrabber kon die titel niet vinden op TMDB.",
@@ -2373,14 +2472,42 @@ NL: dict[str, str] = {
     "▶ Playing {name}.": "▶ {name} speelt af.",
     "Plex didn't answer, so your place isn't saved there right now.":
         "Plex antwoordde niet, dus waar je bent wordt daar nu niet bewaard.",
-    "AirGrabber's player needs VLC installed (64-bit), so this opens in VLC.":
-        "De speler van AirGrabber heeft VLC (64-bit) nodig, dus dit opent in VLC.",
-    "AirGrabber's player needs VLC installed (64-bit), so this opens in your video player.":
-        "De speler van AirGrabber heeft VLC (64-bit) nodig, dus dit opent in je videospeler.",
-    "AirGrabber's player didn't start, so this opens in VLC.":
-        "De speler van AirGrabber startte niet, dus dit opent in VLC.",
-    "AirGrabber's player didn't start, so this opens in your video player.":
-        "De speler van AirGrabber startte niet, dus dit opent in je videospeler.",
+    "{player} needs VLC installed (64-bit), so this opens in VLC.":
+        "{player} heeft VLC (64-bit) nodig, dus dit opent in VLC.",
+    "{player} needs VLC installed (64-bit), so this opens in your video player.":
+        "{player} heeft VLC (64-bit) nodig, dus dit opent in je videospeler.",
+    "{player} couldn't be started, so this opens in VLC.":
+        "{player} kon niet starten, dus dit opent in VLC.",
+    "{player} couldn't be started, so this opens in your video player.":
+        "{player} kon niet starten, dus dit opent in je videospeler.",
+    "{player} couldn't be started.":
+        "{player} kon niet starten.",
+    "That's a lot of subtitle searches at once. Try again in a minute.":
+        "Dat zijn veel zoekacties naar ondertitels tegelijk. Probeer het over een minuut nog eens.",
+    "{player} needs VLC installed (64-bit).":
+        "{player} heeft VLC (64-bit) nodig.",
+    "The folder with this video didn't answer in time. Try again in a moment.":
+        "De map met deze video antwoordde niet op tijd. Probeer het zo nog eens.",
+    "AirGrabber has no library to play from: connect Plex or count your own folders.":
+        "AirGrabber heeft geen bibliotheek om uit af te spelen: koppel Plex of tel je eigen mappen.",
+    "AirGrabber doesn't know this PC any more. Connect it again in the AirGrabber app.":
+        "AirGrabber kent deze pc niet meer. Verbind hem opnieuw in de AirGrabber-app.",
+    "This isn't the AirGrabber you connected to, so nothing was sent to it.":
+        "Dit is niet de AirGrabber waarmee je verbonden bent, dus er is niets naartoe gestuurd.",
+    "AirGrabber didn't answer. Is it running?":
+        "AirGrabber antwoordde niet. Draait het?",
+    "AirGrabber's answer couldn't be read. Update AirGrabber and the player together.":
+        "Het antwoord van AirGrabber kon niet worden gelezen. Werk AirGrabber en de speler samen bij.",
+    "This player can't do that yet.":
+        "Deze speler kan dat nog niet.",
+    "Plex didn't answer, so this can't play right now. Try again in a moment.":
+        "Plex antwoordde niet, dus dit kan nu niet spelen. Probeer het zo nog eens.",
+    "AirGrabber's app isn't installed, so the file wasn't added to MediaForge.":
+        "De app van AirGrabber is niet geïnstalleerd, dus het bestand is niet aan MediaForge toegevoegd.",
+    "AirGrabber didn't open, so the file wasn't added to MediaForge.":
+        "AirGrabber ging niet open, dus het bestand is niet aan MediaForge toegevoegd.",
+    "AirGrabber didn't take the file for MediaForge.":
+        "AirGrabber nam het bestand niet aan voor MediaForge.",
     "MediaForge is off, so subtitles can't be found.":
         "MediaForge staat uit, dus er kunnen geen ondertitels worden gevonden.",
     "OpenSubtitles has no subtitles in that language for this video.":
@@ -2524,4 +2651,78 @@ NL: dict[str, str] = {
         "AirGrabber leest Plex elk half uur; Instellingen → Plex en bibliotheek → Nu controleren leest het meteen.",
     "AirGrabber reads your folders every 6 hours; Settings → Folders → Check now reads them at once.":
         "AirGrabber leest je mappen elke 6 uur; Instellingen → Mappen → Nu controleren leest ze meteen.",
+    # Settings in the app: the Plex page (app/services/phone/plex_setup.py).
+    "Plex doesn't list that server any more, so choose another one.":
+        "Plex noemt die server niet meer, dus kies een andere.",
+    "That library isn't on the Plex server any more, so check again.":
+        "Die bibliotheek staat niet meer op de Plex-server, dus controleer opnieuw.",
+    "AirGrabber isn't signed in to Plex, so sign in first.":
+        "AirGrabber is niet aangemeld bij Plex, dus meld je eerst aan.",
+    # Settings in the app: the search sites (app/services/phone/search_sites.py).
+    "That isn't a full address like http://192.168.1.10:9696, so check it.":
+        "Dat is geen volledig adres zoals http://192.168.1.10:9696, dus controleer het.",
+    "AirGrabber couldn't use that list, so check it and try again.":
+        "AirGrabber kon die lijst niet gebruiken, dus controleer hem en probeer het opnieuw.",
+    # Settings in the app: the folders (app/services/phone/folder_setup.py).
+    "AirGrabber can't find that folder, so choose another one.":
+        "AirGrabber kan die map niet vinden, dus kies een andere.",
+    "AirGrabber counts what's in these folders, so it keeps one: switch counting off first.":
+        "AirGrabber telt wat er in deze mappen staat en houdt er dus één: zet het tellen eerst uit.",
+    "Add a Series or Movies folder first, then switch counting on.":
+        "Voeg eerst een map voor series of films toe en zet dan het tellen aan.",
+    # Settings in the app: the download program (app/services/phone/download_program.py).
+    "That isn't a full address like http://192.168.1.10:8080, so check it.":
+        "Dat is geen volledig adres zoals http://192.168.1.10:8080, dus controleer het.",
+    "This AirGrabber can't download that way, so choose another one.":
+        "Deze AirGrabber kan niet op die manier downloaden, dus kies een andere.",
+    "AirGrabber set this qBittorrent up itself, so change it on the PC.":
+        "AirGrabber heeft deze qBittorrent zelf ingesteld, dus wijzig hem op de pc.",
+    # Stage 4: playing through the server (app/services/phone/play.py).
+    "AirGrabber can't find that video any more, so choose another one.":
+        "AirGrabber kan die video niet meer vinden, dus kies een andere.",
+    # The Downloads page in the app (app/services/phone/downloads_page.py).
+    "Only the AirGrabber app on this PC can stop or restart its server.":
+        "Alleen de AirGrabber-app op deze pc kan de server stoppen of herstarten.",
+    "This AirGrabber can't be stopped or restarted from the app.":
+        "Deze AirGrabber kan niet vanuit de app worden gestopt of herstart.",
+    "This AirGrabber can't update itself, so update it another way (a new image, or the PC).":
+        "Deze AirGrabber kan zichzelf niet bijwerken, dus werk hem op een andere manier bij (een nieuwe image, of de pc).",
+    "There's no newer AirGrabber to install.":
+        "Er is geen nieuwere AirGrabber om te installeren.",
+    "There's no earlier version to go back to.":
+        "Er is geen eerdere versie om naar terug te gaan.",
+    "AirGrabber couldn't note that it should go back, so try again.":
+        "AirGrabber kon niet noteren dat hij terug moet, dus probeer het opnieuw.",
+    "The key works.": "De sleutel werkt.",
+    "TMDB doesn't accept that key, so check it.":
+        "TMDB accepteert die sleutel niet, dus controleer hem.",
+    "Fill it in first, then check it.": "Vul het eerst in en controleer het dan.",
+    "Signed in to OpenSubtitles.": "Aangemeld bij OpenSubtitles.",
+    "OpenSubtitles can't be reached just now, so try again in a moment.":
+        "OpenSubtitles is nu niet bereikbaar, dus probeer het zo nog eens.",
+    "That phone isn't connected to AirGrabber any more.":
+        "Die telefoon is niet meer met AirGrabber verbonden.",
+    "AirGrabber doesn't have that title any more, so look again.":
+        "AirGrabber heeft die titel niet meer, dus kijk opnieuw.",
+    "Only a 4K film can go phone-sized, on a PC that makes those copies.":
+        "Alleen een 4K-film kan telefoonformaat krijgen, op een pc die zulke kopieën maakt.",
+    "AirGrabber is still busy with the last import, so wait for it to finish.":
+        "AirGrabber is nog bezig met de vorige import, dus wacht tot die klaar is.",
+    "Connect Plex or count your own folders first, so AirGrabber knows what you have.":
+        "Koppel eerst Plex of laat je eigen mappen tellen, zodat AirGrabber weet wat je hebt.",
+    "Use the Sonarr address on your home network, such as http://192.168.1.10:8989.":
+        "Gebruik het Sonarr-adres op je thuisnetwerk, zoals http://192.168.1.10:8989.",
+    "AirGrabber couldn't make the report file just now, so try again.":
+        "AirGrabber kon het rapportbestand nu niet maken, dus probeer het opnieuw.",
+    "That download isn't on the list any more, so look again.":
+        "Die download staat niet meer in de lijst, dus kijk opnieuw.",
+    "AirGrabber can't tell that download's release group.":
+        "AirGrabber kan de releasegroep van die download niet zien.",
+    # MediaForge's pages in the app (app/services/phone/forge_pages.py, folder_setup.py).
+    "That run isn't in MediaForge's History any more.":
+        "Die ronde staat niet meer in de geschiedenis van MediaForge.",
+    "That rule isn't there any more, so open the page again.":
+        "Die regel bestaat niet meer, dus open de pagina opnieuw.",
+    "Add that folder to the list first, then sort into it.":
+        "Voeg die map eerst aan de lijst toe en sorteer er dan in.",
 }

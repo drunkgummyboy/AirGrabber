@@ -46,6 +46,8 @@ from app.ui.get_started import (
     tmdb_picks,
 )
 
+from tests.forge.tk import press
+
 TODAY = date(2026, 11, 2)  # a Monday
 
 
@@ -441,7 +443,7 @@ class GetStartedDialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(dialog.winfo_exists())
         dialog = await self.dialog()
         dialog.toggle(dialog.cards[("tmdb", 1)].pick)
-        dialog.event_generate("<Escape>")
+        press(dialog, "<Escape>")
         await self.settle()
         self.assertFalse(dialog.winfo_exists())
         self.assertEqual(self.discovery.tracked, [])

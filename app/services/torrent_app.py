@@ -781,6 +781,11 @@ class TorrentAppService:
             log.info("qBittorrent's settings couldn't be read (%s)", type(exc).__name__)
             return None
 
+    async def set_qbittorrent_save_path(self, folder: str) -> QBittorrentSetupResult:
+        """qBittorrent's default save folder set to `folder` in its settings file (not while
+        qBittorrent runs: RUNNING)."""
+        return await asyncio.to_thread(self._qbittorrent.set_save_path, folder)
+
     async def set_qbittorrent_look(self, on: bool) -> QBittorrentSetupResult:
         """Turn AirGrabber's look in qBittorrent on or off (not while qBittorrent runs)."""
         return await asyncio.to_thread(self._qbittorrent.set_look, on)

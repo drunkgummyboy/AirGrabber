@@ -11,6 +11,9 @@ been seen to work yet.
 - Going back on request: `ask_to_go_back` (Settings) leaves a note; the restart that follows, with the
   database closed, finds it in `before_start`.
 
+Never while a standalone player runs from this folder (app/player_host/running.py, its mutex): its
+files stay as they are and the way back waits for the next start.
+
 The version left behind is remembered (`skipped_version`) so it isn't installed again; any newer one is.
 The databases only go back when the new version changed their layout, which the old code can't read;
 the newer file then stays next to the database (`*.before-going-back`), never deleted. One thing this
@@ -227,10 +230,25 @@ def confirm_started(install_dir: Path, running: str) -> None:
             (previous / _STARTS).unlink(missing_ok=True)
 
 
+def player_open(install_dir: Path) -> bool:
+    """Whether a standalone player runs from `install_dir` (its files must not change under it).
+    Stdlib only, as this module. Never raises."""
+    try:
+        from app.player_host.running import is_running
+
+        return is_running(install_dir)
+    except Exception:
+        log.exception("Checking for an open player failed")
+        return False
+
+
 def _go_back(install_dir: Path, databases: Sequence[Path], *, asked: bool) -> bool:
     previous = install_dir / PREVIOUS_DIR
     left, back = _read(previous / _NOW), _read(previous / _WAS)
     if left is None or back is None:
+        return False
+    if player_open(install_dir):
+        log.info("A player is open: going back to %s waits for the next start", back)
         return False
     undone = previous / _UNDONE
     remove_tree(install_dir / STAGING_DIR)

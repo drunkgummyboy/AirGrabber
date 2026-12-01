@@ -11,14 +11,22 @@ import webbrowser
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 import customtkinter as ctk
 
-from app.i18n import N_, t, tn
-from app.models import ProwlarrState, ProwlarrStatus
+from app.i18n import N_, t
+from app.models import ProwlarrStatus
 from app.services import ProwlarrSetupService
-from app.services.prowlarr_setup import INSTALLING_TEXT, on_this_pc
+# The status words, shared with the desktop app's Quality & sources (app/services/prowlarr_setup.py).
+from app.services.prowlarr_setup import (
+    INSTALL_FAILED_TEXT,
+    INSTALLING_TEXT,
+    ProwlarrTone,
+    on_this_pc,
+    prowlarr_words,
+)
+from app.services.prowlarr_setup import host_port as host_port
+from app.services.prowlarr_setup import site_count as site_count
 from app.ui import theme
 from app.ui.dialog_kit import (
     BUTTON_HEIGHT,
@@ -65,51 +73,23 @@ class ProwlarrLook:
 
 
 CHECKING = ProwlarrLook(N_("Checking…"), theme.TEXT_MUTED)
-INSTALL_FAILED = ProwlarrLook(
-    N_("Couldn't install it automatically."), theme.DANGER, get_link=True
-)
+INSTALL_FAILED = ProwlarrLook(INSTALL_FAILED_TEXT, theme.DANGER, get_link=True)
+_TONES: dict[ProwlarrTone, theme.Color] = {
+    "ok": theme.SUCCESS,
+    "warn": theme.WARNING,
+    "muted": theme.TEXT_MUTED,
+}
 
 
 def prowlarr_look(status: ProwlarrStatus) -> ProwlarrLook:
-    """The status line for `status` (ProwlarrSetupService.status)."""
-    can_open = bool(status.address)
-    state = status.state
-    if state is ProwlarrState.CONNECTED_LOCAL:
-        text = t("✓ Connected to Prowlarr on this PC")
-        if status.sites is not None:
-            text += f" · {site_count(status.sites)}"
-        return ProwlarrLook(text, theme.SUCCESS, open_button=can_open)
-    if state is ProwlarrState.CONNECTED_REMOTE:
-        return ProwlarrLook(
-            t("✓ Connected to Prowlarr at {address}", address=host_port(status.address)),
-            theme.SUCCESS,
-            open_button=can_open,
-        )
-    if state is ProwlarrState.NOT_RUNNING:
-        return ProwlarrLook(
-            t(
-                "Prowlarr is installed but isn't answering. "
-                "Restart your PC, or open it from the Start menu."
-            ),
-            theme.WARNING,
-            open_button=can_open,
-        )
-    if state is ProwlarrState.NOT_INSTALLED:
-        return ProwlarrLook(t("Prowlarr isn't installed"), theme.WARNING, install_button=True)
-    return ProwlarrLook(t("Not connected"), theme.WARNING, open_button=can_open)
-
-
-def site_count(sites: int) -> str:
-    return tn("{n} site", "{n} sites", sites)
-
-
-def host_port(url: str) -> str:
-    """The 'host:port' part of `url`, never a user name or password in it."""
-    try:
-        netloc = urlsplit(url.strip()).netloc
-    except ValueError:
-        return ""
-    return netloc.rpartition("@")[2]
+    """The status line for `status` (ProwlarrSetupService.status), in the shared words."""
+    words = prowlarr_words(status)
+    return ProwlarrLook(
+        words.text,
+        _TONES[words.tone],
+        open_button=words.open_button,
+        install_button=words.install_button,
+    )
 
 
 def shows_remote_fields(url: str) -> bool:

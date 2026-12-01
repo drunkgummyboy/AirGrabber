@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from app.forge.ui.name_diff import name_changes, runs
+from app.forge.core.name_diff import name_changes, runs
 
 
 class NameChangesTests(unittest.TestCase):

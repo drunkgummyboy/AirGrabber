@@ -49,6 +49,15 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 import customtkinter as ctk
 
 from app.forge.models.match import RememberedMatch
+from app.forge.models.naming import (
+    DEFAULT_FORMAT as DEFAULT_FORMAT,
+    LANGUAGE_NAMES as LANGUAGE_NAMES,
+    LANGUAGES as LANGUAGES,
+    SAMPLE_EPISODE as SAMPLE_EPISODE,
+    SAMPLE_EXTENSION as SAMPLE_EXTENSION,
+    SAMPLE_MOVIE as SAMPLE_MOVIE,
+    SAMPLES,
+)
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia, TypeHint
 from app.forge.models.preset import Preset, PresetOptions
 from app.forge.models.settings import ForgeSettings
@@ -146,60 +155,7 @@ MATCH_SHOW = N_("{title} → {label} · show")
 MATCH_MOVIE = N_("{title} → {label} · movie")
 LOAD_FAILED = N_("MediaForge's presets couldn't be read. The log has the details.")
 
-# MediaForge's names languages (TMDB's codes), en-US by default.
-LANGUAGES: tuple[str, ...] = (
-    "en-US",
-    "en-GB",
-    "nl-NL",
-    "de-DE",
-    "fr-FR",
-    "es-ES",
-    "it-IT",
-    "pt-BR",
-    "sv-SE",
-)
-LANGUAGE_NAMES: dict[str, str] = {
-    "en-US": N_("English (US)"),
-    "en-GB": N_("English (UK)"),
-    "nl-NL": N_("Dutch"),
-    "de-DE": N_("German"),
-    "fr-FR": N_("French"),
-    "es-ES": N_("Spanish"),
-    "it-IT": N_("Italian"),
-    "pt-BR": N_("Portuguese (Brazil)"),
-    "sv-SE": N_("Swedish"),
-}
-
-DEFAULT_FORMAT = "{ny}"  # an empty format names a file by its name (year)
-SAMPLE_EXTENSION = ".mkv"
-SAMPLE_EPISODE = ResolvedMedia(
-    parsed=ParsedMedia(
-        source_name="sample.mkv",
-        kind=MediaKind.EPISODE,
-        title="VisionQuest",
-        season=1,
-        episode=2,
-        quality="1080p H.265",
-    ),
-    title="VisionQuest",
-    year=2026,
-    episode_title="Theseus",
-    match_state=MatchState.CONFIDENT,
-)
-SAMPLE_MOVIE = ResolvedMedia(
-    parsed=ParsedMedia(
-        source_name="sample.mkv", kind=MediaKind.MOVIE, title="Dune Part Two", quality="1080p H.265"
-    ),
-    title="Dune Part Two",
-    year=2024,
-    episode_title=None,
-    match_state=MatchState.CONFIDENT,
-)
-_SAMPLES: dict[TypeHint, tuple[ResolvedMedia, ...]] = {
-    TypeHint.AUTO: (SAMPLE_EPISODE, SAMPLE_MOVIE),  # Auto names both kinds
-    TypeHint.MOVIE: (SAMPLE_MOVIE,),
-    TypeHint.TV: (SAMPLE_EPISODE,),
-}
+_SAMPLES = SAMPLES  # the samples each preset type is shown on
 
 # What this section edits of ForgeSettings; Save stores only the ones changed here.
 FIELDS: tuple[str, ...] = ("series_preset", "movies_preset", "tmdb_language")

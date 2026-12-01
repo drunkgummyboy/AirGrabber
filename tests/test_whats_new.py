@@ -35,6 +35,8 @@ from app.ui.whats_new_dialog import (
 )
 from app.whats_new import FEATURES, NOTES, Feature, WhatsNew, dialog_title, whats_new
 
+from tests.forge.tk import press
+
 FAKE_NOTES = {
     "2.0.5": ("Five a", "Five b", "Five c"),
     "2.0.7": ("Seven a", "Seven b", "Seven c"),
@@ -193,14 +195,8 @@ class WhatsNewWindowTests(unittest.TestCase):
         self.assertIn("What's new in AirGrabber 2.0.5", texts)
         for line in ("One.", "Two.", "Three."):
             self.assertIn(line, texts)
-        # Tk delivers a generated key press to the window with the keyboard focus, which Windows
-        # withholds while another program is in front (a desktop in use while the tests run).
         self.assertTrue(dialog.bind("<Escape>"))
-        dialog.focus_force()
-        self.root.update()
-        if dialog.focus_get() is None:
-            self.skipTest("no keyboard focus for the test window")
-        dialog.event_generate("<Escape>")
+        press(dialog, "<Escape>")
         self.root.update()
         self.assertEqual(self.dialogs(), [])
 
@@ -415,12 +411,7 @@ class FeatureCardsTests(unittest.IsolatedAsyncioTestCase):
                 dialog = self.dialog()
                 await self.landed(dialog)
                 self.assertTrue(dialog.bind(key))
-                dialog.focus_force()
-                self.root.update()
-                if dialog.focus_get() is None:  # Windows withholds it while another program is in front
-                    dialog.destroy()
-                    continue
-                dialog.event_generate(key)
+                press(dialog, key)
                 self.root.update()
                 self.assertFalse(dialog.winfo_exists())
         dialog = self.dialog()

@@ -27,6 +27,13 @@ from urllib.parse import quote
 
 import customtkinter as ctk
 
+# The film cards' date words, shared with the desktop app's watchlist (app/services/watchlist_words.py).
+from app.services.watchlist_words import (
+    IN_CINEMAS_TEXT as IN_CINEMAS_TEXT,
+    NOT_OUT_TEXT as NOT_OUT_TEXT,
+    OUT_TO_DOWNLOAD_TEXT as OUT_TO_DOWNLOAD_TEXT,
+    release_day as release_day,
+)
 from app.i18n import N_, month_short, t
 from app.models import DiscoverShow, Movie, MovieDetails, TVDetails
 from app.models.plex import PlexShows
@@ -66,9 +73,6 @@ def format_runtime(minutes: int) -> str:
 
 
 # A film's date on its "not yet" button: the words in its hover tip (the watchlist's too).
-OUT_TO_DOWNLOAD_TEXT = N_("Out to download on {date}")
-IN_CINEMAS_TEXT = N_("In cinemas from {date}; not out to download yet")
-NOT_OUT_TEXT = N_("Not out yet")  # where "Not Released" / "Release date unknown" won't fit
 
 
 def tmdb_rating(vote_average: float, vote_count: int) -> float | None:
@@ -140,12 +144,6 @@ class _TmdbCard(PosterCard):
         if self._details_task is not None:
             self._details_task.cancel()
         super().destroy()
-
-
-def release_day(day: date, today: date) -> str:
-    """"12 Nov", with the year when it isn't this year's."""
-    text = f"{day:%d} {month_short(day)}"
-    return text if day.year == today.year else f"{text} {day:%Y}"
 
 
 def movie_base(movie: Movie, details: MovieDetails | None, today: date) -> Base:

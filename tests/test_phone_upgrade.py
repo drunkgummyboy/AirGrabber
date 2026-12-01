@@ -1,0 +1,97 @@
+"""Library's ⬆ Upgrade for the desktop app (app/services/phone/upgrade.py, `POST /v1/releases` with
+`"kind": "upgrade"` in downloads.py): only a Plex film below 1080p, only 1080p and 4K releases, chosen
+by hand and grabbed through `/v1/grab`. A fake Plex list and fake sources; nothing reaches a network
+or a torrent program."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from app.models import GrabTarget, MediaType
+from app.models.plex import PlexTitle
+from app.services.phone.upgrade import upgradable
+from tests.test_phone_downloads import DownloadsCase
+
+DUNE = 438631
+DUNE_TARGET = GrabTarget(media_type=MediaType.MOVIE, media_id=DUNE)
+UPGRADE = {"kind": "upgrade", "id": DUNE}
+
+
+def plex_film(resolution: str | None, tmdb_id: int | None = DUNE, **fields: Any) -> PlexTitle:
+    return PlexTitle(
+        kind="movie", key="1", title="Dune", year=2021, resolution=resolution, tmdb_id=tmdb_id,
+        imdb_id="tt1160419", **fields,
+    )
+
+
+class UpgradeCase(DownloadsCase):
+    async def asyncSetUp(self) -> None:
+        self.titles: list[PlexTitle] = [plex_film("720p")]
+        await super().asyncSetUp()
+
+    def use_indexers(self, *indexers: Any, **options: Any) -> None:
+        super().use_indexers(*indexers, **options)
+
+        async def titles() -> list[PlexTitle]:
+            return list(self.titles)
+
+        self.service._upgrades = upgradable(titles)
+
+    async def releases(self) -> list[dict[str, Any]]:
+        reply = await self.post("/v1/releases", UPGRADE)
+        self.assertEqual(reply.status, 200, reply.body)
+        items: list[dict[str, Any]] = reply.body["releases"]
+        return items
+
+
+class UpgradeTests(UpgradeCase):
+    async def test_only_1080p_and_4k_with_their_quality(self) -> None:
+        self.use_sources(
+            self.good("Dune.2021.720p.WEB.x264-GROUP", h=1, seeders=900),
+            self.good("Dune.2021.1080p.WEB.x264-GROUP", h=2, seeders=50),
+            self.good("Dune.2021.2160p.WEB.x265-GROUP", h=3, seeders=20, size=9000 * 1024 * 1024),
+        )
+        items = await self.releases()
+        self.assertEqual(
+            sorted((item["title"], item["quality"]) for item in items),
+            [("Dune.2021.1080p.WEB.x264-GROUP", "1080p"), ("Dune.2021.2160p.WEB.x265-GROUP", "4K")],
+        )
+        self.assertEqual(
+            set(items[0]) - {"reason"},  # Upgrade is /v1/releases: the same item, plus its quality
+            {"ref", "title", "source", "size_bytes", "seeders", "leechers", "published_at", "recommended",
+             "quality"},
+        )
+
+    async def test_the_chosen_one_is_grabbed(self) -> None:
+        self.use_sources(self.good("Dune.2021.1080p.WEB.x264-GROUP", h=2))
+        (item,) = await self.releases()
+        reply = await self.post("/v1/grab", {"ref": item["ref"]})
+        self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+        self.assertEqual(self.grabs.grab.await_args.args[1], DUNE_TARGET)
+
+    async def test_only_a_film_plex_has_below_1080p(self) -> None:
+        for titles in (
+            [plex_film("1080p")],
+            [plex_film("4K")],
+            [plex_film(None)],  # an unknown quality never counts
+            [plex_film("SD", tmdb_id=1)],
+            [],
+        ):
+            with self.subTest(titles=titles):
+                self.titles = titles
+                reply = await self.post("/v1/releases", UPGRADE)
+                self.assertEqual((reply.status, reply.body["error"]), (410, "no_longer_there"))
+        self.titles = [plex_film("SD")]
+        self.use_sources(self.good("Dune.2021.1080p.WEB.x264-GROUP", h=2))
+        self.assertEqual(len(await self.releases()), 1)
+
+    async def test_nothing_better_says_so(self) -> None:
+        self.use_sources(self.good("Dune.2021.720p.WEB.x264-GROUP", h=1))
+        reply = await self.post("/v1/releases", UPGRADE)
+        self.assertEqual(reply.body["releases"], [])
+        self.assertIn("Dune", reply.body["message"])
+
+    async def test_a_tap_doesnt_upgrade_by_itself(self) -> None:
+        reply = await self.post("/v1/download", UPGRADE)
+        self.assertEqual(reply.status, 400)
+        self.grabs.grab.assert_not_awaited()

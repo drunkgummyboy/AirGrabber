@@ -64,6 +64,7 @@ from tests.test_info_layouts import SHOW, WindowDiscovery, cast_to, no_subscribe
 from tests.test_info_polish import MarkedLibrary
 from tests.test_info_window import INFO, FILM, FakeDiscovery, FakeImages, FakeWatchlist
 from tests.test_plex import LOCAL_HTTP, LOCAL_HTTPS, TOKEN, FakePlex, PlexTestCase, fixture
+from tests.forge.tk import press
 
 SERIES = r"\\Alex-NAS\video\TV"
 MOVIES = r"\\Alex-NAS\video\Movies"
@@ -1097,7 +1098,7 @@ class PickerTests(DialogTestCase):
     async def test_enter_plays_the_selection_and_the_arrows_move_it(self) -> None:
         picker, chosen = await self.open()
         picker.move(-1)
-        picker.event_generate("<Return>")
+        press(picker, "<Return>")
         await self.settle()
         self.assertEqual([v.key for v in chosen], ["2121"])
 
@@ -1110,7 +1111,7 @@ class PickerTests(DialogTestCase):
 
     async def test_escape_closes(self) -> None:
         picker, chosen = await self.open()
-        picker.event_generate("<Escape>")
+        press(picker, "<Escape>")
         await self.settle()
         self.assertFalse(picker.winfo_exists())
         self.assertEqual(chosen, [])

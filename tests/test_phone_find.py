@@ -483,7 +483,8 @@ class EpisodeListTests(FindCase):
 
         def new(number: int, name: str, out: bool, days: int) -> dict[str, Any]:
             day = (TODAY + timedelta(days=days)).isoformat()
-            return {"number": number, "name": name, "out": out, "state": "new", "date": day}
+            return {"number": number, "name": name, "out": out, "state": "new", "date": day,
+                    "play_key": None}  # no library here: nothing to play (2026-11-30)
 
         self.assertEqual(
             reply.body,
@@ -495,6 +496,10 @@ class EpisodeListTests(FindCase):
                 "poster_url": f"https://image.tmdb.org/t/p/w342/{TMDB_SEVERANCE}.jpg",
                 "status": "unknown",  # TVMaze gave no status
                 "auto_download": None,  # not followed
+                # The top ▶ Play and Send to phone's keys (2026-12-01): no library here.
+                "play_key": None,
+                "plex_key": None,
+                "folder_key": None,
                 "seasons": [
                     {
                         "number": 1,

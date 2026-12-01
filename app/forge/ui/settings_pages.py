@@ -25,7 +25,7 @@ mockups/forge-rules.html):
   value when that isn't "off");
 - the rules (`services.rules`): one row per rule in their order (⠿ drags it, 🔒 for AirGrabber's
   rule; its switch; the folder, the filter's chips, the preset, → where the files go, the
-  Automatic / Manual pill and ✎, the rule's name as its tooltip: app/forge/ui/rule_rows.py's
+  Automatic / Manual pill and ✎, the rule's name as its tooltip: app/forge/core/rule_rows.py's
   `row_look`), under each row its notes (`rules.rule_notes`: refusals in DANGER, warnings in
   WARNING, the rest muted; the unreachable folders are the renamer's last look's, refreshed with
   its status: Settings reads no disk), "＋ Add a rule", and under the list the files no rule fits
@@ -81,13 +81,24 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 import customtkinter as ctk
 
+from app.forge.destinations import DestinationKind, DestinationRefused, ForgeDestinations
 from app.forge.models.rules import Rule
 from app.forge.models.settings import ForgeSettings
 from app.forge.ui.look import app_look, light_colour
 from app.forge.ui import settings_menu as _menu
 from app.forge.ui import settings_naming as _naming
 from app.forge.ui import settings_subtitles as _subtitles
-from app.forge.ui.rule_rows import row_look, unfit_line
+from app.forge.core.rule_rows import row_look, unfit_line
+from app.forge.core.sorting_words import (
+    ADD_RULE_FOR,
+    AIRGRABBER_HINT,
+    AIRGRABBER_TITLE,
+    IGNORED_TEXT,
+    IGNORED_TITLE,
+    NOTHING_IGNORED,
+    STOP_IGNORING,
+    ignored_text,
+)
 from app.forge.ui.settings_menu import build_menu
 from app.forge.ui.settings_naming import build_naming
 from app.forge.ui.settings_subtitles import build_subtitles
@@ -97,6 +108,8 @@ from app.forge.models.media import MediaKind
 from app.ui.settings_commit import Committer, Refused
 from app.ui.settings_layout import PageLink, box_inner, wrap_toggle
 from app.ui.settings_overview import ForgeFacts
+# Settings' Overview's facts of MediaForge, shared with the desktop app's Overview (moved 2026-11-30).
+from app.services.settings_overview import overview_facts as overview_facts
 from app.ui.settings_pages_registry import (
     PAGE_ACCOUNTS,
     PAGE_FOLDERS,
@@ -119,8 +132,8 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # Light at import (Settings imports it when it opens; AirGrabber's start doesn't): nothing
-# of Forge's beyond its models and the rules' words, so Forge's core, forge.db and guessit
-# stay unloaded (INTEGRATION.md 3.6); the rules' checks are imported where they are used.
+# of Forge's beyond its models and the rules' and Sorting's words, so Forge's core, forge.db
+# and guessit stay unloaded (INTEGRATION.md 3.6); the rules' checks are imported where used.
 
 # -- the registry -------------------------------------------------------------------------------
 
@@ -165,7 +178,6 @@ PRESETS_UNREAD = N_("Couldn't read your presets. Try again in a moment.")
 SHOW_THEM = N_("Show them")
 UNFIT_TITLE = N_("Files no rule fits")
 CLOSE = N_("Close")
-RULE_REFUSED = N_("Rule {n}: {why}")  # a change refused: that rule's row's reason
 RULE_SPOT_PREFIX = "rule:"
 RULE_SPOT = RULE_SPOT_PREFIX + "{id}"  # a stored rule's row (`spots`; `spot_shown` opens its editor)
 OPTIONS_TITLE = N_("When sorting")
@@ -173,17 +185,6 @@ CLEAN_TEXT = N_("Clean up downloads after moving (samples, .nfo, .txt, .url, emp
 NEEDS_TEXT = N_("Tell me when files need me")
 SUMMARY_TEXT = N_("A summary in the evening")
 REMOVE_TEXT = N_("Take sorted files off the list (Undo stays in History)")
-AIRGRABBER_TITLE = N_("AirGrabber's downloads")
-AIRGRABBER_HINT = N_(
-    "The folders where AirGrabber's downloads end up, as AirGrabber's settings say. AirGrabber's "
-    "rule watches them; a suggested folder is only watched once you add a rule for it."
-)
-ADD_RULE_FOR = N_("Add a rule for this folder")
-IGNORED_TITLE = N_("Ignored")
-IGNORED_TEXT = N_("Files and folders Sorting leaves alone.")
-NOTHING_IGNORED = N_("Nothing ignored.")
-STOP_IGNORING = N_("Stop ignoring")
-FOLDER_MARK = "📁"  # before an ignored folder
 GRIP = "⠿"  # drags a rule up or down
 LOCK = "🔒"  # AirGrabber's rule (dragged the same way)
 EDIT_MARK = "✎"
@@ -329,10 +330,6 @@ class RuleRowWidgets:
     notes: list[ctk.CTkLabel]
 
 
-def _same_folder(a: str, b: str) -> bool:
-    return os.path.normcase(a.rstrip("\\/")) == os.path.normcase(b.rstrip("\\/"))
-
-
 def _same_rules(a: Sequence[Rule], b: Sequence[Rule]) -> bool:
     """Whether `a` and `b` are the same rules in the same order, their fresh flags aside."""
     return len(a) == len(b) and all(
@@ -341,29 +338,16 @@ def _same_rules(a: Sequence[Rule], b: Sequence[Rule]) -> bool:
     )
 
 
-def ignored_text(entry: IgnoredPath) -> str:
-    """An ignored entry as the list shows it: its name (the whole path is its tooltip), a folder
-    with 📁 before it."""
-    return f"{FOLDER_MARK}  {entry.name}" if entry.folder else entry.name
-
-
 def rules_refusal(
     rules: Sequence[Rule], settings: ForgeSettings, *, presets: Sequence[str] = ()
 ) -> str | None:
     """Why these rules and settings can't be stored (`rules.refusal`): the first refused rule's
     number and its row's reason ("Rule 2: ✕ Can't save: …"), or None. `presets`: their names
-    (only the warnings need them, never a refusal)."""
-    from app.forge.core.rules import refusal, rule_notes  # not at import time: see the top
+    (only the warnings need them, never a refusal). The app's rules page says the same
+    (app/forge/core/rules.py's, not imported at import time: see the top)."""
+    from app.forge.core.rules import rules_refusal as refused
 
-    found = refusal(rules, settings)
-    if found is None:
-        return None
-    notes = rule_notes(rules, settings, presets=presets)
-    for number, row in enumerate(notes, 1):
-        why = next((note.text for note in row if note.level == "refuse"), None)
-        if why is not None:
-            return t(RULE_REFUSED, n=number, why=why)
-    return found
+    return refused(rules, settings, presets=presets)
 
 
 def _folder_notes() -> frozenset[str]:
@@ -374,39 +358,6 @@ def _folder_notes() -> frozenset[str]:
 
 
 # -- the Overview ---------------------------------------------------------------------------------
-
-
-def overview_facts(forge: _Starter) -> ForgeFacts | None:
-    """What Settings' Overview shows of MediaForge (app/ui/settings_overview.py), from what its
-    services hold now; None while it isn't running (this never starts it, nor reads forge.db).
-    A kind needs its library folder when a rule that is on sends it there (the owner's ruling,
-    2026-11-19: presets don't count, so the card is the same whichever pages were visited)."""
-    source_settings: SettingsSource | None = getattr(forge.services, "settings", None)
-    if source_settings is None:
-        return None
-    services = forge.services
-    settings = source_settings.current
-    source: RulesSource | None = getattr(services, "rules", None)
-    if source is not None:
-        rules: Sequence[Rule] = list(source.current)
-    else:
-        from app.forge.core.rules import rules_from_settings  # not at import time
-
-        rules = rules_from_settings(settings)
-    needs = {MediaKind.EPISODE: False, MediaKind.MOVIE: False}
-    for rule in rules:
-        if rule.on and not rule.stays:
-            for kind in rule.kinds():
-                if rule.target(kind).to == "library":
-                    needs[kind] = True
-    return ForgeFacts(
-        watching=settings.automatic != "off",
-        rules_on=sum(1 for rule in rules if rule.on),
-        series_folder=settings.series_folder,
-        movies_folder=settings.movies_folder,
-        needs_series=needs[MediaKind.EPISODE],
-        needs_movies=needs[MediaKind.MOVIE],
-    )
 
 
 def _rule_editor(master: Any, **options: Any) -> Any:
@@ -1383,30 +1334,19 @@ class LibrarySection:
         return rule
 
     def _watched_by_a_rule(self, folder: str) -> bool:
-        return any(
-            not rule.airgrabber and _same_folder(rule.folder, folder) for rule in self.rule_drafts
-        )
+        from app.forge.core.rules_page import watched_by_a_rule  # not at import time: see the top
+
+        return watched_by_a_rule(folder, self.rule_drafts)
 
     def add_rule_for(self, folder: str) -> asyncio.Task[bool] | None:
         """A suggestion's "Add a rule for this folder": a rule watching it, with AirGrabber's
         rule's routing (what it takes, presets, extras, destinations, mode), last; stored (new,
         so its first look shows what is already there: nothing moves unseen)."""
+        from app.forge.core.rules_page import rule_for_folder  # not at import time: see the top
+
         if self._settings is None or self._watched_by_a_rule(folder):
             return None
-        airgrabber = self._airgrabber_draft()
-        if airgrabber is None:
-            rule = self._new_rule().model_copy(update={"folder": folder})
-        else:
-            rule = airgrabber.model_copy(
-                update={
-                    "id": 0,
-                    "name": "",
-                    "folder": folder,
-                    "airgrabber": False,
-                    "on": True,
-                    "fresh": False,
-                }
-            )
+        rule = rule_for_folder(folder, self._airgrabber_draft())
 
         def change(rules: list[Rule]) -> list[Rule]:
             return [*rules, rule]
@@ -1525,12 +1465,8 @@ class LibrarySection:
         """AirGrabber's folders, each with why (or why not) its rule watches it, "Add a rule for
         this folder" on a suggestion no rule watches yet, and what to choose when AirGrabber names
         no folder on this PC (while its rule is on)."""
-        from app.forge.core.airgrabber_folders import (  # not at import time: see the top
-            airgrabber_uses,
-            ask_text,
-            use_text,
-        )
-        from app.forge.core.rules import destinations
+        # not at import time: see the top
+        from app.forge.core.sorting_boxes import folder_ask, folder_looks
 
         for child in self.airgrabber_list.winfo_children():
             child.destroy()
@@ -1538,31 +1474,31 @@ class LibrarySection:
             self.airgrabber_list.grid_remove()
             return
         rule = self._airgrabber_draft()
-        on = rule is not None and rule.on
         draft = self._draft_settings()
         row_no = 0
-        for use in airgrabber_uses(draft, destinations(self.rule_drafts, draft)):
+        for look in folder_looks(self.rule_drafts, draft, rule):
+            path = look.use.folder.path
             pady = (0 if row_no == 0 else _ROW_GAP, 0)
             ctk.CTkLabel(
                 self.airgrabber_list,
-                text=use.folder.path,
+                text=path,
                 font=theme.font(_TEXT_SIZE),
-                text_color=theme.TEXT if on and use.use == "watched" else theme.TEXT_MUTED,
+                text_color=theme.TEXT if look.bright else theme.TEXT_MUTED,
                 anchor="w",
                 justify="left",
                 wraplength=_wrap(_LIST_WRAP),
             ).grid(row=row_no, column=0, sticky="w", pady=pady)
-            if use.use == "suggested" and not self._watched_by_a_rule(use.folder.path):
+            if look.can_add:
                 button = self._button(
                     self.airgrabber_list,
                     t(ADD_RULE_FOR),
-                    functools.partial(self.add_rule_for, use.folder.path),
+                    functools.partial(self.add_rule_for, path),
                 )
                 button.configure(width=_SUGGEST_WIDTH)
                 button.grid(row=row_no, column=1, rowspan=2, sticky="e", padx=(10, 0), pady=pady)
             ctk.CTkLabel(
                 self.airgrabber_list,
-                text=use_text(use),
+                text=look.text,
                 font=theme.font(dialog_kit.SMALL_SIZE),
                 text_color=theme.TEXT_MUTED,
                 anchor="w",
@@ -1570,7 +1506,7 @@ class LibrarySection:
                 wraplength=_wrap(_LIST_WRAP),
             ).grid(row=row_no + 1, column=0, sticky="w")
             row_no += 2
-        ask = ask_text(draft.airgrabber) if on else ""
+        ask = folder_ask(draft, rule)
         if ask:  # what to fill in ("Finished downloads" in Settings › Folders): a link there
             PageLink(
                 self.airgrabber_list,
@@ -1680,131 +1616,21 @@ class UnfitWindow(ctk.CTkToplevel):
 
 # -- Folders --------------------------------------------------------------------------------------
 
-DestinationKind = Literal["series", "film"]  # as the Folders page's lists (series / film folders)
-_DESTINATION_FIELDS: dict[DestinationKind, str] = {
-    "series": "series_folder",
-    "film": "movies_folder",
-}
-
-
-class LibraryDestinations:
-    """MediaForge's Series and Movies folders (`ForgeSettings.series_folder` / `movies_folder`,
-    where rules moving to "your Series / Movies folder" and files added by hand with Move to
-    library folder go) as Settings' Folders page marks them in its lists (app/ui/folders_page.py's
-    `Destinations`). `start()` starts Forge if nothing has yet; until it is ready nothing is
-    known (`ready`), and when it can't start `reason` says why. A change is refused when it
-    leaves a rule with a refusal (`rules_refusal`, as Sorting's changes) and stored as Sorting
-    stores its settings (`RuleService.save`: the rules that will watch more are marked first,
-    nothing moves unseen). Logs never name a folder."""
+class LibraryDestinations(ForgeDestinations):
+    """MediaForge's Series and Movies folders as Settings' Folders page marks them in its lists
+    (app/ui/folders_page.py's `Destinations`): app/forge/destinations.py's, whose refusal
+    becomes Settings' `Refused` here (the server changes them without this window)."""
 
     def __init__(self, forge: _Starter) -> None:
-        self._forge = forge
-        self._listeners: list[Callable[[], None]] = []
-        self._unsubscribe: Callable[[], None] | None = None
-        self._failed = False
-        self._closed = False
-
-    def _settings(self) -> SettingsSource | None:
-        settings: SettingsSource | None = getattr(self._forge.services, "settings", None)
-        return settings
-
-    @property
-    def ready(self) -> bool:
-        return self._settings() is not None
-
-    @property
-    def reason(self) -> str:
-        """Why MediaForge isn't there ("" while it is getting ready or once it is)."""
-        return (self._forge.reason or t(UNAVAILABLE)) if self._failed else ""
-
-    def folder(self, kind: DestinationKind) -> str:
-        """Where sorted files of `kind` go ("": not chosen, or not known yet)."""
-        settings = self._settings()
-        if settings is None:
-            return ""
-        value: str = getattr(settings.current, _DESTINATION_FIELDS[kind])
-        return value
-
-    def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
-        """`listener` hears Forge getting ready (or failing) and every change of the folders."""
-        self._listeners.append(listener)
-
-        def unsubscribe() -> None:
-            if listener in self._listeners:
-                self._listeners.remove(listener)
-
-        return unsubscribe
-
-    def _tell(self) -> None:
-        for listener in list(self._listeners):
-            listener()
-
-    async def start(self) -> bool:
-        """Forge started (if nothing has yet); True once the folders are known."""
-        if self._forge.services is None:
-            await self._forge.start()
-        settings = self._settings()
-        if self._closed:
-            return settings is not None
-        if settings is None:
-            self._failed = True
-        elif self._unsubscribe is None:
-            self._unsubscribe = settings.subscribe(lambda _settings: self._tell())
-        self._tell()
-        return settings is not None
-
-    def close(self) -> None:
-        """The page went: nothing is heard any more."""
-        self._closed = True
-        self._listeners.clear()
-        if self._unsubscribe is not None:
-            self._unsubscribe()
-            self._unsubscribe = None
-
-    def _changes(self, folders: Mapping[DestinationKind, str]) -> dict[str, str]:
-        return {_DESTINATION_FIELDS[kind]: folder for kind, folder in folders.items()}
-
-    def problem(self, folders: Mapping[DestinationKind, str]) -> str | None:
-        """Why these folders can't be the destinations (a rule would be refused), or None."""
-        services, source = self._forge.services, self._settings()
-        if source is None:
-            return None
-        settings = source.current.model_copy(update=self._changes(folders))
-        rules: RulesSource | None = getattr(services, "rules", None)
-        if rules is not None:
-            stored: Sequence[Rule] = list(rules.current)
-        else:
-            from app.forge.core.rules import rules_from_settings  # not at import time
-
-            stored = rules_from_settings(settings)
-        return rules_refusal(stored, settings)
+        super().__init__(forge)
 
     async def store(self, folders: Mapping[DestinationKind, str]) -> bool:
         """Store these destinations (False: they are so already). Raises Refused when a rule
         would be refused or forge.db couldn't be written (nothing stored then)."""
-        services, source = self._forge.services, self._settings()
-        if source is None:
-            return False
-        changes = {
-            name: value
-            for name, value in self._changes(folders).items()
-            if getattr(source.current, name) != value
-        }
-        if not changes:
-            return False
-        problem = self.problem(folders)
-        if problem is not None:
-            raise Refused(problem)
-        rules: RulesSource | None = getattr(services, "rules", None)
         try:
-            if rules is not None:
-                await rules.save(None, changes)
-            else:
-                await source.update(**changes)
-        except Exception as exc:  # a bad value, or forge.db couldn't be written
-            log.error("MediaForge's library folders couldn't be saved (%s)", type(exc).__name__)
-            raise Refused(t(SAVE_FAILED)) from exc
-        return True
+            return await super().store(folders)
+        except DestinationRefused as refused:
+            raise Refused(str(refused)) from refused
 
 
 def build_sorting(

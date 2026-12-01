@@ -19,6 +19,10 @@ before a tap's search, whatever it then finds, and after a chosen download's gra
 that can't be written then is only logged: the grab went through); looking at the downloads
 doesn't put it there. A film already on the list is left as it is.
 
+`{"kind": "given_up", "key": "episode:<id>" | "movie:<tmdb>"}` (added 2026-11-30, hello's `downloads_more`):
+a title of the Downloads page's "Couldn't find automatically" (`GivenUp`, its key as `/v1/downloads`' `given_up`
+gives it), whoever's list it is on: the window's Choose… (its search window for that title).
+
 A `ref` is used up by its grab, so a double tap grabs once; a grab that failed can be tried again.
 A person since removed gets a plain answer (`person_gone`).
 
@@ -32,18 +36,21 @@ import contextlib
 import logging
 import secrets
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TypeGuard
+from typing import Any, TypeGuard
 
 from app.i18n import t
 from app.models import (
+    GivenUp,
+    IndexerStatus,
     GrabTarget,
     MediaType,
     Movie,
     MovieDetails,
     QuickDownloadResult,
+    Resolution,
     SearchRequest,
     TorrentRelease,
 )
@@ -53,11 +60,19 @@ from app.services.phone.coming_up import GrabbedFilms, person_gone
 from app.services.phone.find import PhoneFind, search_again
 from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
 from app.services.phone.suggestions import Suggestions
-from app.services.picking import is_likely_fake, rank_releases
+from app.services.picking import is_likely_fake, rank_releases, recommend
 from app.services.profiles import ProfileService
 from app.services.quick_download import SEARCH_TIMEOUT, QuickDownloadService, request_label
+from app.services.release_words import recommendation_reason
 from app.services.remote import RemoteError
-from app.services.search import TorrentSearchService, episode_request, movie_request
+from app.services.phone.upgrade import UpgradableFilm
+from app.services.search import (
+    UPGRADE_KEY,
+    TorrentSearchService,
+    episode_request,
+    matches_quality,
+    movie_request,
+)
 from app.services.settings import SettingsService
 from app.services.watchlist import WatchlistService, is_out
 
@@ -75,6 +90,7 @@ class _Title:
     target: GrabTarget
     out: bool
     found_film: Movie | None = None  # a film found by the phone's search: for the watchlist
+    upgrade: bool = False  # Library's Upgrade (upgrade.py): 1080p and 4K only, chosen by hand
 
     @property
     def label(self) -> str:
@@ -125,11 +141,14 @@ class PhoneDownloads:
         suggestions: Suggestions,
         *,
         find: PhoneFind,
+        upgrades: Callable[[int], Awaitable[UpgradableFilm | None]] | None = None,
+        given_up: Callable[[], Awaitable[Sequence[GivenUp]]] | None = None,
         timeout: float = SEARCH_TIMEOUT,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        """`timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
+        """`upgrades`: a film the library has only below 1080p, by its TMDB id (upgrade.py; None: no
+        Upgrade). `timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
         self._library = library
         self._watchlist = watchlist
         self._search = search
@@ -140,6 +159,8 @@ class PhoneDownloads:
         self._grabbed_films = films
         self._suggestions = suggestions
         self._find = find
+        self._upgrades = upgrades
+        self._given_up = given_up
         self._timeout = timeout
         self._now = now
         self._clock = clock
@@ -159,7 +180,7 @@ class PhoneDownloads:
         if isinstance(title, Reply):
             return title
         again = request.body.get("again", False)
-        if not isinstance(again, bool):
+        if not isinstance(again, bool) or title.upgrade:  # an upgrade is chosen by hand
             return bad_request()
         assert request.phone is not None
         if title.found_film is not None:
@@ -180,27 +201,46 @@ class PhoneDownloads:
             return title
         if not title.out:
             return Reply(200, {"releases": [], "message": _not_out(title.label)})
-        found = self._in_order(await self._collect(title.request), title.request)
+        collected, statuses = await self._collect(title.request)
+        found = self._in_order(collected, title.request)
+        if title.upgrade:
+            found = [release for release in found if matches_quality(release, UPGRADE_KEY)]
+        # The window's ★ Recommended: what a tap takes (`recommend`: `pick_best` and why, the
+        # person's size range among it), and its reason in the window's words.
+        chosen = recommend(found, title.request, self._settings.current)
+        best = chosen.release if chosen is not None else None
         self._let_go_of_old_ones()
         until = self._clock() + RELEASE_TTL_S
         items = []
         for release in found:
             ref = secrets.token_urlsafe(_REF_BYTES)
             self._kept[ref] = _Kept(release, title.target, title.label, until, title.found_film)
-            items.append(
-                {
-                    "ref": ref,
-                    "title": release.title,
-                    "source": release.source,
-                    "size_bytes": release.size_bytes,
-                    "seeders": release.seeders,
-                }
-            )
+            item = {
+                "ref": ref,
+                "title": release.title,
+                "source": release.source,
+                "size_bytes": release.size_bytes,
+                "seeders": release.seeders,
+                # Added 2026-11-30 (hello's `title_more`): the window's columns and its ★.
+                "leechers": release.leechers,
+                "published_at": (
+                    release.published_at.isoformat(timespec="seconds")
+                    if release.published_at is not None
+                    else None
+                ),
+                "recommended": release is best,
+            }
+            if chosen is not None and release is best:
+                item["reason"] = recommendation_reason(chosen)  # "4K, lots of seeders, right size"
+            if title.upgrade:
+                item["quality"] = "4K" if release.resolution is Resolution.UHD else "1080p"
+            items.append(item)
         log.info("Phone: %d downloads to choose from for %s", len(items), title.label)
+        sites = [_site(status) for status in statuses]
         if not items:
             message = t("No downloads found for {label}, so try again later.", label=title.label)
-            return Reply(200, {"releases": [], "message": message})
-        return Reply(200, {"releases": items})
+            return Reply(200, {"releases": [], "message": message, "sites": sites})
+        return Reply(200, {"releases": items, "sites": sites})
 
     async def _grab(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
@@ -242,19 +282,23 @@ class PhoneDownloads:
             if id(release) not in taken and not is_likely_fake(release, request)
         ]
 
-    async def _collect(self, request: SearchRequest) -> tuple[TorrentRelease, ...]:
-        """What has arrived when the sources are done, or at the time limit."""
+    async def _collect(
+        self, request: SearchRequest
+    ) -> tuple[tuple[TorrentRelease, ...], tuple[IndexerStatus, ...]]:
+        """What has arrived when the sources are done, or at the time limit, and where each
+        source stood then (the window's site chips)."""
         releases: tuple[TorrentRelease, ...] = ()
+        statuses: tuple[IndexerStatus, ...] = ()
         deadline = asyncio.timeout(self._timeout)
         try:
             async with deadline:
                 async with contextlib.aclosing(self._search.search(request)) as updates:
                     async for update in updates:
-                        releases = update.releases
+                        releases, statuses = update.releases, update.statuses
         except TimeoutError:
             if not deadline.expired():
                 raise
-        return releases
+        return releases, statuses
 
     def _let_go_of_old_ones(self) -> None:
         now = self._clock()
@@ -289,6 +333,11 @@ class PhoneDownloads:
             return await self._episode(id, season, number, request.phone.profile_id)
         if kind == "series" and _whole_number(id):
             return await self._series(id, request.phone.profile_id)
+        key = body.get("key")
+        if kind == "given_up" and isinstance(key, str) and self._given_up is not None:
+            return await self._given_up_title(key)
+        if kind == "upgrade" and _whole_number(id) and self._upgrades is not None:
+            return await self._upgrade(id)
         if kind == "season" and _whole_number(id) and _whole_number(season):
             return await self._found_season(id, season, request.phone.profile_id)
         if (
@@ -299,6 +348,51 @@ class PhoneDownloads:
         ):
             return await self._found_episode(id, season, number, request.phone.profile_id)
         return bad_request()
+
+    async def _given_up_title(self, key: str) -> _Title | Reply:
+        """A title the automatic downloads gave up on (the Downloads page's Choose…)."""
+        assert self._given_up is not None
+        item = next((one for one in await self._given_up() if given_key(one) == key), None)
+        if item is None:
+            return _gone()
+        if item.episode is not None:
+            show, episode = item.episode.show, item.episode.episode
+            if episode.number is None:
+                return _gone()
+            return _Title(
+                episode_request(show, episode.season, episode.number),
+                GrabTarget(
+                    media_type=MediaType.TV,
+                    media_id=show.id,
+                    season=episode.season,
+                    episode=episode.number,
+                ),
+                True,  # aired: the automatic downloads only give up on what is out
+            )
+        assert item.movie is not None
+        movie = item.movie
+        return _Title(
+            movie_request(movie, MovieDetails(id=movie.id, imdb_id=movie.imdb_id)),
+            GrabTarget(media_type=MediaType.MOVIE, media_id=movie.id),
+            True,
+        )
+
+    async def _upgrade(self, tmdb_id: int) -> _Title | Reply:
+        """A film the library has only below 1080p (Library's Upgrade), from Plex's last check."""
+        assert self._upgrades is not None
+        film = await self._upgrades(tmdb_id)
+        if film is None:
+            return error_reply(
+                410,
+                "no_longer_there",
+                t("That film isn't below 1080p in your library any more, so refresh the Library."),
+            )
+        return _Title(
+            movie_request(film.movie, MovieDetails(id=tmdb_id, imdb_id=film.imdb_id)),
+            GrabTarget(media_type=MediaType.MOVIE, media_id=tmdb_id),
+            True,
+            upgrade=True,
+        )
 
     async def _found_season(self, tmdb_id: int, season: int, person: int) -> _Title | Reply:
         """A season of a found (or suggested) series, as a pack; it must have numbered episodes."""
@@ -419,6 +513,26 @@ class PhoneDownloads:
         return _Title(
             movie_request(movie, MovieDetails(id=movie_id, imdb_id=imdb_id)), target, True
         )
+
+
+def given_key(item: GivenUp) -> str:
+    """A "Couldn't find automatically" row's key: "episode:<episode id>" or "movie:<TMDB id>"."""
+    kind, item_id = item.key
+    return f"{'movie' if kind is MediaType.MOVIE else 'episode'}:{item_id}"
+
+
+def _site(status: IndexerStatus) -> dict[str, Any]:
+    """A source as the window's chips show it: its name, how its search went (waiting, searching,
+    found, empty, failed, skipped), its hits and why it failed or was skipped. Never its search page's
+    address (a key may be in it)."""
+    return {
+        "name": status.name,
+        "label": status.label,
+        "state": status.state.value,
+        "count": status.count,
+        "message": status.message,
+        "resting": status.resting,
+    }
 
 
 def _outcome(outcome: str, message: str) -> Reply:

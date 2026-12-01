@@ -35,7 +35,7 @@ from app.i18n import Language, current_language, set_language, t
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
 from tests.forge.core.journal_base import FakePosters, make_inputs
 from tests.forge.ui.subtitle_kit import FakeSubtitleSource
-from tests.forge.tk import SPEED_ROOM, pump
+from tests.forge.tk import SPEED_ROOM, pace, pump
 
 
 @dataclass
@@ -272,13 +272,19 @@ class HistoryViewTest(HistoryViewCase):
 
     async def test_show_files_for_a_big_run_opens_quickly(self) -> None:
         # MediaForge's review C1: one tick-box widget per file froze the window on big runs.
+        # Timed as tests/forge/tk.py's `pace` says: best of a few tries (each a card built
+        # afresh, its file list made too), each divided by this computer's pace right then.
         await self.forge({f"m{n}.mkv": f"Film {n}" for n in range(300)}, "Auto")
-        await self.view.reload()
-        card = self.view.cards[0]
-        start = time.perf_counter()
-        await card.expand()
-        self.root.update()
-        self.assertLess(time.perf_counter() - start, 0.3 * SPEED_ROOM)
+        tries: list[float] = []
+        for _ in range(3):
+            await self.view.reload()
+            card = self.view.cards[0]
+            speed = pace()
+            start = time.perf_counter()
+            await card.expand()
+            self.root.update()
+            tries.append((time.perf_counter() - start) / speed)
+        self.assertLess(min(tries), 0.3 * SPEED_ROOM, [round(t_ * 1000) for t_ in tries])
         self.assertEqual(len(card.selected_ids()), 300)
         await card.toggle()
         self.assertFalse(card.expanded)
@@ -301,6 +307,7 @@ class HistoryViewTest(HistoryViewCase):
                 await asyncio.sleep(0)
                 gaps.append(time.perf_counter() - start)
 
+        speed = pace()  # a turn's work at the reference pace (tests/forge/tk.py)
         with mock.patch.object(self.parts.history, "list_runs", fifty_runs):
             tick = asyncio.ensure_future(ticker())
             await asyncio.sleep(0)
@@ -308,7 +315,8 @@ class HistoryViewTest(HistoryViewCase):
             done = True
             await tick
         self.assertEqual(len(self.view.cards), 50)
-        self.assertLess(max(gaps), 0.2)
+        # 50 cards at once would be one long turn; a card per turn keeps each one short.
+        self.assertLess(max(gaps) / max(speed, pace()), 0.2, round(max(gaps) * 1000))
 
     async def test_runs_are_grouped_under_day_headings(self) -> None:
         await self.run_of(started_at=datetime.now() - timedelta(days=1))

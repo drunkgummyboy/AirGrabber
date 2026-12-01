@@ -42,6 +42,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, TypeAlias
 
 from app.i18n import N_, number
+from app.identity import PLAYER_NAME
 from app.media_player_logic import (
     BRIGHTNESS,
     NORMAL_SIZE,
@@ -206,7 +207,7 @@ class Look:
     accent_hover: str = "#427839"  # theme.ACCENT_HOVER
     foreground: str = "#FFFFFF"  # theme.TEXT
     muted: str = "#A4B2C6"  # theme.TEXT_MUTED
-    title: str = "AirGrabber"  # the window's title before the first video
+    title: str = PLAYER_NAME  # the player's name: the title before the first video, then "Beam — <video>"
     texts: Mapping[str, str] = field(default_factory=lambda: dict(TEXTS))
     decimal_mark: str = "."  # the app's language's (app.i18n.number): "1.25×", Dutch "1,25×"
 
@@ -414,7 +415,11 @@ class VlcEngine:
     def _set_media(self, path: str) -> None:
         """A fresh media for `path` (no start time on it), the one before released."""
         previous = self._media
-        self._media = self._instance.media_new_path(path)
+        # A play link (only from the standalone player's host, app/player_host) is a location.
+        if is_link(path):
+            self._media = self._instance.media_new_location(path)
+        else:
+            self._media = self._instance.media_new_path(path)
         self._player.set_media(self._media)
         if previous is not None:
             previous.release()
@@ -457,7 +462,7 @@ class VlcEngine:
         self._player.video_set_spu(track_id)
 
     def add_subtitle(self, path: str) -> None:
-        uri = Path(path).as_uri()
+        uri = path if is_link(path) else Path(path).as_uri()  # a link: the standalone host's
         self._player.add_slave(self._vlc.MediaSlaveType.subtitle, uri, True)
 
     def volume(self, level: int) -> None:
@@ -614,6 +619,12 @@ class VlcEngine:
 
 
 _BRACKET = re.compile(r"\[([^\[\]]+)\]\s*$")
+
+
+def is_link(place: str) -> bool:
+    """`place` is an http(s) play link from the AirGrabber server (the standalone host's), not a
+    file."""
+    return place[:8].casefold().startswith(("http://", "https://"))
 
 
 def _language_in(name: str) -> str:

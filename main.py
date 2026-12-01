@@ -26,6 +26,20 @@ there).
 work, MediaForge and the phone connection, nothing on screen. A plain start of AirGrabber then
 takes over as the window (the server leaves, that start runs); a hand-over (`--forge`, `--play`)
 ends it too and starts the window hidden to take the request. Another `--server` start exits.
+`--start-with-windows tray|server|off` only sets this copy's Start-with-Windows shortcut (in the tray,
+as the server: stage 5's one-PC install has install.ps1 run it with `server`; app/services/startup.py)
+and exits: no window, no lock; exit code 0 when done, 1 when not.
+Stage 5 (docs/docker/2026-11-30-one-pc-install-design.md): once the desktop app is in this install
+(`desktop\\AirGrabber.exe`, app/desktop_install.py) the window no longer opens: the same commands are
+routed (`_with_desktop_app`). A plain start starts the server when none runs, then the desktop app;
+`--tray` (Start with Windows) is the server; `--forge` alone opens the desktop app on MediaForge's
+page; `--forge … FILES` goes to the desktop app through the player host's hand-over
+(app/player_host/handover.py), before logging and the package check; `--play FILE` to the player
+host's file mode. Shortcuts and registrations keep their commands, so going back to the version
+before needs nothing undone.
+`--fetch-desktop` only fetches the desktop app this release names (app/services/desktop_app.py) and
+puts it in place, and exits: install.ps1 runs it. Exit code 0 when it is there now (or this release
+names none), 1 when not (the server tries again after its start).
 `--fetch-tools` only fetches the video tools (ffmpeg, ffprobe, yt-dlp; app/services/media_tools.py)
 unless they are there, and exits: install.ps1 runs it once the packages are in. No window, no lock;
 exit code 0 when they are there now, 1 when not (the app tries again after its start).
@@ -42,12 +56,12 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 # Stdlib-only imports up here: the third-party packages may not be installed until ensure_requirements().
-from app import __version__
+from app import __version__, desktop_install
 from app.bootstrap import ensure_requirements
 from app.config import AppPaths, configure_logging, in_image, store_python
 from app.i18n import set_language, t
@@ -74,6 +88,8 @@ class Options:
     forge_menu: str | None = None  # "on" / "off": only change the right-click menu, then exit
     play: str | None = None  # a video to play in AirGrabber's player (Explorer's "Open with")
     fetch_tools: bool = False  # only fetch the video tools (install.ps1), then exit
+    fetch_desktop: bool = False  # only fetch the desktop app (install.ps1), then exit
+    start_with_windows: str | None = None  # "tray" / "server" / "off": only the shortcut, then exit
     server: bool = False  # no window: the background work and the phone connection only
 
     @property
@@ -109,6 +125,8 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument("--forge-menu", nargs="?", const="")  # alone: "" (not on / off)
     parser.add_argument("--play", nargs="?", const="")  # alone: nothing to play
     parser.add_argument("--fetch-tools", action="store_true")
+    parser.add_argument("--fetch-desktop", action="store_true")
+    parser.add_argument("--start-with-windows", nargs="?", const="")  # alone: "" (nothing)
     parser.add_argument("--server", action="store_true")
     parser.add_argument("paths", nargs="*")
     namespace, _unknown = parser.parse_known_intermixed_args(_joined_preset(argv))
@@ -123,6 +141,8 @@ def parse_options(argv: Sequence[str]) -> Options:
         forge_menu=namespace.forge_menu,
         play=namespace.play or None,
         fetch_tools=bool(namespace.fetch_tools),
+        fetch_desktop=bool(namespace.fetch_desktop),
+        start_with_windows=namespace.start_with_windows,
         server=bool(namespace.server),
     )
 
@@ -147,8 +167,20 @@ def main() -> int:
     paths = AppPaths.default()
     instance: InstanceLock | None = None
     only_setup = (
-        options.setup_qbittorrent or options.forge_menu is not None or options.fetch_tools
+        options.setup_qbittorrent
+        or options.forge_menu is not None
+        or options.fetch_tools
+        or options.fetch_desktop
+        or options.start_with_windows is not None
     )
+    install = _install_dir()
+    if not only_setup and not options.forge and options.play is None:
+        desktop_install.swap_in(install)  # a version waiting since an update: in place first
+    if not only_setup and not options.server and desktop_install.present(install):
+        if options.tray:  # Start with Windows: the server, nothing on screen
+            options = replace(options, tray=False, server=True)
+        else:
+            return _with_desktop_app(options, paths, install)
     request = None if only_setup or options.server else options.request
     if request is not None:
         # Before logging and the package check: Explorer starts one process per selected file.
@@ -170,6 +202,12 @@ def main() -> int:
     if options.fetch_tools:
         # Not the app either: no lock (AirGrabber may be running) and no window.
         return _fetch_tools(paths)
+    if options.fetch_desktop:
+        # Not the app either: no lock and no window.
+        return _fetch_desktop(paths)
+    if options.start_with_windows is not None:
+        # Not the app either: no lock (AirGrabber may be running) and no window.
+        return _start_with_windows(options.start_with_windows)
     log.info("=== AirGrabber starting (data: %s) ===", paths.root)
     if store_python():
         log.warning(
@@ -448,6 +486,85 @@ def _fetch_tools(paths: AppPaths) -> int:
     except Exception as exc:  # the type only: a message could hold a path or an address
         log.error("Fetching the video tools failed (%s)", type(exc).__name__)
         return 1
+
+
+def _fetch_desktop(paths: AppPaths) -> int:
+    """`--fetch-desktop` (install.ps1): the desktop app this release names, fetched and in place
+    (app/services/desktop_app.py). Never raises; 0 when it is there now (or none is named), else 1."""
+    log.info("=== AirGrabber: fetching the desktop app ===")
+    try:
+        if not ensure_requirements(paths):
+            return 1
+        from app.services.desktop_app import fetch_once
+
+        return asyncio.run(fetch_once(paths, _install_dir()))
+    except Exception as exc:  # the type only: a message could hold a path or an address
+        log.error("Fetching the desktop app failed (%s)", type(exc).__name__)
+        return 1
+
+
+def _with_desktop_app(options: Options, paths: AppPaths, install: Path) -> int:
+    """Stage 5: today's commands, once the desktop app is in this install (the window no longer
+    opens). Never raises; 0 when it was handed on."""
+    if options.forge and options.paths:  # Explorer's menu: one process per file, kept cheap
+        from app.player_host import handover
+
+        set_language(desktop_install.windows_language())  # its message boxes only
+        return handover.run_forge(options.paths, confirm=options.confirm, preset=options.preset)
+    paths.ensure()
+    configure_logging(paths)
+    try:
+        if options.play is not None:  # Explorer's Open with: the player host's file mode
+            if not ensure_requirements(paths):
+                return 1
+            desktop_install.start_detached(
+                [
+                    sys.executable,
+                    "-m",
+                    "app.player_host",
+                    "--file",
+                    os.path.abspath(options.play),
+                    "--language",
+                    desktop_install.windows_language(),
+                ],
+                install,
+            )
+            log.info("Open with: handed to the player")
+            return 0
+        lock = InstanceLock(data_dir=paths.root)
+        if lock.acquire():  # no server runs: one is started first
+            lock.release()
+            desktop_install.start_detached(
+                [sys.executable, str(install / "main.py"), "--server"], install
+            )
+            log.info("Started the server for the desktop app")
+        arguments = ["--forge"] if options.forge else []
+        desktop_install.start_detached(
+            [str(desktop_install.exe(install)), *arguments], install / desktop_install.DESKTOP_DIR
+        )
+        log.info("Opened the desktop app")
+        return 0
+    except OSError as exc:
+        log.error("The desktop app couldn't be opened (%s)", type(exc).__name__)
+        return 1
+
+
+def _start_with_windows(choice: str) -> int:
+    """`--start-with-windows tray|server|off`: this copy's Start-with-Windows shortcut
+    (app/services/startup.py). Stdlib only (no package check needed). Never raises; 0 when done,
+    1 when not (an unknown choice included)."""
+    log.info("=== AirGrabber: start with Windows %s ===", choice or "?")
+    if choice not in ("tray", "server", "off"):
+        log.warning("Start with Windows: unknown choice")
+        return 1
+    try:
+        from app.services import startup
+
+        asyncio.run(startup.set_enabled(choice != "off", server=choice == "server"))
+    except Exception as exc:
+        log.error("Start with Windows failed (%s)", type(exc).__name__)
+        return 1
+    return 0
 
 
 def _fix_start_menu_shortcut_soon(loop: asyncio.AbstractEventLoop) -> None:

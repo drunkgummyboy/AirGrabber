@@ -174,6 +174,14 @@ class QBittorrentClient:
         free = number(state.get("free_space_on_disk")) if isinstance(state, dict) else None
         return DiskSpace(int(free)) if free is not None and free >= 0 else None
 
+    async def set_save_path(self, folder: str) -> None:
+        """qBittorrent's default save folder, through its preferences (`app/setPreferences`,
+        `save_path`), on the kept session. Raises RemoteError. The folder is never logged."""
+        await self._call(
+            "POST", "app/setPreferences", data={"json": json.dumps({"save_path": folder})}
+        )
+        log.info("qBittorrent: its save folder was set through its Web UI")
+
     async def pause(self, task_ids: Collection[str]) -> None:
         """Stop these torrents (`torrents/stop`; `torrents/pause` before v5), on the kept
         session."""

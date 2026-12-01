@@ -9,7 +9,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -18,6 +18,7 @@ from app.config import AppPaths
 from app.database import Database
 from app.i18n import t
 from app.models import (
+    DownloadRecord,
     Episode,
     GrabTarget,
     MediaType,
@@ -34,7 +35,7 @@ from app.services.missing import MAX_PER_RUN
 from app.services.notices import Notices
 from app.services.phone.server import Reply, Request
 from app.services.phone.service import NO_LIBRARY_TEXT
-from app.services.phone.shows import PhoneShows, show_status
+from app.services.phone.shows import UNDO_S, PhoneShows, show_status
 from tests.plex_link import TOKEN
 from tests.test_phone_coming_up import NOW, SEVERANCE, TODAY, PhoneCase, show
 
@@ -80,7 +81,12 @@ class ShowsCase(PhoneCase):
         self.fake_queue: Any = mock.Mock(spec=DownloadQueue)
         self.fake_queue.add_batch.side_effect = self.add_batch
         self.shows = PhoneShows(
-            self.library, self.fake_queue, self.profiles, self.tmdb_id_of, now=lambda: NOW
+            self.library,
+            self.fake_queue,
+            self.profiles,
+            self.tmdb_id_of,
+            now=lambda: NOW,
+            clock=lambda: self.seconds,
         )
 
     async def tmdb_id_of(self, one: Show) -> int | None:
@@ -118,7 +124,7 @@ class ShowsCase(PhoneCase):
         parts = path.split("/")
         if len(parts) > 3:
             query["id"] = parts[3]
-            route += "/{id}" + ("/missing" if len(parts) > 4 else "")
+            route += "/{id}" + ("/" + parts[4] if len(parts) > 4 else "")
         request = Request(method, path, query, body or {}, phone or self.phone)
         reply: Reply = await self.shows.routes()[(method, route)](request)
         json.dumps(reply.body)  # what the server sends
@@ -146,13 +152,31 @@ class ListTests(ShowsCase):
                     "name": "Severance",
                     "poster_url": f"https://static.tvmaze.com/{SEVERANCE}.jpg",
                     "status": "continuing",
+                    "imdb_id": None,  # TVMaze gave none here (added 2026-11-30)
                     "auto_download": False,
                     "next": {"season": 2, "number": 3, "date": (TODAY + timedelta(4)).isoformat()},
                     "last": {"season": 2, "number": 2, "date": (TODAY - timedelta(3)).isoformat()},
                     "missing": 2,  # the latest season's two aired episodes, as My shows says
+                    "last_downloaded": None,  # never grabbed (added 2026-11-30)
                 },
             ],
         )
+
+    async def test_an_item_says_its_imdb_id(self) -> None:
+        """"Open on IMDb" as in the window (2026-11-30)."""
+        await self.follow_show(show(ANDOR, "Andor", imdb_id="tt9253284"))
+        (item,) = await self.listed()
+        self.assertEqual(item["imdb_id"], "tt9253284")
+
+    async def test_last_downloaded_is_the_shows_latest_grab(self) -> None:
+        await self.follow_severance()
+        when = datetime(2026, 11, 20, 18, 30, tzinfo=UTC)
+        await self.db.history.add(DownloadRecord(
+            media_type=MediaType.TV, media_id=SEVERANCE, season=2, episode=1,
+            release_title="Severance.S02E01.1080p-GRP", downloaded_at=when,
+        ))
+        (item,) = await self.listed()
+        self.assertEqual(datetime.fromisoformat(item["last_downloaded"]), when)
 
     async def test_the_next_episodes_date_first_then_the_rest_by_name(self) -> None:
         await self.follow_severance()  # next in 4 days
@@ -293,6 +317,31 @@ class UnfollowTests(ShowsCase):
         self.assertEqual(await self.library.tracked_ids(profile_id=self.person), {ANDOR})
         again = await self.ask("DELETE", f"/v1/shows/{TMDB_SEVERANCE}")
         self.assertEqual((again.status, again.body["error"]), (404, "not_following"))
+
+    async def test_undo_puts_the_follow_back_as_it_was(self) -> None:
+        """The window's Undo after "Remove show" (2026-11-30): the Auto switch and since when."""
+        await self.follow_severance()
+        await self.library.set_auto_download(SEVERANCE, True, profile_id=self.person)
+        before = await self.library.tracked(profile_id=self.person)
+        await self.ask("DELETE", f"/v1/shows/{TMDB_SEVERANCE}")
+        reply = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo")
+        self.assertEqual((reply.status, reply.body["id"], reply.body["auto_download"]), (200, TMDB_SEVERANCE, True))
+        self.assertEqual(await self.library.tracked(profile_id=self.person), before)
+        again = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo")  # once only
+        self.assertEqual((again.status, again.body["error"]), (404, "nothing_to_undo"))
+
+    async def test_undo_only_for_a_while_and_only_what_this_person_removed(self) -> None:
+        await self.follow_severance()
+        never = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo")
+        self.assertEqual((never.status, never.body["error"]), (404, "nothing_to_undo"))
+        await self.ask("DELETE", f"/v1/shows/{TMDB_SEVERANCE}")
+        other = await self.profiles.add("Sam", ProfileColour.BLUE)
+        theirs = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo", phone=self.phone_of(other.id))
+        self.assertEqual((theirs.status, theirs.body["error"]), (404, "nothing_to_undo"))
+        self.seconds += UNDO_S + 1
+        late = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo")
+        self.assertEqual((late.status, late.body["error"]), (404, "nothing_to_undo"))
+        self.assertEqual(await self.library.tracked_ids(profile_id=self.person), set())
 
     async def test_someone_elses_follow_stays(self) -> None:
         other = await self.profiles.add("Sam", ProfileColour.BLUE)
@@ -450,9 +499,14 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
                 kinds = [notice.kind for notice in services.notices.after(0)]
             finally:
                 await services.aclose()
-        self.assertEqual(
+        self.assertLessEqual(  # beside the Plex page's (test_phone_plex_setup.py)
+            {
+                ("GET", "/v1/shows"),
+                ("PATCH", "/v1/shows/{id}"),
+                ("DELETE", "/v1/shows/{id}"),
+                ("POST", "/v1/shows/{id}/undo"),
+            },
             free,
-            {("GET", "/v1/shows"), ("PATCH", "/v1/shows/{id}"), ("DELETE", "/v1/shows/{id}")},
         )
         self.assertIn(("POST", "/v1/shows/{id}/missing"), guarded)  # needs a library
         self.assertFalse(free & guarded)

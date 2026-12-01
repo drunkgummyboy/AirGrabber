@@ -15,7 +15,8 @@ Always pick in a track menu: the app stores it in Settings), `OpenFile` (a file 
 Explorer on the player: the app plays it as one from "Open with", or says it isn't a video),
 `WantEpisode` (one picked in the player's Episodes panel: its index in the Play's list).
 
-Nothing secret travels here: `Play` has a local file and texts, never a token or a URL.
+Nothing secret travels here: `Play` has a local file and texts, never a token; its `file` is a URL only
+from the standalone player's host (app/player_host): the AirGrabber server's play link.
 """
 
 from __future__ import annotations
@@ -66,7 +67,11 @@ class Play:
 
 @dataclass(frozen=True)
 class LoadSubtitle:
+    """Load the subtitle `path` (a file, or from the standalone host a play link) and show it. `language`: its
+    language when the app knows it (the standalone host's); "" the one Find subtitles asked for."""
+
     path: str
+    language: str = ""
 
 
 @dataclass(frozen=True)

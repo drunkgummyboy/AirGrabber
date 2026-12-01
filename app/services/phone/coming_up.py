@@ -33,6 +33,7 @@ Nothing here logs. A `poster_url` that could hold a secret isn't sent.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -43,8 +44,10 @@ from urllib.parse import urlsplit
 
 from app.i18n import t
 from app.models import (
+    CalendarEntry,
     DownloadEntry,
     DownloadState,
+    Episode,
     GrabTarget,
     MediaType,
     Movie,
@@ -68,6 +71,15 @@ MAX_DAYS = 366
 JUST_GRABBED_S = 60.0  # by then the Downloads page has looked again (AFTER_GRAB_S, and its checks)
 
 ItemState = Literal["not_out", "can_download", "downloading", "downloaded"]
+# An episode's pill (calendar_parity, 2026-11-29): the PC calendar card's note.
+Note = Literal["missing", "new", "in_plex", "in_library", "downloaded"]
+# The PC calendar's suggestions a day: at most this many (its first plus extras), picked from a
+# pool twice that size (app/ui/views/calendar_view.py's SUGGESTION_CAP / SUGGESTION_POOL).
+SUGGESTION_CAP = 12
+SUGGESTION_POOL = 2 * SUGGESTION_CAP
+# TMDB ids looked up at once: one at a time a fresh server took ~13 s for a month's suggestions
+# (2026-11-30, 223 shows), so the desktop's first calendar came up empty; 8 at once took ~2 s.
+LOOKUPS_AT_ONCE = 8
 _TargetKey = tuple[MediaType, int, int | None, int | None]
 
 _YEAR_AT_THE_END = re.compile(r"^(.+) \((\d{4})\)$")
@@ -96,6 +108,14 @@ def safe_poster(url: str | None) -> str | None:
     parts = urlsplit(url)
     plain = not (parts.query or parts.fragment or "@" in parts.netloc)
     return url if plain and parts.scheme in {"http", "https"} else None
+
+
+def airs_at(episode: Episode) -> str | None:
+    """When it airs, in the PC's local time with its offset ("2026-11-30T21:00:00+01:00"), as
+    the window's spotlight tag reads it ("TONIGHT · 21:00"); None when TVMaze has no time."""
+    if episode.airstamp is None:
+        return None
+    return episode.airstamp.astimezone().isoformat(timespec="seconds")
 
 
 def _page_states(entries: Iterable[DownloadEntry]) -> dict[_TargetKey, ItemState]:
@@ -191,12 +211,15 @@ class ComingUp:
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         clock: Callable[[], float] = time.monotonic,
         tmdb_id_of: Callable[[Show], Awaitable[int | None]] | None = None,
+        folders_only: Callable[[], bool] = lambda: False,
     ) -> None:
         """`now`: an aware instant, whose time zone decides which day "today" is; `clock`:
         seconds. Both for tests. `tmdb_id_of`: a (TVMaze) show's TMDB id
         (DiscoveryService.show_tmdb_id): an episode's `tmdb_id`, which the tablet opens the show's
-        page by (the tracking contract, 2026-11-23); without it, or without one, null."""
+        page by (the tracking contract, 2026-11-23); without it, or without one, null.
+        `folders_only`: the folder library is the only source (a note's "in_library" words)."""
         self._tmdb_id_of = tmdb_id_of
+        self._folders_only = folders_only
         self._library = library
         self._watchlist = watchlist
         self._status = status
@@ -228,6 +251,8 @@ class ComingUp:
         start, end = window
         items = await self._episodes(request.phone.profile_id, start, end, now)
         items += await self._films(request.phone.profile_id, start, end, today)
+        if request.query.get("suggestions") == "1":
+            items += await self._suggestions(request.phone.profile_id, start, end, today)
         # By day, then what's on that day in a steady order; no date comes last.
         items.sort(
             key=lambda item: (
@@ -249,16 +274,17 @@ class ComingUp:
         on_its_way = await self._library.downloaded_between(start, end, today=now.date())
         page = self._page()
         progress = progress_now(self._status)
+        # The PC card's pill (calendar_parity): missing, new, or what is had, by the PC's rules;
+        # none without a library (the owner's 3.1.0 rule).
+        notes = await self._notes(person, start, end, now)
         items = []
-        tmdb_ids: dict[int, int | None] = {}  # one lookup per show (it caches too)
-        for entry in entries:
+        tmdb_ids = await self._tmdb_ids(entry.show for entry in entries)
+        # `order`: the PC calendar's own order (airing time, then name; `library.calendar`), which
+        # a day's cards keep there; the reply itself is sorted by title within a day.
+        for order, entry in enumerate(entries):
             episode = entry.episode
             if episode.number is None:
                 continue
-            if entry.show.id not in tmdb_ids:
-                tmdb_ids[entry.show.id] = (
-                    await self._tmdb_id_of(entry.show) if self._tmdb_id_of is not None else None
-                )
             target = GrabTarget(
                 media_type=MediaType.TV,
                 media_id=entry.show.id,
@@ -284,12 +310,107 @@ class ComingUp:
                 "episode_name": episode.name or None,  # added 2026-11-23
                 "code": episode.code,
                 "date": episode.air_date.isoformat() if episode.air_date else None,
+                "airs_at": airs_at(episode),  # added 2026-11-30 (the spotlight's time)
                 "poster_url": safe_poster(entry.show.poster_url),
                 "state": state,
+                "note": notes(episode.id),  # added 2026-11-29 (calendar_parity)
+                # Where it airs, as the PC card's "S01E07 · Disney+" (`with_source`); added 2026-11-30
+                "network": entry.show.network or None,
+                "order": order,  # added 2026-11-30
             }
             if state == "downloading":
                 item["progress"] = progress.episode(entry.show.id, episode.season, episode.number)
             items.append(item)
+        return items
+
+    async def _tmdb_ids(self, shows: Iterable[Show]) -> dict[int, int | None]:
+        """Each (TVMaze) show's TMDB id, one lookup per show, LOOKUPS_AT_ONCE at a time (the
+        lookup caches its answers too); all None without a lookup."""
+        distinct = {show.id: show for show in shows}
+        lookup = self._tmdb_id_of
+        if lookup is None:
+            return dict.fromkeys(distinct)
+        slots = asyncio.Semaphore(LOOKUPS_AT_ONCE)
+
+        async def one(show: Show) -> int | None:
+            async with slots:
+                return await lookup(show)
+
+        ids = await asyncio.gather(*(one(show) for show in distinct.values()))
+        return dict(zip(distinct, ids, strict=True))
+
+    async def _notes(
+        self, person: int, start: date, end: date, now: datetime
+    ) -> Callable[[int], Note | None]:
+        """Each episode's pill as the PC's calendar card has it (`card_note`): missing wins,
+        then new, then in the main source ("in_plex", or "in_library" with the folders alone),
+        then on this PC and not in it yet ("downloaded"); none without a library."""
+        if not self._library.has_library:
+            return lambda _episode: None
+        missing = await self._library.missing_between(start, end, profile_id=person, now=now)
+        new = await self._library.new_between(start, end, profile_id=person, now=now)
+        in_plex = await self._library.plex_between(start, end)
+        downloaded = await self._library.downloaded_between(start, end, today=now.date())
+        had: Note = "in_library" if self._folders_only() else "in_plex"
+
+        def note(episode: int) -> Note | None:
+            if episode in missing:
+                return "missing"
+            if episode in new:
+                return "new"
+            if episode in in_plex:
+                return had
+            if episode in downloaded:
+                return "downloaded"
+            return None
+
+        return note
+
+    async def _suggestions(
+        self, person: int, start: date, end: date, today: date
+    ) -> list[dict[str, Any]]:
+        """The PC calendar's per-day suggestions (shows the person doesn't follow), best first
+        within a day (`rank` 0, 1, …), at most SUGGESTION_CAP a day and no show twice on a day;
+        none for the week rows (7 days from `start`) that have passed (`suggestion_start`). The
+        app picks from them as the PC does: each day's first, more to fill quiet days up to the
+        row's busiest, no show twice in a week row."""
+        first = suggestion_start(start, end, today=today)
+        if first is None:
+            return []
+        entries = await self._library.suggestions(
+            first, end, profile_id=person, per_day=SUGGESTION_POOL
+        )
+        ranked: dict[date, list[CalendarEntry]] = {}
+        for entry in entries:
+            day = entry.episode.air_date
+            if day is None:
+                continue
+            picks = ranked.setdefault(day, [])
+            if len(picks) < SUGGESTION_CAP and all(one.show.id != entry.show.id for one in picks):
+                picks.append(entry)
+        tmdb_ids = await self._tmdb_ids(
+            entry.show for picks in ranked.values() for entry in picks
+        )
+        items: list[dict[str, Any]] = []
+        for day, picks in ranked.items():
+            for rank, entry in enumerate(picks):
+                tmdb_id = tmdb_ids[entry.show.id]
+                items.append(
+                    {
+                        "kind": "suggestion",
+                        "id": entry.show.id,
+                        "title": entry.show.name,
+                        "tmdb_id": tmdb_id,  # what `POST /v1/follow` takes (find.py)
+                        "code": entry.episode.code,
+                        "season": entry.episode.season,
+                        "episode": entry.episode.number,
+                        "date": day.isoformat(),
+                        "airs_at": airs_at(entry.episode),  # added 2026-11-30
+                        "poster_url": safe_poster(entry.show.poster_url),
+                        "rank": rank,
+                        "network": entry.show.network or None,  # the PC tip's source (2026-11-30)
+                    }
+                )
         return items
 
     async def _films(
@@ -417,6 +538,18 @@ def _film_item(
     if state == "downloading":
         item["progress"] = progress.film(movie.id)
     return item
+
+
+def suggestion_start(start: date, end: date, *, today: date) -> date | None:
+    """The first day that gets suggestions on week rows from `start` to `end`: the first day of
+    the first row whose last day is `today` or later; None when every row has passed (the PC's
+    calendar view's own rule)."""
+    first = start
+    while first <= end:
+        if first + timedelta(days=6) >= today:
+            return first
+        first += timedelta(weeks=1)
+    return None
 
 
 def _window(query: dict[str, str], today: date) -> tuple[date, date] | None:

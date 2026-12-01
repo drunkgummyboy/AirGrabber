@@ -32,7 +32,7 @@ from app.forge.ui.import_step import (
     result_lines,
 )
 from app.i18n import Language, set_language, t
-from tests.forge.tk import pump, pump_until
+from tests.forge.tk import press, pump, pump_until
 from tests.forge.ui.test_host import HostCase
 from tests.forge.ui.test_page import TkCase
 
@@ -126,8 +126,7 @@ class QuestionTests(StepCase):
     async def test_escape_is_not_now(self) -> None:
         dialog = self.step()
         await pump(self.root, 0.3)  # shown and focused
-        dialog.focus_force()
-        dialog.event_generate("<Escape>")
+        press(dialog, "<Escape>")
         await pump(self.root, 0.05)
         self.assertFalse(dialog.winfo_exists())
         self.assertEqual(self.done, [None])
@@ -235,7 +234,7 @@ class ResultTests(StepCase):
         dialog.bring_over()
         await pump_until(dialog, lambda: dialog.busy and not dialog.button_texts)
         dialog.close()
-        dialog.event_generate("<Escape>")
+        press(dialog, "<Escape>")
         self.assertTrue(dialog.winfo_exists())
         gate.set_result(None)
         await self.heading(dialog, RESULT_HEADING)

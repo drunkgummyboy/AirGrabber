@@ -80,7 +80,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import PurePosixPath, PureWindowsPath
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import httpx
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
@@ -1040,6 +1040,17 @@ class _NoServer(PlexError):
 StatusListener = Callable[[], None]
 
 
+class PlexPlayItem(NamedTuple):
+    """`PlexService.play_item`'s answer: the video, its kind, an episode's show (its ratingKey
+    and title) and a film's year."""
+
+    kind: LibraryKind
+    video: PlexVideo
+    show_key: str | None
+    show_title: str
+    year: int | None
+
+
 class PlexService:
     """Connecting to Plex, the checks and what the Settings box shows (see the module
     docstring)."""
@@ -1443,6 +1454,40 @@ class PlexService:
         if len(media.parts) > 1:
             log.info("Play: film has %d parts (%s), the first plays", len(media.parts), key)
         return _video(item, item.rating_key or key, part.file or "", markers_known=True)
+
+    async def play_item(self, key: str) -> PlexPlayItem | None:
+        """A film's or an episode's video for a device's player (app/services/phone/play.py:
+        `GET /v1/play/plex:<key>`), with its markers (asked at once), its show (an episode's)
+        and its year (a film's): the version `best_version` picks, its first part. None without
+        Plex or a known server, when the server doesn't have it, it's no film or episode, or it
+        names no file. Raises PlexError (PlexUnreachable when it didn't answer)."""
+        uri = self._settings.current.plex_server_uri
+        if not _ITEM_KEY.fullmatch(key):
+            raise PlexError("A title's key that doesn't read")
+        if not self.connected or not uri:
+            return None
+        item = await self._on_screen(
+            "title",
+            lambda at, token: self._client.metadata(
+                at, token, key, markers=True, timeout=SCREEN_TIMEOUT
+            ),
+        )
+        if item is None or item.type not in ("movie", "episode"):
+            return None
+        best = best_version(item, lambda part: bool(part.file))
+        if best is None:
+            return None
+        episode = item.type == "episode"
+        video = _video(
+            item, item.rating_key or key, best[1].file or "", episode=episode, markers_known=True
+        )
+        return PlexPlayItem(
+            kind="show" if episode else "movie",
+            video=video,
+            show_key=item.grandparent_rating_key if episode else None,
+            show_title=item.grandparent_title.strip() if episode else "",
+            year=None if episode else item.year,
+        )
 
     async def cast_video(
         self, key: str, part_key: str | None = None

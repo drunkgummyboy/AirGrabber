@@ -204,6 +204,6 @@ class SpotlightService:
             else:
                 return None
         except TMDBError as exc:
-            log.info("Spotlight: no backdrop for %s: %s", item.title, exc)
+            log.info("Spotlight: no backdrop: %s", type(exc).__name__)  # never a title
             return None
         return extras.info.backdrop_url(size) if extras is not None else None

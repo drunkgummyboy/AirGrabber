@@ -206,6 +206,19 @@ class GoingBackOnRequestTests(GuardCase):
         self.assertEqual(self.version(), "3.0.0")
         self.assertEqual(take_went_back(self.dir), WentBack("3.1.0", "3.0.0", asked=True))
 
+    def test_never_while_a_player_is_open(self) -> None:
+        self.update_to()
+        self.assertTrue(ask_to_go_back(self.dir))
+        with mock.patch.object(update_guard, "player_open", return_value=True):
+            with self.assertLogs(update_guard.log, "INFO"):
+                self.assertFalse(self.start())
+        self.assertEqual(self.version(), "3.1.0")  # its files stay as they are
+        self.assertTrue(going_back(self.dir))  # the next start, then
+        with mock.patch.object(update_guard, "player_open", return_value=False):
+            with self.assertLogs(update_guard.log, "WARNING"):
+                self.assertTrue(self.start())
+        self.assertEqual(self.version(), "3.0.0")
+
     def test_a_downloaded_update_goes_too(self) -> None:
         self.update_to()
         (self.dir / STAGING_DIR / "new").mkdir(parents=True)

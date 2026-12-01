@@ -112,6 +112,7 @@ from app.services.phone.server import (
     is_loopback,
     knows_folders,
 )
+from app.services.phone.server_control import ServerControl
 from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
 from app.services.library_source import LibrarySource, folders_on, library_source
 from app.services.plex import plex_connected, server_token
@@ -198,7 +199,7 @@ THIS_PC_NAME_TEXT = N_("This PC")  # the desktop app on this PC, paired by its l
 PAIRING_FILE = "pairing-code.txt"  # in the data folder, in the Docker image (`_first_device_code`)
 # The file's second line: a file, like the log, so English (CLAUDE.md).
 PAIRING_FILE_HELP = (
-    "Type this code in AirGrabber's desktop app or the Companion app to pair the first device "
+    "Type this code in AirGrabber's desktop app or the AirGrabber app on your phone to pair the first device "
     "with this server. It works once, until the server starts again."
 )
 
@@ -373,6 +374,12 @@ class PhoneService:
         # "window", or "server" for a start without one (`main.py --server`, set before `run`):
         # hello's `server.kind` (docs/docker/2026-11-22-server-design.md, 11).
         self.run_mode = "window"
+        # The hidden server's stop / restart for the desktop app (server_control.py; set by the
+        # wiring): hello's `server_control` where it is offered.
+        self.server_control: ServerControl | None = None
+        # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
+        # of the desktop app waiting for its Restart.
+        self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
         self._checking: asyncio.Task[None] | None = None
         # What was sent to each phone and what it holds (its menu in Settings).
         self.sends = sends if sends is not None else PhoneSends(settings)
@@ -572,14 +579,37 @@ class PhoneService:
             await asyncio.sleep(retry_s)
 
     async def _wants_local(self) -> bool:
-        """This install has the desktop app (asked once; a registry that fails says no)."""
-        if self._desktop_app is None:
-            try:
-                self._desktop_app = await asyncio.to_thread(self._desktop_app_check)
-            except Exception as exc:
+        """This install has the desktop app. A yes is kept; a no (or a registry that fails) is
+        asked again next time: the server may set `DesktopApp` after this start's first look."""
+        if self._desktop_app:
+            return True
+        try:
+            found = bool(await asyncio.to_thread(self._desktop_app_check))
+        except Exception as exc:
+            if self._desktop_app is None:  # said once
                 log.warning("Couldn't tell whether the desktop app is here: %s", type(exc).__name__)
-                self._desktop_app = False
-        return self._desktop_app
+            found = False
+        self._desktop_app = found
+        return found
+
+    async def desktop_app_marked(self) -> None:
+        """`DesktopApp` was just set (app/services/desktop_app.py): the desktop app is here now, so
+        while off listen on 127.0.0.1 at once, and while running write this-pc.json, without
+        waiting for a restart."""
+        self._desktop_app = None  # ask again
+        if self._closed or not self.available or not await self._wants_local():
+            return
+        async with self._lock:
+            server = self._server
+            if server is None:
+                if not self.on:
+                    await self._start_local()
+            elif server.port is not None and self._fingerprint:
+                await self._this_pc.publish(
+                    self._settings.current.phone_pc_id, server.port, self._fingerprint
+                )
+        log.info("The desktop app is here now: the phone server answers it")
+        self._notify()
 
     async def aclose(self) -> None:
         """The app is closing: stop, and don't start again."""
@@ -810,6 +840,11 @@ class PhoneService:
 
         return guarded
 
+    def file_secret_ok(self, secret: str) -> bool:
+        """Whether `secret` is this run's file-mode secret (this_pc.py): the standalone player's
+        Find subtitles for a file from Explorer (play.py)."""
+        return self._this_pc.file_secret_ok(secret)
+
     def _own_routes(self) -> dict[tuple[str, str], Route]:
         """Pairing, hello and the devices (manage.py), with a library or without one: a fresh
         server's first device is how one gets set up."""
@@ -948,9 +983,82 @@ class PhoneService:
             "devices": True,  # `/v1/devices…` (manage.py): managers list, change and unpair
             "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
+            "plex_setup": True,  # `/v1/plex…` (plex_setup.py): Plex's sign-in, server, libraries
+            "search_sites": True,  # `/v1/search-sites…` (search_sites.py): sites, Prowlarr, skips
+            "folder_setup": True,  # `/v1/folders…` (folder_setup.py): the lists, counting, browse
+            # `/v1/download-program…` (download_program.py): where downloads go, its test
+            "download_program": True,
+            "play": True,  # `/v1/play/{key}` and its progress (play.py): the standalone player
+            # `/v1/forge/move|add|rules…|history…` (forge_pages.py), `ready` in `/v1/forge`
+            "forge_pages": True,
+            "forge_naming": True,  # `/v1/forge/naming|presets…|matches…|library…` (forge_pages.py)
+            # Coming up's episodes carry `note` (the PC card's pill); `suggestions=1` (coming_up.py)
+            "calendar_parity": True,
+            "downloads_page": True,  # `/v1/downloads…` (downloads_page.py): the PC's Downloads page
+            # `GET /v1/downloads/count`, notice `downloads_count`: the ⬇ badge (downloads_page.py)
+            "downloads_count": True,
+            # `POST /v1/shows/{id}/undo`: Undo after "Remove show" (shows.py)
+            "shows_undo": True,
+            # `/v1/library-page…` (library_page.py): the window's Library page, Continue watching
+            "library_page": True,
+            # Downloads rows' `meta`, given-up `tried_text`, Choose… and Open the folder
+            "downloads_more": True,
+            # `GET /v1/spotlight`, `GET /v1/status-line` (frame.py): the window's band and status bar
+            "spotlight": True,
+            "status_line": True,
+            # `GET` / `PATCH /v1/looks`, notice `looks_changed` (looks.py): the window's looks
+            "looks": True,
+            # `/v1/watchlist` films carry the window's card words (watchlist_words.py)
+            "watchlist_words": True,
+            # `GET /v1/settings/overview` (overview.py): Settings → Overview's cards
+            "settings_overview": True,
+            # `/v1/search-sites/prowlarr-status` and `…/prowlarr-install` (search_sites.py)
+            "prowlarr_panel": True,
+            # `GET /v1/forge/rows`, `…/{id}/show-file`, notice `forge_rows` (forge_rows.py)
+            "forge_rows": True,
+            # `/v1/forge/rules` gains each rule's `row` and the page's `status` (forge_pages.py)
+            "sorting_page": True,
+            # `/v1/forge/sorting/…`, notice `forge_sorting` (forge_sorting.py): Sorting's two boxes
+            "sorting_boxes": True,
+            # `/v1/title`'s keys and dates, `/v1/releases`' sites and ★, episodes' play keys
+            "title_more": True,
+            # `GET` / `PATCH /v1/forge/page-choices` (forge_rows.py): Presets Auto | Manual, Scan subfolders
+            "forge_page_choices": True,
+            # `GET /v1/forge/activity`, notice `forge_activity` (forge_activity.py): History › Activity
+            "forge_activity": True,
+            # `/v1/library-setup…`, notice `library_setup` (pc_library.py): Set up my library
+            "library_setup": True,
+            # `/v1/torrent-app/use-instead` and `…/use-again` (pc_settings.py)
+            "use_instead": True,
+            "people": True,  # `/v1/people…` (people.py): add, rename / recolour, remove a person
+            "watchlist": True,  # `/v1/watchlist…` (watchlist.py): the person's films and switches
+            # `/v1/discover` and `/v1/discover/more` (discover.py): the window's Discover / Movies shelves
+            "discover_shelves": True,
+            # `/v1/torrent-app`, `/v1/phone-connection`, `/v1/windows…`, `/v1/subtitles/quota`
+            # (pc_settings.py): the rest of the PC's Settings, for the desktop app
+            "pc_settings": True,
+            # `POST /v1/releases` takes `"kind": "upgrade"` (upgrade.py): Library's Upgrade, 1080p and 4K
+            "upgrade": True,
+            # `/v1/forge/subtitles/offer`, `…/subtitles`, `/v1/forge/leave-alone…`, the card (forge_more.py)
+            "forge_more": True,
+            # `GET /v1/forge/run`, `POST /v1/forge/run/cancel`, notice `forge_run` (forge_run.py)
+            "forge_run": True,
+            "pc_status": True,  # `/v1/pc…` (pc_status.py): version, updates, go back, What's new
+            "accounts": True,  # `/v1/accounts…` (accounts.py): TMDB / OpenSubtitles keys, checks
+            "backup": True,  # `/v1/backup…` (backup_page.py): save and load, the PC's rules
+            "send_to": True,  # `/v1/phones/{id}/…` (send_to.py): Send to phone for another phone
+            # check now, gaps, import (shows_tools.py); /v1/shows' last_downloaded
+            "shows_tools": True,
+            "report": True,  # `GET /v1/report` (report_page.py): the problem report, for managers
             # What runs here: a window or a server without one, on which system.
             "server": server_details(self.run_mode),
         }
+        control = self.server_control.hello() if self.server_control is not None else None
+        if control is not None:  # a Windows PC's hidden server only
+            about["server_control"] = control
+        waiting = self.desktop_update() if self.desktop_update is not None else None
+        if waiting is not None:  # stage 5: a desktop app version waits for the app's Restart
+            about["desktop_update"] = waiting
         # The port the play links and Cast streams are served on, while that server runs
         # (missing like on an older PC otherwise: 58762).
         play_port = self._play_links.port if self._play_links is not None else None

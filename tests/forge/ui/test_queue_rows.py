@@ -1,4 +1,4 @@
-"""The queue's rows (app/forge/ui/queue_rows.py): no Tk, files made up by hand (converted from
+"""The queue's rows (app/forge/core/queue_rows.py): no Tk, files made up by hand (converted from
 the row-building checks of MediaForge's tests/ui/test_queue_view.py): shows and films in one
 list, each band's status, the All / Needs you / Ready filter and its counts, the done ones at the
 end, each kind named by its own rule."""
@@ -16,8 +16,8 @@ from app.forge.core.replace_facts import ReplaceFacts
 from app.forge.core.queue import ItemStatus, QueueItem
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia
 from app.models.tmdb import TMDBTitle
-from app.forge.ui import queue_rows
-from app.forge.ui.queue_rows import (
+from app.forge.core import queue_rows
+from app.forge.core.queue_rows import (
     ACCEPT_ACTION,
     DONE_TODAY,
     EXPLORER_ACTION,

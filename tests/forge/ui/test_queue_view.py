@@ -50,7 +50,7 @@ from app.forge.ui.duplicates_window import DuplicatesWindow
 from app.forge.ui.images import BandImages
 from app.forge.ui.look import app_look
 from app.forge.ui.match_picker import MatchPicker
-from app.forge.ui.queue_rows import Show
+from app.forge.core.queue_rows import Show
 from app.forge.ui.queue_parts import OPTION_LABELS, summary_text
 from app.forge.ui import queue_view as queue_view_module
 from app.forge.ui.queue_view import QueueView

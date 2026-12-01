@@ -104,6 +104,57 @@ class Notices:
         asks `/v1/shows` again for its own person's."""
         self.post("shows_changed")
 
+    def post_plex_changed(self) -> None:
+        """What a device started on the Plex page is done: signed in, a code expired, a server
+        chosen, a library ticked, a check finished, disconnected (plex_setup.py). No values:
+        each device asks `/v1/plex` again."""
+        self.post("plex_changed")
+
+    def post_forge_subtitles(self) -> None:
+        """A subtitle request asked for by hand changed its rows (MediaForge's CC ▾,
+        `SubtitleRequests.subscribe`): looking, its outcome, the outcome gone again. No values:
+        each device reads its History run or the queue again (forge_more.py)."""
+        self.post("forge_subtitles")
+
+    def post_forge_run(self) -> None:
+        """MediaForge's run changed: started, a step, ended (`RunProgress`, throttled in
+        app/services/phone/forge_run.py). No values: each device reads `/v1/forge/run` again."""
+        self.post("forge_run")
+
+    def post_downloads_count(self, count: int) -> None:
+        """The window's ⬇ badge changed: how many downloads are on their way
+        (app/services/phone/downloads_page.py's `count_notices`)."""
+        self.post("downloads_count", on_its_way=count)
+
+    def post_looks_changed(self) -> None:
+        """The window's look or page choices changed (app/services/phone/looks.py), from the
+        window or a device. No values: each device reads `/v1/looks` again."""
+        self.post("looks_changed")
+
+    # `video_tools_blocked` (no values): Windows' Smart App Control refuses the video tools this
+    # run (app/services/media_tools.py's `when_blocked`); the app words it itself.
+
+    def post_forge_rows(self) -> None:
+        """MediaForge's queue bands changed by themselves (a band's library facts arrived;
+        app/services/phone/forge_rows.py). No values: each device reads `/v1/forge/rows` again."""
+        self.post("forge_rows")
+
+    def post_forge_sorting(self) -> None:
+        """Settings › Sorting's Ignored or AirGrabber's downloads box changed (an ignore change,
+        MediaForge's settings; app/services/phone/forge_sorting.py). No values: each device reads the
+        boxes again."""
+        self.post("forge_sorting")
+
+    def post_forge_activity(self) -> None:
+        """MediaForge's History › Activity got lines (app/services/phone/forge_activity.py). No
+        values: each device reads `/v1/forge/activity?after=` again."""
+        self.post("forge_activity")
+
+    def post_library_setup(self) -> None:
+        """Set up my library's steps changed (app/services/phone/pc_library.py). No values: the
+        desktop app reads `/v1/library-setup` again."""
+        self.post("library_setup")
+
     def after(self, after_id: int) -> list[Notice]:
         """The kept notices after `after_id` (all of them for an id this run never gave)."""
         if after_id > self._last_id:

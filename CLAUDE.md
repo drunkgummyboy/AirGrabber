@@ -55,8 +55,9 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   thread's stack and ends the process if closing takes over a minute; it touches neither Tk nor the loop.
 - The player (`app/media_player.py`, `app/media_player_window.py`) is a separate process, so it may use threads and
   libVLC while the app's side (`app/ui/media_player.py`) keeps the one loop. The Plex token never reaches the player
-  (command line, stdin or log); it gets a file path (often a share), never a URL, and makes no requests of its own; it
-  logs no paths, file names or titles. python-vlc is optional (below `# optional`); without it ▶ Play falls back to
+  (command line, stdin or log); it gets a file path (often a share), or, from the standalone host (`app/player_host/`,
+  stage 4; owner's OK 2026-11-29), a play link from the AirGrabber server (home network, its 6 h token), never any
+  other URL, and makes no requests of its own; it logs no paths, links, file names or titles. python-vlc is optional (below `# optional`); without it ▶ Play falls back to
   VLC / Windows' player.
 - A plain second start waits for the running copy's answer (`single_instance.show_running`); a copy that
   is quitting gives none, and the new start waits for it to close, then runs (before, nothing opened).
@@ -170,7 +171,10 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   give the release title only, never a hash, link, task or file name.
 - qBittorrent's settings file (`%APPDATA%\qBittorrent\qBittorrent.ini`) is changed only by
   `app/services/qbittorrent_setup.py`: just the "Add new torrent" dialog keys (and its look's and
-  Web UI's keys, below), only while qBittorrent isn't running, the original backed up once; never
+  Web UI's keys, below, and, for Settings › Folders' "Set up my library…" (`app/services/library_setup.py`, owner's
+  request 2026-12-01), the save folder: `[BitTorrent] Session\DefaultSavePath` / `[Preferences] Downloads\SavePath`;
+  while AirGrabber's own qBittorrent runs it goes through the Web UI's setPreferences `save_path` instead), only while
+  qBittorrent isn't running, the original backed up once; never
   accept its legal notice for the user. Settings' "Reinstall qBittorrent…" (winget `--force`) only
   while it isn't running; its Clean start renames that folder and `%LOCALAPPDATA%\qBittorrent`
   aside (`set_aside`), never deletes them. install.ps1 installs qBittorrent only when Windows has no

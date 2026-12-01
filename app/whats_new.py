@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.32.0": (
+        N_("Settings › Folders › Set up my library… makes Downloads, Series and Movies in one place and sets everything up."),
+        N_("The player has its own name and look: Beam."),
+        N_("Beam's controls and pop-ups are see-through glass with a warm orange touch."),
+    ),
     "3.31.0": (
         N_("Find subtitles… now also works for a video you opened from Windows Explorer."),
         N_("Settings › Torrent program can use qBittorrent instead of another program, such as Deluge, so Downloads follows them."),

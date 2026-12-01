@@ -16,6 +16,11 @@ The title itself (`DiscoveryService.movie` / `show`) is required: TMDB doesn't k
 film's or series' details are optional: one TMDB can't give (but not for want of a key) only
 leaves its fields empty or null.
 
+Added 2026-11-30 (hello's `title_more`): `imdb_id`, `status` (TMDB's: "Released", "Returning Series", …),
+a film's `digital_release` (the window's "Out digitally since …"), and with a library a film's `play_key` (what ▶
+Play plays, `/v1/play/{key}`) and `plex_key` (Plex's ratingKey: Send to phone), found as the window finds them
+(play_keys.py), null otherwise.
+
 The log gets counts and kinds only: never a title, a TMDB id, a name or a character.
 """
 
@@ -24,7 +29,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from app.i18n import t
 from app.models import MovieDetails, TVDetails
@@ -54,6 +59,9 @@ log = logging.getLogger(__name__)
 TITLE_CAST = 15
 _ID_DIGITS = 10  # longer is no TMDB id
 _KINDS = ("movie", "series")
+
+if TYPE_CHECKING:
+    from app.services.phone.play_keys import PlayKeys
 
 T = TypeVar("T")
 D = TypeVar("D", MovieDetails, TVDetails)
@@ -161,12 +169,15 @@ class PhoneTitle:
         discovery: DiscoveryService,
         tmdb: TMDBClient,
         profiles: ProfileService,
+        play_keys: PlayKeys | None = None,
     ) -> None:
-        """`tmdb`: only for the title's English info (its genres, as the library's route)."""
+        """`tmdb`: only for the title's English info (its genres, as the library's route);
+        `play_keys`: a film's ▶ Play and Plex keys (None: none)."""
         self._find = find
         self._discovery = discovery
         self._tmdb = tmdb
         self._profiles = profiles
+        self._play_keys = play_keys
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {("GET", "/v1/title"): self._title}
@@ -211,6 +222,18 @@ class PhoneTitle:
             network=None,
             certification=details.certification if details is not None else None,
         )
+        imdb_id = details.imdb_id if details is not None else None
+        digital = details.digital_release if details is not None else None
+        play_key = plex_key = None
+        if self._play_keys is not None:
+            play_key, plex_key = await self._play_keys.film(tmdb_id, imdb_id)
+        page.update(
+            imdb_id=imdb_id,
+            status=info.status if info is not None else None,
+            digital_release=digital.isoformat() if digital is not None else None,
+            play_key=play_key,
+            plex_key=plex_key,
+        )
         _log(page)
         return Reply(200, page)
 
@@ -238,6 +261,11 @@ class PhoneTitle:
             seasons=seasons,
             network=networks[0] if networks else None,
             certification=None,
+        )
+        page.update(
+            imdb_id=details.imdb_id if details is not None else None,
+            status=(info.status if info is not None else None)
+            or (details.status if details is not None else None),
         )
         _log(page)
         return Reply(200, page)

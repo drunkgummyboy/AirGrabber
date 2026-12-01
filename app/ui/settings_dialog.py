@@ -80,8 +80,13 @@ from app.services.folder_library.service import FolderLibraryService
 from app.services.phone.service import PhoneService
 from app.services.plex import PlexService
 from app.services.problem_report import ProblemReports
+from app.services.library_setup import LibrarySetup
 from app.services.server_move import ServerMoveService
 from app.services.tmdb import TMDBError
+# The Quality box's names, shared with Settings' Overview.
+from app.services.settings_overview import (
+    quality_name as quality_name,
+)
 from app.ui import theme
 from app.ui.accent_picker import AccentSwatches
 from app.ui.borderless import make_borderless
@@ -387,10 +392,6 @@ _BUILT_IN_SITES = [
     (cls.name, cls.label) for cls in (ApibayIndexer, EztvIndexer, BitsearchIndexer, YtsIndexer)
 ]
 
-def quality_name(profile: QualityProfile) -> str:
-    return t(QUALITY_NAMES[profile])
-
-
 def quality_from_name(name: str) -> QualityProfile:
     for profile in QUALITY_NAMES:
         if quality_name(profile) == name:
@@ -478,6 +479,14 @@ def size_text(value: float | None) -> str:
     """A stored size limit as its entry shows it: "" for no limit, "2.5", "4" (not "4.0"); with a
     decimal comma in Dutch ("2,5", which storing reads back)."""
     return "" if value is None else number(value, "g")
+
+
+# Settings → Folders' first box (app/ui/library_setup_dialog.py).
+LIBRARY_SETUP_TITLE = N_("Start with one folder")
+LIBRARY_SETUP_NOTE = N_(
+    "New to this? AirGrabber makes Downloads, Series and Movies in one place, and sets them up "
+    "here, in MediaForge and in your torrent program."
+)
 
 
 class DownloadRows(NamedTuple):
@@ -683,6 +692,7 @@ class SettingsDialog(ctk.CTkToplevel):
         folder_library: FolderLibraryService | None = None,
         problem_reports: ProblemReports | None = None,
         server_move: ServerMoveService | None = None,
+        library_setup: LibrarySetup | None = None,
     ) -> None:
         """`on_restart`: restarts
         AirGrabber (the Language box's "Restart now"; without it only the note shows).
@@ -720,6 +730,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self._folder_library = folder_library
         self._problem_reports = problem_reports
         self._server_move = server_move
+        self._library_setup = library_setup  # Folders' "Set up my library…" (none without it)
         self._server_move_dialog: ServerMoveDialog | None = None
         self._server_move_box: _Box | None = None
         self.report_button: ctk.CTkButton | None = None
@@ -836,6 +847,7 @@ class SettingsDialog(ctk.CTkToplevel):
             "sites": self._build_sites,
             "skip": self._build_skip,
             "automatic": self._build_automatic,
+            "library-setup": self._build_library_setup,
             "folders": self._build_folders,
             "finished": self._build_finished,
             "count": self._build_count,
@@ -1225,6 +1237,27 @@ class SettingsDialog(ctk.CTkToplevel):
         return True
 
     # -- Folders -------------------------------------------------------------------------------
+
+    def _build_library_setup(self, page: _Page) -> bool:
+        """Above the lists: "Set up my library…" (app/ui/library_setup_dialog.py), one place with
+        Downloads, Series and Movies, and everything set to use them."""
+        if self._library_setup is None:
+            return False
+        from app.ui.library_setup_dialog import BUTTON_TEXT
+
+        box = page.box(t(LIBRARY_SETUP_TITLE), t(LIBRARY_SETUP_NOTE))
+        line = box.frame_row()
+        self.library_setup_button = secondary_button(
+            line, t(BUTTON_TEXT), self._open_library_setup, width=220
+        )
+        self.library_setup_button.pack(side="left")
+        return True
+
+    def _open_library_setup(self) -> None:
+        from app.ui.library_setup_dialog import LibrarySetupDialog
+
+        if self._library_setup is not None:
+            LibrarySetupDialog(self, self._library_setup)
 
     def _build_folders(self, page: _Page) -> bool:
         """The Series and Movies boxes (app/ui/folders_page.py): one list per kind, the folder

@@ -41,6 +41,7 @@ from app.models import (
 )
 from app.services import DiscoveryService, RemoteDownloads, SettingsService, TorrentAppService
 from app.services.profiles import ProfileError, name_problem, next_colour
+from app.services.library_setup import LibrarySetup
 from app.services.qbittorrent_local import set_up_by_airgrabber
 from app.models.backup import BackupLoadResult
 from app.services.backup import BackupService
@@ -123,6 +124,10 @@ _PERSON_ROW_GAP = 10
 REMOTE_TITLE = N_("Send to a torrent program on my NAS or another computer")
 REMOTE_NOTE = N_("For a NAS or home server (Synology, qBittorrent, Transmission)")
 MOVING_LINK = N_("Moving from another PC? Load a backup")
+
+
+# The download step's line beside "Set up my library…" (app/ui/library_setup_dialog.py).
+NEW_TO_THIS_TEXT = N_("New to this? Let AirGrabber make your folders.")
 
 
 # -- decisions (pure, tested) --------------------------------------------------------------------
@@ -452,6 +457,7 @@ class WelcomeDialog(ctk.CTkToplevel):
         on_restart: Callable[[], None] | None = None,
         backup: BackupService | None = None,
         profiles: PeopleEditor,
+        library_setup: LibrarySetup | None = None,
     ) -> None:
         """`on_restart`: restarts AirGrabber (Quick setup's "Restart now" for another language
         or accent colour; without it they apply at the next start). `backup`: the welcome
@@ -461,6 +467,7 @@ class WelcomeDialog(ctk.CTkToplevel):
         super().__init__(master, fg_color=theme.BG)
         self._on_restart = on_restart
         self._backup = backup
+        self._library_setup = library_setup  # the download step's "Set up my library…"
         self._profiles = profiles
         self._person_rows: list[_PersonRow] = []
         self._backup_dialog: LoadBackupDialog | None = None
@@ -698,6 +705,21 @@ class WelcomeDialog(ctk.CTkToplevel):
             size=DETAIL_SIZE,
             color=theme.TEXT_MUTED,
         ).pack(anchor="w", pady=(LINE_GAP, 0))
+        if self._library_setup is not None:
+            # New to this: one place with Downloads, Series and Movies, everything set to use it.
+            from app.ui.library_setup_dialog import BUTTON_TEXT
+
+            row = ctk.CTkFrame(page, fg_color="transparent")
+            row.pack(fill="x", pady=(LINE_GAP, 0))
+            text_label(row, t(NEW_TO_THIS_TEXT), size=DETAIL_SIZE, color=theme.TEXT_MUTED).pack(
+                side="left"
+            )
+            text = t(BUTTON_TEXT)
+            width = max(_FOLDER_BUTTON_WIDTH, math.ceil(theme.font(15).measure(text)) + 32)
+            self.library_setup_button = secondary_button(
+                row, text, self._open_library_setup, width=width
+            )
+            self.library_setup_button.pack(side="right")
 
         # The cards scroll when the NAS / other computer form makes them taller than the step.
         self._download_cards = ScrollableFrame(
@@ -751,6 +773,12 @@ class WelcomeDialog(ctk.CTkToplevel):
 
         self._select_mode(self._mode)
         return page
+
+    def _open_library_setup(self) -> None:
+        from app.ui.library_setup_dialog import LibrarySetupDialog
+
+        if self._library_setup is not None:
+            LibrarySetupDialog(self, self._library_setup)
 
     def _build_tmdb(self, master: Any, discovery: DiscoveryService) -> ctk.CTkFrame:
         page = ctk.CTkFrame(master, fg_color="transparent")

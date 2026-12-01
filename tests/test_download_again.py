@@ -1,0 +1,191 @@
+"""Downloading a grab again without a window (app/services/download_again.py): what is queued, and
+the server's stuck-download swaps."""
+
+from __future__ import annotations
+
+import asyncio
+import unittest
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from app.models import (
+    DownloadEntry,
+    DownloadRecord,
+    DownloadsOverview,
+    MediaType,
+    SearchKind,
+    SearchRequest,
+    Show,
+)
+from app.services.download_again import DownloadAgain, StuckSwaps
+from app.services.download_queue import QueuedDownload
+from app.services.stuck_downloads import StuckWatch
+from tests.test_stuck_downloads import START, entry, overview
+
+SHOW = Show(id=7, name="Severance")
+
+
+class FakeQueue:
+    def __init__(self) -> None:
+        self.items: list[QueuedDownload] = []
+
+    def add(self, item: QueuedDownload) -> bool:
+        self.items.append(item)
+        return True
+
+
+def film_entry() -> DownloadEntry:
+    return DownloadEntry(
+        record=DownloadRecord(
+            id=9,
+            media_type=MediaType.MOVIE,
+            media_id=558449,
+            release_title="Gladiator.II.2024.1080p-GRP",
+            downloaded_at=START,
+        ),
+        title="Gladiator II (2024)",
+    )
+
+
+class DownloadAgainTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.queue = FakeQueue()
+        self.films: list[tuple[int, str]] = []
+
+        async def film_request(movie_id: int, label: str) -> SearchRequest:
+            self.films.append((movie_id, label))
+            return SearchRequest(kind=SearchKind.MOVIE, title="Gladiator II", year=2024)
+
+        self.again = DownloadAgain(self.queue, film_request)
+
+    async def test_an_episode(self) -> None:
+        one = entry(1, 0.4).model_copy(update={"show": SHOW})
+        self.assertTrue(self.again.entry(one, avoid=("old.release",)))
+        (item,) = self.queue.items
+        self.assertEqual(item.label, "Severance S01E01")
+        self.assertEqual((item.target.media_id, item.target.season, item.target.episode), (7, 1, 1))
+        self.assertIs(item.again, True)
+        self.assertEqual(item.avoid, ("old.release",))
+        assert isinstance(item.request, SearchRequest)
+        self.assertIs(item.request.kind, SearchKind.EPISODE)
+
+    async def test_a_season_pack(self) -> None:
+        one = entry(1, 0.4).model_copy(update={"show": SHOW})
+        pack = one.model_copy(update={"record": one.record.model_copy(update={"episode": None})})
+        self.again.entry(pack)
+        (item,) = self.queue.items
+        self.assertEqual(item.label, "Severance S01")
+        assert isinstance(item.request, SearchRequest)
+        self.assertIs(item.request.kind, SearchKind.SEASON)
+
+    async def test_an_episode_without_its_show_is_left(self) -> None:
+        self.assertFalse(self.again.entry(entry(1, 0.4)))
+        self.assertEqual(self.queue.items, [])
+
+    async def test_a_film_asks_tmdb_at_its_turn(self) -> None:
+        self.again.entry(film_entry(), avoid=("x",))
+        (item,) = self.queue.items
+        self.assertEqual(self.films, [])  # not yet
+        self.assertEqual(item.target.media_id, 558449)
+        assert callable(item.request)
+        request = await item.request()
+        self.assertEqual(self.films, [(558449, "Gladiator II (2024)")])
+        self.assertIs(request.kind, SearchKind.MOVIE)
+
+
+class FakeOverviews:
+    def __init__(self) -> None:
+        self.listeners: list[Callable[[DownloadsOverview], None]] = []
+        self.removed: list[int | None] = []
+        self.problem: str | None = None
+
+    def subscribe(self, listener: Callable[[DownloadsOverview], None]) -> Callable[[], None]:
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
+
+    async def remove(self, item: DownloadEntry) -> str | None:
+        self.removed.append(item.record.id)
+        return self.problem
+
+
+class FakeDownloads:
+    async def avoided(self, record: Any) -> tuple[str, ...]:
+        return ("show.s01e01.1080p-grp",)
+
+
+class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.now = START
+        self.overviews = FakeOverviews()
+        self.queue = FakeQueue()
+
+        async def no_film(movie_id: int, label: str) -> SearchRequest:
+            raise AssertionError("no film here")
+
+        self.told: list[str] = []
+        self.hours = 6
+        self.swaps = StuckSwaps(
+            self.overviews,
+            FakeDownloads(),
+            DownloadAgain(self.queue, no_film),
+            hours=lambda: self.hours,
+            told=self.told.append,
+            watch=StuckWatch(now=lambda: self.now),
+        )
+        self.swaps.start()
+        self.addAsyncCleanup(self.swaps.aclose)
+
+    async def hear(self, *entries: DownloadEntry) -> None:
+        for listener in list(self.overviews.listeners):
+            listener(overview(*entries))
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    def stuck_one(self) -> DownloadEntry:
+        return entry(1, 0.4).model_copy(update={"show": SHOW})
+
+    async def test_a_stuck_download_is_removed_then_queued_again(self) -> None:
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=6)
+        await self.hear(self.stuck_one())
+        self.assertEqual(self.overviews.removed, [1])
+        self.assertEqual(self.told, ["Show S01E01"])
+        (item,) = self.queue.items
+        self.assertEqual(item.avoid, ("show.s01e01.1080p-grp",))
+
+    async def test_one_that_cant_be_removed_isnt_queued(self) -> None:
+        self.overviews.problem = "Download Station didn't answer"
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=6)
+        await self.hear(self.stuck_one())
+        self.assertEqual(self.overviews.removed, [1])
+        self.assertEqual(self.queue.items, [])
+        self.assertEqual(self.told, [])
+
+    async def test_never_while_switched_off(self) -> None:
+        self.hours = 0
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=60)
+        await self.hear(self.stuck_one())
+        self.assertEqual(self.overviews.removed, [])
+
+    async def test_aclose_lets_go(self) -> None:
+        await self.swaps.aclose()
+        self.assertEqual(self.overviews.listeners, [])
+
+
+class ServerWiringTests(unittest.TestCase):
+    def test_the_server_starts_the_swaps(self) -> None:
+        import inspect
+
+        from app import server_mode
+
+        source = inspect.getsource(server_mode.ServerMode.run)
+        self.assertIn("StuckSwaps(", source)
+        self.assertIn("swaps.start()", source)
+        self.assertIn("await swaps.aclose()", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

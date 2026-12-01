@@ -37,7 +37,6 @@ import math
 import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
 from typing import Any
 
 import customtkinter as ctk
@@ -50,6 +49,10 @@ from app.models import (
     TorrentApp,
 )
 from app.services import TorrentAppService
+# The torrent program's states, shared with Settings' Overview (app/services/settings_overview.py).
+from app.services.settings_overview import (
+    TorrentStatus as TorrentStatus,
+)
 from app.ui import theme
 from app.ui.dialog_kit import (
     BUTTON_HEIGHT,
@@ -128,22 +131,6 @@ INSTALL_PROBLEM_TEXTS: dict[QBittorrentInstallResult, str] = {
 _NO_RETRY = frozenset({QBittorrentInstallResult.NO_WINGET, QBittorrentInstallResult.BLOCKED})
 RETRY_SECONDS = 3.0  # while qBittorrent runs, try the setup again this often
 RETRY_FOR_SECONDS = 20 * 60  # then stop trying and show the button again
-
-
-class TorrentStatus(Enum):
-    LOOKING = "looking"
-    FOUND = "found"  # a torrent program other than qBittorrent
-    MISSING = "missing"
-    INSTALLING = "installing"
-    INSTALLED = "installed"
-    FAILED = "failed"  # installing failed
-    SETUP_NEEDED = "setup_needed"  # qBittorrent, still with its pop-up for each download
-    SETTING_UP = "setting_up"
-    SETUP_WAITING = "setup_waiting"  # qBittorrent runs: waiting for it to close
-    SETUP_FAILED = "setup_failed"
-    READY = "ready"  # qBittorrent, set up for AirGrabber
-    REINSTALLING = "reinstalling"
-    REINSTALL_FAILED = "reinstall_failed"
 
 
 # Where "Reinstall qBittorrent…" shows (with `reinstall`): qBittorrent is the torrent program.

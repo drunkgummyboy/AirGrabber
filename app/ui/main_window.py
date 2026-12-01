@@ -2008,6 +2008,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             folder_library=self._services.folder_library,
             problem_reports=self._services.problem_reports,
             server_move=server_move.shown(self._services.server_move),  # None: hidden
+            library_setup=self._services.library_setup,
             section=section,
         )
         if section is not None and spot is not None:
@@ -2051,6 +2052,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
                 on_restart=self.restart,
                 backup=self._services.backup,  # "Moving from another PC? Load a backup"
                 profiles=self._services.profiles,  # "Who uses AirGrabber?"
+                library_setup=self._services.library_setup,  # "Set up my library…"
             )
             self._watch_welcome(welcome)
 

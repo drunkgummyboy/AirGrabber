@@ -33,13 +33,13 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TypeVar
+from typing import Literal, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
-from app.i18n import N_, t
+from app.i18n import N_, t, tn
 from app.models import ProwlarrSetupResult, ProwlarrState, ProwlarrStatus
 from app.services.settings import SettingsService
 
@@ -98,6 +98,64 @@ WINGET_COMMAND = (
 # Progress texts, reported through t().
 INSTALLING_TEXT = N_("Installing… Windows may ask for permission")
 SETTING_UP_TEXT = N_("Setting up Prowlarr…")
+INSTALL_FAILED_TEXT = N_("Couldn't install it automatically.")
+
+# -- Settings' words (the window's Prowlarr panel, app/ui/prowlarr_panel.py, and the desktop app's
+# Quality & sources, app/services/phone/search_sites.py) -------------------------------------------
+
+ProwlarrTone = Literal["ok", "warn", "muted"]
+
+
+@dataclass(frozen=True, slots=True)
+class ProwlarrWords:
+    """The panel's status line and which controls go with it: "Open Prowlarr", "Install Prowlarr"."""
+
+    text: str
+    tone: ProwlarrTone
+    open_button: bool = False
+    install_button: bool = False
+
+
+def site_count(sites: int) -> str:
+    return tn("{n} site", "{n} sites", sites)
+
+
+def host_port(url: str) -> str:
+    """The 'host:port' part of `url`, never a user name or password in it."""
+    try:
+        netloc = urlsplit(url.strip()).netloc
+    except ValueError:
+        return ""
+    return netloc.rpartition("@")[2]
+
+
+def prowlarr_words(status: ProwlarrStatus) -> ProwlarrWords:
+    """The status line for `status` (ProwlarrSetupService.status)."""
+    can_open = bool(status.address)
+    state = status.state
+    if state is ProwlarrState.CONNECTED_LOCAL:
+        text = t("✓ Connected to Prowlarr on this PC")
+        if status.sites is not None:
+            text += f" · {site_count(status.sites)}"
+        return ProwlarrWords(text, "ok", open_button=can_open)
+    if state is ProwlarrState.CONNECTED_REMOTE:
+        return ProwlarrWords(
+            t("✓ Connected to Prowlarr at {address}", address=host_port(status.address)),
+            "ok",
+            open_button=can_open,
+        )
+    if state is ProwlarrState.NOT_RUNNING:
+        return ProwlarrWords(
+            t(
+                "Prowlarr is installed but isn't answering. "
+                "Restart your PC, or open it from the Start menu."
+            ),
+            "warn",
+            open_button=can_open,
+        )
+    if state is ProwlarrState.NOT_INSTALLED:
+        return ProwlarrWords(t("Prowlarr isn't installed"), "warn", install_button=True)
+    return ProwlarrWords(t("Not connected"), "warn", open_button=can_open)
 
 _SEARCHED_CATEGORIES = frozenset({2000, 5000})  # Movies and TV: all AirGrabber ever asks for
 _NEW_APP_PROFILE: dict[str, JsonValue] = {

@@ -1,4 +1,6 @@
-"""Start AirGrabber with Windows: a shortcut in the user's Startup folder that opens it in the tray.
+"""Start AirGrabber with Windows: a shortcut in the user's Startup folder that opens it in the tray,
+or (`server=True`, the one-PC install of docs/docker/2026-11-22-server-plan.md, stage 5) starts it as
+the server without a window (`main.py --server`).
 
 The shortcut mirrors install.ps1's New-Shortcut (pythonw.exe, "<install>\\main.py", the install
 folder as working folder, the app icon, AirGrabber's AppUserModelID) plus main.py's `--tray`. Like
@@ -30,6 +32,7 @@ SHORTCUT_NAME = "AirGrabber.lnk"
 STARTUP_SUBDIR = ("Microsoft", "Windows", "Start Menu", "Programs", "Startup")  # in %APPDATA%
 ICON_PATH = r"app\assets\airgrabber.ico"  # as install.ps1's $IconPath; also app/ui/branding.py
 TRAY_OPTION = "--tray"  # main.py: start with only the tray icon showing
+SERVER_OPTION = "--server"  # main.py: start without a window (app/server_mode.py)
 DESCRIPTION = "Track your shows. Grab your movies."  # as install.ps1's shortcuts
 
 # The values arrive as environment variables, so no path ever needs quoting inside the script.
@@ -74,14 +77,18 @@ class ShortcutSpec:
 ShortcutWriter = Callable[[ShortcutSpec], Awaitable[None]]
 
 
-def shortcut_spec(install_dir: Path, python: Path, startup_dir: Path) -> ShortcutSpec:
+def shortcut_spec(
+    install_dir: Path, python: Path, startup_dir: Path, *, server: bool = False
+) -> ShortcutSpec:
     """The Startup shortcut for the copy in `install_dir`, run by the pythonw.exe beside `python`
-    (sys.executable). Pure: nothing is looked up on disk."""
+    (sys.executable): in the tray, or as the server (`server`). Pure: nothing is looked up on
+    disk."""
     root = PureWindowsPath(install_dir)
+    option = SERVER_OPTION if server else TRAY_OPTION
     return ShortcutSpec(
         path=str(PureWindowsPath(startup_dir, SHORTCUT_NAME)),
         target=str(PureWindowsPath(python).with_name("pythonw.exe")),
-        arguments=f'"{root / "main.py"}" {TRAY_OPTION}',
+        arguments=f'"{root / "main.py"}" {option}',
         working_dir=str(root),
         icon=f"{root / ICON_PATH},0",
         description=DESCRIPTION,
@@ -110,8 +117,10 @@ async def set_enabled(
     install_dir: Path = INSTALL_DIR,
     python: Path | None = None,
     write: ShortcutWriter | None = None,
+    server: bool = False,
 ) -> None:
-    """Add (or rewrite) the Startup shortcut, or remove it. Raises StartupError.
+    """Add (or rewrite) the Startup shortcut, or remove it. Raises StartupError. `server`: it
+    starts AirGrabber as the server (`--server`) instead of in the tray.
 
     Without an injected `startup_dir`, does nothing outside Windows.
     """
@@ -129,7 +138,7 @@ async def set_enabled(
         return
 
     python = python if python is not None else Path(sys.executable)
-    spec = shortcut_spec(install_dir, python, folder)
+    spec = shortcut_spec(install_dir, python, folder, server=server)
     if not Path(spec.target).is_file():  # as install.ps1: python.exe when there is no pythonw.exe
         spec = dataclasses.replace(spec, target=str(python))
     try:
@@ -138,7 +147,7 @@ async def set_enabled(
         log.warning("Could not create the Startup folder: %r", exc)
         raise StartupError(t("AirGrabber could not be added to Windows startup.")) from exc
     await (write or write_shortcut)(spec)
-    log.info("Start with Windows: on")
+    log.info("Start with Windows: on (%s)", "the server" if server else "the tray")
 
 
 def shortcut_command(spec: ShortcutSpec) -> tuple[str, dict[str, str]]:

@@ -586,6 +586,7 @@ class OptionalGuessitTest(ForgeTestCase):
 _PREPARE_PROBE = """
 import asyncio, json, sys, time
 from app.forge.core import parser
+from tests.forge.tk import pace
 
 pieces = []
 mark = [time.thread_time()]
@@ -602,13 +603,18 @@ async def main():
     again = await parser.prepare_parser(pause)
     return before, ready, again
 
+speed = pace()
 before, ready, again = asyncio.run(main())
 start = time.thread_time()
 title = parser.parse_filename("Dune.Part.Two.2024.2160p.WEB-DL.mkv").title
 print(json.dumps({"before": before, "ready": ready, "again": again, "pieces": pieces,
-                  "next_parse": time.thread_time() - start, "title": title}))
+                  "next_parse": time.thread_time() - start, "title": title,
+                  "pace": max(speed, pace())}))
 """
-PIECE_LIMIT_S = 0.25  # each piece's own CPU time; all at once it is well over this
+# Each piece's own CPU time at the reference pace (tests/forge/tk.py's `pace`: a busy computer
+# does the same work more slowly, its other programs share the cores and their caches); all at
+# once it is well over this.
+PIECE_LIMIT_S = 0.25
 
 
 class PrepareParserTest(ForgeTestCase):
@@ -627,8 +633,10 @@ class PrepareParserTest(ForgeTestCase):
         self.assertTrue(result["ready"])
         self.assertTrue(result["again"])
         pieces: list[float] = result["pieces"]
+        speed: float = result["pace"]
         self.assertGreaterEqual(len(pieces), 10)
-        self.assertLess(max(pieces), PIECE_LIMIT_S, pieces)
+        self.assertLess(max(pieces) / speed, PIECE_LIMIT_S, (pieces, speed))
         self.assertGreater(sum(pieces), max(pieces) * 2)  # the work really is spread out
-        self.assertLess(result["next_parse"], 0.1)  # the rules were built: a parse is cheap now
+        # The rules were built: a parse is cheap now.
+        self.assertLess(result["next_parse"] / speed, 0.1, speed)
         self.assertEqual(result["title"], "Dune Part Two")

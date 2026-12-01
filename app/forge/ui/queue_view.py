@@ -1,5 +1,5 @@
 """The queue: what will be renamed, to what, and Forge (ported from MediaForge's ui/queue_view.py;
-its pure part, the rows, is app/forge/ui/queue_rows.py). The owner's design:
+its pure part, the rows, is app/forge/core/queue_rows.py). The owner's design:
 mockups/forge-chosen.html, except its card's Shows | Films switch: since 3.0.1 every band has its
 own preset (the owner's decision of 2026-11-02), set with the band's chip; a change on the card
 (the preset bar) goes for every band not done of its kind (2026-11-11, `_spread_bar`).
@@ -50,7 +50,7 @@ band names its rule ("Rule: 4K films", `route_of`: app/forge/core/rules.py's `ro
 click on it opens that rule's editor in Settings › Sorting (`open_rule`, through the page's
 `on_settings`). A ready one that waits says why: its rule is Manual (or it was taken as Manual
 once), its rule's preset is gone, its rule was changed since it took the file, or no rule takes it
-any more (then it names no destination) (`_waits`). The bands
+any more (then it names no destination) (`queue_bands.waits_of`). The bands
 follow a change of the rules (`services.rules.subscribe`).
 
 Each band's `Choice` (preset, options, Custom rule) lives as long as its files are queued (in
@@ -111,13 +111,15 @@ from app.forge.core.auto import (
 from app.forge.core.duplicates import aside_folder, needs_a_place, place_problem
 from app.forge.core.executor import ProgressEvent, RunResult
 from app.forge.core.formatter import name_file
-from app.forge.core.ignored import top_folder
+from app.forge.core.hand_queue import default_preset
+from app.forge.core.leave_alone import folder_for
 from app.forge.core.library import inside, library_folder, route_inputs
 from app.forge.core.parser import VIDEO_EXTENSIONS
 from app.forge.core.planner import PlanPart, build_mixed_plan, describe, identity_of
 from app.forge.core.queue import ItemStatus, QueueEvent, QueueItem
 from app.forge.core.replace_facts import ReplaceFacts, replace_facts
-from app.forge.core.rules import Route, in_watched_folder, route_for_item
+from app.forge.core.queue_bands import watched_look
+from app.forge.core.rules import Route, route_for_item
 from app.forge.core.run_progress import PAGE, RunSteps
 from app.forge.models.history import OpKind, RunSource
 from app.forge.models.media import MediaKind, TypeHint
@@ -128,7 +130,7 @@ from app.forge.ui.images import BandImages, CardShape, Key
 from app.forge.ui.duplicates_window import DuplicatesWindow
 from app.forge.ui.look import Pair, app_look
 from app.forge.ui.match_picker import MatchPicker
-from app.forge.ui.queue_rows import (
+from app.forge.core.queue_rows import (
     ACCEPT_ACTION,
     CHOOSE_ACTION,
     EXPLORER_ACTION,
@@ -141,7 +143,6 @@ from app.forge.ui.queue_rows import (
     Kind,
     QueueRows,
     Show,
-    Waits,
     WatchedLook,
     build_queue_rows,
     empty_texts,
@@ -149,7 +150,6 @@ from app.forge.ui.queue_rows import (
     is_unsure,
     item_kind,
 )
-from app.forge.ui.rule_rows import name_of
 from app.forge.ui.subtitle_control import CC_ACTION, CcLook, SubtitleDesk, VideoTarget
 from app.forge.ui.widgets.chips import ForgeProgress, OptionButton, fit_text
 from app.forge.ui.widgets.dialogs import ask_choice, ask_text
@@ -275,19 +275,6 @@ def _one_at_a_time[**P](
 def _switch_label(text: str) -> str:
     """A side of the Automatic | One preset for all switch, with room around its words."""
     return f"  {t(text)}  "
-
-
-def _waits(item: QueueItem, route: Route) -> Waits:
-    """Why a watched download's ready band waits: its rule was changed since it took the file,
-    its rule's preset is gone (it acts as Manual, whatever its mode), or it is Manual (the rule's
-    mode, or taken as Manual once)."""
-    if item.rule_changed:
-        return "changed"
-    if route.preset is None:
-        return "no_preset"
-    if item.manual or route.rule.mode == "manual":
-        return "manual"
-    return ""
 
 
 class QueueView(ctk.CTkFrame):
@@ -849,22 +836,10 @@ class QueueView(ctk.CTkFrame):
 
     def _kind_default(self, kind: Kind) -> Choice:
         """A new band's choice: the preset remembered for its kind, the one last chosen, the
-        library's, or the first that fits."""
-        presets = self.presets
-        settings = self.services.settings.current
-        remembered = settings.last_show_preset if kind == "series" else settings.last_film_preset
-        library = settings.series_preset if kind == "series" else settings.movies_preset
-        preset = next(
-            (
-                p
-                for name in (remembered, settings.last_preset, library)
-                for p in presets
-                if name and p.name == name and fits(p, kind)
-            ),
-            None,
-        )
-        if preset is None:
-            preset = next((p for p in presets if fits(p, kind)), presets[0] if presets else None)
+        library's, or the first that fits (`hand_queue.default_preset`: the app's queue picks
+        the same)."""
+        media_kind = MediaKind.EPISODE if kind == "series" else MediaKind.MOVIE
+        preset = default_preset(media_kind, self.presets, self.services.settings.current)
         return Choice(preset=preset, options=preset.options if preset else PresetOptions())
 
     def route_of(self, item: QueueItem) -> Route | None:
@@ -1586,15 +1561,7 @@ class QueueView(ctk.CTkFrame):
 
         def naming(item: QueueItem) -> WatchedLook:
             # Where its rule sends it, named as its band chose (the rule's preset by default).
-            fmt = self.rule_for(item)
-            route = route_for_item(item, rules, settings, presets)
-            if route is None:  # no rule takes it: it says so (Forge holds it with that reason)
-                why: Waits = (
-                    "no_rule" if in_watched_folder(item.path, rules, settings) else "unwatched"
-                )
-                return WatchedLook(fmt, item.watched, False, "", why)
-            name = name_of(route.rule)
-            return WatchedLook(fmt, route.root, route.moves, name, _waits(item, route))
+            return watched_look(item, self.rule_for(item), rules, settings, presets)
 
         return build_queue_rows(
             self.services.queue.items,
@@ -1942,14 +1909,7 @@ class QueueView(ctk.CTkFrame):
         file directly in the watched folder, a file from elsewhere, files from two folders).
         A file without its own watched folder is placed by the folders the rules watch."""
         roots = [Path(folder) for folder in self.services.rules.watched_folders()]
-        found: Path | None = None
-        for item in items:
-            root = item.watched or next((r for r in roots if inside(item.path, r)), None)
-            folder = top_folder(item.path, root) if root is not None else None
-            if folder is None or (found is not None and not _same(found, folder)):
-                return None
-            found = found or folder
-        return found
+        return folder_for(items, roots)
 
     async def ignore_files(self, items: Sequence[QueueItem]) -> None:
         """Sorting leaves these files alone; their rows leave the queue."""

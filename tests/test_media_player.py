@@ -17,6 +17,7 @@ import threading
 import time
 import tkinter as tk
 import unittest
+from unittest import mock
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -255,7 +256,7 @@ class PlayerTestCase(unittest.TestCase):
             work_area=lambda: WORK,
             pointer=lambda: self.pointer,
             now=self.clock,
-            **options,
+            **{"glass": False, **options},  # Beam's glass only where a test asks for it
         )
         self.addCleanup(self._close, window)
         return window
@@ -1439,7 +1440,7 @@ class ClickAndDropTests(PlayerTestCase):
     def test_a_dropped_file_goes_to_the_app(self) -> None:
         drops = FakeDrops()
         window = self.start(drops=drops)
-        ids = {window.winfo_id(), window.overlay.winfo_id()}
+        ids = {window.winfo_id(), *(layer.winfo_id() for layer in window._layers())}  # the glass too
         self.assertEqual(set(drops.attached), ids)
         drops.attached[window.winfo_id()](["C:\\Downloads\\Holiday.mp4", "C:\\other.mkv"])
         self.pump(
@@ -1563,9 +1564,9 @@ class MarkerTests(PlayerTestCase):
         self.assertFalse(window.countdown_shown)
         self.engine.position = 1_780_000  # 20 s before the end: no credits marker
         self.pump(lambda: window.countdown_shown, "the countdown")
-        self.assertEqual(window.countdown_label.cget("text"), "Next episode S01E04 in 10…")
+        self.assertEqual(window.countdown_text, "Next episode S01E04 in 10…")
         self.engine.position = 1_785_000
-        self.pump(lambda: window.countdown_label.cget("text").endswith("in 5…"), "5 left")
+        self.pump(lambda: window.countdown_text.endswith("in 5…"), "5 left")
         self.assertNotIn(WantNext(), self.sent())
         self.engine.position = 1_790_000
         self.pump(lambda: WantNext() in self.sent(), "WantNext")
@@ -1628,6 +1629,15 @@ class SubtitleTests(PlayerTestCase):
         self.assertEqual(window.notice_text, "")
         self.stdin.feed(Notice(text="No Dutch subtitles found."))
         self.pump(lambda: window.notice_text == "No Dutch subtitles found.", "the notice")
+
+    def test_a_subtitle_link_with_its_language(self) -> None:
+        """The standalone host's: a play link's subtitle, loaded at the start in the language that applies."""
+        window = self.start()
+        self.playing(window, at=1_000)
+        link = "http://192.168.1.20:58762/p/token/sub/0.vtt"
+        self.stdin.feed(LoadSubtitle(path=link, language="nl"))
+        self.pump(self.called("add_subtitle", link), "the subtitle loaded")
+        self.pump(lambda: Tracks(audio="", subtitles="nl") in self.sent(), "its language")
 
     def test_no_find_subtitles_for_a_file_from_explorer(self) -> None:
         window = self.start()
@@ -2265,7 +2275,10 @@ class OverlayFollowsTests(PlayerTestCase):
             (video.winfo_rootx(), video.winfo_rooty(), video.winfo_width(), video.winfo_height()),
             (window.winfo_rootx(), window.winfo_rooty(), window.winfo_width(), window.winfo_height()),
         )
-        self.assertAlmostEqual(float(tk.Toplevel.wm_attributes(overlay, "-alpha")), OVERLAY_ALPHA, 2)
+        # The panels on the glass at the solid look's alpha, the words above them solid (Beam's depth, 2026-12-01).
+        assert window.glass is not None
+        self.assertAlmostEqual(float(tk.Toplevel.wm_attributes(window.glass, "-alpha")), OVERLAY_ALPHA, 2)
+        self.assertAlmostEqual(float(tk.Toplevel.wm_attributes(overlay, "-alpha")), 1.0, 2)
 
         def bar_floats() -> None:
             self.root.update()
@@ -2478,9 +2491,225 @@ class OptionTests(unittest.TestCase):
         }
         self.assertLessEqual(
             app_modules,
-            {"app.i18n", "app.media_protocol", "app.media_player_logic", "app.media_preview"},
+            {"app.i18n", "app.identity", "app.media_protocol", "app.media_player_logic", "app.media_preview"},
         )
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BeamTests(PlayerTestCase):
+    """Beam's name and look (owner, 2026-12-01): the title, the orange seek bar with its knob's halo, the warm
+    hover, the countdown's ring and the sign's warm edge."""
+
+    def test_the_title_bar_says_beam_and_the_video(self) -> None:
+        from app.media_player_window import window_title
+
+        self.assertEqual(window_title("Beam", "The Bear", "S05E01 · Tomorrow"), "Beam — The Bear · S05E01 · Tomorrow")
+        self.assertEqual(window_title("Beam", "Dune", ""), "Beam — Dune")
+        self.assertEqual(window_title("Beam", "", ""), "Beam")
+        window = self.start()
+        self.playing(window, at=1_000)
+        self.assertTrue(window.title().endswith(" — " + window.title_label.cget("text") + " · " + window.line_label.cget("text")))
+
+    def test_the_orange_seek_bar_and_its_halo(self) -> None:
+        from app.media_player_window import GLOW
+
+        window = self.start()
+        self.engine.duration = 1_800_000
+        self.playing(window, at=900_000)
+        window.update_idletasks()
+        window._draw_seek()
+        bar = window.seek_bar
+        (knob,) = bar.find_withtag("knob")
+        self.assertEqual(bar.itemcget(knob, "fill").lower(), GLOW)
+        self.assertEqual(len(bar.find_withtag("halo")), 1)  # under the knob, in the window's bar
+        self.assertEqual(window.mini_seek_bar.find_withtag("halo"), ())  # the mini player's: no room, none
+        self.assertNotEqual(window._hover, window.look.surface)
+        red, green, blue = (int(window._hover[i : i + 2], 16) for i in (1, 3, 5))
+        self.assertGreater(red, blue)  # warm, not grey
+
+    def test_the_countdown_is_words_only(self) -> None:
+        """No ring (owner, 2026-12-01: "the countdown is enough"): the card holds its words and its two buttons."""
+        window = self.start()
+        self.engine.duration = 1_800_000
+        self.playing(window, play(next_label="S01E04"), at=1_700_000)
+        self.engine.position = 1_785_000
+        self.pump(lambda: window.countdown_shown, "the countdown")
+        self.assertFalse(hasattr(window, "countdown_ring"))
+        canvases = [child for child in window.countdown_label.master.winfo_children() if child.winfo_class() == "Canvas"]
+        self.assertEqual(canvases, [])
+        self.engine.position = 1_790_000
+        self.pump(lambda: window.countdown_text.endswith("in 5…"), "5 left")
+
+    def test_a_halo_picture(self) -> None:
+        from app.media_player_window import halo_image
+
+        picture = halo_image(40, 10, 4, 0.4, "#ff8a00", "#202020")
+        self.assertEqual(picture.size, (40, 40))
+        self.assertEqual(picture.getpixel((0, 0)), (0x20, 0x20, 0x20))  # its corner: the background
+        red, _green, blue = picture.convert("RGB").getpixel((20, 20))  # type: ignore[misc]  # its middle: warm
+        self.assertGreater(red, 0x60)
+        self.assertGreater(red, blue)
+
+
+class BeamCardTests(PlayerTestCase):
+    """Beam's cards as its control bar (owner, 2026-12-01): no AirGrabber blue; the primary orange-edged."""
+
+    def test_no_blue_and_the_code_stands_out(self) -> None:
+        from app.media_player_window import GLOW
+
+        window = self.start()
+        self.engine.duration = 1_800_000
+        self.playing(window, play(next_label="S05E03"), at=1_780_000)
+        self.pump(lambda: window.countdown_shown, "the countdown")
+        self.assertEqual(window.countdown_code.cget("text"), "S05E03")
+        self.assertEqual(window.countdown_text, "Next episode S05E03 in 10…")
+        accent = window.look.accent.lower()
+        for button in (window.play_now_button, window.resume_button, window.skip_button, window.credits_button):
+            self.assertNotEqual(str(button.cget("fg_color")).lower(), accent)
+            self.assertNotEqual(str(button.cget("hover_color")).lower(), accent)
+            self.assertEqual(str(button.cget("border_color")).lower(), GLOW)
+        for button in (window.cancel_button, window.start_over_button):
+            self.assertEqual(button.cget("fg_color"), "transparent")
+            self.assertEqual(button.cget("hover_color"), window._hover)
+
+    def test_a_menu_in_beams_colours(self) -> None:
+        from app.media_player_window import GLOW
+
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.open_subtitle_menu()
+        self.pump(lambda: window._menu is not None and window._menu.is_open, "the menu")
+        menu = window._menu
+        self.assertTrue(all(button.cget("hover_color") == window._hover for button in menu.buttons))
+        self.assertTrue(all(str(mark.cget("text_color")).lower() == GLOW for mark in menu.checks))
+        menu.close()
+
+
+class GlassTests(PlayerTestCase):
+    """Beam's glass (owner, 2026-12-01): the panels on a see-through layer of their own, the words solid above."""
+
+    def test_the_panels_are_drawn_on_the_glass(self) -> None:
+        from app.media_player_window import KEY_COLOUR
+
+        window = self.start(glass=True)
+        self.playing(window, at=1_000)
+        self.assertEqual(window._layers(), (window.glass, window.overlay))
+        self.assertEqual(window.bottom_band.cget("fg_color"), KEY_COLOUR)  # a hole onto the glass
+        self.assertEqual(window.top_band.cget("fg_color"), KEY_COLOUR)
+        window._show_controls(True)
+        self.pump(lambda: window.glass_shapes >= 3, "the bar, the title and the ✕ on the glass")
+        shown = window.glass_shapes
+        window.show_notice("A line")
+        self.pump(lambda: window.glass_shapes == shown + 1, "the notice on the glass")
+
+    def test_without_see_through_the_glass_is_as_solid_as_before(self) -> None:
+        from app.media_player_window import OVERLAY_ALPHA
+
+        window = self.start()  # Windows' Transparency effects off
+        assert window.glass is not None  # the panels and their depth are still drawn on it
+        self.assertAlmostEqual(float(window.glass.attributes("-alpha")), OVERLAY_ALPHA, places=2)
+        self.assertAlmostEqual(float(window.overlay.attributes("-alpha")), 1.0, places=2)
+
+    def test_windows_transparency_switch(self) -> None:
+        import sys as system
+
+        from app import media_player_window
+
+        if system.platform != "win32":
+            self.assertFalse(media_player_window.glass_wanted())
+            return
+        import winreg
+
+        class Key:
+            def __enter__(self) -> "Key":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        for value, wanted in ((1, True), (0, False)):
+            with self.subTest(value), mock.patch.object(winreg, "OpenKey", return_value=Key()), mock.patch.object(
+                winreg, "QueryValueEx", return_value=(value, winreg.REG_DWORD)
+            ):
+                self.assertEqual(media_player_window.glass_wanted(), wanted)
+        with mock.patch.object(winreg, "OpenKey", side_effect=OSError):
+            self.assertTrue(media_player_window.glass_wanted())  # Windows doesn't say: on
+
+    def test_the_knobs_halo_has_holes_onto_the_glass(self) -> None:
+        from app.media_player_window import KEY_COLOUR, halo_image
+
+        picture = halo_image(40, 10, 4, 0.4, "#ff8a00", "#202020", hole=KEY_COLOUR)
+        self.assertEqual(picture.getpixel((0, 0)), (1, 2, 3))
+        self.assertNotEqual(picture.getpixel((20, 20)), (1, 2, 3))
+
+
+
+class _Pixels:
+    """An RGBA picture's pixels as tuples (Pillow's getpixel is typed loosely)."""
+
+    def __init__(self, image: Any) -> None:
+        self.image = image.convert("RGBA")
+        self.size: tuple[int, int] = self.image.size
+
+    def getpixel(self, at: tuple[int, int]) -> tuple[int, int, int, int]:
+        red, green, blue, alpha = self.image.getpixel(at)
+        return (int(red), int(green), int(blue), int(alpha))
+
+    def getchannel(self, name: str) -> Any:
+        return self.image.getchannel(name)
+
+
+class DepthTests(PlayerTestCase):
+    """Beam's pop-ups with depth (owner, 2026-12-01): one rule (gradient, light top edge, soft shadow), primary pills
+    top-lit with a soft orange glow, the Episodes list in a well."""
+
+    def test_a_raised_picture(self) -> None:
+        from app.media_player_window import depth_image
+
+        image, pad = depth_image("raised", 200, 60, 16, 1.0, "#1d242b", "#ffffff")
+        picture = _Pixels(image)
+        self.assertEqual(pad, 8)
+        self.assertEqual(picture.size, (216, 76))
+        histogram = picture.getchannel("A").histogram()
+        self.assertEqual(sum(histogram[1:255]), 0)  # solid or empty: no partial alpha
+        top = picture.getpixel((108, pad + 6))[:3]
+        bottom = picture.getpixel((108, pad + 54))[:3]
+        self.assertGreater(sum(top), sum(bottom))  # lit from the top
+        edge = picture.getpixel((108, pad))[:3]
+        self.assertGreater(sum(edge), sum(top))  # the light top edge
+        below = [picture.getpixel((x, y))[3] for x in range(20, 196) for y in range(pad + 60, 76)]
+        self.assertTrue(0.1 * len(below) < below.count(255) < 0.9 * len(below))  # the shadow under it: dithered
+
+    def test_a_primary_and_a_well(self) -> None:
+        from app.media_player_window import GLOW, depth_image
+
+        image, pad = depth_image("primary", 120, 40, 20, 1.0, "#1d242b", "#ffffff")
+        picture = _Pixels(image)
+        self.assertEqual(pad, 0)  # nothing round it
+        red, green, blue, _alpha = picture.getpixel((60, 8))
+        self.assertGreater(red, blue)  # orange-lit
+        self.assertGreater(sum(picture.getpixel((60, 1))[:3]), sum(picture.getpixel((60, 8))[:3]))  # lit inside
+        self.assertGreater(sum(picture.getpixel((60, 8))[:3]), sum(picture.getpixel((60, 34))[:3]))  # from the top
+        self.assertTrue(GLOW)
+        well_image, well_pad = depth_image("well", 100, 80, 10, 1.0, "#1d242b", "#ffffff")
+        well = _Pixels(well_image)
+        self.assertEqual(well_pad, 0)
+        self.assertLess(sum(well.getpixel((50, 40))[:3]), sum((0x1D, 0x24, 0x2B)))  # darker: inset
+
+    def test_the_pop_ups_are_raised_on_the_glass(self) -> None:
+        from app.media_player_window import KEY_COLOUR
+
+        window = self.start(glass=True)
+        self.engine.duration = 1_800_000
+        self.playing(window, play(next_label="S05E03"), at=1_780_000)
+        self.pump(lambda: window.countdown_shown, "the countdown")
+        window.update()
+        window._draw_glass()
+        self.assertEqual(window.play_now_button.cget("fg_color"), KEY_COLOUR)  # a hole onto its lit pill
+        images = window._glass_canvas.find_withtag("part") + window._glass_canvas.find_withtag("panel")
+        kinds = {key[0] for key in window._depths}
+        self.assertEqual(kinds, {"raised", "primary"})
+        self.assertTrue(images)

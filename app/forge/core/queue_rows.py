@@ -1,11 +1,13 @@
 """The queue's rows: the pure, display-free part of the queue (ported from MediaForge's
-ui/queue_view.py; the view itself is app/forge/ui/queue_view.py).
+ui/queue_view.py; the view itself is app/forge/ui/queue_view.py, the server's bands
+app/forge/core/queue_bands.py).
 
-Files become `Row`s for the fast list (app/forge/ui/widgets/virtual_list.py): shows and films in
-one list, one band per show with its episodes as short lines under it, one band per film with
-its file. Every band has a state (`Row.state`: needs, ready or done, its colour) and short words
-saying why (`Row.state_text`): "Already in your library", "Not sure which film", "Waiting for
-you", "Couldn't forge", "Ready to forge" or "Forged 14:32" (renamed today, faded, with its Undo).
+Files become `Row`s (app/forge/core/list_row.py) for the fast list
+(app/forge/ui/widgets/virtual_list.py): shows and films in one list, one band per show with its
+episodes as short lines under it, one band per film with its file. Every band has a state
+(`Row.state`: needs, ready or done, its colour) and short words saying why (`Row.state_text`):
+"Already in your library", "Not sure which film", "Waiting for you", "Couldn't forge", "Ready to
+forge" or "Forged 14:32" (renamed today, faded, with its Undo).
 Its preset chip has the caption "Name style" and, as its tip, the name this band's first file
 gets ("Dune (2021)\\Dune (2021).mkv").
 
@@ -52,13 +54,13 @@ from typing import Literal, NamedTuple
 
 from app.forge.core.auto import held_in_library
 from app.forge.core.formatter import name_file
+from app.forge.core.list_row import Row
+from app.forge.core.name_diff import name_changes
 from app.forge.core.queue import ItemStatus, QueueItem
 from app.forge.core.replace_facts import ReplaceFacts, facts_text
 from app.forge.core.rules import NO_RULE_TAKES, NOT_WATCHED
+from app.forge.core.subtitle_desk import CC_ACTION, CC_LABEL, CcLook
 from app.forge.models.media import MatchState, MediaKind
-from app.forge.ui.name_diff import name_changes
-from app.forge.ui.subtitle_control import CC_ACTION, CC_LABEL, CcLook
-from app.forge.ui.widgets.virtual_list import Row
 from app.i18n import N_, number, t, tn
 
 _SE = re.compile(r"S\d{2,}E\d{2,}(?:-E\d{2,})?")
@@ -151,6 +153,11 @@ _EMPTY_FILTER: dict[Show, tuple[str, str]] = {
     "needs": (N_("Nothing needs you"), N_("Everything in the queue can be renamed.")),
     "ready": (N_("Nothing is ready yet"), N_("The files in the queue need you first.")),
 }
+
+
+def forge_label(pending: int) -> str:
+    """The Forge button's text."""
+    return "⚒ " + (tn("Forge {n} file", "Forge {n} files", pending) if pending else t("Forge"))
 
 
 def _files(n: int) -> str:

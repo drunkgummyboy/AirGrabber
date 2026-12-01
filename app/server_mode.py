@@ -23,10 +23,13 @@ from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import StrEnum
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app import update_guard
 from app.config import in_image
 from app.services.background import Spawn, start_background
+from app.services.download_again import StuckSwaps
 from app.services.updates import UpdateError
 
 if TYPE_CHECKING:
@@ -41,6 +44,8 @@ REQUEST_POLL_S = 0.5  # how often a second start's requests are looked for
 UPDATE_FIRST_S = 60.0  # the first update check, once the start has settled
 UPDATE_EVERY_S = 12 * 3600.0  # a server runs for weeks: checked again this often
 RESTART_HOUR = 4  # a ready update is installed at this hour, local time
+PLAYER_POLL_S = 60.0  # a player open at that hour: looked at again this often, until the hour ends
+INSTALL_DIR = Path(__file__).resolve().parents[1]
 
 
 class End(StrEnum):
@@ -82,6 +87,8 @@ class ServerMode:
         update_first_s: float = UPDATE_FIRST_S,
         update_every_s: float = UPDATE_EVERY_S,
         restart_hour: int = RESTART_HOUR,
+        player_open: Callable[[], bool] | None = None,
+        player_poll_s: float = PLAYER_POLL_S,
     ) -> None:
         self._services = services
         self._requests = requests
@@ -92,6 +99,9 @@ class ServerMode:
         self._update_first_s = update_first_s
         self._update_every_s = update_every_s
         self._restart_hour = restart_hour
+        # A standalone player from this folder (app/player_host/running.py): never swapped under it.
+        self._player_open = player_open or (lambda: update_guard.player_open(INSTALL_DIR))
+        self._player_poll_s = player_poll_s
         self._stopped = asyncio.Event()
         self._end = End.QUIT
         self._told_versions: set[str] = set()  # "update available" once per version
@@ -112,6 +122,20 @@ class ServerMode:
         services.phone.run_mode = "server"
         start_background(services, self._spawn)
         unsubscribe_caught = services.program_guard.subscribe(self._program_caught)
+        # Downloads that stopped moving: swapped for the next best release, as the window does.
+        swaps = StuckSwaps(
+            services.download_status,
+            services.downloads,
+            services.download_again,
+            hours=lambda: services.settings.current.stuck_swap_hours,
+            told=lambda title: services.notices.post("stuck_swapped", title=title),
+        )
+        swaps.start()
+        # The desktop app on this PC may stop or restart a Windows PC's hidden server (the
+        # owner's choice: it is the one AirGrabber icon); elsewhere attach offers nothing.
+        services.server_control.attach(
+            lambda restart: self.stop(End.RESTART if restart else End.QUIT)
+        )
         self._spawn(self._start_forge(), name="forge-start")
         self._spawn(self._set_up_prowlarr(), name="prowlarr-setup")
         self._spawn(self._check_updates(), name="update-check")
@@ -119,6 +143,8 @@ class ServerMode:
         log.info("AirGrabber runs without a window")
         await self._stopped.wait()
         unsubscribe_caught()
+        services.server_control.detach()
+        await swaps.aclose()
         log.info("Leaving the server mode (%s)", self._end.value)
         return self._end
 
@@ -139,11 +165,13 @@ class ServerMode:
 
     def _program_caught(self, caught: CaughtProgram) -> None:
         """A magnet's download held a program and was removed (app/services/program_guard.py,
-        which logs it): a notice says so. Downloading it again needs the window's queue link,
-        like the stuck-download swaps (a stage-1 follow-up), so the server doesn't yet."""
+        which logs it): a notice says so, and it is downloaded again without that release (as
+        the window does)."""
         self._services.notices.post(
             "program_caught", title=caught.title, file_may_remain=caught.file_may_remain
         )
+        if caught.entry is not None:
+            self._services.download_again.entry(caught.entry, avoid=caught.avoid)
 
     async def _set_up_prowlarr(self) -> None:
         """As the window's start: a Prowlarr on this PC connected when none is set (its own
@@ -166,12 +194,23 @@ class ServerMode:
         await asyncio.sleep(self._update_first_s)
         while True:
             if await self._check_once():
-                when = seconds_until(self._clock(), self._restart_hour)
-                log.info("The update is installed in %.0f minutes", when / 60)
-                await asyncio.sleep(when)
+                await self._wait_for_the_night()
                 self.stop(End.RESTART)
                 return
             await asyncio.sleep(self._update_every_s)
+
+    async def _wait_for_the_night(self) -> None:
+        """Until `restart_hour`:00. A player still open then (someone watches a film): looked at
+        every `player_poll_s` until that hour has passed, then the next night."""
+        while True:
+            when = seconds_until(self._clock(), self._restart_hour)
+            log.info("The update is installed in %.0f minutes", when / 60)
+            await asyncio.sleep(when)
+            while self._player_open() and self._clock().hour == self._restart_hour:
+                await asyncio.sleep(self._player_poll_s)
+            if not self._player_open():
+                return
+            log.info("A player is still open: the update waits for the next night")
 
     async def _check_once(self) -> bool:
         """One check. True once an update is ready to install (staged)."""

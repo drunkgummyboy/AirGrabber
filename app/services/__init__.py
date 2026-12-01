@@ -20,7 +20,9 @@ from app.models import Movie, SearchRequest, Settings, Show
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
+from app.services.desktop_app import DesktopAppService
 from app.services.discovery import DiscoveryService
+from app.services.download_again import DownloadAgain
 from app.services.download_queue import QUEUE_FILE, DownloadQueue
 from app.services.download_status import DownloadStatusService, forge_moves
 from app.services.given_up import GivenUpService
@@ -29,27 +31,66 @@ from app.services.folder_library.playing import FolderPlaying
 from app.services.folder_library.service import FolderLibraryService
 from app.services.images import ImageCache
 from app.services.library import LibraryService
+from app.services.library_setup import LibrarySetup
 from app.services.media_tools import MediaTools, tools_folder
 from app.services.notices import Notices
+from app.services.phone.accounts import PhoneAccounts
+from app.services.phone.backup_page import PhoneBackup
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.collection import FilmSeries
+from app.services.library_source import folders_only
 from app.services.phone.coming_up import ComingUp, GrabbedFilms
+from app.services.phone.discover import PhoneDiscover
+from app.services.phone.upgrade import upgradable
+from app.services.phone.pc_settings import (
+    PhonePhoneConnection,
+    PhoneSubtitleQuota,
+    PhoneTorrentApp,
+    PhoneWindows,
+    RealStartup,
+    on_windows,
+)
 from app.services.phone.copies import FOLDER as COPIES_FOLDER
 from app.services.phone.copies import PhoneCopies
+from app.services.phone.download_program import PhoneDownloadProgram
+from app.services.phone.downloads_page import PhoneDownloadsPage, count_notices
 from app.services.phone.downloads import PhoneDownloads
 from app.services.phone.find import PhoneFind
 from app.services.phone.firewall import check_network
 from app.services.phone.forge import PhoneForge
+from app.services.phone.forge_more import PhoneForgeMore
+from app.services.phone.frame import PhoneFrame
+from app.services.phone.looks import PhoneLooks, looks_notices
+from app.services.phone.overview import PhoneOverview
+from app.services.phone.pc_library import PhoneLibrarySetup
+from app.services.phone.play_keys import PlayKeys
+from app.services.phone.library_page import PhoneLibraryPage
+from app.services.phone.forge_activity import PhoneForgeActivity
+from app.services.phone.forge_rows import PhoneForgeRows
+from app.services.phone.forge_sorting import PhoneForgeSorting
+from app.services.phone.forge_run import NoticeThrottle, PhoneForgeRun
+from app.services.phone.forge_pages import PhoneForgePages
 from app.services.phone.library import TIMED_OUT, PhoneLibrary, find_copy, reachable_copy
+from app.services.phone.pc_status import PhonePc
+from app.services.phone.people import PhonePeople
 from app.services.phone.person import PhonePerson
+from app.services.phone.folder_setup import PhoneFolders
+from app.services.phone.play import PhonePlay
+from app.services.phone.plex_setup import PhonePlex
+from app.services.phone.report_page import PhoneReport
+from app.services.phone.search_sites import PhoneSearchSites
 from app.services.phone.title import PhoneTitle
+from app.services.phone.watchlist import PhoneWatchlist
 from app.services.phone.play_links import PlayLinks
+from app.services.phone.send_to import PhoneSendTo
 from app.services.phone.sends import PhoneSends
 from app.services.phone.server import Route
+from app.services.phone.server_control import ServerControl, start_command
 from app.services.phone.service import PhoneService
 from app.services.phone.settings import PhoneSettings
 from app.services.phone.shortlist import Shortlist
 from app.services.phone.shows import PhoneShows
+from app.services.phone.shows_tools import PhoneShowsTools
 from app.services.phone.suggestions import Suggestions
 from app.services.local_files import PLACES_FILE, LocalPlaces
 from app.services.problem_report import ProblemReports
@@ -73,6 +114,7 @@ from app.services.qbittorrent_theme import ThemeFolder
 from app.services.quick_download import QuickDownloadService
 from app.services.release_dates import RELEASE_DATES_FILE
 from app.services.remote import RemoteError
+from app.services.release_groups import block_group
 from app.services.remote_downloads import RemoteDownloads
 from app.services.search import TorrentSearchService, movie_request
 from app.services.settings import SettingsService
@@ -85,7 +127,7 @@ from app.services.torrent_app import (
     qbittorrent_executable,
 )
 from app.services.tvmaze import TVMazeClient
-from app.services.updates import UpdateError, UpdateService
+from app.services.updates import INSTALL_DIR, UpdateError, UpdateService
 from app.services.watchlist import WatchlistService
 
 if TYPE_CHECKING:
@@ -101,6 +143,7 @@ class Services:
     """
 
     __slots__ = (
+        "_forge_activity",
         "playback",
         "local_places",
         "problem_reports",
@@ -117,7 +160,9 @@ class Services:
         "backup",
         "discovery",
         "folder_library",
+        "library_setup",
         "folder_playing",
+        "download_again",
         "download_queue",
         "download_status",
         "downloads",
@@ -129,6 +174,10 @@ class Services:
         "_stop_blocked_notice",
         "phone",
         "phone_forge",
+        "phone_plex",
+        "phone_shows_tools",
+        "server_control",
+        "desktop_app",
         "phone_sends",
         "plex",
         "profiles",
@@ -185,6 +234,11 @@ class Services:
             file=paths.root / QUEUE_FILE,
             film_request=functools.partial(_film_request, discovery),
         )
+        # Downloading a grab again without a window (the server's stuck-download swaps and the
+        # magnets caught holding a program; the window has its own way).
+        self.download_again = DownloadAgain(
+            self.download_queue, functools.partial(_film_request, discovery)
+        )
         # The film watchlists (the selected person's in memory once `load`ed: profiles.load);
         # a film added starts with "Download when it's out" as `auto_download_new_films` says.
         self.watchlist = WatchlistService(db.watchlist, discovery, downloads, settings=settings)
@@ -213,6 +267,8 @@ class Services:
         self.auto_download.subscribe(self.notices.post_auto)
         # Followed, unfollowed, a show's switch flipped (a phone's or the PC's): `shows_changed`.
         library.on_follows_changed(self.notices.post_shows_changed)
+        # The look and page choices changed (the window's or a device's): `looks_changed`.
+        settings.subscribe(looks_notices(self.notices.post_looks_changed, settings.current))
         # Previews the shows followed on airdates.tv (import goes through library.import_shows).
         self.airdates = AirdatesImportService(AirdatesClient(http), library)
         self.updates = updates
@@ -232,6 +288,8 @@ class Services:
             known=functools.partial(_known_titles, db),
         )
         downloads.subscribe(self.download_status.after_grab)
+        # The window's ⬇ badge for the apps: a `downloads_count` notice when it changes.
+        self.download_status.subscribe(count_notices(self.notices.post_downloads_count))
         # The magnet guard: every magnet sent to the torrent program is watched until its files
         # are known; one holding a program is removed and refused (`run` from the UI, which
         # also tells the user and downloads it again: `subscribe`).
@@ -291,6 +349,10 @@ class Services:
         # What MediaForge moves into a library folder, Plex scans soon after (once Forge runs).
         self.plex_scans = PlexScansAfterMoves(self.plex)
         forge.when_ready(lambda started: self.plex_scans.attach(started.moves))
+        # A subtitle request asked for by hand changed its rows: the devices read them again.
+        forge.when_ready(self._forge_ready_for_subtitles)
+        # MediaForge's run changed: a `forge_run` notice, at most one a second (forge_run.py).
+        forge.when_ready(self._forge_ready_for_runs)
         # The user's own film and series folders, once switched on (Settings; `run` from the
         # UI), beside Plex or without it, in tables of their own (`db.folders`): read at the
         # start, every 6 hours and after MediaForge moves something into them (once Forge runs).
@@ -298,6 +360,11 @@ class Services:
             settings, db.library_files, db.folders, tmdb, library, plex=self.plex
         )
         forge.when_ready(self._forge_ready_for_folders)
+        # Set up my library (app/services/library_setup.py): one folder with Downloads, Series and
+        # Movies, and the folder lists, MediaForge's sorting and the torrent program's folder set.
+        self.library_setup = LibrarySetup(
+            settings, self.folder_library, forge, torrent_app, remote
+        )
         # MediaForge's one-time carry added a destination to the folder lists: checked soon
         # (asked at once: a start that fails after the carry won't carry again).
         forge.when_folders_added(self.folder_library.check_soon)
@@ -320,6 +387,9 @@ class Services:
             files=db.library_files,
             status=self.download_status,  # its `latest` only: a download's `progress`
         )
+        # ▶ Play's and Send to phone's keys for the info windows, found as the window finds them.
+        play_keys = PlayKeys(self.playback, self.plex.titles)
+        find.episode_keys = play_keys
         # The video tools (ffmpeg, ffprobe, yt-dlp) come with AirGrabber: install.ps1 gets them,
         # and a copy without them fetches them in the background after its start (`run` from
         # the UI; app/services/media_tools.py). MediaForge's trailers fetch through it too.
@@ -371,12 +441,33 @@ class Services:
             probe=cast.quick_probe,  # a play link's codecs, by the video tools' ffprobe
         )
         self.phone_forge = PhoneForge(forge, self.profiles)  # closed in aclose()
+        # The hidden server's stop / restart for the desktop app on this PC (app/server_mode.py
+        # attaches it on a Windows PC's server only).
+        self.server_control = ServerControl()
+        # The desktop app (stage 5): fetched for the version this release names, put in place
+        # while it is closed (app/services/desktop_app.py); an update fetches its own first.
+        self.desktop_app = DesktopAppService(http, INSTALL_DIR, paths.root, server_start=start_command)
+        self.updates.before_staging = self.desktop_app.fetch_for_update
+        # Settings in the app, page 1: Plex's sign-in, server and libraries (closed in aclose()).
+        self.phone_plex = PhonePlex(self.plex, changed=self.notices.post_plex_changed)
+        # My shows' tools: check now, the gaps, importing (closed in aclose()).
+        self.phone_shows_tools = PhoneShowsTools(
+            library,
+            self.download_queue,
+            self.auto_download,
+            self.sonarr,
+            self.airdates,
+            self.profiles,
+            self.notices.post,
+        )
         # The tablet's My shows (shows.py), by TMDB id: the list, the switch and unfollowing
         # answer without a library too; "Download missing" needs one (`_needs_library`).
         # What the tracking pages hand out is remembered by find, so /v1/follow can follow it again.
         shows = PhoneShows(
             library, self.download_queue, self.profiles, find.remembering(discovery.show_tmdb_id)
         )
+        # MediaForge's History › Activity for the desktop app; counts its lines once Forge runs.
+        self._forge_activity = PhoneForgeActivity(forge)
         phone_routes: dict[tuple[str, str], Route] = {
             **ComingUp(
                 library,
@@ -388,6 +479,7 @@ class Services:
                 self.profiles,
                 grabbed_films,
                 tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
+                folders_only=lambda: folders_only(settings.current),
             ).routes(),
             **PhoneDownloads(
                 library,
@@ -400,28 +492,153 @@ class Services:
                 grabbed_films,
                 suggestions,
                 find=find,
+                # Library's Upgrade: a Plex film below 1080p (upgrade.py).
+                upgrades=upgradable(self.plex.titles),
+                # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
+                given_up=self.given_up.listing,
             ).routes(),
             **suggestions.routes(),
             **find.routes(),
+            # The window's Library page and Continue watching (library_page.py), for the desktop app.
+            **PhoneLibraryPage(self.plex_library, self.profiles).routes(),
             # The actor page: a person's films and series, listed (and found) as find's results.
             **PhonePerson(find, discovery, self.profiles).routes(),
             # The title page: any TMDB film's or series' details, as find's result (and found).
-            **PhoneTitle(find, discovery, tmdb, self.profiles).routes(),
+            **PhoneTitle(find, discovery, tmdb, self.profiles, play_keys).routes(),
             **shortlist.routes(),
             **self.phone_sends.routes(),
+            # Send to phone for another phone, and what's on it (a manager's device).
+            **PhoneSendTo(settings, self.phone_sends, self.plex, self.folder_playing).routes(),
             **self.phone_forge.routes(),
+            # MediaForge's pages: move what waits, add files, the rules, History and Undo.
+            **PhoneForgePages(forge).routes(),
+            # CC ▾, Leave it alone ▾ and the preset card (forge_more.py), for the desktop app.
+            **PhoneForgeMore(forge).routes(),
+            # MediaForge's progress dock on every page (forge_run.py), for the desktop app.
+            **PhoneForgeRun(forge).routes(),
+            # MediaForge's queue as the window's bands (forge_rows.py), for the desktop app.
+            **PhoneForgeRows(forge).routes(),
+            # MediaForge's History › Activity lines (forge_activity.py), for the desktop app.
+            **self._forge_activity.routes(),
+            # Settings › Sorting's Ignored and AirGrabber's downloads boxes (forge_sorting.py).
+            **PhoneForgeSorting(forge).routes(),
             **FilmSeries(discovery.film_series).routes(),
             **phone_library.routes(),
             **self.notices.routes(),
             **shows.missing_routes(),
         }
         phone_routes = {**phone_routes, **copies.routes(), **cast.routes()}
+        # Stage 4: what a device's player plays (its file or a play link, where to start, the
+        # show's episodes) and where it got to (Plex's timeline, the folders' places).
+        play = PhonePlay(
+            lambda: settings.current,
+            self.plex,
+            self.folder_playing,
+            self.playback.locate,
+            functools.partial(_own_cast_file, self.folder_playing),
+            play_links,
+            # MediaForge's subtitle finder for the player's "Find subtitles", once it runs.
+            subtitles=lambda: forge.services.subtitles if forge.services is not None else None,
+            # The standalone player's file mode: this run's secret from this-pc.json (this_pc.py).
+            file_secret_ok=lambda secret: self.phone.file_secret_ok(secret),
+        )
+        phone_routes.update(play.routes())
+        # Settings in the app, page 2: the built-in sites, Prowlarr, words and groups to skip.
+        # Quality & sources' sites, and its Prowlarr panel (status and Install).
+        search_sites = PhoneSearchSites(settings, search, self.prowlarr_setup)
+        # Page 3: the folders (the folder library's lists, counting, finished downloads).
+        phone_folders = PhoneFolders(
+            settings,
+            self.folder_library,
+            destinations=lambda: (
+                forge.services.destinations if forge.services is not None else None
+            ),
+        )
+        # Page 4: the download program (where a Download goes, the remote program's form).
+        download_program = PhoneDownloadProgram(settings, remote)
+        # The PC's Downloads page: the grabs and the program's tasks, the queue, the give-ups.
+        # The torrent program's page (pc_settings.py); Settings' Overview reads its look too.
+        torrent_app_routes = PhoneTorrentApp(self.torrent_app)
+        downloads_page = PhoneDownloadsPage(
+            self.download_status,
+            self.download_queue,
+            self.given_up,
+            self.download_again,
+            functools.partial(block_group, settings),
+            # A row's show's TMDB id (what opens its window), remembered for find's routes.
+            tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
+        )
         self.phone = PhoneService(
             settings,
             paths,
             self.profiles,
             routes_factory=lambda: phone_routes,
-            library_free_routes=shows.library_free_routes,
+            # My shows and Settings' pages answer without a library too: the Plex page is how
+            # a fresh server gets one.
+            library_free_routes=lambda: {
+                **shows.library_free_routes(),
+                **self.phone_plex.routes(),
+                **search_sites.routes(),
+                **phone_folders.routes(),
+                **download_program.routes(),
+                **downloads_page.routes(),
+                **self.server_control.routes(),
+                **PhonePeople(self.profiles).routes(),
+                **PhoneWatchlist(
+                    self.watchlist,
+                    find,
+                    self.profiles,
+                    # The window's card words: "Downloaded 17 Nov" only with a library, not under
+                    # the cover's library mark (watchlist_words.py).
+                    has_library=lambda: library.has_library,
+                    films=library.plex_films,
+                ).routes(),
+                # The rest of the PC's Settings for the desktop app (pc_settings.py): the torrent
+                # program, the phone connection's switch and code, Windows, the subtitle quota.
+                **torrent_app_routes.routes(),
+                **PhonePhoneConnection(lambda: self.phone).routes(),
+                **PhoneWindows(settings, forge).routes(),
+                **PhoneSubtitleQuota(forge).routes(),
+                # The window's Discover and Movies shelves (discover.py), for the desktop app.
+                **PhoneDiscover(
+                    discovery, library, self.watchlist, self.profiles, suggestions, find, settings
+                ).routes(),
+                **PhonePc(
+                    self.updates, settings, self.server_control, lambda: self.phone.run_mode
+                ).routes(),
+                **PhoneAccounts(settings, discovery, forge).routes(),
+                **PhoneBackup(self.backup).routes(),
+                **self.phone_shows_tools.routes(),
+                **PhoneReport(paths.logs, paths.root, __version__).routes(),
+                # The standalone player's Find subtitles for a file from Explorer (no token: play.py).
+                **play.file_routes(),
+                # Set up my library… on this PC (pc_library.py), for the desktop app.
+                **PhoneLibrarySetup(self.library_setup, self.notices.post_library_setup).routes(),
+                # Settings → Overview's cards, as the window makes them (overview.py).
+                **PhoneOverview(
+                    settings,
+                    version=lambda: self.updates.current,
+                    torrent=torrent_app_routes.state,
+                    plex=self.plex,
+                    folders=self.folder_library,
+                    forge=forge,
+                    startup=RealStartup(),
+                    windows=on_windows,
+                ).routes(),
+                # The window's look and page choices, shared with the desktop app (looks.py).
+                **PhoneLooks(settings).routes(),
+                # The window's band and status bar (frame.py), for the desktop app.
+                **PhoneFrame(
+                    self.spotlight,
+                    library,
+                    self.profiles,
+                    self.updates,
+                    lambda: self.phone.available
+                    and self.phone.has_library
+                    and bool(self.phone.phones()),
+                    discovery.show_tmdb_id,
+                ).routes(),
+            },
             sends=self.phone_sends,
             copies=copies,
             play_links=play_links,
@@ -432,6 +649,11 @@ class Services:
         # The phone's Settings screen (/v1/settings): a few shared settings, through the store
         # the Settings window uses, and the phone's own name and person, as Settings changes
         # them (`change_phone`; added now the service is there: its routes are read at a start).
+        self.phone.server_control = self.server_control
+        # `DesktopApp` set during this run (a first start): the phone server answers the desktop app
+        # at once (127.0.0.1, this-pc.json), no restart needed.
+        self.desktop_app.on_marked = self.phone.desktop_app_marked
+        self.phone.desktop_update = self.desktop_app.hello
         phone_settings = PhoneSettings(settings, self.profiles, self.phone.change_phone)
         phone_routes.update(phone_settings.routes())
 
@@ -511,6 +733,25 @@ class Services:
         """The older name of `remote`; main_window.py still passes it to Settings."""
         return self.remote
 
+    def _forge_ready_for_runs(self, started: ForgeServices) -> None:
+        """Every change of MediaForge's run (its dock's state) becomes a `forge_run` notice, at most
+        one a second, the last one always told (forge_run.py)."""
+        throttle = NoticeThrottle(self.notices.post_forge_run)
+        started.run_progress.subscribe(throttle.changed)
+        # A band's library facts arrived: `forge_rows`, at most one a second (forge_rows.py).
+        bands = NoticeThrottle(self.notices.post_forge_rows)
+        started.queue_bands.subscribe(bands.changed)
+        # Settings › Sorting's boxes changed: `forge_sorting`, at most one a second (forge_sorting.py).
+        boxes = NoticeThrottle(self.notices.post_forge_sorting)
+        started.sorting_boxes.subscribe(boxes.changed)
+        # History › Activity got lines: `forge_activity`, at most one a second (forge_activity.py).
+        activity = NoticeThrottle(self.notices.post_forge_activity)
+        self._forge_activity.watch(started, activity.changed)
+
+    def _forge_ready_for_subtitles(self, started: ForgeServices) -> None:
+        """Every change of a CC ▾ request's rows becomes a `forge_subtitles` notice (forge_more.py)."""
+        started.subtitle_requests.subscribe(self.notices.post_forge_subtitles)
+
     def _forge_ready_for_folders(self, started: ForgeServices) -> None:
         """Forge started: the folder library hears its moves."""
         self.folder_library.attach(started.moves)
@@ -525,7 +766,11 @@ class Services:
             try:
                 await self.phone_forge.aclose()  # its background reads stop waiting, whatever failed
             finally:
-                await self._close_the_rest()
+                try:
+                    await self.phone_plex.aclose()  # a code waited for, a check it started
+                    await self.phone_shows_tools.aclose()  # a check now, an import
+                finally:
+                    await self._close_the_rest()
 
     async def _close_the_rest(self) -> None:
         try:

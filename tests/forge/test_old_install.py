@@ -344,7 +344,10 @@ class GuardTests(ForgeAsyncTestCase):
         self.assertEqual(await remover.remove(), Outcome.REMOVED)
         self.assertFalse(services.auto.blocked_by_old_install)
         self.assertTrue(services.auto.running)
-        await asyncio.sleep(0.2)
+        for _ in range(500):  # its first look comes on the loop's time, not a fixed one
+            if "trial" in statuses:
+                break
+            await asyncio.sleep(0.01)
         self.assertIn("trial", statuses)
 
 

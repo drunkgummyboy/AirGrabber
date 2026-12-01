@@ -13,7 +13,7 @@ from app.forge.models.media import MediaKind, ParsedMedia, ResolvedMedia
 from app.forge.models.plan import PlanInput
 from app.forge.models.preset import DEFAULT_PRESETS, PresetOptions
 from app.forge.models.settings import ForgeSettings
-from app.forge.ui.queue_rows import _destination
+from app.forge.core.queue_rows import _destination
 from tests.forge.base import ForgeTestCase
 from tests.forge.tk import pump
 from tests.forge.ui.test_queue_view import QueueCase, make_files

@@ -79,6 +79,7 @@ from app.services.folder_library.playing import (
     parse_item,
 )
 from app.services.plex import PlexError, PlexService, PlexUnreachable, episode_order
+from app.vlc_lookup import VLC_PLACES as VLC_PLACES  # where VLC is installed
 
 if TYPE_CHECKING:  # Forge's runtime: only typed here, nothing of Forge is imported
     from app.forge.runtime import ForgeRuntime
@@ -88,10 +89,6 @@ log = logging.getLogger(__name__)
 TAIL_PARTS = (3, 2)  # "Show/Season 01/file.mkv", "Dune (2021)/Dune (2021).mkv"
 FIND_TIMEOUT_S = 20.0  # a share that takes longer counts as not holding the file this time
 EPISODES_TTL_S = 300.0  # a show's episodes read this recently show at once in the picker
-VLC_PLACES = (
-    ("ProgramFiles", r"VideoLAN\VLC\vlc.exe"),
-    ("ProgramFiles(x86)", r"VideoLAN\VLC\vlc.exe"),
-)
 
 Player = Literal["vlc", "default"]
 
@@ -804,26 +801,32 @@ class PlaybackService:
             tmdb_id = await self._show_tmdb_id(show)
         return ShowTitles(plex=plex, folders=folders, tmdb_id=tmdb_id)
 
-    def kept_episodes(self, titles: ShowTitles | PlexTitle) -> list[PlexVideo] | None:
+    def kept_episodes(
+        self, titles: ShowTitles | PlexTitle, *, profile_id: int | None = None
+    ) -> list[PlexVideo] | None:
         """The show's episodes as `episodes` last read them, if that was less than
         EPISODES_TTL_S ago (the picker shows them at once while it reads them again); else
-        None."""
-        kept = self._kept.get(self._kept_key(_titles_of(titles)))
+        None. `profile_id`: whose (a device's person; without it the selected person)."""
+        kept = self._kept.get(self._kept_key(_titles_of(titles), profile_id))
         if kept is None or self._clock() - kept[0] >= EPISODES_TTL_S:
             return None
         return list(kept[1])
 
-    async def episodes(self, titles: ShowTitles | PlexTitle) -> list[PlexVideo]:
+    async def episodes(
+        self, titles: ShowTitles | PlexTitle, *, profile_id: int | None = None
+    ) -> list[PlexVideo]:
         """A show's episodes with their files (the picker), in order, from Plex and the folders
         together (`merged_episodes`: one per episode, the folder copy where both have it).
         Kept for `kept_episodes`. A lone title (`ShowTitles.of`) is its own source's. Raises
         PlexError when Plex doesn't answer and the folders have none of the show; with some,
-        those are given (not kept: the whole list is read again next time)."""
+        those are given (not kept: the whole list is read again next time). The folders' places
+        and marks are `profile_id`'s (a device's person; without it the selected person)."""
+        person = profile_id if profile_id is not None else self._person()
         both = _titles_of(titles)
         library = self._folder_library()
         folder_videos: list[PlexVideo] = []
         if both.folders is not None and library is not None:
-            folder_videos = await library.show_videos(both.folders, profile_id=self._person())
+            folder_videos = await library.show_videos(both.folders, profile_id=person)
         plex_videos: list[PlexVideo] = []
         if both.plex is not None:
             try:
@@ -831,13 +834,13 @@ class PlaybackService:
             except PlexError as exc:
                 if not folder_videos:
                     raise
-                kept = self.kept_episodes(both)
+                kept = self.kept_episodes(both, profile_id=person)
                 log.info(
                     "Play: Plex's episodes didn't read (%s): %s", type(exc).__name__,
                     "the list read a moment ago" if kept else "the folders' only",
                 )
                 return kept or folder_videos
-        marked = await self._marked_episodes(both.main.tmdb_id) if plex_videos else set()
+        marked = await self._marked_episodes(both.main.tmdb_id, person) if plex_videos else set()
         videos = await self._named(both, merged_episodes(plex_videos, folder_videos, marked))
         self._plex_episodes_of.update(plex_copies(plex_videos, folder_videos))
         if plex_videos and folder_videos:
@@ -845,7 +848,7 @@ class PlaybackService:
                 "Play: a show's episodes from Plex (%d) and the folders (%d)",
                 len(plex_videos), len(folder_videos),
             )
-        self._kept[self._kept_key(both)] = (self._clock(), list(videos))
+        self._kept[self._kept_key(both, person)] = (self._clock(), list(videos))
         return videos
 
     async def _named(self, titles: ShowTitles, videos: list[PlexVideo]) -> list[PlexVideo]:
@@ -875,23 +878,27 @@ class PlaybackService:
             named.append(video)
         return named
 
-    def _kept_key(self, titles: ShowTitles) -> str:
+    def _kept_key(self, titles: ShowTitles, profile_id: int | None = None) -> str:
         """A kept list is the person's own (their places and marks are in it)."""
-        return f"{titles.key} {self._person()}"
+        person = profile_id if profile_id is not None else self._person()
+        return f"{titles.key} {person}"
 
-    async def _watched_items(self) -> set[str]:
+    async def _watched_items(self, profile_id: int | None = None) -> set[str]:
         """The item keys the person watched from the folders (whether the folders are on now or
         not: the mark is the person's own)."""
         library = self._library
-        return await library.watched_items(profile_id=self._person()) if library else set()
+        person = profile_id if profile_id is not None else self._person()
+        return await library.watched_items(profile_id=person) if library else set()
 
-    async def _marked_episodes(self, tmdb_id: int | None) -> set[tuple[int, int]]:
+    async def _marked_episodes(
+        self, tmdb_id: int | None, profile_id: int | None = None
+    ) -> set[tuple[int, int]]:
         """The (season, episode)s of the show with this TMDB id the person watched from the
         folders."""
         if tmdb_id is None:
             return set()
         marked: set[tuple[int, int]] = set()
-        for item in await self._watched_items():
+        for item in await self._watched_items(profile_id):
             parsed = parse_item(item)
             if parsed is not None and parsed[0] == "episode" and parsed[1] == tmdb_id:
                 season, number = parsed[2], parsed[3]

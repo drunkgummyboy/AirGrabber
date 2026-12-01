@@ -66,14 +66,13 @@ from urllib.parse import quote
 
 import customtkinter as ctk
 
-from app.i18n import N_, month_short, number, t, tn
+from app.i18n import N_, number, t, tn
 from app.models import (
     DownloadEntry,
     DownloadsOverview,
     DownloadState,
     FreeSpace,
     GivenUp,
-    GrabOutcome,
     ListedDownload,
     MediaType,
     QueuedItem,
@@ -82,10 +81,25 @@ from app.models import (
     Show,
     TaskEntry,
 )
-from app.models.downloads import MovedTo
 from app.services import DiscoveryService, DownloadStatusService, ImageCache, SettingsService
 from app.services.download_queue import DownloadQueue
 from app.services.download_status import Located
+# The rows' words, shared with the desktop app's Downloads page (app/services/phone/downloads_page.py).
+from app.services.downloads_words import (
+    NO_FOLDER_TIP as NO_FOLDER_TIP,
+    NOT_FOUND_TIP as NOT_FOUND_TIP,
+    RECOGNISED_TEXT as RECOGNISED_TEXT,
+    SENT_BY_TEXT as SENT_BY_TEXT,
+    TRIED_TEXT as TRIED_TEXT,
+    UNREACHABLE_TIP as UNREACHABLE_TIP,
+    destination_text as destination_text,
+    folder_tip as folder_tip,
+    meta_text as meta_text,
+    moved_text as moved_text,
+    size_text as size_text,
+    task_meta_text as task_meta_text,
+    when_text as when_text,
+)
 from app.services.given_up import GivenUpService
 from app.services.release_groups import block_group
 from app.services.search import release_group
@@ -123,9 +137,7 @@ CLEAR_SYNC_TIP = N_(
 )
 LIVE_ONE = N_("Live from {program} · {n} download")
 LIVE_MORE = N_("Live from {program} · {n} downloads")
-SENT_BY_TEXT = N_("sent by AirGrabber")
 ADDED_TAG = N_("Added in {program}")
-RECOGNISED_TEXT = N_("Recognised as {name}")
 MENU_TIP = N_("More options")
 NO_MATCH_TEXT = N_("Nothing here right now.")
 OPEN_FOLDER_TEXT = N_("Open the folder")
@@ -166,14 +178,10 @@ CLEAR_MORE = N_(
     "where they are."
 )
 CLEAR_BUTTON = N_("Clear {n}")
-NO_FOLDER_TIP = N_("Choose where finished downloads end up first (Settings → Folders)")
-NOT_FOUND_TIP = N_("Not found in the folder where finished downloads end up")
-UNREACHABLE_TIP = N_("The folder where finished downloads end up can't be reached")
 NO_SHOW_TIP = N_("AirGrabber doesn't know this show any more")
 WAITING_TEXT = N_("Waiting ({n})")
 DROP_TIP = N_("Remove from the queue")
 GIVEN_UP_TITLE = N_("Couldn't find automatically")
-TRIED_TEXT = N_("Last searched {when}")
 TRY_AGAIN_TEXT = N_("Try again")
 TRY_AGAIN_TIP = N_("Searches for it now, and the automatic downloads look for it again")
 CHOOSE_TEXT = N_("Choose…")
@@ -304,17 +312,6 @@ class PageActions:
     choose: Callable[[GivenUp], None] | None = None
 
 
-def folder_tip(located: Located) -> str:
-    """Why "Open the folder" is greyed out ("" when it isn't)."""
-    if located.folder is not None:
-        return ""
-    if located.problem == "no_folder":
-        return t(NO_FOLDER_TIP)
-    if located.problem == "unreachable":
-        return t(UNREACHABLE_TIP)
-    return t(NOT_FOUND_TIP)
-
-
 def pause_or_resume(state: DownloadState) -> str | None:
     """"pause" for a task on its way, "resume" for a paused one or one with a problem (try
     again); None for a finished one."""
@@ -414,87 +411,10 @@ def state_color(state: DownloadState) -> theme.Color:
     return _STATE_COLORS[state]
 
 
-def destination_text(outcome: GrabOutcome | None, program: str) -> str:
-    """Where a grab went: "Sent to Download Station", "Saved to folder", "Opened in
-    qBittorrent"."""
-    if outcome is GrabOutcome.SENT:
-        if program:
-            return t("Sent to {program}", program=program)
-        return t("Sent to your torrent program")
-    if outcome is GrabOutcome.SAVED:
-        return t("Saved to folder")
-    if outcome is GrabOutcome.OPENED:
-        if program:
-            return t("Opened in {program}", program=program)
-        return t("Opened in your torrent program")
-    return ""
-
-
-def when_text(moment: datetime, now: datetime) -> str:
-    """"Today 14:32", "Yesterday 09:10", "12 Oct 14:32" (with the year when not this year),
-    in local time."""
-    local, today = moment.astimezone(), now.astimezone()
-    clock = f"{local:%H:%M}"
-    days = (today.date() - local.date()).days
-    if days == 0:
-        return t("Today {time}", time=clock)
-    if days == 1:
-        return t("Yesterday {time}", time=clock)
-    if local.year == today.year:
-        return f"{local.day} {month_short(local)} {clock}"
-    return f"{local.day} {month_short(local)} {local:%Y}"
-
-
-def moved_text(moved: MovedTo | None) -> str:
-    """Where MediaForge moved it: "Renamed → Series › Gold Rush › Season 17" (from the library
-    folder's name on); "" when it didn't."""
-    if moved is None or not moved.shown:
-        return ""
-    return t("Renamed → {folder}", folder=" › ".join(moved.shown))
-
-
-_VIA_PROGRAM = frozenset({DownloadState.PENDING, DownloadState.NOT_FOUND})
-
-
-def meta_text(entry: DownloadEntry, now: datetime, *, synced: bool = False) -> str:
-    """"Today 14:32 · Sent to Download Station" (in sync, a grab in its program or waiting
-    for it: "· sent by AirGrabber"), then where MediaForge moved it when it did
-    (" · Renamed → Series › Gold Rush › Season 17")."""
-    parts = [when_text(entry.record.downloaded_at, now)]
-    if synced and (entry.task is not None or entry.state in _VIA_PROGRAM):
-        parts.append(t(SENT_BY_TEXT))
-    elif where := destination_text(entry.outcome, entry.program):
-        parts.append(where)
-    if moved := moved_text(entry.moved_to):
-        parts.append(moved)
-    return " · ".join(parts)
-
-
-def task_meta_text(item: TaskEntry) -> str:
-    """A task added in the program: "Recognised as Severance · 2.1 GB", or just "5.7 GB"."""
-    parts = []
-    if item.recognised is not None:
-        parts.append(t(RECOGNISED_TEXT, name=item.recognised.name))
-    if item.task.size:
-        parts.append(size_text(item.task.size))
-    return " · ".join(parts)
-
-
 def task_title(item: TaskEntry) -> str:
     """Its clean title, or its own name cut at TITLE_MAX characters."""
     title = item.title
     return title if len(title) <= TITLE_MAX else title[: TITLE_MAX - 1].rstrip() + "…"
-
-
-def size_text(size: int) -> str:
-    """"12 GB", "4.5 GB", "1.2 TB" (binary units, as Windows shows them; a decimal comma in
-    Dutch)."""
-    gb = size / 1024**3
-    if gb >= 1000:
-        return f"{number(gb / 1024, '.1f')} TB"
-    if gb >= 10:
-        return f"{gb:.0f} GB"
-    return f"{number(gb, '.1f')} GB"
 
 
 def speed_text(bps: int) -> str:

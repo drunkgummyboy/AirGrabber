@@ -5,7 +5,13 @@ AIRGRABBER_DATA_DIR says, so the desktop app knows where to look. It holds this 
 phone server's port, its certificate's SHA-256 fingerprint and a one-time local code (128 bits,
 `secrets`), never a device token:
 
-    {"v": 1, "id": "<pc id>", "port": 58760, "fp": "<fingerprint>", "code": "<local code>"}
+    {"v": 1, "id": "<pc id>", "port": 58760, "fp": "<fingerprint>", "code": "<local code>",
+     "file_secret": "<file-mode secret>"}
+
+`file_secret` (added 2026-12-01, the hub's rule for the standalone player's file mode): another 128-bit `secrets`
+value, made once per run of the phone server (not one-time, not the code), which the player host sends in the
+FILE_SECRET_HEADER to `POST /v1/play/file/subtitles` (play.py): loopback alone would admit other Windows users'
+processes, and only this user's can read this file in their own %LOCALAPPDATA%. Never logged, like the code.
 
 It is written (a `.part` file, then `os.replace`) each time the phone server starts, and again
 with a new code after each use and after MAX_WRONG wrong tries; it is deleted when the server
@@ -115,6 +121,7 @@ class ThisPcHandover:
         self._code: str | None = None  # the code in the file (None: none works now)
         self._wrong = 0
         self._details: tuple[str, int, str] | None = None  # (pc id, port, fingerprint) while up
+        self._file_secret: str | None = None  # the file mode's secret for this run (None: none works)
         self._target: Path | None = None  # the file written, while up
         self._told = False  # the "isn't written" line, once
         self._lock = asyncio.Lock()  # one write or delete at a time
@@ -140,6 +147,7 @@ class ThisPcHandover:
         async with self._lock:
             self._target = self._where()
             self._details = (pc_id, port, fingerprint)
+            self._file_secret = secrets.token_urlsafe(16) if self._target is not None else None
             await self._renew()
 
     async def take(self, code: str) -> bool:
@@ -162,10 +170,16 @@ class ThisPcHandover:
                 await self._renew()
         return False
 
+    def file_secret_ok(self, secret: str) -> bool:
+        """Whether `secret` is this run's file-mode secret (the player host's, from the file)."""
+        current = self._file_secret
+        return current is not None and hmac.compare_digest(current.encode(), secret.encode())
+
     async def remove(self) -> None:
         """The phone server stopped: no code works and the file goes (a missing one is fine)."""
         async with self._lock:
             self._code = None
+            self._file_secret = None
             self._details = None
             target, self._target = self._target, None
             if target is None:
@@ -185,10 +199,13 @@ class ThisPcHandover:
         pc_id, port, fingerprint = self._details
         code = secrets.token_urlsafe(16)  # 128 bits
         data = {"v": FORMAT_VERSION, "id": pc_id, "port": port, "fp": fingerprint, "code": code}
+        if self._file_secret is not None:
+            data["file_secret"] = self._file_secret
         try:
             await asyncio.to_thread(_write, self._target, data)
         except OSError as exc:
             self._code = None  # nobody can read it: none works
+            self._file_secret = None
             log.warning("The handover file couldn't be written: %s", type(exc).__name__)
             return
         self._code = code

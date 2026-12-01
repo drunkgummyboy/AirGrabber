@@ -55,7 +55,7 @@ FIREWALL_TEXT = N_(
 )
 MANAGER_TEXT = N_("Library manager")
 CONNECT_TEXT = N_("Connect a phone")
-SCAN_TEXT = N_("Scan this with the Companion app")
+SCAN_TEXT = N_("Scan this with the AirGrabber app")
 CODE_EXPIRED_TEXT = N_("That code has expired, so click Connect a phone for a new one.")
 PHONES_TITLE = N_("Connected phones")
 NO_PHONES_TEXT = N_("No phones are connected yet.")

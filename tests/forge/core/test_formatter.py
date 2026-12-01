@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app.forge.core.formatter import render, sanitize_segment
+from app.forge.core.formatter import name_file, render, sanitize_segment
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia, TypeHint
 from app.forge.models.preset import DEFAULT_PRESETS, LEGACY_OPTION_KEYS
 from tests.forge.base import ForgeTestCase
@@ -127,6 +127,27 @@ class RenderTest(ForgeTestCase):
         assert render("{en}", ep(episode_title="To Be Continued..."), ".mkv").parts == (
             "To Be Continued.mkv",
         )
+
+
+class KeptNamesTest(ForgeTestCase):
+    """`name_file` keeps the names it made (the queue names every file on each refresh)."""
+
+    def test_the_same_file_under_the_same_rule_gets_the_kept_name(self) -> None:
+        first = name_file(SERIES_FOLDER, ep(), ".mkv")
+        self.assertIs(name_file(SERIES_FOLDER, ep(), ".mkv"), first)
+
+    def test_a_changed_name_rule_or_extension_is_named_afresh(self) -> None:
+        name_file(SERIES_FOLDER, ep(), ".mkv")
+        self.assertEqual(
+            name_file(SERIES_FOLDER, ep(episode_title="Kept"), ".mkv").parts[-1],
+            "VisionQuest (2026) - S01E02 - Kept.mkv",
+        )
+        self.assertEqual(
+            name_file(SERIES_FOLDER, ep(title="Other"), ".mkv").parts[0], "Other (2026)"
+        )
+        self.assertEqual(name_file("{ny}", movie(), ".mkv").parts, ("Dune Part Two (2024).mkv",))
+        self.assertEqual(name_file("{t}", movie(), ".mkv").parts, ("Dune Part Two.mkv",))
+        self.assertEqual(name_file("{t}", movie(), ".mp4").parts, ("Dune Part Two.mp4",))
 
 
 class PresetAndModelTest(ForgeTestCase):

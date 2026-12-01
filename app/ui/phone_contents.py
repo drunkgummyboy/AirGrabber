@@ -52,10 +52,10 @@ if TYPE_CHECKING:
 TITLE_TEXT = N_("On {phone}")
 HEARD_TEXT = N_("Last heard from this phone: {when}.")
 NOT_HEARD_TEXT = N_(
-    "Not heard from this phone yet. It checks in when the Companion app is open at home."
+    "Not heard from this phone yet. It checks in when the AirGrabber app is open at home."
 )
 WAITING_TITLE = N_("Waiting to go")
-WAITING_NOTE = N_("The phone copies these from Plex the next time the Companion app is open at home.")
+WAITING_NOTE = N_("The phone copies these from Plex the next time the AirGrabber app is open at home.")
 ON_PHONE_TITLE = N_("On the phone")
 NOTHING_TEXT = N_("Nothing on this phone yet. Send episodes and films from the Library page.")
 COPYING_TEXT = N_("Copying {percent}%")

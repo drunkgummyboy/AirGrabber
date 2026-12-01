@@ -50,10 +50,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Generic, Literal, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeGuard, TypeVar
 
 from app.i18n import t
 from app.models import (
@@ -90,6 +90,9 @@ from app.services.settings import SettingsService
 from app.services.tmdb import TMDBAuthError, TMDBError, TMDBNotConfigured
 from app.services.tvmaze import TVMazeError
 from app.services.watchlist import WatchlistService, is_out
+
+if TYPE_CHECKING:
+    from app.services.phone.play_keys import PlayKeys
 
 log = logging.getLogger(__name__)
 
@@ -274,6 +277,8 @@ class PhoneFind:
         # Series the tracking pages handed out this run (My shows, the week, a show's page): their
         # TMDB id → TVMaze id, so /v1/follow can follow one again after an unfollow (2026-11-29).
         self._handed: _Newest[int] = _Newest()
+        # ▶ Play's key per (season, episode) of a TVMaze show (play_keys.py; set by the wiring).
+        self.episode_keys: PlayKeys | None = None
 
     def remembering(
         self, lookup: Callable[[Show], Awaitable[int | None]]
@@ -476,6 +481,12 @@ class PhoneFind:
 
     # -- what was found, for the other routes ----------------------------------------------------
 
+    def offer_films(self, films: Iterable[Movie]) -> None:
+        """Films another page offered this run (the Discover shelves, discover.py): kept as found,
+        so the watchlist's ★ takes them as it takes a search's."""
+        for movie in films:
+            self._films.keep(movie.id, movie)
+
     async def film(self, movie_id: int) -> FoundFilm | None:
         """A film found in this run (its release dates from TMDB, cached by Discovery); None
         when it wasn't found."""
@@ -559,6 +570,13 @@ class PhoneFind:
             return found
         tmdb_show, details = found
         had = await self._had(tmdb_id, details)
+        # ▶ Play's key per episode, as the window's picker finds them (play_keys.py; 2026-11-30).
+        person = request.phone.profile_id
+        keys: dict[tuple[int, int], str] = {}
+        series_keys: dict[str, str | None] = {"play_key": None, "plex_key": None, "folder_key": None}
+        if self.episode_keys is not None:  # the device's person's marks (2026-12-01)
+            keys = await self.episode_keys.episodes(details.show, person)
+            series_keys = await self.episode_keys.series(details.show, person)
         now = self._now()
         progress = progress_now(self._status)
         seasons: dict[int, list[dict[str, Any]]] = {}
@@ -577,6 +595,7 @@ class PhoneFind:
                 "out": episode.has_aired(now),
                 "state": state,
                 "date": episode.air_date.isoformat() if episode.air_date else None,
+                "play_key": keys.get((episode.season, number)),
             }
             if state == "downloading":
                 item["progress"] = progress.episode(details.show.id, episode.season, number)
@@ -593,6 +612,8 @@ class PhoneFind:
                 "poster_url": safe_poster(poster or show.poster_url),
                 "status": show_status(show),
                 "auto_download": details.auto_download if details.tracked else None,
+                # The top ▶ Play's episode and Send to phone's title keys (play_keys.py; 2026-12-01).
+                **series_keys,
                 "seasons": [
                     {
                         "number": number,

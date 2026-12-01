@@ -5,7 +5,7 @@ First the person, then, if they have more than one phone, which phone (owner). T
 AirGrabber comes first when they have a phone. A film goes as it is; a show lists its episodes as the
 Plex server has them now, by season, to tick episodes or whole seasons. What is on the chosen phone or on
 its way there already shows ticked and greyed, and isn't sent twice. Send hands it to
-`PhoneSends` and closes; the phone copies it from Plex the next time the Companion app is open at home.
+`PhoneSends` and closes; the phone copies it from Plex the next time the AirGrabber app is open at home.
 A 4K film, on a PC whose card makes phone-sized copies, gets the Phone-sized tick (on to start with):
 then this PC makes the ~5 GB 1080p copy at once and the phone copies that one from here.
 Borderless in AirGrabber's style; Escape, the ✕ and Cancel close it without sending.
@@ -63,15 +63,15 @@ TITLE_TEXT = N_("Send to phone")
 NO_PHONE_TEXT = N_("No phone is connected")
 TO_TEXT = N_("To")
 ONE_PHONE_TEXT = N_("To {phone} ({person})")
-HOW_TEXT = N_("The phone copies it from Plex the next time the Companion app is open at home.")
+HOW_TEXT = N_("The phone copies it from Plex the next time the AirGrabber app is open at home.")
 HOW_FOLDERS_TEXT = N_(
-    "The phone copies it from this PC the next time the Companion app is open at home."
+    "The phone copies it from this PC the next time the AirGrabber app is open at home."
 )
 THERE_TEXT = N_("Already on this phone or on its way.")
 PHONE_SIZED_TEXT = N_("Phone-sized: about 5 GB in 1080p instead of the whole 4K film")
 PHONE_SIZED_HOW_TEXT = N_(
     "This PC makes the smaller copy now, and the phone copies it from here the next time the "
-    "Companion app is open at home."
+    "AirGrabber app is open at home."
 )
 LOADING_TEXT = N_("Reading the episodes from Plex…")
 PLEX_AWAY_TEXT = N_("Plex didn't answer, so try again in a moment.")

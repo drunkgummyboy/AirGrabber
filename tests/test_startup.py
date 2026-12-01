@@ -52,6 +52,13 @@ class ShortcutSpecTests(unittest.TestCase):
             ),
         )
 
+    def test_as_the_server(self) -> None:
+        spec = shortcut_spec(INSTALL, PYTHON, STARTUP, server=True)
+        self.assertEqual(
+            spec.arguments, r'"C:\Users\Alex\AppData\Local\Programs\AirGrabber\main.py" --server'
+        )
+        self.assertEqual(spec.path, str(STARTUP / "AirGrabber.lnk"))  # the one shortcut, either way
+
     def test_already_running_under_pythonw(self) -> None:
         spec = shortcut_spec(INSTALL, PYTHON.with_name("pythonw.exe"), STARTUP)
         self.assertEqual(spec.target, str(PYTHON.with_name("pythonw.exe")))

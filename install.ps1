@@ -883,6 +883,26 @@ function Install-VideoTools([string]$Python) {
     }
 }
 
+function Install-DesktopApp([string]$Python) {
+    # Stage 5: the AirGrabber app this release names (app\desktop_release.json), fetched by
+    # AirGrabber itself (main.py --fetch-desktop, app/services/desktop_app.py: exit code 0 = there),
+    # checked against its checksum, put in desktop\. Nothing while no release names one. Never
+    # fails the install: AirGrabber fetches it again by itself after it starts.
+    $ErrorActionPreference = 'Continue'  # see Test-Python
+    if (-not (Test-Path -LiteralPath (Join-Path $InstallDir 'app\desktop_release.json'))) { return }
+    Write-Step 'Getting the AirGrabber app'
+    $code = 1
+    try {
+        & $Python (Join-Path $InstallDir 'main.py') --fetch-desktop 2>$null | Out-Host
+        $code = $LASTEXITCODE
+    } catch {
+        $code = 1
+    }
+    if ($code -ne 0) {
+        Write-Host "    The AirGrabber app could not be downloaded now. AirGrabber gets it by itself after it starts." -ForegroundColor Yellow
+    }
+}
+
 function Get-Requirements([string]$Path) {
     # requirements.txt's packages as pip takes them: those above a "# optional" comment line are
     # required, those below it optional (app/bootstrap.py reads the file the same way).
@@ -951,6 +971,7 @@ function Install-AirGrabber {
     Install-QBittorrentIfNeeded $python
     Install-ProwlarrIfWanted
     Install-VideoTools $python
+    Install-DesktopApp $python
 
     $pythonw = Join-Path (Split-Path -Parent $python) 'pythonw.exe'
     if (-not (Test-Path -LiteralPath $pythonw)) { $pythonw = $python }

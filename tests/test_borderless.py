@@ -30,6 +30,8 @@ from app.ui.borderless import (
 )
 from app.ui.widgets import show_info
 
+from tests.forge.tk import press
+
 
 class FakeNative:
     """Records what a borderless window asks of Windows."""
@@ -217,11 +219,8 @@ class CloseButtonTests(TkCase):
         make_borderless(window, drag_widgets=(window,))
         self.assertTrue(window.bind("<Escape>"))
         window.deiconify()
-        window.focus_force()
         self.root.update()
-        if window.focus_get() is None:
-            self.skipTest("no keyboard focus for the test window")
-        window.event_generate("<Escape>")
+        press(window, "<Escape>")
         self.root.update()
         self.assertFalse(window.winfo_exists())
 

@@ -33,7 +33,7 @@ from app.forge.core.queue import ItemStatus, Queue, QueueEvent, QueueItem
 from app.forge.core.run_progress import item_name
 from app.forge.models.history import RunSource
 from app.forge.models.preset import Preset, with_options
-from app.forge.ui.queue_rows import build_rows
+from app.forge.core.queue_rows import build_rows
 from app.forge.ui.look import app_look
 from app.forge.ui.match_picker import MatchPicker
 from app.forge.ui.widgets.virtual_list import VirtualList

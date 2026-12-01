@@ -75,12 +75,30 @@ class HandoverFileTests(unittest.IsolatedAsyncioTestCase):
     async def test_written_with_its_keys_atomically(self) -> None:
         await self.handover.publish("pc-1", 58760, "AB:CD")
         data = read_file(self.folder)
-        self.assertEqual(set(data), {"v", "id", "port", "fp", "code"})
+        self.assertEqual(set(data), {"v", "id", "port", "fp", "code", "file_secret"})
         self.assertEqual(
             (data["v"], data["id"], data["port"], data["fp"]), (1, "pc-1", 58760, "AB:CD")
         )
         self.assertGreaterEqual(len(data["code"]), 22)  # token_urlsafe(16): 128 bits
         self.assertEqual([one.name for one in self.folder.iterdir()], [FILE_NAME])  # no .part
+
+    async def test_the_file_mode_secret_lasts_the_run(self) -> None:
+        """2026-12-01: the standalone player's file mode; kept when the code changes, a new one per
+        start, none once the server stopped."""
+        await self.handover.publish("pc-1", 58760, "AB:CD")
+        first = read_file(self.folder)
+        secret = first["file_secret"]
+        self.assertGreaterEqual(len(secret), 22)
+        self.assertNotEqual(secret, first["code"])
+        self.assertTrue(self.handover.file_secret_ok(secret))
+        self.assertFalse(self.handover.file_secret_ok(secret + "x"))
+        self.assertTrue(await self.handover.take(first["code"]))  # the code is renewed …
+        self.assertEqual(read_file(self.folder)["file_secret"], secret)  # … the secret stays
+        await self.handover.publish("pc-1", 58760, "AB:CD")
+        self.assertFalse(self.handover.file_secret_ok(secret))  # a new start: a new one
+        latest = read_file(self.folder)["file_secret"]
+        await self.handover.remove()
+        self.assertFalse(self.handover.file_secret_ok(latest))  # stopped: none works
 
     async def test_each_start_writes_a_new_code(self) -> None:
         await self.handover.publish("pc-1", 58760, "AB:CD")
@@ -456,6 +474,55 @@ class DesktopAppInstallTests(ThisPcCase):
         await self.service.set_on(True)
         await self.service.set_on(False)
         self.assertEqual(asked, 1)
+
+
+class FirstStartTests(ThisPcCase):
+    """The registry's `DesktopApp` set after the phone server first looked (a first start): it
+    answers the desktop app at once, without a restart (2026-11-30, before the owner's first try)."""
+
+    async def test_off_told_at_once_listens_on_127_0_0_1_and_writes_the_file(self) -> None:
+        task = asyncio.create_task(self.service.run(retry_s=60))  # one look, then a long wait
+        try:
+            await asyncio.sleep(0.2)
+            self.assertIsNone(self.service._server)  # no desktop app yet: nothing listens
+            self.assertFalse(self.file_there())
+            self.desktop = True  # the desktop-app service just set the registry
+            with self.assertLogs("app.services.phone", "INFO"):
+                await self.service.desktop_app_marked()
+            self.assertTrue(self.local_and_written())
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def test_off_found_by_the_next_look_too(self) -> None:
+        task = asyncio.create_task(self.service.run(retry_s=0.05))
+        try:
+            await asyncio.sleep(0.2)
+            self.assertFalse(self.file_there())
+            self.desktop = True  # set by install.ps1 or the app itself: asked again, found
+            async with asyncio.timeout(5):
+                while not self.local_and_written():
+                    await asyncio.sleep(0.02)
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def test_on_the_file_is_written_once_told(self) -> None:
+        await self.service.set_on(True)
+        self.assertTrue(self.service.running)
+        self.assertFalse(self.file_there())
+        self.desktop = True
+        await self.service.desktop_app_marked()
+        self.assertTrue(self.service.running)  # still for phones too
+        self.assertEqual(read_file(self.folder)["port"], self.port)
+
+    async def test_told_while_closed_does_nothing(self) -> None:
+        await self.service.aclose()
+        self.desktop = True
+        await self.service.desktop_app_marked()
+        self.assertFalse(self.file_there())
 
 
 class NoHandoverWithoutTheDesktopAppTests(ThisPcCase):

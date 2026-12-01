@@ -11,7 +11,7 @@ again), what was found ("812 episodes of 24 of your series · 146 films · check
 the server menu while the account has several, a tick box per show and film library, "↻ Check
 now" and "Disconnect" (after a confirm it forgets the token, the server and what was read).
 Given the settings, two boxes on Settings → Playing (`play_page`): `play_box` holds "Play in:
-AirGrabber's player / VLC" (`Settings.play_in`, docs/player/2026-11-13-pc-player-design.md),
+Beam / VLC" (Beam: the player's own name, app/identity.py's PLAYER_NAME) (`Settings.play_in`, docs/player/2026-11-13-pc-player-design.md),
 and `explorer_box` the switch for Explorer's "Open with" (`Settings.open_with_player`,
 app/services/open_with.py, docs/player/2026-11-14-open-with-design.md), applied with it; with
 Plex or without. Both are changes as the rest of Settings' (the window's `committer`: stored at
@@ -35,8 +35,18 @@ from typing import TYPE_CHECKING, Any, Protocol
 import customtkinter as ctk
 
 from app.i18n import N_, t, tn
+from app.identity import PLAYER_NAME
 from app.models import PlayIn
 from app.models.plex import PlexCounts, PlexLibrary, PlexProblem, PlexServer, PlexStatus
+# Shared with Settings' Overview (app/services/settings_overview.py).
+from app.services.settings_overview import (
+    CHOOSE_SERVER_TEXT as CHOOSE_SERVER_TEXT,
+    FAILED_TEXT as FAILED_TEXT,
+    NO_SERVER_TEXT as NO_SERVER_TEXT,
+    SIGNED_OUT_TEXT as SIGNED_OUT_TEXT,
+    UNREACHABLE_TEXT as UNREACHABLE_TEXT,
+    problem_text as problem_text,
+)
 from app.ui import theme
 from app.ui.confirm_dialog import ConfirmDialog
 from app.services.library_source import library_source
@@ -77,15 +87,10 @@ SERVER_TEXT = N_("Server:")
 NOT_CHECKED_TEXT = N_("Not checked yet")
 NO_LIBRARIES_TEXT = N_("No show or film libraries found on this server")
 YOUR_SERVER_TEXT = N_("your Plex server")
-UNREACHABLE_TEXT = N_("Plex didn't answer")
-SIGNED_OUT_TEXT = N_("Plex asks to connect again")
-NO_SERVER_TEXT = N_("Your Plex account has no server AirGrabber can read")
-CHOOSE_SERVER_TEXT = N_("Choose which Plex server AirGrabber reads")
-FAILED_TEXT = N_("Plex's answer didn't read")
 PLAY_IN_TEXT = N_("Play in")
-PLAYER_TEXT = N_("AirGrabber's player")
+PLAYER_TEXT = PLAYER_NAME  # a name ("Beam"): the same in every language
 VLC_TEXT = N_("VLC")
-OPEN_WITH_TEXT = N_("Offer AirGrabber's player in Explorer's \"Open with\" for any video")
+OPEN_WITH_TEXT = N_("Offer {player} in Explorer's \"Open with\" for any video")
 EXPLORER_TITLE = N_("Explorer")  # the Open with tick's box
 NOT_CONNECTED_TEXT = N_("Not connected")
 PLEX_PAGE_LINK = N_("Plex & library →")
@@ -127,25 +132,6 @@ def counts_text(counts: PlexCounts, now: datetime) -> str:
         episodes=tn("{n} episode", "{n} episodes", counts.episodes),
         series=tn("{n} of your series", "{n} of your series", counts.shows),
         films=tn("{n} film", "{n} films", counts.films),
-        when=searched_ago(counts.checked_at, now),
-    )
-
-
-def problem_text(problem: PlexProblem, counts: PlexCounts, now: datetime) -> str:
-    """Why the last check failed, in plain words, and that the last list is used when there
-    is one."""
-    if problem is PlexProblem.SIGNED_OUT:
-        return t(SIGNED_OUT_TEXT)
-    if problem is PlexProblem.NO_SERVER:
-        return t(NO_SERVER_TEXT)
-    if problem is PlexProblem.CHOOSE_SERVER:
-        return t(CHOOSE_SERVER_TEXT)
-    reason = t(UNREACHABLE_TEXT) if problem is PlexProblem.UNREACHABLE else t(FAILED_TEXT)
-    if counts.checked_at is None:
-        return reason
-    return t(
-        "{reason}: the last list from {when} is used",
-        reason=reason,
         when=searched_ago(counts.checked_at, now),
     )
 
@@ -244,7 +230,7 @@ class PlexBox:
             explorer = self.explorer_box = playing.box(t(EXPLORER_TITLE))
             self.open_with_box = ctk.CTkSwitch(
                 explorer.body,
-                text=t(OPEN_WITH_TEXT),
+                text=t(OPEN_WITH_TEXT, player=PLAYER_NAME),
                 variable=self._open_with,
                 height=BUTTON_HEIGHT,
                 font=theme.font(DETAIL_SIZE),

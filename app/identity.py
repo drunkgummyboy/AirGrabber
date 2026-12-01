@@ -22,8 +22,12 @@ log = logging.getLogger(__name__)
 APP_USER_MODEL_ID = "drunkgummyboy.AirGrabber"
 
 # The video player's process (app/media_player.py): a taskbar button of its own, with the
-# player's icon (app/assets/player.ico), so it isn't taken for AirGrabber (owner, 2026-11-15).
+# player's icon (app/assets/player.ico, Beam's logo), so it isn't taken for AirGrabber (owner, 2026-11-15).
 PLAYER_APP_USER_MODEL_ID = "drunkgummyboy.AirGrabber.Player"
+
+# The player's own name (owner, 2026-12-01): its title bar, Explorer's "Open with" entry. A name, so
+# the same in every language.
+PLAYER_NAME = "Beam"
 
 
 def set_process_app_id(app_id: str = APP_USER_MODEL_ID) -> bool:

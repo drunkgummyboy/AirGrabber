@@ -89,7 +89,7 @@ OLD_BOXES: tuple[tuple[str, str, str], ...] = (
     ("Your own folders", PAGE_FOLDERS, "Count what's in them"),
     ("Play in", PAGE_PLAYING, "Play in"),
     (
-        "Offer AirGrabber's player in Explorer's \"Open with\" for any video",
+        "Offer Beam in Explorer's \"Open with\" for any video",
         PAGE_PLAYING,
         "Explorer",
     ),

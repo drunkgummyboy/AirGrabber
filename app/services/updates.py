@@ -10,6 +10,14 @@ Two ways in:
 - `UpdateService.stage` (automatic updates) only unpacks and validates the new files into
   `<install>/.update/new`; main.py swaps them in with `apply_staged` once AirGrabber has closed.
 
+Neither ever swaps while a standalone player runs from the install folder (its mutex,
+app/player_host/running.py, through `update_guard.player_open`): a player still running against
+changed files could later import a mix of versions. `install` then says so; a staged update waits.
+
+A release that names a desktop app (`app/desktop_release.json`, stage 5) fetches it first
+(`before_staging`: app/services/desktop_app.py's `fetch_for_update`), so the update never lands
+without its app; that failing leaves the update for the next try.
+
 Either way the launch-time package check installs whatever new requirements the update brought, and
 what was replaced is kept as the way back (app/update_guard.py). `apply_staged` and the file-system
 helpers below use the standard library only.
@@ -24,7 +32,7 @@ import logging
 import shutil
 import threading
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path, PurePosixPath
 
 import httpx
@@ -33,8 +41,10 @@ from app import __version__
 from app.bootstrap import version_tuple
 from app.config import in_image
 from app.i18n import t
+from app.identity import PLAYER_NAME
 from app.models import UpdateInfo
 from app.services.install_info import Registry, ensure_uninstall_entry
+from app import update_guard
 from app.update_guard import (
     APP_ENTRIES as APP_ENTRIES,
     STAGING_DIR as STAGING_DIR,
@@ -94,6 +104,13 @@ class UpdateService:
         self._current = current
         self._registry = registry  # None: the real Windows registry
         self._databases = databases  # copied with each update, for the way back
+        # The desktop app this download names, fetched before it is staged or installed (stage 5;
+        # set by the wiring). Raises when it can't be: then nothing is staged.
+        self.before_staging: Callable[[bytes], Awaitable[None]] | None = None
+        # This run's last answer from GitHub and the version made ready to install, for the
+        # desktop app's "⬆ Update to v…" / "⬆ Restart to update" badge (phone/frame.py).
+        self.last_check: UpdateInfo | None = None
+        self.ready_version: str | None = None
 
     @property
     def current(self) -> str:
@@ -133,13 +150,14 @@ class UpdateService:
             raise UpdateError(t("GitHub doesn't have an AirGrabber 2 version yet."))
         newer = is_newer(latest, self._current)
         skipped = newer and skipped_version(self._dir) == latest
-        return UpdateInfo(
+        self.last_check = UpdateInfo(
             current=self._current,
             latest=latest,
             available=newer and not skipped,
             installable=self.installable,
             skipped=skipped,
         )
+        return self.last_check
 
     async def install(self, progress: Callable[[str], None] | None = None) -> str:
         """Download the latest version and swap it in. Returns the version now installed.
@@ -151,6 +169,7 @@ class UpdateService:
         report = progress or (lambda _text: None)
         report(t("Downloading update…"))
         data = await self._download()
+        await self._with_desktop_app(data)
         report(t("Installing update…"))
         version = await asyncio.to_thread(
             install_archive, data, self._dir, databases=self._databases
@@ -167,6 +186,7 @@ class UpdateService:
         if not self.installable:
             raise UpdateError(t("This is a development copy; it is never overwritten by an update."))
         data = await self._download()
+        await self._with_desktop_app(data)
         try:
             version = await asyncio.to_thread(
                 stage_archive, data, self._dir, newer_than=self._current
@@ -175,7 +195,19 @@ class UpdateService:
             log.warning("Could not unpack the update: %r", exc)
             raise UpdateError(t("Could not unpack the update.")) from exc
         log.info("Update %s is ready; it is installed when AirGrabber closes", version)
+        self.ready_version = version
         return version
+
+    async def _with_desktop_app(self, data: bytes) -> None:
+        if self.before_staging is None:
+            return
+        try:
+            await self.before_staging(data)
+        except Exception as exc:  # DesktopFetchError's message is a plain sentence
+            log.warning("The update's desktop app couldn't be fetched (%s)", type(exc).__name__)
+            raise UpdateError(
+                t("The update's AirGrabber app couldn't be downloaded, so it is tried again later.")
+            ) from exc
 
     async def register_install(self) -> None:
         """Create or refresh this copy's entry in Windows' "Installed apps" (installed copies only)."""
@@ -216,6 +248,8 @@ def install_archive(data: bytes, install_dir: Path, *, databases: Sequence[Path]
     The old files are moved aside first and put back if anything fails half-way; when all went
     well they stay as the way back, with a copy of `databases`.
     """
+    if update_guard.player_open(install_dir):
+        raise UpdateError(t("Close {player} first, then try again.", player=PLAYER_NAME))
     with _STAGING_LOCK:
         version = _unpack(data, install_dir)
         staging = install_dir / STAGING_DIR
@@ -292,6 +326,9 @@ def _apply_staged(install_dir: Path, databases: Sequence[Path]) -> str | None:
     if installed is None or not is_newer(staged, installed):
         log.info("Removing the downloaded update %s: %s is installed", staged, installed or "?")
         remove_tree(staging)
+        return None
+    if update_guard.player_open(install_dir):
+        log.info("A player is open: the downloaded update %s waits", staged)
         return None
     old = staging / "old"
     try:

@@ -35,7 +35,8 @@ from app.ui.send_to_phone import (
     SendToPhoneDialog,
     phones_by_person,
 )
-from tests.test_phone_service import PageCase, ServiceCase
+from tests.test_phone_service import ServiceCase
+from tests.test_phone_settings_page import PageCase
 
 NOW = datetime(2026, 11, 8, 20, 0, tzinfo=UTC)
 FILM = PlexTitle(kind="movie", key="501", title="Dune", year=2021)

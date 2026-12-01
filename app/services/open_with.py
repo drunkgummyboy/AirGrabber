@@ -7,8 +7,8 @@ default and never into UserChoice: a ProgID `AirGrabber.Video` whose command sta
     "<pythonw.exe>" "<install>\\main.py" --play "%1"
 
 (main.py hands the file to the running AirGrabber, app/single_instance.py), named in
-`Application\\ApplicationName` ("AirGrabber player", in the app's language) with the app's
-icon, and listed in each video extension's `OpenWithProgids` (local_files.VIDEO_SUFFIXES).
+`Application\\ApplicationName` ("Beam", the player's own name, app/identity.py's PLAYER_NAME) with
+the player's icon (Beam's logo, app/assets/player.ico; owner, 2026-12-01; the ProgID stays), and listed in each video extension's `OpenWithProgids` (local_files.VIDEO_SUFFIXES).
 Windows then offers it in the "Open with" list; making it the default stays the user's own
 choice in Windows.
 
@@ -35,21 +35,20 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from app.i18n import N_, t
+from app.identity import PLAYER_NAME
 from app.services.local_files import VIDEO_SUFFIXES
 
 log = logging.getLogger(__name__)
 
 INSTALL_DIR = Path(__file__).resolve().parents[2]
 MAIN_PY = INSTALL_DIR / "main.py"
-ICON = INSTALL_DIR / "app" / "assets" / "airgrabber.ico"
+ICON = INSTALL_DIR / "app" / "assets" / "player.ico"  # Beam's logo
 
 CLASSES = r"Software\Classes"
 PROG_ID = "AirGrabber.Video"
 PROG_KEY = rf"{CLASSES}\{PROG_ID}"
 COMMAND_KEY = rf"{PROG_KEY}\shell\open\command"
 PLAY_FLAG = "--play"
-NAME_TEXT = N_("AirGrabber player")  # its name in the "Open with" list
 
 
 class OpenWithState(StrEnum):
@@ -172,9 +171,8 @@ async def apply(on: bool) -> None:
     no Explorer, no registry)."""
     if not available():
         return
-    name = t(NAME_TEXT)
     try:
-        await asyncio.to_thread(refresh, on, name=name)
+        await asyncio.to_thread(refresh, on, name=PLAYER_NAME)
     except OSError as exc:
         log.warning("Open with: the registry refused (%s)", type(exc).__name__)
 

@@ -58,6 +58,7 @@ ALL: tuple[Message, ...] = (
     ),
     WantEpisode(index=3),
     LoadSubtitle(path="C:\\Films\\Dune.nl.srt"),
+    LoadSubtitle(path="http://192.168.1.20:58762/p/token/sub/0.vtt", language="nl"),
     Notice(text="Subtitles not found"),
     Ready(),
     Position(ms=12_000, duration_ms=9_300_000, state="playing"),

@@ -158,6 +158,14 @@ class Suggestions:
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {("GET", "/v1/suggestions"): self._suggestions}
 
+    def remember(
+        self, *, films: Iterable[Movie] = (), shows: Iterable[DiscoverShow] = ()
+    ) -> None:
+        """What another page offered this run (the Discover shelves, discover.py), so a tap on it
+        is honoured as on one of these."""
+        self._films.update((movie.id, movie) for movie in films)
+        self._shows.update((show.id, show) for show in shows)
+
     async def _suggestions(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:

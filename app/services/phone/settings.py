@@ -33,9 +33,15 @@ from typing import Any, Protocol
 
 from pydantic import ValidationError
 
-from app.i18n import N_, t
-from app.models import PairedPhone, QualityProfile, Settings
-from app.models.settings import QUALITY_NAMES
+from app.i18n import N_, Language, current_language, t
+from app.models import PairedPhone, PlayIn, QualityProfile, Settings
+from app.models.settings import (
+    AUTO_WAIT_CHOICES,
+    QUALITY_NAMES,
+    STUCK_CHOICES,
+    HearingImpaired,
+)
+from app.media_player_logic import language_key
 from app.services.auto_pause import longest_pause
 from app.services.phone.server import (
     Handler,
@@ -58,20 +64,60 @@ SHARED_FIELDS = (
     "auto_paused_until",
     "quality_tv",
     "quality_movie",
+    # Added 2026-11-30 (the parity list): Settings › Automatic's waits, the subtitles' hearing
+    # impaired choice and the PC's language (applies at its next start).
+    "auto_wait_hours",
+    "stuck_swap_hours",
+    "subtitles_hearing_impaired",
+    "language",
+    # Added 2026-11-30 (Player): the player's Always pick, for the standalone player host.
+    "always_audio",
+    "always_subtitles",
+    # Added 2026-11-30 (the desktop app's Settings): Quality & sources' size limits per kind (GB,
+    # null: no limit; the min and the max are checked together, as the window's box does) and
+    # Playing's "Play in".
+    "size_tv_min_gb",
+    "size_tv_max_gb",
+    "size_movie_min_gb",
+    "size_movie_max_gb",
+    "play_in",
 )
 _SWITCHES = frozenset({"auto_download_new_shows", "auto_download_new_films"})
 _QUALITIES = frozenset({"quality_tv", "quality_movie"})
 _QUALITY_IDS = frozenset(profile.value for profile in QualityProfile)
-_SHARED_SHOWN = frozenset({"quality_choices"})  # in the answer only: sent back, it changes nothing
+_SHARED_SHOWN = frozenset(
+    {
+        "quality_choices",
+        "wait_choices",
+        "stuck_choices",
+        "hearing_choices",
+        "language_choices",
+        "language_running",
+        "play_in_choices",
+    }
+)
+_HOURS: dict[str, tuple[int, ...]] = {
+    "auto_wait_hours": AUTO_WAIT_CHOICES,
+    "stuck_swap_hours": STUCK_CHOICES,
+}
+_HEARING = frozenset(choice.value for choice in HearingImpaired)
+_LANGUAGES = frozenset(language.value for language in Language)  # in the answer only: sent back, it changes nothing
+_ALWAYS = frozenset({"always_audio", "always_subtitles"})
+_SIZES = frozenset({"size_tv_min_gb", "size_tv_max_gb", "size_movie_min_gb", "size_movie_max_gb"})
+_PLAY_IN = frozenset(choice.value for choice in PlayIn)
+_CODE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz-_")
 _PHONE_FIELDS = frozenset({"name", "profile_id"})
 _PHONE_SHOWN = frozenset({"profiles", "manager"})
 
 QUALITY_TEXT = N_("AirGrabber doesn't offer that quality, so choose another one.")
 LANGUAGES_TEXT = N_("Choose at least one subtitle language that AirGrabber offers.")
 PAUSE_TEXT = N_(
-    "AirGrabber couldn't read that pause time, so try again or update the Companion app."
+    "AirGrabber couldn't read that pause time, so try again or update the AirGrabber app."
 )
 PERSON_TEXT = N_("That person isn't in AirGrabber any more, so choose someone else.")
+SIZE_TEXT = N_(
+    "A size is a number of GB above 0, and the smallest can't be more than the largest."
+)
 UNUSABLE_TEXT = N_("AirGrabber couldn't use that setting, so try another one.")
 ME_TEXT = N_("Me")  # the first person while they have no name (as the PC shows them)
 
@@ -107,6 +153,20 @@ def _part(body: dict[str, Any], name: str, known: frozenset[str]) -> dict[str, A
     if unknown:
         raise _bad(f"{len(unknown)} unknown field(s) in {name}")
     return part
+
+
+def _always_ok(value: object, *, subtitles: bool) -> bool:
+    """An Always pick rule as the player stores it: "" (no rule), a language code ("nl",
+    "en-US", "eng"; what the player's `language_key` reads as a language) or, for subtitles
+    only, "off"."""
+    if not isinstance(value, str):
+        return False
+    code = value.strip().lower()
+    if not code:
+        return True
+    if code == "off":
+        return subtitles
+    return len(code) <= 16 and set(code) <= _CODE_LETTERS and bool(language_key(code))
 
 
 def _whole_number(value: object) -> bool:
@@ -157,6 +217,28 @@ class PhoneSettings:
             "quality_choices": [
                 {"id": profile.value, "label": label} for profile, label in QUALITY_NAMES.items()
             ],
+            # Added 2026-11-30: one of `wait_choices` (hours); `stuck_choices` (0: never swap).
+            "auto_wait_hours": current.auto_wait_hours,
+            "wait_choices": list(AUTO_WAIT_CHOICES),
+            "stuck_swap_hours": current.stuck_swap_hours,
+            "stuck_choices": list(STUCK_CHOICES),
+            "subtitles_hearing_impaired": current.subtitles_hearing_impaired.value,
+            "hearing_choices": [choice.value for choice in HearingImpaired],
+            # The PC's language: a change applies at its next start (`language_running` now).
+            "language": current.language.value,
+            "language_running": current_language().value,
+            "language_choices": [
+                {"id": language.value, "name": language.native_name} for language in Language
+            ],
+            # Added 2026-11-30: the player's Always pick ("" no rule; subtitles also "off").
+            "always_audio": current.always_audio,
+            "always_subtitles": current.always_subtitles,
+            "size_tv_min_gb": current.size_tv_min_gb,
+            "size_tv_max_gb": current.size_tv_max_gb,
+            "size_movie_min_gb": current.size_movie_min_gb,
+            "size_movie_max_gb": current.size_movie_max_gb,
+            "play_in": current.play_in.value,
+            "play_in_choices": [choice.value for choice in PlayIn],
         }
 
     def _phone(self, phone: PairedPhone) -> dict[str, Any]:
@@ -233,6 +315,32 @@ class PhoneSettings:
                 if not isinstance(value, str) or value not in _QUALITY_IDS:
                     raise _bad(f"{name} unknown", QUALITY_TEXT)
                 changes[name] = QualityProfile(value)
+            elif name in _HOURS:
+                if not _whole_number(value) or value not in _HOURS[name]:
+                    raise _bad(f"{name} not one of the choices", UNUSABLE_TEXT)
+                changes[name] = value
+            elif name == "subtitles_hearing_impaired":
+                if not isinstance(value, str) or value not in _HEARING:
+                    raise _bad(f"{name} unknown", UNUSABLE_TEXT)
+                changes[name] = HearingImpaired(value)
+            elif name == "language":
+                if not isinstance(value, str) or value not in _LANGUAGES:
+                    raise _bad(f"{name} unknown", UNUSABLE_TEXT)
+                changes[name] = Language(value)
+            elif name in _ALWAYS:
+                if not _always_ok(value, subtitles=name == "always_subtitles"):
+                    raise _bad(f"{name} not a language", UNUSABLE_TEXT)
+                changes[name] = value.strip().lower()
+            elif name in _SIZES:
+                if value is not None and (
+                    isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
+                ):
+                    raise _bad(f"{name} not a size", SIZE_TEXT)
+                changes[name] = value
+            elif name == "play_in":
+                if not isinstance(value, str) or value not in _PLAY_IN:
+                    raise _bad(f"{name} unknown", UNUSABLE_TEXT)
+                changes[name] = PlayIn(value)
             elif name == "subtitle_languages":
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise _bad(f"{name} not a list of codes", LANGUAGES_TEXT)
@@ -244,7 +352,8 @@ class PhoneSettings:
         try:
             tried = Settings.model_validate({**self._settings.current.model_dump(), **changes})
         except ValidationError as exc:
-            raise _bad(f"{exc.error_count()} invalid field(s)", UNUSABLE_TEXT) from None
+            text = SIZE_TEXT if _SIZES & changes.keys() else UNUSABLE_TEXT
+            raise _bad(f"{exc.error_count()} invalid field(s)", text) from None
         if "subtitle_languages" in changes:
             if not tried.subtitle_languages:  # none AirGrabber knows (the model drops those)
                 raise _bad("no known subtitle language", LANGUAGES_TEXT)

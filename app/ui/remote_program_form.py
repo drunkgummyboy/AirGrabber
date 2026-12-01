@@ -18,7 +18,6 @@ import functools
 import tkinter as tk
 from collections.abc import Awaitable, Callable
 from typing import Any, NamedTuple
-from urllib.parse import urlsplit
 
 import customtkinter as ctk
 from pydantic import ValidationError
@@ -27,6 +26,10 @@ from app.i18n import N_, t
 from app.models import RemoteKind, Settings
 from app.models.settings import remote_ready
 from app.services import RemoteError
+# Shared with Settings' Overview (app/services/settings_overview.py).
+from app.services.settings_overview import (
+    remote_host as remote_host,
+)
 from app.ui import theme
 from app.ui.dialog_kit import (
     BUTTON_HEIGHT,
@@ -133,15 +136,6 @@ class FolderNote(NamedTuple):
 
     text: str
     link: str
-
-
-def remote_host(url: str) -> str:
-    """Only the host name or IP address in `url` ("192.168.1.20"): never a user name,
-    password, port or path; "" when there is none."""
-    try:
-        return urlsplit(url.strip()).hostname or ""
-    except ValueError:
-        return ""
 
 
 def folder_note(kind: RemoteKind, ready: bool, url: str = "") -> FolderNote:

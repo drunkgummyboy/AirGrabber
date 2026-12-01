@@ -47,6 +47,8 @@ PAGE_KEYS = (
     "backdrop_url", "tagline", "genres", "rating", "runtime", "seasons", "network",
     "certification", "trailer", "cast",
 )
+# Added 2026-11-30 (hello's `title_more`): a film has all five, a series the first two.
+MORE_KEYS = ("imdb_id", "status", "digital_release", "play_key", "plex_key")
 
 
 def trailer(key: str = "yt-arrival", site: str = "YouTube") -> Video:
@@ -155,8 +157,14 @@ class TitleCase(FindCase):
 
 class FilmPageTests(TitleCase):
     async def test_a_film_is_finds_item_plus_its_page(self) -> None:
+        page = await self.film_page_now()
+        self.assertEqual(  # no library here: no keys; the details' digital date (2026-11-30)
+            {key: page.pop(key) for key in MORE_KEYS},
+            {"imdb_id": None, "status": None, "digital_release": "2025-11-07", "play_key": None,
+             "plex_key": None},
+        )
         self.assertEqual(
-            await self.film_page_now(),
+            page,
             {
                 "kind": "movie",
                 "id": ARRIVAL,
@@ -190,7 +198,7 @@ class FilmPageTests(TitleCase):
         [found] = await self.found()
         title = await self.film_page_now()
         self.assertEqual(
-            {key: value for key, value in title.items() if key not in PAGE_KEYS},
+            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS},
             found | {"overview": self.film_info.overview},
         )
 
@@ -276,8 +284,10 @@ class TrailerTests(TitleCase):
 class SeriesPageTests(TitleCase):
     async def test_a_series_is_finds_item_plus_its_page(self) -> None:
         await self.library.untrack(SEVERANCE, profile_id=self.person)  # TVMaze's, by name
+        page = await self.series_page_now()
+        self.assertEqual((page.pop("imdb_id"), page.pop("status")), ("tt1", None))
         self.assertEqual(
-            await self.series_page_now(),
+            page,
             {
                 "kind": "series",
                 "id": TMDB_SEVERANCE,
@@ -311,7 +321,7 @@ class SeriesPageTests(TitleCase):
         title = await self.series_page_now()
         self.assertEqual(found["state"], "following")  # the phone's person follows Severance
         self.assertEqual(
-            {key: value for key, value in title.items() if key not in PAGE_KEYS},
+            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS},
             found | {"overview": self.show_info.overview},
         )
 

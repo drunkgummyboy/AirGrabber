@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest import TestCase, mock
 
+from app.services import subtitle_identity
 from app.media_protocol import (
     AlwaysPick,
     Ended,
@@ -903,7 +904,7 @@ class LocalFileTests(HostTestCase):
         process = await self.open(self.e3)
         self.assertTrue(process.plays()[0].find_subtitles)
         with (
-            mock.patch.object(media_player, "_parse_name", return_value=parsed),
+            mock.patch.object(subtitle_identity, "_parse_name", return_value=parsed),
             self.assertLogs("app.ui.media_player", "INFO") as logs,
         ):
             await self.tell(process, FindSubtitles(language="nl"))
@@ -927,7 +928,7 @@ class LocalFileTests(HostTestCase):
             with self.subTest(trouble):
                 self.subtitles.asked.clear()
                 with mock.patch.object(
-                    media_player, "_parse_name",
+                    subtitle_identity, "_parse_name",
                     side_effect=trouble if trouble is not None else None, return_value=None,
                 ):
                     await self.tell(process, FindSubtitles(language="en"))
@@ -1043,7 +1044,7 @@ class FallbackTests(HostTestCase):
             await self.settle()
         self.assertEqual(self.launch.paths, [str(self.dune_here)])
         self.assertEqual(
-            self.status, ["AirGrabber's player needs VLC installed (64-bit), so this opens in VLC."]
+            self.status, ["Beam needs VLC installed (64-bit), so this opens in VLC."]
         )
         self.assertTrue([line for line in logs.output if "not_64bit" in line])
         self.assert_private(logs.output)
@@ -1059,7 +1060,7 @@ class FallbackTests(HostTestCase):
         await self.settle()
         self.assertEqual(
             self.status,
-            ["AirGrabber's player needs VLC installed (64-bit), so this opens in your video player."],
+            ["Beam needs VLC installed (64-bit), so this opens in your video player."],
         )
 
     async def test_vlc_setting_uses_vlc(self) -> None:
@@ -1079,7 +1080,7 @@ class FallbackTests(HostTestCase):
         await self.settle()
         self.assertTrue(self.starter.processes[0].killed)
         self.assertEqual(self.launch.paths, [str(self.dune_here)])
-        self.assertEqual(self.status, ["AirGrabber's player didn't start, so this opens in VLC."])
+        self.assertEqual(self.status, ["Beam couldn't be started, so this opens in VLC."])
         # A player that can't be started at all: VLC again (the why said once already).
         self.starter.error = FileNotFoundError("gone")
         self.host.play(DUNE, DUNE_VIDEO)

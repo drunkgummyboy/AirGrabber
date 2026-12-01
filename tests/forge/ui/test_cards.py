@@ -43,7 +43,7 @@ from app.forge.ui.images import (
     render_card,
 )
 from app.forge.ui.look import app_look, mix
-from app.forge.ui.queue_rows import EXPLORER_ACTION
+from app.forge.core.queue_rows import EXPLORER_ACTION
 from app.forge.ui.widgets.virtual_list import Row, Sizes, VirtualList, faded_fill
 from app.models import Accent
 from app.services.images import ImageCache

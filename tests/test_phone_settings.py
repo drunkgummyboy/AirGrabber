@@ -65,6 +65,26 @@ class ReadTests(SettingsCase):
                 "quality_tv": "1080p",
                 "quality_movie": "1080p",
                 "quality_choices": ENGLISH_LABELS,
+                "auto_wait_hours": 2,
+                "wait_choices": [1, 2, 4, 6, 12],
+                "stuck_swap_hours": 6,
+                "stuck_choices": [0, 3, 6, 12, 24],
+                "subtitles_hearing_impaired": "avoid",
+                "hearing_choices": ["avoid", "prefer", "either"],
+                "language": "en",
+                "language_running": "en",
+                "language_choices": [
+                    {"id": "en", "name": "English"},
+                    {"id": "nl", "name": "Nederlands"},
+                ],
+                "always_audio": "",
+                "always_subtitles": "",
+                "size_tv_min_gb": None,
+                "size_tv_max_gb": None,
+                "size_movie_min_gb": None,
+                "size_movie_max_gb": None,
+                "play_in": "airgrabber",
+                "play_in_choices": ["airgrabber", "vlc"],
             },
         )
         self.assertEqual(
@@ -223,7 +243,7 @@ class SharedTests(SettingsCase):
 
     async def test_unknown_fields_are_refused_and_shown_ones_change_nothing(self) -> None:
         wrong: list[dict[str, Any]] = [
-            {"shared": {"always_audio": "nl"}},
+            {"shared": {"theme_mode": "dark"}},  # the desktop app's own
             {"phone": {"token_hash": "x"}},
             {"other": {}},
             {"shared": ["auto_download_new_shows"]},
@@ -359,3 +379,99 @@ class LogTests(SettingsCase):
             self.assertNotIn(private, text)
         self.assertIn("subtitle_languages", text)  # the fields' names are what it says
         self.assertNotIn(self.manager, text)  # nor a token
+
+
+class MoreSharedTests(SettingsCase):
+    """The fields added 2026-11-30 (the parity list)."""
+
+    async def test_the_waits_hearing_impaired_and_language(self) -> None:
+        status, body = await self.change(
+            self.manager,
+            {"shared": {"auto_wait_hours": 6, "stuck_swap_hours": 0,
+                        "subtitles_hearing_impaired": "prefer", "language": "nl"}},
+        )
+        self.assertEqual(status, 200, body)
+        current = self.settings.current
+        self.assertEqual((current.auto_wait_hours, current.stuck_swap_hours), (6, 0))
+        self.assertEqual(current.subtitles_hearing_impaired.value, "prefer")
+        self.assertEqual(current.language.value, "nl")
+        self.assertEqual(body["shared"]["language_running"], "en")  # applies at the next start
+
+    async def test_only_the_choices(self) -> None:
+        for shared in ({"auto_wait_hours": 3}, {"stuck_swap_hours": True},
+                       {"subtitles_hearing_impaired": "loud"}, {"language": "de"}):
+            with self.subTest(shared=shared):
+                status, _ = await self.change(self.manager, {"shared": shared})
+                self.assertEqual(status, 400)
+        self.assertEqual(self.settings.current.auto_wait_hours, 2)
+
+    async def test_a_viewer_cant(self) -> None:
+        status, _ = await self.change(self.viewer, {"shared": {"stuck_swap_hours": 0}})
+        self.assertEqual(status, 403)
+
+
+class AlwaysPickTests(SettingsCase):
+    """The player's Always pick (added 2026-11-30, for the standalone player host)."""
+
+    async def test_a_manager_sets_and_clears_them(self) -> None:
+        status, body = await self.change(
+            self.manager, {"shared": {"always_audio": "EN", "always_subtitles": "nl"}}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual((self.settings.current.always_audio,
+                          self.settings.current.always_subtitles), ("en", "nl"))
+        self.assertEqual(body["shared"]["always_subtitles"], "nl")
+        status, _ = await self.change(self.manager, {"shared": {"always_subtitles": "off"}})
+        self.assertEqual((status, self.settings.current.always_subtitles), (200, "off"))
+        status, _ = await self.change(self.manager, {"shared": {"always_audio": ""}})
+        self.assertEqual((status, self.settings.current.always_audio), (200, ""))
+
+    async def test_only_a_rule_the_player_reads(self) -> None:
+        for shared in ({"always_audio": "off"}, {"always_audio": 3}, {"always_subtitles": None},
+                       {"always_subtitles": "und"}, {"always_audio": "nl; rm"},
+                       {"always_audio": "x" * 17}):
+            with self.subTest(shared=shared):
+                status, _ = await self.change(self.manager, {"shared": shared})
+                self.assertEqual(status, 400)
+        self.assertEqual(self.settings.current.always_audio, "")
+
+    async def test_a_viewer_cant(self) -> None:
+        status, _ = await self.change(self.viewer, {"shared": {"always_audio": "nl"}})
+        self.assertEqual(status, 403)
+        self.assertEqual(self.settings.current.always_audio, "")
+
+
+class SizesAndPlayInTests(SettingsCase):
+    """Quality & sources' size limits and Playing's "Play in" (the desktop app's Settings)."""
+
+    async def test_a_manager_sets_and_clears_the_sizes(self) -> None:
+        status, body = await self.change(
+            self.manager, {"shared": {"size_tv_min_gb": 0.5, "size_tv_max_gb": 4}}
+        )
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["shared"]["size_tv_min_gb"], body["shared"]["size_tv_max_gb"]), (0.5, 4))
+        status, body = await self.change(self.manager, {"shared": {"size_tv_max_gb": None}})
+        self.assertEqual(status, 200)
+        self.assertIsNone(self.settings.current.size_tv_max_gb)
+
+    async def test_min_and_max_are_checked_together(self) -> None:
+        await self.change(self.manager, {"shared": {"size_movie_max_gb": 10}})
+        status, body = await self.change(self.manager, {"shared": {"size_movie_min_gb": 20}})
+        self.assertEqual(status, 400)
+        self.assertIn("smallest can't be more than the largest", body["message"])
+        self.assertIsNone(self.settings.current.size_movie_min_gb)
+
+    async def test_only_a_size_above_zero(self) -> None:
+        for value in (0, -1, "4", True):
+            status, _ = await self.change(self.manager, {"shared": {"size_tv_min_gb": value}})
+            self.assertEqual(status, 400, value)
+
+    async def test_play_in(self) -> None:
+        status, body = await self.change(self.manager, {"shared": {"play_in": "vlc"}})
+        self.assertEqual((status, body["shared"]["play_in"]), (200, "vlc"))
+        status, _ = await self.change(self.manager, {"shared": {"play_in": "mpv"}})
+        self.assertEqual(status, 400)
+
+    async def test_a_viewer_cant(self) -> None:
+        status, _ = await self.change(self.viewer, {"shared": {"play_in": "vlc"}})
+        self.assertEqual(status, 403)

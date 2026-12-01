@@ -1,4 +1,4 @@
-"""A rule's words (app/forge/ui/rule_rows.py): the name made from its choices, its own name first,
+"""A rule's words (app/forge/core/rule_rows.py): the name made from its choices, its own name first,
 the live check's sentences, a row of the rules list (look A) and the line for the files no rule
 fits, in English and Dutch."""
 
@@ -12,7 +12,7 @@ from app.forge.core.rule_check import CheckGroup
 from app.forge.models.media import MediaKind
 from app.forge.models.rules import Rule, RuleTarget
 from app.forge.models.settings import ForgeSettings
-from app.forge.ui.rule_rows import (
+from app.forge.core.rule_rows import (
     RowLook,
     check_lines,
     last_name,

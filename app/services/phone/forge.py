@@ -70,6 +70,7 @@ from app.services.phone.server import (
 from app.services.profiles import ProfileService
 
 if TYPE_CHECKING:  # Forge's types: only typed here
+    from app.forge.core.owner_waits import WaitingFile
     from app.forge.core.queue import Queue, QueueItem
     from app.forge.core.auto import NamingChoice
     from app.forge.core.replace_facts import ReplaceFacts
@@ -109,6 +110,14 @@ def path_key(path: Path) -> str:
     """Which file this is, the way Windows compares paths, without saying where it is."""
     key = os.path.normcase(os.path.abspath(path))
     return hashlib.sha256(os.fsencode(key)).hexdigest()[:32]
+
+
+def _ready(entry: WaitingFile) -> dict[str, Any]:
+    """An OwnerWaits.WaitingFile as `ready` lists it (its `key` as the other lists' `path_key`)."""
+    body: dict[str, Any] = entry.model_dump(mode="json")
+    body["path_key"] = body.pop("key")
+    body["folders"] = list(entry.folders)
+    return body
 
 
 def _starting() -> Reply:
@@ -375,7 +384,9 @@ class PhoneForge:
             return problem
         services = self._runtime.services
         if services is None:
-            body: dict[str, Any] = {"state": "starting", "waiting": [], "elsewhere": []}
+            body: dict[str, Any] = {
+                "state": "starting", "waiting": [], "elsewhere": [], "ready": []
+            }
             if reason := self._runtime.reason:  # it won't get any further by itself
                 body["message"] = reason
             return Reply(200, body)
@@ -388,10 +399,14 @@ class PhoneForge:
         held = [i for i in elsewhere if held_in_library(i)]
         presets = await services.presets.list() if held else []
         facts = await self._facts_now(services, held, presets)
+        # What waits for the owner but knows where it goes (a Manual rule, a changed one, an
+        # unsure match): `POST /v1/forge/move` (forge_pages.py) moves it, as the PC's Forge this.
+        ready = [_ready(entry) for entry in await services.owner_waits.waiting()]
         return Reply(
             200,
             {
                 "state": "ready",
+                "ready": ready,
                 "waiting": [
                     {
                         "id": item.id,

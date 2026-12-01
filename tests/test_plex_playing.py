@@ -106,6 +106,32 @@ class PositionTests(PlayingTestCase):
         self.assertEqual({v.view_offset_ms for v in videos}, {0})
 
 
+class PlayItemTests(PlayingTestCase):
+    """`play_item`: a device's player's video (app/services/phone/play.py)."""
+
+    async def test_a_film_with_its_year(self) -> None:
+        found = await self.plex.play_item("3001")
+        assert found is not None
+        self.assertEqual((found.kind, found.year, found.show_key), ("movie", 2024, None))
+        self.assertEqual(found.video.view_offset_ms, 4360000)
+        self.assertTrue(found.video.markers_known)
+        self.assertEqual(self.last().url.params["includeMarkers"], "1")
+        self.assert_token_in_header_only(self.last())
+
+    async def test_an_episode_with_its_show_and_markers(self) -> None:
+        found = await self.plex.play_item("42")
+        assert found is not None
+        self.assertEqual((found.kind, found.show_key, found.show_title), ("show", "1001", "The Ark"))
+        self.assertIsNone(found.year)
+        self.assertEqual(found.video.intro, (61000, 142000))
+        self.assertIsNotNone(found.video.season)
+
+    async def test_one_the_server_doesnt_have_and_a_bad_key(self) -> None:
+        self.assertIsNone(await self.plex.play_item("777"))
+        with self.assertRaises(PlexError):
+            await self.plex.play_item("12/../x")
+
+
 class ScreenTests(PlayingTestCase):
     async def test_a_screen_call_gives_up_after_eight_seconds(self) -> None:
         # The calls a person waits on (▶ Play, the picker, the player's markers): 8 s, not 30.

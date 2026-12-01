@@ -33,6 +33,20 @@ class BatcherTests(unittest.TestCase):
         b.flush_due(now=20.0)
         self.assertEqual(len(self.batches), 2)  # handed over once
 
+    def test_requests_within_the_quiet_time_become_one_batch_however_long_they_take(
+        self,
+    ) -> None:
+        # 200 requests 10 ms apart for 2 s, the quiet time 50 ms: never quiet until the last.
+        batches: list[Batch] = []
+        b = ConfirmBatcher(lambda preset, paths: batches.append((preset, paths)), quiet_s=0.05)
+        for n in range(200):
+            b.add([f"Movie.{n}.mkv"], "Movie (Flat)", now=n * 0.01)
+            b.flush_due(now=n * 0.01 + 0.04)
+        self.assertEqual(batches, [])
+        b.flush_due(now=199 * 0.01 + 0.05)
+        [(preset, paths)] = batches
+        self.assertEqual((preset, len(paths)), ("Movie (Flat)", 200))
+
     def test_the_default_quiet_time_is_400_ms(self) -> None:
         self.assertAlmostEqual(QUIET_S, 0.4)
 
@@ -94,17 +108,25 @@ class BatcherTests(unittest.TestCase):
 
 class BatcherOnTheLoopTests(unittest.IsolatedAsyncioTestCase):
     async def test_two_hundred_requests_become_one_batch_after_the_quiet_time(self) -> None:
+        # The loop's own timer hands the batch over. The requests come with turns of the loop
+        # between them (its timer could run), all well inside the quiet time; how long a busy
+        # computer takes for a turn is no matter: the batch is waited for, not slept for. That
+        # every request restarts the quiet time is `test_requests_within_the_quiet_time_...`.
         batches: list[Batch] = []
-        b = ConfirmBatcher(lambda preset, paths: batches.append((preset, paths)), quiet_s=0.05)
+        b = ConfirmBatcher(lambda preset, paths: batches.append((preset, paths)), quiet_s=0.5)
+        started = asyncio.get_running_loop().time()
         for n in range(200):
             b.add([f"Movie.{n}.mkv"], "Movie (Flat)")
             if n % 50 == 0:
-                await asyncio.sleep(0.01)  # arriving over a while, never quiet for 50 ms
-        self.assertEqual(batches, [])
-        await asyncio.sleep(0.15)
-        [(preset, paths)] = batches
-        self.assertEqual(preset, "Movie (Flat)")
-        self.assertEqual(len(paths), 200)
+                await asyncio.sleep(0)  # arriving over a few turns of the loop
+        took = asyncio.get_running_loop().time() - started
+        deadline = asyncio.get_running_loop().time() + 30
+        while not batches and asyncio.get_running_loop().time() < deadline:
+            await asyncio.sleep(0.01)
+        self.assertEqual(sum(len(paths) for _preset, paths in batches), 200)
+        if took < 0.5:  # the computer didn't stall for the whole quiet time between them
+            [(preset, paths)] = batches
+            self.assertEqual(preset, "Movie (Flat)")
         self.assertEqual(b.pending, 0)
 
     async def test_close_drops_what_waits(self) -> None:

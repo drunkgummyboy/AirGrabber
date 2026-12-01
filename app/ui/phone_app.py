@@ -1,6 +1,6 @@
 """The phone app's download code (the owner's wish, 2026-11-10): a code a phone's camera opens as
 PHONE_APP_URL (app/services/phone/companion_app.py, which `/v1/hello` hands the phone too), where
-the Companion app's file (an APK, ~100 MB: too big for a file in the repository) waits on
+the AirGrabber app's file (an APK, ~100 MB: too big for a file in the repository) waits on
 AirGrabber's GitHub page as the `phone-app` release's download; each new version replaces that
 file, so the link stays the same.
 
@@ -42,10 +42,10 @@ from app.ui.dialog_kit import (
 GET_APP_TITLE = N_("Get the phone app")
 GET_APP_BUTTON = N_("Get the phone app…")
 SCAN_APP_TEXT = N_(
-    "Point your phone's camera at this code to download the Companion app, then open the file to "
+    "Point your phone's camera at this code to download the AirGrabber app, then open the file to "
     "install it. Your phone may warn that the app isn't from the Play Store: that's expected."
 )
-LINK_APP_TEXT = N_("Open this link on your phone to download the Companion app:")
+LINK_APP_TEXT = N_("Open this link on your phone to download the AirGrabber app:")
 LATER_TEXT = N_("Later")
 RESTART_TEXT = N_("Restart now")
 CLOSE_TEXT = N_("Close")

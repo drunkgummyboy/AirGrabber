@@ -175,6 +175,30 @@ function Remove-OpenWith([string]$MainPy) {
     }
 }
 
+function Remove-DesktopApp([string]$InstallDir) {
+    # Stage 5's desktop app (<install>\desktop\AirGrabber.exe): closed, so its folder can go, and
+    # HKCU\Software\AirGrabber's DesktopApp / ServerStart removed when they are this install's.
+    $exe = Join-Path $InstallDir 'desktop\AirGrabber.exe'
+    foreach ($process in @(Get-Process -Name 'AirGrabber' -ErrorAction SilentlyContinue)) {
+        $path = ''
+        try { $path = [string]$process.Path } catch { $path = '' }
+        if ($path -and ((Normalize-Path $path) -eq (Normalize-Path $exe))) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $key = 'HKCU:\Software\AirGrabber'
+    $value = ''
+    try {
+        $value = [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).DesktopApp
+    } catch {
+        $value = ''
+    }
+    if ($value -and ((Normalize-Path $value) -eq (Normalize-Path $exe))) {
+        Remove-ItemProperty -LiteralPath $key -Name 'DesktopApp' -ErrorAction SilentlyContinue
+        Remove-ItemProperty -LiteralPath $key -Name 'ServerStart' -ErrorAction SilentlyContinue
+    }
+}
+
 function Uninstall-AirGrabber {
     $ErrorActionPreference = 'Stop'
     if (-not $Quiet) { Add-Type -AssemblyName System.Windows.Forms }
@@ -217,6 +241,7 @@ function Uninstall-AirGrabber {
     Remove-Shortcut (Join-Path ([Environment]::GetFolderPath('Programs')) 'MediaForge.lnk') $mainPy
     Remove-Menu $mainPy $MenuKeys
     Remove-OpenWith $mainPy
+    Remove-DesktopApp $installDir
 
     Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
     $leftOver = Test-Path -LiteralPath $installDir

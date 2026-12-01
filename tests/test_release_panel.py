@@ -66,6 +66,8 @@ from app.ui.release_panel import (
     sort_releases,
 )
 
+from tests.forge.tk import press
+
 NOW = datetime(2026, 10, 12, 12, 0, tzinfo=UTC)
 GIB = 1024**3
 
@@ -663,7 +665,7 @@ class PanelTests(TkTestCase):
 
         panel.focus_table()
         bar._tree.focus(release_id(small))
-        bar._tree.event_generate("<Up>")  # keyboard selection moves the bar along
+        press(bar._tree, "<Up>")  # keyboard selection moves the bar along
         await self.settle()
         self.assertEqual(bar._bar_name.cget("text"), big.title)
 

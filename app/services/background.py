@@ -34,6 +34,7 @@ TASK_NAMES = (
     "program-guard",
     "poster-prune",
     "media-tools",
+    "desktop-app",
 )
 
 
@@ -63,6 +64,9 @@ def background_work(
         # The video tools (ffmpeg, yt-dlp) when this copy lacks them: fetched in the background,
         # tried again later on a failure; nothing when they are there.
         ("media-tools", services.media_tools.run()),
+        # The desktop app (stage 5): the version this release names, fetched and put in place
+        # while it is closed; its Restart; nothing until a release names one, nothing off Windows.
+        ("desktop-app", services.desktop_app.run()),
     ]
 
 

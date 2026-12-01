@@ -18,6 +18,8 @@ from typing import Any
 from unittest import mock
 
 import main
+from app import desktop_install
+from app.i18n import set_language
 from app.config import DATA_DIR_ENV, AppPaths
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, take_requests
 from main import Options, parse_options
@@ -57,6 +59,9 @@ class ParseOptionsTests(unittest.TestCase):
             ("--play", FILE, "--tray"): Options(tray=True, play=FILE),
             # install.ps1, once the packages are in (app/services/media_tools.py).
             ("--fetch-tools",): Options(fetch_tools=True),
+            # Stage 5's one-PC install: start as the server with Windows (app/services/startup.py).
+            ("--start-with-windows", "server"): Options(start_with_windows="server"),
+            ("--start-with-windows",): Options(start_with_windows=""),  # refused by the action
         }
         for argv, expected in cases.items():
             with self.subTest(argv=argv):
@@ -339,6 +344,36 @@ class MainTests(unittest.TestCase):
         self.run_app.assert_not_called()
         self.assertEqual(take_requests(self.data_dir), [])
 
+    # `--start-with-windows tray|server|off`: the shortcut only; no lock, no hand-over, no window;
+    # never the real Startup folder (set_enabled is faked).
+    def test_start_with_windows_needs_no_lock_and_hands_nothing_over(self) -> None:
+        set_enabled = mock.AsyncMock()
+        with (
+            mock.patch.object(main, "hand_over", side_effect=AssertionError("no hand-over")),
+            mock.patch.object(main, "InstanceLock", side_effect=AssertionError("no lock")),
+            mock.patch("app.services.startup.set_enabled", set_enabled),
+        ):
+            self.assertEqual(self.main("--start-with-windows", "server"), 0)
+            set_enabled.assert_awaited_once_with(True, server=True)
+            set_enabled.reset_mock()
+            self.assertEqual(self.main("--start-with-windows", "off"), 0)
+            set_enabled.assert_awaited_once_with(False, server=False)
+            set_enabled.reset_mock()
+            with self.assertLogs("airgrabber", "WARNING"):
+                self.assertEqual(self.main("--start-with-windows", "sometimes"), 1)
+            set_enabled.assert_not_called()
+        self.run_app.assert_not_called()
+
+    def test_start_with_windows_says_when_it_failed(self) -> None:
+        from app.services.startup import StartupError
+
+        failing = mock.AsyncMock(side_effect=StartupError("could not"))
+        with (
+            mock.patch("app.services.startup.set_enabled", failing),
+            self.assertLogs("airgrabber", "ERROR"),
+        ):
+            self.assertEqual(self.main("--start-with-windows", "tray"), 1)
+
     def test_fetching_the_tools_runs_after_the_package_check(self) -> None:
         fetch = mock.AsyncMock(return_value=0)
         with mock.patch("app.services.media_tools.fetch_once", fetch):
@@ -447,3 +482,95 @@ class CloseForgeTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DesktopAppRoutingTests(unittest.TestCase):
+    """Stage 5: once the desktop app is in the install, today's commands open it, the server or the player
+    host instead of the window (docs/docker/2026-11-30-one-pc-install-design.md). Nothing real starts."""
+
+    def patch(self, patcher: Any) -> Any:
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def main(self, *argv: str) -> int:
+        with mock.patch.object(sys, "argv", ["main.py", *argv]):
+            return main.main()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = Path(tmp.name)
+        self.patch(mock.patch.dict(os.environ, {DATA_DIR_ENV: str(self.data_dir)}))
+        self.logging = self.patch(mock.patch.object(main, "configure_logging"))
+        self.app_id = self.patch(mock.patch.object(main, "set_process_app_id"))
+        self.requirements = self.patch(mock.patch.object(main, "ensure_requirements", return_value=False))
+        self.run_app = self.patch(mock.patch.object(main, "_run", side_effect=AssertionError("no app")))
+        self.patch(mock.patch.object(desktop_install, "present", return_value=True))
+        self.patch(mock.patch.object(desktop_install, "swap_in", return_value=None))
+        # Never this PC's own Windows language: the run's language stays English for the next tests.
+        self.patch(mock.patch.object(desktop_install, "windows_language", return_value="en"))
+        self.addCleanup(set_language, "en")
+        self.started = self.patch(mock.patch.object(desktop_install, "start_detached"))
+        self.lock = mock.MagicMock()
+        self.lock.acquire.return_value = True  # no server runs
+        self.patch(mock.patch.object(main, "InstanceLock", return_value=self.lock))
+        self.install = Path(main.__file__).resolve().parent
+        self.exe = str(self.install / "desktop" / "AirGrabber.exe")
+
+    def commands(self) -> list[list[str]]:
+        return [list(call.args[0]) for call in self.started.call_args_list]
+
+    def test_a_plain_start_starts_the_server_then_the_app(self) -> None:
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(
+            self.commands(),
+            [[sys.executable, str(self.install / "main.py"), "--server"], [self.exe]],
+        )
+        self.lock.release.assert_called_once()
+        self.run_app.assert_not_called()
+
+    def test_with_the_server_running_only_the_app(self) -> None:
+        self.lock.acquire.return_value = False
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.commands(), [[self.exe]])
+
+    def test_the_mediaforge_icon(self) -> None:
+        self.lock.acquire.return_value = False
+        self.assertEqual(self.main("--forge"), 0)
+        self.assertEqual(self.commands(), [[self.exe, "--forge"]])
+
+    def test_start_with_windows_is_the_server(self) -> None:
+        with mock.patch.object(main, "before_start", return_value=False), mock.patch.object(
+            main, "_run_server", return_value=0
+        ) as server:
+            self.requirements.return_value = True
+            self.assertEqual(self.main("--tray"), 0)
+        server.assert_called_once()
+        self.run_app.assert_not_called()
+        self.assertEqual(self.commands(), [])
+
+    def test_explorers_menu_goes_through_the_hand_over(self) -> None:
+        from app.player_host import handover
+
+        with mock.patch.object(handover, "hand_over", return_value=0) as hand:
+            self.assertEqual(self.main("--forge", "--confirm", "--preset", "Plex", FILE), 0)
+        (request,), _ = hand.call_args
+        self.assertEqual((request.paths, request.confirm, request.preset), ((os.path.abspath(FILE),), True, "Plex"))
+        self.requirements.assert_not_called()  # kept cheap: one process per file
+        self.assertEqual(self.commands(), [])
+        with mock.patch.object(handover, "hand_over", return_value=handover.EXIT_NOT_HANDED):
+            self.assertEqual(self.main("--forge", FILE), handover.EXIT_NOT_HANDED)  # its exit code
+
+    def test_open_with_goes_to_the_player_host(self) -> None:
+        self.requirements.return_value = True
+        self.assertEqual(self.main("--play", FILE), 0)
+        (command,) = self.commands()
+        self.assertEqual(command[:5], [sys.executable, "-m", "app.player_host", "--file", os.path.abspath(FILE)])
+        self.assertEqual(command[5:], ["--language", "en"])
+
+    def test_setup_commands_are_left_alone(self) -> None:
+        with mock.patch.object(main, "_fetch_tools", return_value=0) as fetch:
+            self.assertEqual(self.main("--fetch-tools"), 0)
+        fetch.assert_called_once()
+        self.assertEqual(self.commands(), [])

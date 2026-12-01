@@ -1,0 +1,745 @@
+"""Stage 4: playing through the server (docs/companion/2026-11-29-play-contract.md; `/v1/hello` says
+`"play": true`): `GET /v1/play/{key}` and `POST /v1/play/{key}/progress`, for the standalone
+player's host (app/player_host) and later any app.
+
+A key is a Plex video's (`plex:<ratingKey>`) or a folder library video's (playing.py's item,
+`movie:<tmdb>` / `episode:<tmdb>:<season>:<episode>`). The answer is what the player needs:
+where to start (Plex's viewOffset, or the device's person's folder place), the file as the
+asker can open it (`source.path`: the server's own path, only to a device on this PC, asked over
+loopback; `source.url`: a play link, play_links.py), Plex's intro / credits markers, Settings'
+Always pick, the subtitle files next to it, and for an episode the show's episodes from both
+places (`merged_episodes`: one per episode, the folder copy where both have one, specials last).
+
+Progress is what the PC's own player host reports (app/ui/media_player.py): a Plex video's
+timeline (Continue watching), watched once at WATCHED_SHARE or when the host says so (the
+next-episode countdown moved on); a folder video's place and mark for the device's person
+(`FolderPlaying.report` / `mark_watched`). A Plex failure is 502 `plex_unreachable`.
+
+`POST /v1/play/file/subtitles {"path", "language"}` (added 2026-12-01, the hub's (A)): the standalone player's
+Find subtitles for a file it opened from Explorer (file mode: no device token). Only from a loopback TCP peer
+(`Request.peer_address`) that sends this run's file-mode secret (this-pc.json's `file_secret`) in
+FILE_SECRET_HEADER, on Windows, at most FILE_ASKS a minute; the path an absolute, existing file with a video
+suffix. MediaForge's one try with the file name's identity (app/services/subtitle_identity.py, as the PC's
+player), which writes only `<stem>.<lang>.srt` beside it; the answer as `…/{key}/subtitles`', its `path` always
+(a loopback asker). 409 `failed` while MediaForge isn't running. Never logged: the path, the name, the language.
+
+Every disk read (finding the file, listing its folder) is in a thread under a time limit: a
+share asleep is 504 `folder_timeout`, never a request that hangs. Logs give counts, the kind of a
+failure and a Plex ratingKey at most (`logged_key`); never a path, link, address or title.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import time
+from collections import deque
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, Protocol, cast
+from urllib.parse import quote
+
+from app.i18n import N_, t
+from app.models import Settings
+from app.models.plex import PlexTitle, PlexVideo
+from app.models.settings import SUBTITLE_LANGUAGES
+from app.services.folder_library.playing import (
+    WATCHED_SHARE,
+    canonical_item,
+    is_folder_video,
+    logged_key,
+    parse_item,
+)
+from app.services.folder_library.scan import READ_TIMEOUT_S
+from app.services.local_files import VIDEO_SUFFIXES
+from app.services.subtitle_identity import file_identity
+from app.services.folder_library.sidecars import Sidecar, sidecars
+from app.services.phone.play_links import PlayLinks, play_url_host
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    folder_timeout,
+    is_loopback,
+)
+from app.services.playback import Located, PlayOutcome, PlayProblem, merged_episodes
+from app.services.plex import FOLDER_KEY_PREFIX, PlayState, PlexError, PlexPlayItem
+
+log = logging.getLogger(__name__)
+
+PLEX_PREFIX = "plex:"
+_STATES: frozenset[str] = frozenset({"playing", "paused", "stopped"})
+_STREAMED = ("srt", "vtt")  # the subtitles a play link carries, as WebVTT
+_MOST_MS = 10**10
+_DONE = Reply(204, {})
+TimedOut = Literal["timed_out"]
+
+NOT_THERE_TEXT = N_("AirGrabber can't find that video any more, so choose another one.")
+# The standalone player's file mode (`/v1/play/file/subtitles`).
+FILE_SECRET_HEADER = "x-airgrabber-file-secret"  # this-pc.json's `file_secret` (this_pc.py)
+FILE_ASKS = 10  # a minute
+FILE_PATH_LONGEST = 1024
+FILE_NOT_LOCAL_TEXT = N_("Only AirGrabber's player on this PC can ask for that.")
+FILE_NOT_HERE_TEXT = N_("Subtitles for a file from Explorer can only be found on Windows.")
+FILE_TOO_MANY_TEXT = N_("That's a lot of subtitle searches at once, so wait a minute.")
+FILE_NO_FORGE_TEXT = N_("MediaForge isn't running, so subtitles can't be found right now.")
+PLEX_AWAY_TEXT = N_("Plex didn't answer, so try again in a moment.")
+NO_PLEX_TEXT = N_("AirGrabber isn't signed in to Plex, so sign in first.")
+NOT_SAVED_TEXT = N_("Plex didn't answer, so your place isn't saved there right now.")
+
+
+class PlexPlay(Protocol):
+    """PlexService as this page uses it."""
+
+    @property
+    def connected(self) -> bool: ...
+
+    async def play_item(self, key: str) -> PlexPlayItem | None: ...
+
+    async def titles(self) -> list[PlexTitle]: ...
+
+    async def show_videos(self, show: PlexTitle) -> list[PlexVideo]: ...
+
+    async def report(
+        self, key: str, state: PlayState, position_ms: int, duration_ms: int
+    ) -> None: ...
+
+    async def mark_watched(self, key: str) -> None: ...
+
+
+class FolderPlay(Protocol):
+    """FolderPlaying as this page uses it."""
+
+    @property
+    def on(self) -> bool: ...
+
+    async def titles(self) -> list[PlexTitle]: ...
+
+    async def film_video(self, title: PlexTitle, *, profile_id: int) -> PlexVideo | None: ...
+
+    async def show_videos(self, title: PlexTitle, *, profile_id: int) -> list[PlexVideo]: ...
+
+    async def watched_items(self, *, profile_id: int) -> set[str]: ...
+
+    async def report(
+        self, video: PlexVideo, position_ms: int, duration_ms: int | None, *, profile_id: int
+    ) -> None: ...
+
+    async def mark_watched(self, video: PlexVideo, *, profile_id: int) -> None: ...
+
+
+class Locate(Protocol):
+    """PlaybackService's `locate`: a Plex video's file from this PC."""
+
+    async def __call__(self, title: PlexTitle, video: PlexVideo) -> Located | PlayOutcome: ...
+
+
+OwnFile = Callable[[str], Awaitable[Path | TimedOut | None]]
+
+
+class _Refused(Exception):
+    def __init__(self, reply: Reply) -> None:
+        super().__init__(reply.status)
+        self.reply = reply
+
+
+def _not_there() -> _Refused:
+    return _Refused(error_reply(404, "no_longer_there", t(NOT_THERE_TEXT)))
+
+
+def _plex_away() -> _Refused:
+    return _Refused(error_reply(502, "plex_unreachable", t(PLEX_AWAY_TEXT)))
+
+
+def _ms(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < _MOST_MS
+
+
+def _names_in(folder: Path) -> list[str]:
+    return os.listdir(folder)
+
+
+def _label(language: str | None) -> str:
+    if not language:
+        return ""
+    name = SUBTITLE_LANGUAGES.get(language)
+    return t(name) if name is not None else language.upper()
+
+
+class PhonePlay:
+    def __init__(
+        self,
+        settings: Callable[[], Settings],
+        plex: PlexPlay,
+        folders: FolderPlay,
+        locate: Locate,
+        own_file: OwnFile,
+        play_links: PlayLinks | None,
+        *,
+        names_in: Callable[[Path], list[str]] = _names_in,
+        subtitles: Callable[[], SubtitleFinder | None] = lambda: None,
+        subtitle_beside: Callable[[Path, str], Path | None] = lambda video, code: subtitle_beside(
+            video, code
+        ),
+        file_secret_ok: Callable[[str], bool] = lambda _secret: False,
+        windows: Callable[[], bool] = lambda: sys.platform == "win32",
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """`settings`: the current settings (Always pick). `locate`: PlaybackService's.
+        `own_file`: a folder video's best file that is there now (TIMED_OUT: a share didn't
+        answer). `names_in` (blocking, run in a thread): a folder's file names; for tests."""
+        self._settings = settings
+        self._plex = plex
+        self._folders = folders
+        self._locate = locate
+        self._own_file = own_file
+        self._play_links = play_links
+        self._names_in = names_in
+        self._subtitles = subtitles  # MediaForge's subtitle finder, once it runs
+        self._subtitle_beside = subtitle_beside
+        self._marked: set[tuple[int, str]] = set()  # (person, Plex key) marked watched this run
+        self._file_secret_ok = file_secret_ok  # this run's file-mode secret (this_pc.py)
+        self._windows = windows
+        self._clock = clock
+        self._file_asks: deque[float] = deque()  # the file mode's asks of the last minute
+
+    def routes(self) -> dict[tuple[str, str], Handler]:
+        return {
+            ("GET", "/v1/play/{key}"): self._play,
+            ("POST", "/v1/play/{key}/progress"): self._progress,
+            ("POST", "/v1/play/{key}/subtitles"): self._find_subtitles,
+        }
+
+    # -- GET -------------------------------------------------------------------------------------
+
+    async def _video_body(self, request: Request) -> dict[str, Any] | Reply:
+        """GET's body for the request's key, with its file in `_path` and its TMDB id in
+        `_tmdb_id`. Raises _Refused."""
+        key = request.query.get("key", "")
+        person = request.phone.profile_id if request.phone is not None else 0
+        if key.startswith(PLEX_PREFIX):
+            rating_key = key.removeprefix(PLEX_PREFIX)
+            if not (rating_key.isascii() and rating_key.isdigit()):
+                return bad_request()
+            return await self._plex_video(rating_key, person)
+        item = canonical_item(key)
+        if item is None:
+            return bad_request()
+        return await self._folder_video(item, person)
+
+    async def _play(self, request: Request) -> Reply:
+        try:
+            body = await self._video_body(request)
+            if isinstance(body, Reply):
+                return body
+            body.pop("_tmdb_id")
+            body["source"] = await self._source(request, body.pop("_path"), body)
+        except _Refused as refused:
+            return refused.reply
+        log.info("Play: a %s for a device", body["kind"])
+        return Reply(200, body)
+
+    async def _plex_video(self, rating_key: str, person: int) -> dict[str, Any]:
+        if not self._plex.connected:
+            raise _Refused(error_reply(409, "no_plex", t(NO_PLEX_TEXT)))
+        try:
+            found = await self._plex.play_item(rating_key)
+        except PlexError as exc:
+            log.info("Play: Plex didn't say about %s (%s)", rating_key, type(exc).__name__)
+            raise _plex_away() from None
+        if found is None:
+            log.info("Play: Plex has no video %s", rating_key)
+            raise _not_there()
+        video = found.video
+        title = PlexTitle(
+            kind=found.kind,
+            key=found.show_key or rating_key,
+            title=found.show_title if found.kind == "show" else video.title,
+        )
+        located = await self._locate(title, video)
+        if isinstance(located, PlayOutcome):
+            path = self._outcome(located, video.key)
+        else:
+            path = Path(located.path)
+        episodes: list[PlexVideo] = []
+        if found.kind == "show":
+            episodes = await self._episodes(
+                plex=await self._plex_show(found.show_key, found.show_title),
+                folders=None,
+                person=person,
+            )
+        return self._body(
+            kind="movie" if found.kind == "movie" else "episode",
+            title=title.title,
+            year=found.year,
+            video=video,
+            path=path,
+            episodes=episodes,
+            progress_to="plex",
+            key=f"{PLEX_PREFIX}{video.key}",
+            tmdb_id=None,
+        )
+
+    def _outcome(self, outcome: PlayOutcome, key: str) -> Path | None:
+        """Why a Plex video's file isn't here: a share asleep is 504, Plex away 502; anything
+        else leaves only the play link (none either: 404 later)."""
+        log.info("Play: %s's file not from this PC (%s)", logged_key(key), outcome.problem)
+        if outcome.problem == PlayProblem.TIMED_OUT:
+            raise _Refused(folder_timeout())
+        if outcome.problem == PlayProblem.PLEX_AWAY:
+            raise _plex_away()
+        if outcome.problem == PlayProblem.NOT_CONNECTED:
+            raise _Refused(error_reply(409, "no_plex", t(NO_PLEX_TEXT)))
+        raise _not_there()
+
+    async def _plex_show(self, show_key: str | None, show_title: str) -> PlexTitle | None:
+        if show_key is None:
+            return None
+        for title in await self._plex.titles():
+            if title.kind == "show" and title.key == show_key:
+                return title
+        return PlexTitle(kind="show", key=show_key, title=show_title)
+
+    async def _folder_video(self, item: str, person: int) -> dict[str, Any]:
+        parsed = parse_item(item)
+        if parsed is None or not self._folders.on:
+            raise _not_there()
+        kind, tmdb_id, season, number = parsed
+        wanted = f"{FOLDER_KEY_PREFIX}{'movie' if kind == 'movie' else 'show'}:{tmdb_id}"
+        title = next((one for one in await self._folders.titles() if one.key == wanted), None)
+        if title is None:
+            raise _not_there()
+        episodes: list[PlexVideo] = []
+        if kind == "movie":
+            video = await self._folders.film_video(title, profile_id=person)
+        else:
+            videos = await self._folders.show_videos(title, profile_id=person)
+            video = next(
+                (one for one in videos if (one.season, one.episode) == (season, number)), None
+            )
+            episodes = await self._episodes(
+                plex=await self._plex_twin(title), folders=(title, videos), person=person
+            )
+        if video is None:
+            raise _not_there()
+        found = await self._own_file(item)
+        if found == "timed_out":
+            log.info("Play: a %s's folder didn't answer in time", logged_key(item))
+            raise _Refused(folder_timeout())
+        return self._body(
+            kind="movie" if kind == "movie" else "episode",
+            title=title.title,
+            year=title.year if kind == "movie" else None,
+            video=video,
+            path=found if isinstance(found, Path) else None,
+            episodes=episodes,
+            progress_to="folders",
+            key=item,
+            tmdb_id=title.tmdb_id,
+        )
+
+    async def _plex_twin(self, title: PlexTitle) -> PlexTitle | None:
+        """Plex's title of the same show (by its TMDB id), while Plex is connected."""
+        if title.tmdb_id is None or not self._plex.connected:
+            return None
+        for one in await self._plex.titles():
+            if one.kind == "show" and one.tmdb_id == title.tmdb_id:
+                return one
+        return None
+
+    async def _episodes(
+        self,
+        *,
+        plex: PlexTitle | None,
+        folders: tuple[PlexTitle, list[PlexVideo]] | None,
+        person: int,
+    ) -> list[PlexVideo]:
+        """A show's episodes from both places (`merged_episodes`), the folders' at the person's
+        places; Plex's not answering leaves the folders' only."""
+        plex_videos: list[PlexVideo] = []
+        if plex is not None:
+            try:
+                plex_videos = await self._plex.show_videos(plex)
+            except PlexError as exc:
+                log.info("Play: a show's episodes didn't read from Plex (%s)", type(exc).__name__)
+        tmdb_id = plex.tmdb_id if plex is not None else None
+        folder_videos: list[PlexVideo] = []
+        if folders is not None:
+            folder_title, folder_videos = folders
+            tmdb_id = folder_title.tmdb_id
+        elif self._folders.on and tmdb_id is not None:
+            wanted = f"{FOLDER_KEY_PREFIX}show:{tmdb_id}"
+            twin = next((one for one in await self._folders.titles() if one.key == wanted), None)
+            if twin is not None:
+                folder_videos = await self._folders.show_videos(twin, profile_id=person)
+        marked: set[tuple[int, int]] = set()
+        if plex_videos and tmdb_id is not None:
+            for watched in await self._folders.watched_items(profile_id=person):
+                parsed = parse_item(watched)
+                if parsed is not None and parsed[0] == "episode" and parsed[1] == tmdb_id:
+                    if parsed[2] is not None and parsed[3] is not None:
+                        marked.add((parsed[2], parsed[3]))
+        return merged_episodes(plex_videos, folder_videos, marked)
+
+    def _body(
+        self,
+        *,
+        kind: str,
+        title: str,
+        year: int | None,
+        video: PlexVideo,
+        path: Path | None,
+        episodes: Sequence[PlexVideo],
+        progress_to: str,
+        key: str,
+        tmdb_id: int | None,
+    ) -> dict[str, Any]:
+        current = self._settings()
+        episode = kind == "episode"
+        listed = [
+            {
+                "key": _key_of(one),
+                "season": one.season,
+                "episode": one.episode,
+                "code": _code(one),
+                "name": one.title,
+                "watched": one.watched,
+            }
+            for one in episodes
+        ]
+        index = next(
+            (
+                place
+                for place, one in enumerate(episodes)
+                if episode and (one.season, one.episode) == (video.season, video.episode)
+            ),
+            None,
+        )
+        return {
+            "key": key,
+            "kind": kind,
+            "title": title,
+            "year": year,
+            "season": video.season if episode else None,
+            "episode": video.episode if episode else None,
+            "name": video.title if episode else None,
+            "duration_ms": video.duration_ms or None,
+            "position_ms": 0 if video.watched else video.view_offset_ms,
+            "watched": video.watched,
+            "intro": list(video.intro) if video.intro is not None else None,
+            "credits_ms": video.credits_ms,
+            "always_audio": current.always_audio,
+            "always_subtitles": current.always_subtitles,
+            "subtitles": [],
+            "episodes": listed,
+            "index": index,
+            "progress_to": progress_to,
+            "_path": path,
+            "_tmdb_id": tmdb_id,
+        }
+
+    async def _source(
+        self, request: Request, path: Path | None, body: dict[str, Any]
+    ) -> dict[str, str | None]:
+        """The file as the asker opens it and a play link to it (with its subtitles in `body`);
+        neither: 404."""
+        if path is None:
+            raise _not_there()
+        found = await self._sidecars_of(path)
+        url: str | None = None
+        links = self._play_links
+        host = play_url_host(request.local_address)
+        port = links.port if links is not None else None
+        if links is not None and port is not None and host is not None:
+            token, _expires = links.make(path, [one.path for one in found])
+            base = f"http://{host}:{port}/p/{token}"
+            url = f"{base}/video{quote(path.suffix.lower())}"
+            body["subtitles"] = [
+                {
+                    "id": str(number),
+                    "language": one.language or "",
+                    "label": _label(one.language),
+                    "url": f"{base}/sub/{number}.vtt",
+                }
+                for number, one in enumerate(found)
+                if one.format in _STREAMED
+            ]
+        own = str(path) if is_loopback(request.peer_address) else None
+        if own is None and url is None:
+            raise _not_there()
+        return {"path": own, "url": url}
+
+    async def _sidecars_of(self, path: Path) -> list[Sidecar]:
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                names = await asyncio.to_thread(self._names_in, path.parent)
+        except (OSError, TimeoutError, ValueError) as exc:
+            log.info("Play: a video's folder can't be listed: %s", type(exc).__name__)
+            return []
+        return sidecars(path, names)
+
+    # -- POST file/subtitles (the standalone player's file mode) ----------------------------------
+
+    def file_routes(self) -> dict[tuple[str, str], Handler]:
+        """The route without a device token (server.py's `_PUBLIC_ROUTES`), with or without a
+        library: the wiring puts it beside the library-free ones."""
+        return {("POST", "/v1/play/file/subtitles"): self._file_subtitles}
+
+    def _file_ask_allowed(self) -> bool:
+        now = self._clock()
+        asks = self._file_asks
+        while asks and now - asks[0] >= 60.0:
+            asks.popleft()
+        if len(asks) >= FILE_ASKS:
+            return False
+        asks.append(now)
+        return True
+
+    async def _file_subtitles(self, request: Request) -> Reply:
+        secret = request.headers.get(FILE_SECRET_HEADER, "")
+        if not is_loopback(request.peer_address) or not secret or not self._file_secret_ok(secret):
+            log.info("Play: a file's subtitles were asked for without this PC's secret: refused")
+            return error_reply(403, "not_local", t(FILE_NOT_LOCAL_TEXT))
+        if not self._windows():
+            return error_reply(409, "failed", t(FILE_NOT_HERE_TEXT))
+        if not self._file_ask_allowed():
+            return error_reply(429, "failed", t(FILE_TOO_MANY_TEXT))
+        language, raw = request.body.get("language"), request.body.get("path")
+        if (
+            not isinstance(language, str)
+            or language not in SUBTITLE_LANGUAGES
+            or not isinstance(raw, str)
+            or not raw
+            or len(raw) > FILE_PATH_LONGEST
+            or "\x00" in raw
+        ):
+            return bad_request()
+        path = Path(raw)
+        if not path.is_absolute() or path.suffix.lower() not in VIDEO_SUFFIXES:
+            return bad_request()
+        try:
+            there = await asyncio.wait_for(asyncio.to_thread(path.is_file), READ_TIMEOUT_S)
+        except (OSError, TimeoutError):
+            there = False
+        if not there:
+            return error_reply(404, "no_longer_there", t(NOT_THERE_TEXT))
+        finder = self._subtitles()
+        if finder is None:
+            return error_reply(409, "failed", t(FILE_NO_FORGE_TEXT))
+        identity = await file_identity(str(path))
+        try:
+            fetched = await finder.fetch(path, identity, [language])
+        except Exception as exc:  # it never raises for OpenSubtitles or the folder
+            log.warning("Play: a file's subtitles failed (%s)", type(exc).__name__)
+            return Reply(200, _found("failed"))
+        outcome = str(getattr(fetched.outcome, "value", fetched.outcome))
+        log.info("Play: subtitles for a file from Explorer: %s", outcome)
+        if outcome == "quota":
+            reset = getattr(getattr(finder, "quota", None), "reset_at", None)
+            return Reply(200, {**_found("quota"), "reset_at": _utc(reset)})
+        if outcome not in ("saved", "partly", "already"):
+            return Reply(200, _found(outcome if outcome in _KINDS else "failed"))
+        found = await asyncio.to_thread(self._subtitle_beside, path, language)
+        if found is None:
+            return Reply(200, _found("not_found"))
+        return Reply(
+            200,
+            {
+                **_found("already" if outcome == "already" else "saved"),
+                "subtitle": self._subtitle_link(request, path, found, language),
+                "path": str(found),
+            },
+        )
+
+    # -- POST subtitles --------------------------------------------------------------------------
+
+    async def _find_subtitles(self, request: Request) -> Reply:
+        """The player's "Find subtitles" for one language: MediaForge's one try (as the PC's
+        player host does), then the file beside the video in that language, as a play link
+        (and its path over loopback). Kinds, not texts: the player words them itself."""
+        from app.forge.models.media import MediaKind
+        from app.forge.models.subtitles import SubtitleIdentity
+
+        language = request.body.get("language")
+        if not isinstance(language, str) or language not in SUBTITLE_LANGUAGES:
+            return bad_request()
+        try:
+            body = await self._video_body(request)
+        except _Refused as refused:
+            return refused.reply
+        if isinstance(body, Reply):
+            return body
+        path: Path | None = body["_path"]
+        if path is None:
+            return error_reply(404, "no_longer_there", t(NOT_THERE_TEXT))
+        finder = self._subtitles()
+        if finder is None:
+            return Reply(200, _found("forge_off"))
+        episode = body["kind"] == "episode"
+        identity = SubtitleIdentity(
+            kind=MediaKind.EPISODE if episode else MediaKind.MOVIE,
+            title=body["title"],
+            year=body["year"],
+            tmdb_id=body["_tmdb_id"],
+            season=body["season"] if episode else None,
+            episode=body["episode"] if episode else None,
+            release=path.name,
+        )
+        try:
+            fetched = await finder.fetch(path, identity, [language])
+        except Exception as exc:  # it never raises for OpenSubtitles or the folder
+            log.warning("Play: subtitles failed (%s)", type(exc).__name__)
+            return Reply(200, _found("failed"))
+        outcome = str(getattr(fetched.outcome, "value", fetched.outcome))
+        log.info("Play: subtitles for a device's %s: %s", body["kind"], outcome)
+        if outcome == "quota":
+            reset = getattr(getattr(finder, "quota", None), "reset_at", None)
+            return Reply(200, {**_found("quota"), "reset_at": _utc(reset)})
+        if outcome not in ("saved", "partly", "already"):
+            kind = outcome if outcome in _KINDS else "failed"
+            return Reply(200, _found(kind))
+        found = await asyncio.to_thread(self._subtitle_beside, path, language)
+        if found is None:
+            return Reply(200, _found("not_found"))
+        return Reply(
+            200,
+            {
+                **_found("already" if outcome == "already" else "saved"),
+                "subtitle": self._subtitle_link(request, path, found, language),
+                "path": str(found) if is_loopback(request.peer_address) else None,
+            },
+        )
+
+    def _subtitle_link(
+        self, request: Request, video: Path, subtitle: Path, language: str
+    ) -> dict[str, Any] | None:
+        """A new play link carrying the video and this one subtitle (a link's list is fixed when
+        made); None for a format the link server doesn't stream (ASS / SSA: the path only)."""
+        links = self._play_links
+        host = play_url_host(request.local_address)
+        port = links.port if links is not None else None
+        if links is None or port is None or host is None:
+            return None
+        if subtitle.suffix.lower().lstrip(".") not in _STREAMED:
+            return None
+        token, _expires = links.make(video, [subtitle])
+        return {
+            "id": "0",
+            "language": language,
+            "label": _label(language),
+            "url": f"http://{host}:{port}/p/{token}/sub/0.vtt",
+        }
+
+    # -- POST progress ---------------------------------------------------------------------------
+
+    async def _progress(self, request: Request) -> Reply:
+        key = request.query.get("key", "")
+        body = request.body
+        state = body.get("state")
+        position = body.get("position_ms")
+        duration = body.get("duration_ms")
+        watched = body.get("watched", False)
+        if (
+            not isinstance(state, str)
+            or state not in _STATES
+            or not _ms(position)
+            or not (duration is None or _ms(duration))
+            or not isinstance(watched, bool)
+        ):
+            return bad_request()
+        assert isinstance(position, int)
+        length = duration if isinstance(duration, int) else None
+        person = request.phone.profile_id if request.phone is not None else 0
+        if key.startswith(PLEX_PREFIX):
+            rating_key = key.removeprefix(PLEX_PREFIX)
+            if not (rating_key.isascii() and rating_key.isdigit()):
+                return bad_request()
+            return await self._plex_progress(
+                rating_key, cast(PlayState, state), position, length, watched, person
+            )
+        item = canonical_item(key)
+        if item is None:
+            return bad_request()
+        video = PlexVideo(key=item, file="")
+        if watched or (length and position >= length * WATCHED_SHARE):
+            await self._folders.mark_watched(video, profile_id=person)
+        else:
+            await self._folders.report(video, position, length, profile_id=person)
+        return _DONE
+
+    async def _plex_progress(
+        self,
+        rating_key: str,
+        state: PlayState,
+        position: int,
+        length: int | None,
+        watched: bool,
+        person: int,
+    ) -> Reply:
+        if not self._plex.connected:
+            return error_reply(409, "no_plex", t(NO_PLEX_TEXT))
+        try:
+            await self._plex.report(rating_key, state, position, length or 0)
+            done = watched or bool(length and position >= length * WATCHED_SHARE)
+            if done and (person, rating_key) not in self._marked:
+                await self._plex.mark_watched(rating_key)
+                self._marked.add((person, rating_key))
+                log.info("Play: %s watched", rating_key)
+        except PlexError as exc:
+            log.info("Play: Plex didn't take %s's place (%s)", rating_key, type(exc).__name__)
+            return error_reply(502, "plex_unreachable", t(NOT_SAVED_TEXT))
+        return _DONE
+
+
+_KINDS = frozenset({"not_found", "no_video", "unavailable"})
+
+
+class SubtitleFinder(Protocol):
+    """MediaForge's subtitle service (ForgeSubtitles) as this page uses it."""
+
+    async def fetch(self, video: Path, identity: Any, languages: Sequence[str]) -> Any: ...
+
+
+def _found(outcome: str) -> dict[str, Any]:
+    return {"outcome": outcome, "subtitle": None, "path": None, "reset_at": None}
+
+
+def _utc(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def subtitle_beside(video: Path, language: str) -> Path | None:
+    """The subtitle in `language` beside `video`: "<stem>.<lang>.srt" (what MediaForge saves),
+    else a variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" (the PC player host's own
+    rule, app/ui/media_player.py's `subtitle_file`); None when there is none. Blocking."""
+    from app.forge.core.subtitles import SUBTITLE_EXTENSIONS
+
+    exact = video.with_name(f"{video.stem}.{language}.srt")
+    if exact.is_file():
+        return exact
+    prefix = f"{video.stem}.{language}.".casefold()
+    try:
+        names = sorted(os.listdir(video.parent))
+    except OSError:
+        return None
+    for name in names:
+        suffix = Path(name).suffix.casefold()
+        if name.casefold().startswith(prefix) and suffix in SUBTITLE_EXTENSIONS:
+            return video.parent / name
+    return None
+
+
+def _key_of(video: PlexVideo) -> str:
+    return video.key if is_folder_video(video) else f"{PLEX_PREFIX}{video.key}"
+
+
+def _code(video: PlexVideo) -> str:
+    if video.season is None or video.episode is None:
+        return ""
+    return f"S{video.season:02d}E{video.episode:02d}"
+

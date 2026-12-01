@@ -54,12 +54,19 @@ READ_TIMEOUT = 10.0  # seconds for a whole request to arrive; also for its answe
 TLS_TIMEOUT = 10.0  # seconds for the TLS greeting and goodbye, each
 LINGER_TIME = 2.0  # seconds to wait for what's still coming after an early answer
 MAX_BODY = 64 * 1024
+# A backup loaded from the app (backup_page.py) is bigger: these routes alone take up to this much,
+# and only from a paired device (the body is read after the token is checked).
+MAX_LARGE_BODY = 32 * 1024 * 1024
+LARGE_BODY_ROUTES = frozenset({("POST", "/v1/backup/check"), ("POST", "/v1/backup/load")})
+LARGE_BODY_EXTRA_S = 120.0  # more time for such a body to arrive (a phone on Wi-Fi)
 FILE_CHUNK = 1024 * 1024  # a file's piece: read off the disk, then sent
 MAX_CONNECTIONS = 32  # open at once, all sharing the loop with the window
 _MAX_HEAD = 16 * 1024
 _MAX_DISCARD = 4 * MAX_BODY  # thrown away after an early answer; a body just over the limit fits
 _WARN_EVERY = 60.0  # seconds between warnings about one kind of refused connection
-_PUBLIC_ROUTES = frozenset({("POST", "/v1/pair")})
+# No device token: pairing, and the standalone player's Find subtitles for a file from Explorer
+# (play.py: a loopback peer with this run's file-mode secret from this-pc.json).
+_PUBLIC_ROUTES = frozenset({("POST", "/v1/pair"), ("POST", "/v1/play/file/subtitles")})
 # What a Companion can do, said on every request as a comma-separated list
 # (docs/folder-library/2026-11-16-companion-contract.md).
 CAPABILITY_HEADER = "x-companion-can"
@@ -100,6 +107,12 @@ ErrorCode = Literal[
     "folder_timeout",  # 504: a folder (a share asleep) didn't answer in time; try again
     "last_manager",  # 409: it would leave no library manager's device (manage.py)
     "not_following",  # 404: the phone's person doesn't follow that show (shows.py)
+    "nothing_to_undo",  # 404: no removal of that show to undo now (shows.py)
+    "plex_unreachable",  # 502: plex.tv didn't answer for a sign-in code (plex_setup.py)
+    "folders_unreachable",  # 409: no folder of a list could be read (in time) (folder_setup.py)
+    "rule_refused",  # 409: a rule on Sorting would be refused (forge_pages.py, folder_setup.py)
+    "naming_refused",  # 409: a preset / language / match change refused (forge_pages.py)
+    "not_local",  # 403: only the app on this PC itself may (server_control.py)
 ]
 
 
@@ -319,7 +332,7 @@ def _bad_request(status: int) -> Reply:
     return error_reply(
         status,
         "bad_request",
-        t("AirGrabber couldn't read that request, so try again or update the Companion app."),
+        t("AirGrabber couldn't read that request, so try again or update the AirGrabber app."),
     )
 
 
@@ -372,7 +385,7 @@ def _not_found() -> Reply:
     return error_reply(
         404,
         "not_found",
-        t("AirGrabber doesn't know that request, so update AirGrabber and the Companion app."),
+        t("AirGrabber doesn't know that request, so update AirGrabber here and the app on your phone."),
     )
 
 
@@ -445,14 +458,14 @@ def _bearer_token(headers: Mapping[str, str]) -> str | None:
     return token
 
 
-def _body_size(headers: Mapping[str, str]) -> int:
+def _body_size(headers: Mapping[str, str], limit: int = MAX_BODY) -> int:
     if "transfer-encoding" in headers:
         raise Refused
     value = headers.get("content-length", "0")
     if not (value.isascii() and value.isdigit()):
         raise Refused
     # Too long a number can't be a size, and int() refuses the longest ones.
-    if len(value) > len(str(MAX_BODY)) or int(value) > MAX_BODY:
+    if len(value) > len(str(limit)) or int(value) > limit:
         raise Refused(413)
     return int(value)
 
@@ -652,8 +665,9 @@ class PhoneServer:
             return _Answer(_as_http(_not_found()), _announced_size(headers))
         pattern, handler, path_values = found
 
-        size = _body_size(headers)
-        async with asyncio.timeout_at(deadline):
+        large = (method, pattern) in LARGE_BODY_ROUTES
+        size = _body_size(headers, MAX_LARGE_BODY if large else MAX_BODY)
+        async with asyncio.timeout_at(deadline + (LARGE_BODY_EXTRA_S if large else 0.0)):
             raw_body = await reader.readexactly(size)
         body = _parse_body(raw_body)
         if body is None:

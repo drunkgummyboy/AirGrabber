@@ -32,7 +32,7 @@ from app.forge.models.ignored import IgnoredPath
 from app.forge.models.preset import DEFAULT_PRESETS
 from app.forge.models.rules import Rule, RuleTarget
 from app.forge.models.settings import AirGrabberDownloads, AirGrabberFolder, ForgeSettings
-from app.forge.ui.rule_rows import RowLook, row_look
+from app.forge.core.rule_rows import RowLook, row_look
 from app.forge.ui.settings_pages import (
     FORGE_PARTS,
     GETTING_READY,

@@ -3,6 +3,7 @@ list, each with the state the PC shows. Real database, fake torrent program and 
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -14,6 +15,7 @@ from unittest import mock
 
 from app.database import Database
 from app.models import (
+    CalendarEntry,
     DownloadEntry,
     DownloadRecord,
     DownloadsOverview,
@@ -31,7 +33,12 @@ from app.services.download_queue import DownloadQueue
 from app.services.download_status import DownloadStatusService
 from app.services.downloads import DownloadService
 from app.services.library import LibraryService
-from app.services.phone.coming_up import JUST_GRABBED_S, ComingUp, GrabbedFilms
+from app.services.phone.coming_up import (
+    JUST_GRABBED_S,
+    LOOKUPS_AT_ONCE,
+    ComingUp,
+    GrabbedFilms,
+)
 from app.services.phone.server import Reply, Request
 from app.services.profiles import ProfileService
 from app.services.quick_download import QuickDownloadService
@@ -170,6 +177,66 @@ class ComingUpTests(PhoneCase):
         self.assertEqual([item["episode_name"] for item in items], ["Woe's Hollow", None])
         self.assertEqual(asked, [SEVERANCE])
 
+    async def test_an_episode_says_where_it_airs_and_the_pc_calendars_order(self) -> None:
+        """The PC card's "S01E07 · Disney+" (`with_source`) and its day's order (airing time,
+        then name), which the reply's own sort by title loses (2026-11-30)."""
+        day = date(2026, 11, 20)
+        early = datetime(2026, 11, 20, 1, 0, tzinfo=UTC)
+        late = datetime(2026, 11, 20, 21, 0, tzinfo=UTC)
+        await self.db.library.save_show(
+            show(id=1, name="Zeta", network="Disney+"),
+            [Episode(id=11, show_id=1, season=1, number=7, air_date=day, airstamp=early)],
+        )
+        await self.db.library.save_show(
+            show(id=2, name="Alpha"),
+            [Episode(id=21, show_id=2, season=1, number=1, air_date=day, airstamp=late)],
+        )
+        for one in (1, 2):
+            await self.db.library.track(one, profile_id=self.person)
+        items = await self.items(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(
+            [(item["title"], item["network"], item["order"]) for item in items],
+            [("Alpha", None, 1), ("Zeta", "Disney+", 0)],
+        )
+
+    async def test_an_episode_says_when_it_airs_in_local_time(self) -> None:
+        """The spotlight's "TONIGHT · 21:00" (2026-11-30): the airstamp in the PC's own zone."""
+        stamp = datetime(2026, 11, 20, 2, 0, tzinfo=UTC)
+        timed = Episode(
+            id=903, show_id=SEVERANCE, season=2, number=6, air_date=date(2026, 11, 19), airstamp=stamp
+        )
+        await self.follow(timed)
+        (item,) = await self.items(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(datetime.fromisoformat(item["airs_at"]), stamp)
+        self.assertEqual(item["airs_at"], stamp.astimezone().isoformat(timespec="seconds"))
+
+    async def test_the_tmdb_lookups_run_several_at_once(self) -> None:
+        """A fresh server's first calendar: one lookup per show, at most LOOKUPS_AT_ONCE at a
+        time, not one after another (2026-11-30)."""
+        running, most = 0, 0
+
+        async def tmdb_id_of(one: Show) -> int | None:
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            return 9000 + one.id
+
+        self.service._tmdb_id_of = tmdb_id_of
+        day = date(2026, 11, 20)
+        for one in range(1, 13):
+            await self.db.library.save_show(
+                show(id=one, name=f"Show {one}"),
+                [Episode(id=one * 10, show_id=one, season=1, number=1, air_date=day),
+                 Episode(id=one * 10 + 1, show_id=one, season=1, number=2, air_date=day)],
+            )
+            await self.db.library.track(one, profile_id=self.person)
+        items = await self.items(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(len(items), 24)
+        self.assertTrue(all(item["tmdb_id"] == 9000 + item["id"] for item in items))
+        self.assertEqual(most, LOOKUPS_AT_ONCE)
+
     async def items(self, **query: str) -> list[dict[str, Any]]:
         reply = await self.ask(**query)
         self.assertEqual(reply.status, 200, reply.body)
@@ -208,8 +275,12 @@ class ComingUpTests(PhoneCase):
                 "episode_name": None,
                 "code": "S02E01",
                 "date": "2026-11-08",
+                "airs_at": None,  # TVMaze gave no time here
                 "poster_url": f"https://static.tvmaze.com/{SEVERANCE}.jpg",
                 "state": "not_out",
+                "note": None,  # no library here: no pill (the owner's 3.1.0 rule)
+                "network": None,  # the show has none here
+                "order": 0,  # the calendar's first: it is in airing order
             },
         )
         self.assertEqual(
@@ -518,6 +589,83 @@ class ComingUpTests(PhoneCase):
             [item["state"] for item in items],
             ["downloaded", "downloaded", "can_download", "downloaded"],
         )
+
+    async def test_each_episode_carries_the_pc_cards_pill(self) -> None:
+        # E1 in Plex, E2 only in the folders (beside Plex: "downloaded"), E3 aired yesterday and
+        # had nowhere ("new"), E4 aired days ago and had nowhere ("missing"), E5 not out yet.
+        await self.follow(
+            episode(1, date(2026, 11, 1), number=1),
+            episode(2, date(2026, 11, 1), number=2),
+            episode(3, date(2026, 11, 7), number=3),
+            episode(4, date(2026, 11, 2), number=4),
+            episode(5, date(2026, 11, 20), number=5),
+        )
+        await self.db.plex.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 1)})), NOW)
+        await self.db.folders.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 2)})), NOW)
+        await self.settings.update(
+            plex_token="made-up-plex-token",
+            folder_library_on=True,
+            series_folders=(r"\\NAS\Series",),
+        )
+        with (
+            mock.patch.object(self.library, "missing_between", return_value=frozenset({4})),
+            mock.patch.object(self.library, "new_between", return_value=frozenset({3})),
+        ):
+            items = await self.items(**{"from": "2026-11-01"})
+        notes = {item["episode"]: item["note"] for item in items}
+        self.assertEqual(notes, {1: "in_plex", 2: "downloaded", 3: "new", 4: "missing", 5: None})
+
+    async def test_with_the_folders_alone_what_is_had_is_in_the_library(self) -> None:
+        await self.follow(episode(2, date(2026, 11, 1), number=2))
+        await self.db.folders.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 2)})), NOW)
+        await self.settings.update(folder_library_on=True, series_folders=(r"\\NAS\Series",))
+        self.service._folders_only = lambda: True
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(item["note"], "in_library")
+
+    async def test_suggestions_ranked_per_day_from_the_first_week_row_not_past(self) -> None:
+        tracked = episode(1, date(2026, 11, 3), number=1)
+        await self.follow(tracked)
+        other = [show(id=100 + n, name=f"Show {n}", network="HBO" if n == 0 else None) for n in range(3)]
+
+        def entry(one: Show, day: date) -> CalendarEntry:
+            return CalendarEntry(
+                show=one,
+                episode=Episode(id=one.id * 10, show_id=one.id, season=1, number=2, air_date=day),
+                is_tracked=False,
+            )
+
+        asked: list[tuple[date, date, int]] = []
+
+        async def suggestions(start: date, end: date, *, profile_id: int, per_day: int) -> list[CalendarEntry]:
+            asked.append((start, end, per_day))
+            day = date(2026, 11, 9)
+            return [entry(other[0], day), entry(other[0], day), entry(other[1], day),
+                    entry(other[2], date(2026, 11, 10))]
+
+        async def tmdb_id_of(one: Show) -> int | None:
+            return 7000 + one.id
+
+        self.service._tmdb_id_of = tmdb_id_of
+        with mock.patch.object(self.library, "suggestions", suggestions):
+            items = await self.items(**{"from": "2026-10-26", "days": "21", "suggestions": "1"})
+        # The row of 26 Oct–1 Nov has passed (today is 7 Nov): suggestions from 2 Nov on.
+        self.assertEqual(asked, [(date(2026, 11, 2), date(2026, 11, 15), 24)])
+        picked = [item for item in items if item["kind"] == "suggestion"]
+        self.assertEqual(
+            [(item["id"], item["date"], item["rank"], item["tmdb_id"]) for item in picked],
+            [(100, "2026-11-09", 0, 7100), (101, "2026-11-09", 1, 7101), (102, "2026-11-10", 0, 7102)],
+        )
+        self.assertEqual(picked[0]["code"], "S01E02")
+        self.assertEqual([item["network"] for item in picked], ["HBO", None, None])
+        without = await self.items(**{"from": "2026-10-26", "days": "21"})
+        self.assertFalse(any(item["kind"] == "suggestion" for item in without))
+
+    async def test_no_suggestions_when_every_row_has_passed(self) -> None:
+        called = mock.AsyncMock(return_value=[])
+        with mock.patch.object(self.library, "suggestions", called):
+            await self.items(**{"from": "2026-10-01", "days": "14", "suggestions": "1"})
+        called.assert_not_called()
 
     async def test_still_on_its_way_beats_the_mark_from_the_history(self) -> None:
         await self.follow(episode(2, date(2026, 11, 1), number=1))

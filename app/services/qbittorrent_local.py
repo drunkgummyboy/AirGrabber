@@ -383,6 +383,16 @@ class LocalQBittorrent:
     async def remove(self, task_ids: Collection[str]) -> None:
         await self._again(lambda: self._actions_client().remove(task_ids))
 
+    async def set_save_path(self, folder: str) -> None:
+        """qBittorrent's default save folder through its Web UI (Set up my library). Raises
+        RemoteError."""
+        setter = getattr(self._client, "set_save_path", None)
+        if setter is None:
+            raise RemoteError(
+                t("AirGrabber can't change the downloads of {program}.", program=self.kind.program)
+            )
+        await self._again(lambda: setter(folder))
+
     async def file_names(self, task: RemoteTask) -> tuple[str, ...] | None:
         return await self._again(lambda: self._files_client().file_names(task))
 

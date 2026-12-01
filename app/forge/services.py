@@ -44,6 +44,7 @@ from app.forge.clients.posters import CachedPosters
 from app.forge.clients.tmdb import ForgeTmdb
 from app.forge.clients.trailers import ToolInstallError, TrailerService
 from app.forge.core.activity import ActivityFeed
+from app.forge.core.adding import QueueAdder
 from app.forge.core.airgrabber_folders import AirGrabberFolderSync
 from app.forge.core.auto import AutoRenamer, NamingChoice, RenamerParts
 from app.forge.core.file_check import FileCheck
@@ -55,14 +56,21 @@ from app.forge.core.duplicates import (
     quarantine_plan,
 )
 from app.forge.core.executor import Executor
+from app.forge.core.hand_queue import HandQueue
+from app.forge.core.history_page import HistoryPage
 from app.forge.core.history_service import HistoryService
 from app.forge.core.matcher import Resolver
 from app.forge.core.ignored import IgnoreService
 from app.forge.core.matches_service import MatchService
 from app.forge.core.moves import ForgeMoveService
+from app.forge.core.naming_page import NamingService
+from app.forge.core.owner_waits import OwnerWaits
+from app.forge.core.rules_page import RulesPageService
+from app.forge.core.sorting_boxes import SortingBoxes
 from app.forge.core.parser import parse_filename
 from app.forge.core.presets_service import PresetService
 from app.forge.core.queue import Queue, QueueEvent
+from app.forge.core.queue_bands import QueueBandsService
 from app.forge.core.recovery import recover
 from app.forge.core.rules import watched_folders
 from app.forge.core.rules_service import RuleService
@@ -70,6 +78,9 @@ from app.forge.core.run_progress import RunProgress
 from app.forge.core.settings import ForgeSettingsService
 from app.forge.core.folders_carry import carry_library_folders
 from app.forge.core.library import carry_move_option
+from app.forge.core.leave_alone import LeaveAlone
+from app.forge.core.library_tools import LibraryTools
+from app.forge.core.subtitle_requests import SubtitleRequests
 from app.forge.core.subtitles import ForgeSubtitles, carry_subtitles
 from app.forge.core.undo import UndoService
 from app.forge.db.cache import CacheRepo
@@ -82,6 +93,7 @@ from app.forge.db.moves import MoveRepository
 from app.forge.db.presets import PresetRepo
 from app.forge.db.rules import RuleRepo
 from app.forge.db.settings import SettingsRepo
+from app.forge.destinations import ForgeDestinations
 from app.forge.models.rules import Rule
 from app.forge.models.settings import ForgeSettings
 from app.i18n import t, tn
@@ -260,6 +272,16 @@ class ForgeServices:
             ),
         )
         self.undo = UndoService(history_repo, activity=self.activity)
+        # CC ▾ for the app: subtitles asked for on History's rows and the queue's done files.
+        self.subtitle_requests = SubtitleRequests(
+            self.subtitles,
+            history=self.history,
+            moves=self.moves,
+            queue=self.queue,
+            warm_up=self.warm_up,
+        )
+        # History as the app shows it: runs, a search, a run's files, Undo (the Server's routes).
+        self.history_page = HistoryPage(self.history, self.undo, self.subtitle_requests)
         self.run_lock = asyncio.Lock()  # one rename run at a time: the owner's or the renamer's
         # What the runs are doing now: the dock on every page of the main window.
         self.run_progress = RunProgress()
@@ -288,6 +310,63 @@ class ForgeServices:
         )
         # A change in Settings never lands inside a look's commit (held only a few DB writes long).
         self.rules.hold_looks_with(self.auto.hold_looks)
+        # The watched downloads waiting for the owner and their "Move now", for the app (the
+        # Server's routes; under `main.py --server` there is no queue page to show them).
+        self.owner_waits = OwnerWaits(
+            self.queue,
+            self.auto,
+            self.presets,
+            rules=lambda: self.rules.current,
+            settings=lambda: settings.current,
+        )
+        # Files and folders added without the window (the Server's POST /v1/forge/add), and
+        # the Series / Movies destinations for its Folders route.
+        self.adding = QueueAdder(self.queue, self.presets, lambda: settings.current)
+        self.destinations = ForgeDestinations.of(self)
+        # "Leave it alone ▾" for the app: files or a download's folder into the ignore list.
+        self.leave_alone = LeaveAlone(
+            self.queue,
+            self.ignored,
+            watched=self.rules.watched_folders,
+            run_lock=self.run_lock,
+        )
+        # Library ▾'s Fix my library and Find duplicates for the app.
+        self.library_tools = LibraryTools(self, self.adding)
+        # The files added by hand as the app's queue page shows and renames them.
+        self.hand_queue = HandQueue(
+            queue=self.queue,
+            presets=self.presets,
+            settings=lambda: settings.current,
+            chosen=self.adding.presets,
+            executor=self.executor,
+            history=self.history,
+            undo=self.undo,
+            trailers=self.trailers,
+            run_lock=self.run_lock,
+            tmdb=tmdb,
+            matching=self.queue,
+            cc=self.subtitle_requests,
+            remember=self._remember_preset,
+            subtitles_available=lambda: self.subtitles.available,
+        )
+        # The queue's bands as the PC's queue page shows them (the Server's GET /v1/forge/rows).
+        self.queue_bands = QueueBandsService(
+            queue=self.queue,
+            hand=self.hand_queue,
+            presets=self.presets,
+            rules=lambda: self.rules.current,
+            settings=lambda: settings.current,
+            cc=self.subtitle_requests,
+            chosen=lambda: self.band_naming,
+        )
+        # The presets, the names language and the remembered matches for the app's Naming page.
+        self.naming_page = NamingService(self.presets, settings, self.rules, self.matches)
+        # The rules as the app's Settings page shows and changes them (the Server's routes).
+        self.rules_page = RulesPageService(
+            self.rules, settings, self.presets, unreachable=self.auto.unreachable_folders
+        )
+        # Settings › Sorting's Ignored and AirGrabber's downloads boxes for the app.
+        self.sorting_boxes = SortingBoxes(self.ignored, self.rules, settings, self.rules_page)
         # Where AirGrabber's downloads end up, kept in Forge's settings (B-01; started with the
         # renamer).
         # A folder AirGrabber's settings bring in makes AirGrabber's rule fresh (nothing moves
@@ -504,6 +583,13 @@ class ForgeServices:
         except Exception as exc:  # the type only: a message could hold a path or an address
             log.warning("Couldn't install the trailer tools at the start (%s)", type(exc).__name__)
 
+    async def _remember_preset(self, band: str, name: str) -> None:
+        """A kind's last preset, as the queue page remembers it (the app's queue too)."""
+        current = self.settings.current
+        key = "last_show_preset" if band == "series" else "last_film_preset"
+        if getattr(current, key) != name or current.last_preset != name:
+            await self.settings.update(**{key: name, "last_preset": name})
+
     async def aclose(self) -> None:
         """Stop the renamer (a run stops after its current file, a pending restart never
         happens), drop the queue and close forge.db. Safe to call twice."""
@@ -517,6 +603,8 @@ class ForgeServices:
         if self._tools_task is not None:
             self._tools_task.cancel()
             await asyncio.gather(self._tools_task, return_exceptions=True)
+        await self.queue_bands.aclose()
+        await self.subtitle_requests.aclose()
         try:
             await self.auto.close()
         finally:

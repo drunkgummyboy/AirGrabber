@@ -82,6 +82,7 @@ MOVED_INTO = N_(
     "Rule {n} moves files into this folder. MediaForge won't pick them up again here."
 )
 CANT_SAVE = N_("Rule {n} can't be saved yet. Its row says why.")
+RULE_REFUSED = N_("Rule {n}: {why}")  # a change refused: that rule's row's reason
 
 # -- texts (why a queued file can't go: translated where they are handed to the queue) --
 
@@ -479,6 +480,22 @@ def refusal(rules: Sequence[Rule], settings: ForgeSettings) -> str | None:
         if _refusals(rule, settings):
             return t(CANT_SAVE, n=number)
     return None
+
+
+def rules_refusal(
+    rules: Sequence[Rule], settings: ForgeSettings, *, presets: Collection[str] = ()
+) -> str | None:
+    """Why these rules and settings can't be stored, as Settings › Sorting and the app say it:
+    the first refused rule's number and its row's reason ("Rule 2: ✕ Can't save: …"), or None.
+    `presets`: their names (only the warnings need them, never a refusal)."""
+    found = refusal(rules, settings)
+    if found is None:
+        return None
+    for number, row in enumerate(rule_notes(rules, settings, presets=presets), 1):
+        why = next((note.text for note in row if note.level == "refuse"), None)
+        if why is not None:
+            return t(RULE_REFUSED, n=number, why=why)
+    return found
 
 
 # -- a queued file's way ----------------------------------------------------------------------------

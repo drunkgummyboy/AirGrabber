@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 import unicodedata
 from pathlib import PureWindowsPath
@@ -25,6 +26,8 @@ _EPISODE_CODES = re.compile(r"\{(?:e|s00e00|sxe)\}", re.IGNORECASE)
 _EPISODE_TITLE = re.compile(r"\{en\}", re.IGNORECASE)
 EPISODE_TAIL = " - {s00e00} - {en}"
 _RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10)}
+# How many files' names `name_file` keeps: a big queue under two rules (its own and the box's).
+NAMES_KEPT = 4096
 
 
 class Rendered(BaseModel, frozen=True):
@@ -82,9 +85,11 @@ def episode_rule(fmt: str) -> str:
     return fmt + (" - {s00e00}" if _EPISODE_TITLE.search(name) else EPISODE_TAIL)
 
 
+@functools.lru_cache(maxsize=NAMES_KEPT)
 def name_file(fmt: str, media: ResolvedMedia, extension: str) -> Rendered:
     """What a rename names a file: `render`, an episode's rule made to say which episode it is
-    (`episode_rule`)."""
+    (`episode_rule`). Kept for the last NAMES_KEPT files: the queue names every file on each
+    refresh, and the same rule and media always make the same name (both are frozen)."""
     if media.kind is MediaKind.EPISODE:
         fmt = episode_rule(fmt)
     return render(fmt, media, extension)

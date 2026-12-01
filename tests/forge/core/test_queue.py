@@ -15,6 +15,7 @@ from app.forge.core.matcher import Resolution
 from app.forge.core.parser import parse_filename
 from app.forge.core.queue import (
     PARSE_CHUNK,
+    PARSE_PIECE_S,
     ItemStatus,
     Queue,
     QueueEvent,
@@ -262,24 +263,26 @@ class QueueTest(ForgeAsyncTestCase):
     async def test_a_timer_runs_between_pieces_of_parsing(self) -> None:
         # F-33: Tk's pump is a timer on the loop. After a piece of parsing it must get its turn
         # before the next piece (with sleep(0) two pieces of 8 names ran back to back), and a
-        # piece stops after PARSE_PIECE_S of work. Each name here takes 12 ms.
+        # piece stops after PARSE_PIECE_S of work. Each name here takes 12 ms. What is checked
+        # is how many names were read between two of the pump's turns, not how long that took:
+        # a busy computer stretches the time (it pauses this program), not the count.
+        ticks = [0]  # the pump's turns so far
+        seen: list[int] = []  # each name: the pump's turns before it was read
+
         def slow_parse(name: str, hint: TypeHint = TypeHint.AUTO) -> ParsedMedia:
+            seen.append(ticks[0])
             end = time.perf_counter() + 0.012
             while time.perf_counter() < end:
                 pass
             return ParsedMedia(source_name=name, kind=MediaKind.MOVIE, title=name)
 
         names = [f"Movie.{n}.2000.mkv" for n in range(40)]
-        gaps: list[float] = []
         stop = asyncio.Event()
 
         async def pump() -> None:  # as async-tkinter-loop pumps Tk: a 10 ms timer
-            last = time.perf_counter()
             while not stop.is_set():
                 await asyncio.sleep(0.01)
-                now = time.perf_counter()
-                gaps.append(now - last)
-                last = now
+                ticks[0] += 1
 
         self.enterContext(mock.patch.object(queue_module, "parse_filename", slow_parse))
         pumping = asyncio.create_task(pump())
@@ -288,9 +291,12 @@ class QueueTest(ForgeAsyncTestCase):
         stop.set()
         await pumping
         assert [p.source_name for p in parsed] == names
-        # A piece is at most PARSE_PIECE_S plus one name (~42 ms), plus the timer's own wait;
-        # two pieces of 8 names back to back would be ~190 ms.
-        assert max(gaps) < 0.1, [round(g * 1000) for g in gaps]
+        # A piece is the names read until PARSE_PIECE_S has passed (one more to cross it): 3 of
+        # 12 ms; two pieces back to back would be 6, and 8 names without the time limit.
+        piece = int(PARSE_PIECE_S / 0.012) + 1
+        between = [seen.count(tick) for tick in sorted(set(seen))]
+        assert max(between) <= piece, between
+        assert len(between) >= len(names) // piece  # the pump really ran between the pieces
 
     async def test_plan_inputs(self) -> None:
         touch(self.tmp / "Dune.2021.mkv")

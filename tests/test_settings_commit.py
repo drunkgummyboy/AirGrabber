@@ -22,6 +22,7 @@ from app.ui.settings_pages_registry import (
     PAGE_TORRENT,
     PAGE_WINDOWS,
 )
+from tests.forge.tk import press
 from tests.test_settings_dialog import DialogCase, click, find, labels, settle
 
 
@@ -273,8 +274,6 @@ class CommitTests(DialogCase):
     async def test_escape_closes_as_the_cross_does_storing_what_was_typed(self) -> None:
         # Decided (review M6): Escape is the ✕ of the keyboard, also from inside a field.
         dialog, settings = self.dialog()
-        from tests.forge.tk import press
-
         blocked = dialog.group_chips["blocked_groups"]
         blocked.open_field()
         blocked.entry.insert(0, "evo")
@@ -290,8 +289,6 @@ class CommitTests(DialogCase):
 
     async def test_escape_inside_a_field_stores_its_text_and_closes(self) -> None:
         dialog, settings = self.dialog(excluded_keywords="")
-        from tests.forge.tk import press
-
         self.root.deiconify()
         self.root.attributes("-alpha", 0.0)
         dialog.attributes("-alpha", 0.0)
@@ -689,9 +686,7 @@ class CommitterTests(DialogCase):
         field = TextCommit([entry], stored=lambda: [""], commit=lambda texts: commits.append(texts[0]))
         entry.insert(0, "typed")
         self.root.update()
-        entry._entry.focus_force()
-        self.root.update()
-        entry._entry.event_generate("<Return>")
+        press(entry._entry, "<Return>")
         self.root.update()
         self.assertEqual(commits, ["typed"])
         self.assertTrue(field.pending)  # nothing stores here: still not stored

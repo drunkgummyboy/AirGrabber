@@ -85,8 +85,8 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
-from app import APP_NAME
 from app.i18n import N_, t
+from app.identity import PLAYER_NAME
 from app.media_player import EXIT_CODES, text_arguments
 from app.media_protocol import (
     AlwaysPick,
@@ -116,6 +116,9 @@ from app.services.local_files import VIDEO_SUFFIXES, next_file, video_names
 from app.services.playback import Located, PlayOutcome, episode_name
 from app.services.plex import Markers, PlayState, PlexError
 from app.services.vlc_engine import Engine, EngineProblem, engine_problem, find_engine
+# A file from Explorer's identity, shared with the server's file Find subtitles (app/services/subtitle_identity.py).
+from app.services.subtitle_identity import PARSE_TIMEOUT_S as PARSE_TIMEOUT_S
+from app.services.subtitle_identity import file_identity as _file_identity
 from app.ui import palettes, theme
 from app.ui.tasks import spawn
 
@@ -144,13 +147,14 @@ _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PLAYING_TEXT = N_("▶ Playing {name}.")
 PLEX_AWAY_TEXT = N_("Plex didn't answer, so your place isn't saved there right now.")
-NO_ENGINE_VLC_TEXT = N_("AirGrabber's player needs VLC installed (64-bit), so this opens in VLC.")
+# {player}: the player's own name (PLAYER_NAME, "Beam").
+NO_ENGINE_VLC_TEXT = N_("{player} needs VLC installed (64-bit), so this opens in VLC.")
 NO_ENGINE_DEFAULT_TEXT = N_(
-    "AirGrabber's player needs VLC installed (64-bit), so this opens in your video player."
+    "{player} needs VLC installed (64-bit), so this opens in your video player."
 )
-NOT_STARTED_VLC_TEXT = N_("AirGrabber's player didn't start, so this opens in VLC.")
+NOT_STARTED_VLC_TEXT = N_("{player} couldn't be started, so this opens in VLC.")
 NOT_STARTED_DEFAULT_TEXT = N_(
-    "AirGrabber's player didn't start, so this opens in your video player."
+    "{player} couldn't be started, so this opens in your video player."
 )
 FORGE_OFF_TEXT = N_("MediaForge is off, so subtitles can't be found.")
 SUBTITLES_NOT_FOUND_TEXT = N_("OpenSubtitles has no subtitles in that language for this video.")
@@ -161,7 +165,6 @@ FILE_GONE_TEXT = N_("That video isn't there any more.")
 FINDING_FILE_TEXT = N_("Finding the file…")
 NOT_A_VIDEO_TEXT = N_("That isn't a video file.")
 FOLDER_TIMEOUT_S = 10.0  # a file from Explorer: its folder's listing (the next file) by then
-PARSE_TIMEOUT_S = 20.0  # a file from Explorer: its name read (guessit's first run builds its rules)
 
 Fallback = Literal["no_engine", "not_started"]
 _WHY: dict[tuple[Fallback, str], str] = {
@@ -318,7 +321,7 @@ def player_look() -> list[str]:
             options += [option, palettes.to_hex(theme.pick(token, dark=True))]
         except ValueError:
             continue
-    return [*options, "--title", APP_NAME, *text_arguments(t)]
+    return [*options, "--title", PLAYER_NAME, *text_arguments(t)]
 
 
 def exit_text(code: int | None) -> str:
@@ -872,7 +875,7 @@ class MediaPlayerHost:
         outcome = await self._playback.launch(found)
         if why is not None and outcome.played and outcome.player and not self._why_said:
             self._why_said = True
-            self._say(t(_WHY[why, outcome.player]))
+            self._say(t(_WHY[why, outcome.player], player=PLAYER_NAME))
             return
         self._say(outcome.text)
 
@@ -1265,44 +1268,6 @@ def _identity(session: _Session) -> SubtitleIdentity:
         episode=session.video.episode if episode else None,
         release=PureWindowsPath(session.path).name,
     )
-
-
-async def _file_identity(path: str) -> SubtitleIdentity:
-    """What OpenSubtitles finds a file from Explorer by: what its name says (MediaForge's parser,
-    in a thread within PARSE_TIMEOUT_S), else just its name as a film's title. Its movie hash goes
-    first anyway (ForgeSubtitles' search). Never raises."""
-    from app.forge.models.media import MediaKind
-    from app.forge.models.subtitles import SubtitleIdentity
-
-    name = PureWindowsPath(path).name
-    plain = SubtitleIdentity(kind=MediaKind.MOVIE, title=PureWindowsPath(path).stem, release=name)
-    try:
-        parsed = await asyncio.wait_for(asyncio.to_thread(_parse_name, name), PARSE_TIMEOUT_S)
-    except TimeoutError:
-        log.info("Player: a file name wasn't read in time; its name alone is asked for")
-        return plain
-    except Exception as exc:  # guessit missing or broken: the name alone
-        log.info("Player: a file name couldn't be read (%s)", type(exc).__name__)
-        return plain
-    if parsed is None or not parsed.title:
-        return plain
-    episode = parsed.kind is MediaKind.EPISODE
-    return SubtitleIdentity(
-        kind=parsed.kind,
-        title=parsed.title,
-        year=parsed.year,
-        season=parsed.season if episode else None,
-        episode=parsed.episode if episode else None,
-        release=name,
-    )
-
-
-def _parse_name(name: str) -> ParsedMedia | None:
-    """MediaForge's reading of a file name (guessit, an optional package: None without it).
-    Blocking: through `asyncio.to_thread`."""
-    from app.forge.core.parser import parse_filename, parser_ready
-
-    return parse_filename(name) if parser_ready() else None
 
 
 def _subtitle_text(outcome: str, message: str) -> str:

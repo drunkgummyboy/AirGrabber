@@ -24,7 +24,8 @@ from app.ui.phone_settings import (
 )
 from app.ui.settings_layout import SettingsPage
 from tests.test_phone_downloads import EPISODE_BODY, DownloadsCase
-from tests.test_phone_service import PageCase, ServiceCase
+from tests.test_phone_service import ServiceCase
+from tests.test_phone_settings_page import PageCase
 
 NOW = datetime(2026, 11, 7, tzinfo=UTC)
 FORGE_ROUTES = (

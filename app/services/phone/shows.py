@@ -5,6 +5,10 @@
 - `PATCH /v1/shows/{id}` `{"auto_download": bool}`: the show's automatic-download switch; the
   answer is its item, as in the list.
 - `DELETE /v1/shows/{id}`: stop following it (204).
+- `POST /v1/shows/{id}/undo` (added 2026-11-30, hello's `shows_undo`): the window's Undo after
+  "Remove show": the follow back exactly as it was (`LibraryService.restore`: its Auto switch and
+  since when, so nothing older is fetched automatically), for UNDO_S after this person's removal
+  in this run; the answer is its item. Else 404 `nothing_to_undo`.
 - `POST /v1/shows/{id}/missing`: what the PC's "Download missing" does, for this one show: its
   missing episodes (`LibraryService.missing_episodes`, oldest first), at most MAX_PER_RUN,
   queued as one batch in the app's download queue. `queued`: how many went into the queue now
@@ -33,12 +37,21 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from datetime import date, datetime
 from typing import Any, Literal
 
 from app.i18n import t
-from app.models import CalendarEntry, Episode, GrabTarget, LibraryEntry, MediaType, Show
+from app.models import (
+    CalendarEntry,
+    Episode,
+    FollowRecord,
+    GrabTarget,
+    LibraryEntry,
+    MediaType,
+    Show,
+)
 from app.services.download_queue import DownloadQueue, QueuedDownload
 from app.services.library import LibraryService, next_episode
 from app.services.missing import MAX_PER_RUN
@@ -51,6 +64,7 @@ from app.services.search import episode_request
 log = logging.getLogger(__name__)
 
 ID_DIGITS = 10  # longer is no TMDB id (and int() refuses the longest texts)
+UNDO_S = 10 * 60.0  # a removal can be undone this long (this run only, in memory)
 
 ShowStatus = Literal["continuing", "ended", "unknown"]
 TmdbIdOf = Callable[[Show], Awaitable[int | None]]
@@ -115,18 +129,26 @@ def show_item(
     episodes: Sequence[Episode],
     missing: int | None,
     now: datetime,
+    last_downloaded: datetime | None = None,
 ) -> dict[str, Any]:
-    """One show as `/v1/shows` lists it (and PATCH answers): the one place its keys are made."""
+    """One show as `/v1/shows` lists it (and PATCH answers): the one place its keys are made.
+    `last_downloaded` (added 2026-11-30): its latest grab, for "Recently downloaded"."""
     show = entry.show
     item: dict[str, Any] = {
         "id": tmdb_id,
         "name": show.name,
         "poster_url": safe_poster(show.poster_url),
         "status": show_status(show),
+        "imdb_id": show.imdb_id or None,  # "Open on IMDb" (added 2026-11-30)
         "auto_download": entry.auto_download,
         "next": _episode(next_episode(episodes, now)),
         "last": _episode(_last_aired(episodes, now)),
         "missing": missing,
+        "last_downloaded": (
+            last_downloaded.astimezone().isoformat(timespec="seconds")
+            if last_downloaded is not None
+            else None
+        ),
     }
     if item["poster_url"] is None:
         del item["poster_url"]  # left out, as the contract says
@@ -149,14 +171,19 @@ class PhoneShows:
         tmdb_id_of: TmdbIdOf,
         *,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`tmdb_id_of`: a followed (TVMaze) show's TMDB id (DiscoveryService.show_tmdb_id).
-        `now`: an aware instant, whose time zone decides which day "today" is; for tests."""
+        `now`: an aware instant, whose time zone decides which day "today" is; `clock`:
+        seconds; both for tests."""
         self._library = library
         self._queue = queue
         self._profiles = profiles
         self._tmdb_id_of = tmdb_id_of
         self._now = now
+        self._clock = clock
+        # (person, TMDB id) → the follow as it was before its removal, and when (for Undo).
+        self._removed: dict[tuple[int, int], tuple[FollowRecord, float]] = {}
 
     def library_free_routes(self) -> dict[tuple[str, str], Handler]:
         """The routes that answer with a library or without one."""
@@ -164,6 +191,7 @@ class PhoneShows:
             ("GET", "/v1/shows"): self._list,
             ("PATCH", "/v1/shows/{id}"): self._switch,
             ("DELETE", "/v1/shows/{id}"): self._unfollow,
+            ("POST", "/v1/shows/{id}/undo"): self._undo,
         }
 
     def missing_routes(self) -> dict[tuple[str, str], Handler]:
@@ -202,11 +230,19 @@ class PhoneShows:
         return await self._library.missing_counts(profile_id=person, now=now)
 
     async def _item(
-        self, tmdb_id: int, entry: LibraryEntry, counts: dict[int, int] | None, now: datetime
+        self,
+        tmdb_id: int,
+        entry: LibraryEntry,
+        counts: dict[int, int] | None,
+        now: datetime,
+        last: dict[int, datetime] | None = None,
     ) -> dict[str, Any]:
+        """`last`: every show's latest grab (`LibraryService.last_downloads`; None: read now)."""
         episodes = await self._library.episodes(entry.show.id)
         missing = None if counts is None else counts.get(entry.show.id, 0)
-        return show_item(tmdb_id, entry, episodes, missing, now)
+        if last is None:
+            last = await self._library.last_downloads()
+        return show_item(tmdb_id, entry, episodes, missing, now, last.get(entry.show.id))
 
     # -- the routes ------------------------------------------------------------------------------
 
@@ -219,7 +255,10 @@ class PhoneShows:
         now = self._now()
         followed = await self._followed(person)
         counts = await self._missing(person, now)
-        items = [await self._item(tmdb_id, entry, counts, now) for tmdb_id, entry in followed]
+        last = await self._library.last_downloads()
+        items = [
+            await self._item(tmdb_id, entry, counts, now, last) for tmdb_id, entry in followed
+        ]
         items.sort(key=_order)
         log.info("Phone shows: %d shows listed", len(items))
         return Reply(200, {"shows": items})
@@ -245,12 +284,43 @@ class PhoneShows:
         found = await self._one(request)
         if isinstance(found, Reply):
             return found
-        person, _, entry = found
+        person, tmdb_id, entry = found
         if entry is None:
             return _not_following()
-        await self._library.untrack(entry.show.id, profile_id=person)
+        record = await self._library.untrack(entry.show.id, profile_id=person)
+        self._forget_old()
+        if record is not None:
+            self._removed[(person, tmdb_id)] = (record, self._clock())
         log.info("Phone shows: a show unfollowed")
         return Reply(204, {})
+
+    def _forget_old(self) -> None:
+        now = self._clock()
+        self._removed = {
+            key: kept for key, kept in self._removed.items() if now - kept[1] <= UNDO_S
+        }
+
+    async def _undo(self, request: Request) -> Reply:
+        found = await self._one(request)
+        if isinstance(found, Reply):
+            return found
+        person, tmdb_id, _ = found
+        self._forget_old()
+        kept = self._removed.pop((person, tmdb_id), None)
+        restored = kept is not None and await self._library.restore(kept[0])
+        # Not restored: none kept, or followed again meanwhile (then it's listed as it is), or
+        # the show left the cache (then it can't be).
+        followed = dict(await self._followed(person)) if kept is not None else {}
+        entry = followed.get(tmdb_id)
+        if entry is None:
+            if restored:  # TMDB can't name it just now: it is followed again all the same
+                return Reply(204, {})
+            return error_reply(
+                404, "nothing_to_undo", t("There's nothing to undo for that show any more.")
+            )
+        log.info("Phone shows: a removal undone")
+        now = self._now()
+        return Reply(200, await self._item(tmdb_id, entry, await self._missing(person, now), now))
 
     async def _download_missing(self, request: Request) -> Reply:
         found = await self._one(request)

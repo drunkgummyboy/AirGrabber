@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.server_mode import End, ServerMode, seconds_until
 from app.services.background import TASK_NAMES, background_work
+from app.services.phone.server_control import ServerControl
 from app.services.notices import Notices, auto_values
 from app.services.phone.server import Reply, Request
 from app.services.phone.service import server_details
@@ -167,15 +168,21 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         plex=SimpleNamespace(run_periodic=loop_for("plex")),
         folder_library=SimpleNamespace(run=loop_for("folder-library")),
         phone=SimpleNamespace(run=loop_for("phone"), run_mode="window"),
-        download_status=SimpleNamespace(run_periodic=loop_for("download-status")),
+        download_status=SimpleNamespace(
+            run_periodic=loop_for("download-status"), subscribe=lambda _listener: lambda: None
+        ),
+        downloads=SimpleNamespace(),
+        server_control=ServerControl(),
+        download_again=SimpleNamespace(entry=lambda entry, avoid=(): True),
         program_guard=FakeGuard(loop_for("program-guard")),
         images=SimpleNamespace(prune=loop_for("poster-prune")),
         media_tools=SimpleNamespace(run=loop_for("media-tools")),
+        desktop_app=SimpleNamespace(run=loop_for("desktop-app")),
         forge=SimpleNamespace(when_ready=forge_ready.append, start=forge_start),
         forge_services=forge_services,
         prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr")),
         notices=Notices(),
-        settings=SimpleNamespace(current=SimpleNamespace(auto_update=True)),
+        settings=SimpleNamespace(current=SimpleNamespace(auto_update=True, stuck_swap_hours=6)),
         updates=SimpleNamespace(),
     )
 
@@ -262,9 +269,13 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_forge_notifications_become_notices(self) -> None:
         services = _fake_services()
+        unset = services.forge_services.auto.notify
         server = self._server(services, Requests())
         running = asyncio.create_task(server.run())
-        await asyncio.sleep(0.01)
+        for _ in range(500):  # MediaForge's start hands over its notify (a busy PC is slow)
+            if services.forge_services.auto.notify is not unset:
+                break
+            await asyncio.sleep(0.01)
         services.forge_services.auto.notify("MediaForge", "3 files renamed")
         (notice,) = services.notices.after(0)
         self.assertEqual((notice.kind, notice.values["text"]), ("forge", "3 files renamed"))
@@ -289,6 +300,27 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         await running
         self.assertEqual(services.program_guard.listeners, [])  # let go at the end
 
+    async def test_a_caught_program_is_downloaded_again_without_that_release(self) -> None:
+        from app.services.program_guard import CaughtProgram
+        from tests.test_download_again import film_entry
+
+        services = _fake_services()
+        again: list[tuple[Any, tuple[str, ...]]] = []
+        def entry(entry: Any, avoid: tuple[str, ...] = ()) -> bool:
+            again.append((entry, avoid))
+            return True
+
+        services.download_again = SimpleNamespace(entry=entry)
+        server = self._server(services, Requests())
+        running = asyncio.create_task(server.run())
+        await asyncio.sleep(0.01)
+        (listener,) = services.program_guard.listeners
+        film = film_entry()
+        listener(CaughtProgram("Gladiator II (2024)", "setup.exe", False, film, ("bad.release",)))
+        self.assertEqual(again, [(film, ("bad.release",))])
+        server.stop()
+        await running
+
     async def test_a_ready_update_restarts_at_the_hour(self) -> None:
         services = _fake_services()
         staged: list[bool] = []
@@ -310,6 +342,67 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(await asyncio.wait_for(server.run(), 2.0), End.RESTART)
         self.assertEqual(staged, [True])
         self.assertEqual([n.kind for n in services.notices.after(0)], ["update_ready"])
+
+    async def test_a_player_open_at_the_hour_waits_for_it(self) -> None:
+        services = _fake_services()
+
+        async def check() -> UpdateInfo:
+            return UpdateInfo(current="3.28.0", latest="3.30.0", available=True, installable=True)
+
+        async def stage() -> str:
+            return "3.30.0"
+
+        services.updates = SimpleNamespace(check=check, stage=stage)
+        open_for = [3]  # someone watches a film: open for three looks
+
+        def player_open() -> bool:
+            open_for[0] -= 1
+            return open_for[0] >= 0
+
+        server = self._server(
+            services,
+            Requests(),
+            update_first_s=0.0,
+            clock=lambda: datetime(2026, 11, 22, 4, 0, 0) if open_for[0] < 3 else datetime(
+                2026, 11, 22, 3, 59, 59, 990_000
+            ),
+            player_open=player_open,
+            player_poll_s=0.001,
+        )
+        self.assertIs(await asyncio.wait_for(server.run(), 2.0), End.RESTART)
+        self.assertLess(open_for[0], 0)  # it only went once the player had closed
+
+    async def test_a_player_open_all_that_hour_waits_for_the_next_night(self) -> None:
+        services = _fake_services()
+
+        async def check() -> UpdateInfo:
+            return UpdateInfo(current="3.28.0", latest="3.30.0", available=True, installable=True)
+
+        async def stage() -> str:
+            return "3.30.0"
+
+        services.updates = SimpleNamespace(check=check, stage=stage)
+        now = [datetime(2026, 11, 22, 3, 59, 59, 990_000)]
+        looks: list[datetime] = []
+
+        def player_open() -> bool:
+            looks.append(now[0])
+            if len(looks) == 1:
+                now[0] = datetime(2026, 11, 22, 5, 0, 0)  # the hour has passed, still open
+                return True
+            if len(looks) == 2:
+                now[0] = datetime(2026, 11, 23, 3, 59, 59, 990_000)  # the next night
+                return True
+            return False
+
+        server = self._server(
+            services, Requests(), update_first_s=0.0, clock=lambda: now[0],
+            player_open=player_open, player_poll_s=0.001,
+        )
+        with self.assertLogs("app.server_mode", "INFO") as logs:
+            self.assertIs(await asyncio.wait_for(server.run(), 2.0), End.RESTART)
+        self.assertTrue(any("next night" in line for line in logs.output))
+        self.assertEqual(len(looks), 4)
 
     async def test_update_without_auto_update_is_told_once(self) -> None:
         services = _fake_services()
