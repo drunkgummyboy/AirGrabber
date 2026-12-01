@@ -79,8 +79,10 @@ class BuildTests(TestCase):
         folder = self.root / "player"
         build(folder)
         code = (
-            "import sys, app.player_host.__main__, app.media_player, app.media_player_window, app.media_preview\n"
-            "print(all(not getattr(m, '__file__', None) or m.__file__.startswith(sys.argv[1])"
+            "import os, sys, app.player_host.__main__, app.media_player, app.media_player_window, app.media_preview\n"
+            # GitHub's runner hands out its temp folder as an 8.3 short name: compare real paths.
+            "real = lambda p: os.path.normcase(os.path.realpath(p))\n"
+            "print(all(not getattr(m, '__file__', None) or real(m.__file__).startswith(real(sys.argv[1]))"
             " for n, m in sys.modules.items() if n == 'app' or n.startswith('app.')))"
         )
         env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
