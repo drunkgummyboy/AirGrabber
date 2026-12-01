@@ -21,7 +21,9 @@ from app.config import AppPaths
 from app.i18n import t
 from app.services import media_tools
 from app.services.media_tools import (
-    FFMPEG_SUMS_URL,
+    BLOCKED_TEXT,
+    FFMPEG_BUILD,
+    FFMPEG_SHA256,
     FFMPEG_URL,
     TOOLS_COMING_TEXT,
     TOOLS_NOT_YET_TEXT,
@@ -29,19 +31,18 @@ from app.services.media_tools import (
     YTDLP_URL,
     MediaTools,
     ToolInstallError,
+    blocked,
+    clear_block,
     fetch_once,
     ffmpeg_bin,
+    note_exit,
+    note_start_error,
     tools_folder,
+    when_blocked,
     ytdlp_asset,
 )
 
 WEB = "https://tools.example"
-URLS: dict[str, Any] = {
-    "ytdlp_url": f"{WEB}/y/yt-dlp.exe",
-    "ytdlp_sums_url": f"{WEB}/y/SHA2-256SUMS",
-    "ffmpeg_url": f"{WEB}/f/ff.zip",
-    "ffmpeg_sums_url": f"{WEB}/f/checksums.sha256",
-}
 EXE = b"MZ fake yt-dlp"
 
 
@@ -57,7 +58,30 @@ def _sums(name: str, data: bytes) -> bytes:
     return f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()
 
 
-ZIPPED = _zip({"ff/bin/ffmpeg.exe": b"ff", "ff/bin/ffprobe.exe": b"fp", "ff/doc/x.txt": b"d"})
+ZIPPED = _zip(
+    {
+        "ff/bin/ffmpeg.exe": b"ff",
+        "ff/bin/ffprobe.exe": b"fp",
+        "ff/bin/ffplay.exe": b"play",  # nothing here uses it: left out
+        "ff/doc/x.txt": b"d",
+    }
+)
+BUILD = "test-1.0"
+# ffmpeg is one pinned build: its address, its SHA-256 and its name, written in the code.
+URLS: dict[str, Any] = {
+    "ytdlp_url": f"{WEB}/y/yt-dlp.exe",
+    "ytdlp_sums_url": f"{WEB}/y/SHA2-256SUMS",
+    "ffmpeg_url": f"{WEB}/f/ff.zip",
+    "ffmpeg_sha256": hashlib.sha256(ZIPPED).hexdigest(),
+    "ffmpeg_build": BUILD,
+}
+
+
+class Refused(OSError):
+    """What Windows' Smart App Control makes of a program's start (ERROR_SYSTEM_INTEGRITY_POLICY_
+    VIOLATION), whatever system the tests run on."""
+
+    winerror = 4551
 
 
 class FakeWeb:
@@ -72,7 +96,6 @@ class FakeWeb:
                 "/y/yt-dlp.exe": (200, EXE),
                 "/y/SHA2-256SUMS": (200, _sums("yt-dlp.exe", EXE)),
                 "/f/ff.zip": (200, ZIPPED),
-                "/f/checksums.sha256": (200, _sums("ff.zip", ZIPPED)),
             }
         )
 
@@ -107,8 +130,10 @@ class MediaToolsTests(unittest.IsolatedAsyncioTestCase):
         bin_dir = self.tools / "ffmpeg" / "bin"
         self.assertEqual(sorted(p.name for p in bin_dir.iterdir()), ["ffmpeg.exe", "ffprobe.exe"])
         self.assertFalse((self.tools / "ffmpeg" / "doc").exists())  # only bin/
+        self.assertEqual((self.tools / "ffmpeg" / "build.txt").read_text().strip(), BUILD)
         self.assertEqual(sorted(p.name for p in self.tools.iterdir()), ["ffmpeg", "yt-dlp.exe"])
         self.assertTrue(media.present())
+        self.assertTrue(media.complete())
         asked = len(self.web.paths)
         self.assertFalse(await media.ensure())  # there: nothing happens
         self.assertEqual(len(self.web.paths), asked)
@@ -195,8 +220,146 @@ class MediaToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Alex", "\n".join(logs.output))
 
     def test_only_the_published_https_sources(self) -> None:
-        for url in (YTDLP_URL, YTDLP_SUMS_URL, FFMPEG_URL, FFMPEG_SUMS_URL):
+        for url in (YTDLP_URL, YTDLP_SUMS_URL):
             self.assertTrue(url.startswith("https://github.com/yt-dlp/"))
+        # ffmpeg: one numbered release build (a file that never changes), never a nightly.
+        self.assertTrue(
+            FFMPEG_URL.startswith("https://github.com/GyanD/codexffmpeg/releases/download/")
+        )
+        self.assertNotIn("latest", FFMPEG_URL)
+        self.assertNotIn("master", FFMPEG_URL)
+        self.assertIn(FFMPEG_BUILD.split("-")[0], FFMPEG_URL)
+        self.assertRegex(FFMPEG_SHA256, "^[0-9a-f]{64}$")
+
+    def old_build(self) -> None:
+        """What 3.30 fetched: the nightly's DLLs beside the programs, and no build named."""
+        bin_dir = self.tools / "ffmpeg" / "bin"
+        bin_dir.mkdir(parents=True)
+        for name in ("ffmpeg.exe", "ffprobe.exe", "avcodec-62.dll"):
+            (bin_dir / name).write_bytes(b"nightly")
+        (self.tools / "yt-dlp.exe").write_bytes(b"MZ old yt-dlp")
+
+    async def test_another_build_is_replaced_and_ytdlp_kept(self) -> None:
+        self.old_build()
+        media = self.media()
+        self.assertTrue(media.present())  # usable until the new one is there
+        self.assertFalse(media.complete())
+        with self.assertLogs("app.services.media_tools", logging.INFO) as logs:
+            await media.run()
+        bin_dir = self.tools / "ffmpeg" / "bin"
+        self.assertEqual(sorted(p.name for p in bin_dir.iterdir()), ["ffmpeg.exe", "ffprobe.exe"])
+        self.assertEqual((bin_dir / "ffmpeg.exe").read_bytes(), b"ff")
+        self.assertEqual((self.tools / "yt-dlp.exe").read_bytes(), b"MZ old yt-dlp")
+        self.assertNotIn("/y/yt-dlp.exe", self.web.paths)
+        self.assertEqual(sorted(p.name for p in self.tools.iterdir()), ["ffmpeg", "yt-dlp.exe"])
+        self.assertTrue(media.complete())
+        self.assertNotIn(str(self.tools), "\n".join(logs.output))
+        asked = len(self.web.paths)
+        await self.media().run()  # this build there: nothing asked
+        self.assertEqual(len(self.web.paths), asked)
+
+    async def test_the_old_build_stays_when_the_new_one_fails(self) -> None:
+        self.old_build()
+        self.web.routes["/f/ff.zip"] = (200, b"tampered")
+        media = self.media()
+        with self.assertLogs("app.services.media_tools", logging.INFO):
+            with self.assertRaises(ToolInstallError):
+                await media.ensure()
+        bin_dir = self.tools / "ffmpeg" / "bin"
+        self.assertEqual((bin_dir / "ffmpeg.exe").read_bytes(), b"nightly")
+        self.assertTrue(media.present())
+        self.assertFalse(media.complete())
+        self.assertEqual(sorted(p.name for p in self.tools.iterdir()), ["ffmpeg", "yt-dlp.exe"])
+
+    async def test_an_old_build_in_use_stays_until_later(self) -> None:
+        self.old_build()
+        media = self.media()
+
+        def in_use(_new: Path, _folder: Path) -> None:
+            raise PermissionError(13, "in use", str(self.tools))
+
+        with mock.patch.object(media_tools, "_put_in_place", in_use):
+            with self.assertLogs("app.services.media_tools", logging.INFO) as logs:
+                with self.assertRaises(ToolInstallError):
+                    await media.ensure()
+        self.assertEqual((self.tools / "ffmpeg" / "bin" / "ffmpeg.exe").read_bytes(), b"nightly")
+        self.assertFalse((self.tools / "ffmpeg.new").exists())
+        self.assertNotIn(str(self.tools), "\n".join(logs.output))
+        self.assertTrue(await media.ensure())  # free again: replaced
+        self.assertTrue(media.complete())
+
+
+class BlockedTests(unittest.TestCase):
+    """Windows' Smart App Control refusing the tools: noticed once, not tried again this run."""
+
+    def setUp(self) -> None:
+        clear_block()
+        self.addCleanup(clear_block)
+        self.told: list[str] = []
+        self.addCleanup(when_blocked(lambda: self.told.append("blocked")))
+
+    def test_a_refused_start_blocks_them_once(self) -> None:
+        self.assertFalse(note_start_error(FileNotFoundError(2, "gone", r"C:\Users\Alex\ffmpeg.exe")))
+        self.assertFalse(blocked())
+        with self.assertLogs("app.services.media_tools", logging.WARNING) as logs:
+            self.assertTrue(note_start_error(Refused(r"C:\Users\Alex\ffprobe.exe")))
+        self.assertTrue(blocked())
+        self.assertTrue(note_start_error(Refused("again")))
+        self.assertEqual(self.told, ["blocked"])  # said once
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("4551", logs.output[0])
+        self.assertNotIn("Alex", logs.output[0])
+
+    def test_a_refused_dll_is_its_exit_status(self) -> None:
+        for code in (0, 1, -1, None, 0xC0000005):  # ordinary failures and crashes
+            self.assertFalse(note_exit(code))
+        self.assertFalse(blocked())
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            self.assertTrue(note_exit(0xC0000428))  # STATUS_INVALID_IMAGE_HASH
+        self.assertTrue(blocked())
+        clear_block()
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            self.assertTrue(note_exit(0xC0E90002 - 2**32))  # the same status, signed
+        self.assertEqual(self.told, ["blocked", "blocked"])
+
+    def test_listeners_and_what_the_features_say(self) -> None:
+        media = MediaTools(Path("unused"), mock.Mock())
+        self.assertEqual(media.missing_text(), t(TOOLS_COMING_TEXT))
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            note_start_error(Refused("x"))
+        self.assertEqual(media.missing_text(), t(BLOCKED_TEXT))
+        late: list[str] = []
+        stop = media.when_blocked(lambda: late.append("now"))
+        self.assertEqual(late, ["now"])  # already blocked: at once
+        stop()
+
+        def broken() -> None:
+            raise RuntimeError(r"C:\Users\Alex")
+
+        clear_block()
+        self.addCleanup(when_blocked(broken))
+        with self.assertLogs("app.services.media_tools", logging.WARNING) as logs:
+            note_start_error(Refused("x"))
+        self.assertEqual(late, ["now"])  # stopped
+        self.assertNotIn("Alex", "\n".join(logs.output))
+
+    def test_a_new_build_tries_again(self) -> None:
+        async def run() -> None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            tools = Path(tmp.name) / "tools"
+            web = FakeWeb()
+            http = httpx.AsyncClient(transport=httpx.MockTransport(web.handle))
+            try:
+                with self.assertLogs("app.services.media_tools", logging.INFO):
+                    note_start_error(Refused("x"))
+                    self.assertTrue(blocked())
+                    await MediaTools(tools, http, **URLS).ensure()
+            finally:
+                await http.aclose()
+
+        asyncio.run(run())
+        self.assertFalse(blocked())
 
 
 class AwayFromWindowsTests(unittest.IsolatedAsyncioTestCase):
@@ -319,6 +482,9 @@ class FetchOnceTests(unittest.IsolatedAsyncioTestCase):
         (tools / "ffmpeg" / "bin").mkdir(parents=True)
         for name in ("yt-dlp.exe", "ffmpeg/bin/ffmpeg.exe", "ffmpeg/bin/ffprobe.exe"):
             (tools / name).write_bytes(b"")
+        # Another build (3.30's nightly): this release's is fetched, here it can't be.
+        self.assertEqual(await fetch_once(paths, http=offline), 1)
+        (tools / "ffmpeg" / "build.txt").write_text(FFMPEG_BUILD + "\n", encoding="utf-8")
         self.assertEqual(await fetch_once(paths, http=offline), 0)  # there: nothing asked
 
 

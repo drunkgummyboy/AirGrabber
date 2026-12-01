@@ -439,7 +439,7 @@ foreach ($code in @(0, 1, 'throw')) {
 'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $results.ToArray() -Depth 4 -Compress))
 """
         results = _json_line(_powershell(script, {"AG_INSTALLER": str(INSTALLER), "AG_INSTALL_DIR": _INSTALL_DIR}))
-        step = "==> Getting the video tools (ffmpeg, about 110 MB, so this can take a few minutes)"
+        step = "==> Getting the video tools (ffmpeg, about 140 MB, so this can take a few minutes)"
         failed = (
             "    The video tools could not be downloaded now. AirGrabber gets them by itself after "
             "it starts."

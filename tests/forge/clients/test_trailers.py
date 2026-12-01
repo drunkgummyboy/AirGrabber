@@ -12,6 +12,7 @@ import logging
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -21,7 +22,7 @@ from unittest import mock
 import httpx
 
 from app.forge.clients.trailers import (
-    FFMPEG_SUMS_URL,
+    FFMPEG_SHA256,
     FFMPEG_URL,
     FORMAT,
     YTDLP_SUMS_URL,
@@ -98,8 +99,8 @@ TOOL_URLS: dict[str, Any] = {
     "ytdlp_url": f"{WEB}/y/yt-dlp.exe",
     "ytdlp_sums_url": f"{WEB}/y/SHA2-256SUMS",
     "ffmpeg_url": f"{WEB}/f/ff.zip",
-    "ffmpeg_sums_url": f"{WEB}/f/checksums.sha256",
 }
+GOOD_ZIP = _zip({"ff/bin/ffmpeg.exe": b"ff", "ff/bin/ffprobe.exe": b"fp"})
 
 
 class TrailerTestCase(ForgeDbTestCase):
@@ -117,6 +118,11 @@ class TrailerTestCase(ForgeDbTestCase):
         self.enterContext(mock.patch.dict(os.environ, {"FAKE_ARGV": str(self.argv)}))
         for name in ("FAKE_FAIL", "FAKE_SLEEP"):
             os.environ.pop(name, None)
+        # ffmpeg's build is pinned by its SHA-256 (app/services/media_tools.py): the served one's.
+        self.tool_urls: dict[str, Any] = {
+            **TOOL_URLS,
+            "ffmpeg_sha256": hashlib.sha256(GOOD_ZIP).hexdigest(),
+        }
 
     def service(self, **kw: Any) -> TrailerService:
         kw.setdefault("ytdlp_command", [sys.executable, FAKE_YTDLP])
@@ -124,11 +130,11 @@ class TrailerTestCase(ForgeDbTestCase):
 
     def serve_good_tools(self, zipped: bytes | None = None) -> bytes:
         exe = b"MZ fake yt-dlp"
-        zipped = zipped if zipped is not None else _zip({"ff/bin/ffmpeg.exe": b"ff", "ff/bin/ffprobe.exe": b"fp"})
+        zipped = zipped if zipped is not None else GOOD_ZIP
         self.web.add("/y/yt-dlp.exe", exe)
         self.web.add("/y/SHA2-256SUMS", _sums("yt-dlp.exe", exe))
         self.web.add("/f/ff.zip", zipped)
-        self.web.add("/f/checksums.sha256", _sums("ff.zip", zipped))
+        self.tool_urls["ffmpeg_sha256"] = hashlib.sha256(zipped).hexdigest()
         return exe
 
     async def started(self) -> None:
@@ -276,7 +282,7 @@ class InstallTest(TrailerTestCase):
             }
         )
         exe = self.serve_good_tools(zipped)
-        svc = self.service(**TOOL_URLS)
+        svc = self.service(**self.tool_urls)
         progress: list[tuple[str, float]] = []
         await svc.install_tools(lambda step, frac: progress.append((step, frac)))
         tools = self.tmp / "tools"
@@ -299,14 +305,14 @@ class InstallTest(TrailerTestCase):
             "/y/yt-dlp.exe", status=302, headers={"Location": f"{WEB}/cdn/yt-dlp.exe"}
         )
         self.web.add("/cdn/yt-dlp.exe", exe)
-        svc = self.service(**TOOL_URLS)
+        svc = self.service(**self.tool_urls)
         await svc.install_tools(lambda step, frac: None)
         assert (self.tmp / "tools" / "yt-dlp.exe").read_bytes() == exe
 
     async def test_install_rejects_bad_checksum(self) -> None:
         self.web.add("/y/yt-dlp.exe", b"tampered")
         self.web.add("/y/SHA2-256SUMS", _sums("yt-dlp.exe", b"original"))
-        svc = self.service(**TOOL_URLS)
+        svc = self.service(**self.tool_urls)
         with self.assertRaises(ToolInstallError):
             await svc.install_tools(lambda step, frac: None)
         assert not (self.tmp / "tools" / "yt-dlp.exe").exists()
@@ -316,7 +322,7 @@ class InstallTest(TrailerTestCase):
     async def test_bad_ffmpeg_checksum_removes_ytdlp_too(self) -> None:
         self.serve_good_tools()
         self.web.add("/f/ff.zip", b"tampered zip")
-        svc = self.service(**TOOL_URLS)
+        svc = self.service(**self.tool_urls)
         with self.assertRaises(ToolInstallError):
             await svc.install_tools(lambda step, frac: None)
         assert not list((self.tmp / "tools").glob("*"))
@@ -325,18 +331,18 @@ class InstallTest(TrailerTestCase):
         self.serve_good_tools()
         self.web.add("/y/SHA2-256SUMS", b"ffff  something-else.exe\n")
         with self.assertRaises(ToolInstallError):
-            await self.service(**TOOL_URLS).install_tools(lambda step, frac: None)
+            await self.service(**self.tool_urls).install_tools(lambda step, frac: None)
         assert self.web.requests_to("/y/yt-dlp.exe") == []
 
     async def test_http_errors_become_tool_errors_without_the_address(self) -> None:
         self.serve_good_tools()
         self.web.add("/y/yt-dlp.exe", status=500)
         with self.assertRaises(ToolInstallError) as caught:
-            await self.service(**TOOL_URLS).install_tools(lambda step, frac: None)
+            await self.service(**self.tool_urls).install_tools(lambda step, frac: None)
         assert "500" in str(caught.exception) and WEB not in str(caught.exception)
         self.web.add("/y/SHA2-256SUMS", status=404)
         with self.assertRaises(ToolInstallError) as caught:
-            await self.service(**TOOL_URLS).install_tools(lambda step, frac: None)
+            await self.service(**self.tool_urls).install_tools(lambda step, frac: None)
         assert "404" in str(caught.exception)
 
     async def test_connection_failure_hides_the_exception_text(self) -> None:
@@ -345,7 +351,7 @@ class InstallTest(TrailerTestCase):
 
         http = httpx.AsyncClient(transport=httpx.MockTransport(refuse))
         self.addAsyncCleanup(http.aclose)
-        svc = TrailerService(self.tmp / "tools", http, self.settings, **TOOL_URLS)
+        svc = TrailerService(self.tmp / "tools", http, self.settings, **self.tool_urls)
         with self.assertLogs("app.forge.clients.trailers", logging.WARNING) as logs:
             with self.assertRaises(ToolInstallError) as caught:
                 await svc.install_tools(lambda step, frac: None)
@@ -356,7 +362,7 @@ class InstallTest(TrailerTestCase):
 
     async def test_install_twice_at_once_downloads_once(self) -> None:
         self.serve_good_tools()
-        svc = self.service(ytdlp_command=None, **TOOL_URLS)
+        svc = self.service(ytdlp_command=None, **self.tool_urls)
         await asyncio.gather(
             svc.install_tools(lambda s, f: None), svc.install_tools(lambda s, f: None)
         )
@@ -379,6 +385,29 @@ class PureTest(ForgeTestCase):
             "https://www.youtube.com/results?search_query=Fast+%26+Furious+official+trailer"
         )
 
+    def test_blocked_by_windows_they_count_as_not_there(self) -> None:
+        from app.services import media_tools
+
+        class Refused(OSError):
+            winerror = 4551  # Smart App Control's refusal
+
+        media_tools.clear_block()
+        self.addCleanup(media_tools.clear_block)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        tools = Path(folder.name) / "tools"
+        svc = TrailerService(tools, mock.Mock(), mock.Mock())
+        (tools / "ffmpeg" / "bin").mkdir(parents=True)
+        (tools / "ffmpeg" / "bin" / "ffmpeg.exe").write_bytes(b"")
+        (tools / "yt-dlp.exe").write_bytes(b"")
+        assert svc.tools_present() and not svc.blocked
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            media_tools.note_start_error(Refused("x"))
+        assert svc.blocked and not svc.tools_present()
+
     def test_only_the_two_published_https_sources(self) -> None:
-        for url in (YTDLP_URL, YTDLP_SUMS_URL, FFMPEG_URL, FFMPEG_SUMS_URL):
+        for url in (YTDLP_URL, YTDLP_SUMS_URL):
             assert url.startswith("https://github.com/yt-dlp/")
+        # ffmpeg: one pinned release build, checked against the SHA-256 written in the code.
+        assert FFMPEG_URL.startswith("https://github.com/GyanD/codexffmpeg/releases/download/")
+        assert len(FFMPEG_SHA256) == 64

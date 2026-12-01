@@ -302,6 +302,14 @@ NL: dict[str, str] = {
     "Open Prowlarr": "Prowlarr openen",
     # app/ui/torrent_app_status.py
     "✓ {name} found": "✓ {name} gevonden",
+    "Use qBittorrent instead": "In plaats daarvan qBittorrent gebruiken",
+    "AirGrabber installs qBittorrent if it isn't there and sends its downloads to it, so the Downloads page can follow them. Links you click in your browser keep opening in {program}.":
+        "AirGrabber installeert qBittorrent als het er nog niet is en stuurt zijn downloads daarheen, zodat de pagina Downloads ze kan volgen. Links waarop je in je browser klikt, blijven openen in {program}.",
+    "AirGrabber now sends downloads to qBittorrent. Links you click in your browser still open in {program}.":
+        "AirGrabber stuurt downloads nu naar qBittorrent. Links waarop je in je browser klikt, openen nog steeds in {program}.",
+    "Use {program} again": "{program} weer gebruiken",
+    "qBittorrent is set up, but AirGrabber couldn't send its downloads to it, so {program} stays in use.":
+        "qBittorrent is ingesteld, maar AirGrabber kon zijn downloads er niet naartoe sturen, dus {program} blijft in gebruik.",
     "No torrent program found": "Geen torrentprogramma gevonden",
     "Installing… Windows may ask for permission": "Installeren… Windows kan om toestemming vragen",
     "✓ qBittorrent installed": "✓ qBittorrent geïnstalleerd",
@@ -1682,6 +1690,12 @@ NL: dict[str, str] = {
     "Pausing with the space bar shows the pause sign, also while the controls are hidden.":
         "Pauzeren met de spatiebalk toont het pauzeteken, ook als de knoppen verborgen zijn.",
     "The mini player button has a new icon.": "De knop van de minispeler heeft een nieuw pictogram.",
+    "Find subtitles… now also works for a video you opened from Windows Explorer.":
+        "Ondertitels vinden… werkt nu ook voor een video die je vanuit Windows Verkenner opende.",
+    "Settings › Torrent program can use qBittorrent instead of another program, such as Deluge, so Downloads follows them.":
+        "Instellingen › Torrentprogramma kan qBittorrent gebruiken in plaats van bijv. Deluge, zodat Downloads ze volgt.",
+    "Video tools are now a fixed ffmpeg release; if Windows' Smart App Control still blocks them, AirGrabber says so once.":
+        "Videohulpmiddelen zijn nu een vaste ffmpeg-versie; blokkeert Slim app-beheer ze toch, dan zegt AirGrabber dat één keer.",
     "Your shows on a tablet: this week's episodes, the shows you follow and what's still missing.":
         "Je series op een tablet: de afleveringen van deze week, de series die je volgt en wat er nog ontbreekt.",
     "From the tablet you follow or stop following a show, switch its automatic downloads and fetch what's missing.":
@@ -2151,6 +2165,11 @@ NL: dict[str, str] = {
         "AirGrabber haalt de videohulpmiddelen (ffmpeg) voor deze pc nog op, probeer het dus over een paar minuten nog eens.",
     "AirGrabber couldn't get its video tools (ffmpeg) for this PC yet and tries again by itself, so try again later.":
         "AirGrabber kon de videohulpmiddelen (ffmpeg) voor deze pc nog niet ophalen en probeert het zelf opnieuw, probeer het dus later nog eens.",
+    "Windows' Smart App Control blocks AirGrabber's video tools (ffmpeg), so video details, trailers, phone-sized copies and cast sound are off.":
+        "Slim app-beheer van Windows blokkeert de videohulpmiddelen (ffmpeg) van AirGrabber, dus videogegevens, trailers, kopieën op telefoonformaat en castgeluid staan uit.",
+    "ffmpeg: the download doesn't hold ffmpeg and ffprobe.": "ffmpeg: de download bevat geen ffmpeg en ffprobe.",
+    "ffmpeg: the older copy is in use, so it's replaced later.":
+        "ffmpeg: de oudere kopie is in gebruik, dus die wordt later vervangen.",
     "AirGrabber can't reach this video's file from this PC right now, so try again in a moment.":
         "AirGrabber kan het bestand van deze video nu niet bereiken vanaf deze pc, probeer het dus zo nog eens.",
     "Cancel all": "Alles annuleren",

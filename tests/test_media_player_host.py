@@ -841,7 +841,7 @@ class SubtitleTests(HostTestCase):
 
 class LocalFileTests(HostTestCase):
     """A video from Explorer's "Open with" (`play_file`): no Plex at all; its place on this PC
-    (LocalPlaces), the next file of its folder, no Find subtitles."""
+    (LocalPlaces), the next file of its folder, Find subtitles by its name (3.31.0)."""
 
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -886,13 +886,66 @@ class LocalFileTests(HostTestCase):
                     always_subtitles=settings.always_subtitles,
                     carry_audio="",
                     carry_subtitles="",
-                    find_subtitles=False,
                 )
             ],
         )
         self.assertEqual(self.plex_asked(), [])  # no markers, timeline or watched mark
         self.assertEqual(self.status, ["▶ Playing Holiday 2025."])
         self.assert_private(logs.output)
+
+    async def test_find_subtitles_by_the_files_name(self) -> None:
+        from app.forge.models.media import MediaKind, ParsedMedia
+
+        parsed = ParsedMedia(
+            source_name="Lantern.Hill.S01E03.mkv", kind=MediaKind.EPISODE, title="Lantern Hill",
+            year=2024, season=1, episode=3,
+        )
+        process = await self.open(self.e3)
+        self.assertTrue(process.plays()[0].find_subtitles)
+        with (
+            mock.patch.object(media_player, "_parse_name", return_value=parsed),
+            self.assertLogs("app.ui.media_player", "INFO") as logs,
+        ):
+            await self.tell(process, FindSubtitles(language="nl"))
+        assert self.subtitles is not None
+        [(asked, identity, languages)] = self.subtitles.asked
+        self.assertEqual((str(asked), languages), (self.e3, ["nl"]))
+        self.assertEqual(
+            (identity.kind, identity.title, identity.year, identity.tmdb_id, identity.season, identity.episode),
+            ("episode", "Lantern Hill", 2024, None, 1, 3),
+        )
+        self.assertEqual(identity.release, "Lantern.Hill.S01E03.mkv")
+        self.assertEqual(process.sent()[-1], LoadSubtitle(path=self.e3.replace(".mkv", ".nl.srt")))
+        self.assertEqual(self.plex_asked(), [])  # never Plex
+        self.assert_private(logs.output)
+
+    async def test_a_name_that_cant_be_read_is_asked_for_as_it_is(self) -> None:
+        process = await self.open(self.holiday)
+        assert self.subtitles is not None
+        self.subtitles.outcome = "not_found"
+        for trouble in (ImportError("guessit"), None):
+            with self.subTest(trouble):
+                self.subtitles.asked.clear()
+                with mock.patch.object(
+                    media_player, "_parse_name",
+                    side_effect=trouble if trouble is not None else None, return_value=None,
+                ):
+                    await self.tell(process, FindSubtitles(language="en"))
+                identity = self.subtitles.asked[0][1]
+                self.assertEqual(
+                    (identity.kind, identity.title, identity.release),
+                    ("movie", "Holiday 2025", "Holiday 2025.mp4"),
+                )
+                self.assertEqual(
+                    process.sent()[-1],
+                    Notice(text="OpenSubtitles has no subtitles in that language for this video."),
+                )
+
+    async def test_find_subtitles_for_a_file_with_mediaforge_off(self) -> None:
+        process = await self.open(self.holiday)
+        self.subtitles = None
+        await self.tell(process, FindSubtitles(language="en"))
+        self.assertEqual(process.sent()[-1], Notice(text="MediaForge is off, so subtitles can't be found."))
 
     async def test_where_it_was_left_is_asked(self) -> None:
         self.places.remember(self.holiday, 600_000, 5_400_000)

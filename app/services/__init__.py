@@ -126,6 +126,7 @@ class Services:
         "images",
         "library",
         "media_tools",
+        "_stop_blocked_notice",
         "phone",
         "phone_forge",
         "phone_sends",
@@ -323,6 +324,11 @@ class Services:
         # and a copy without them fetches them in the background after its start (`run` from
         # the UI; app/services/media_tools.py). MediaForge's trailers fetch through it too.
         self.media_tools = MediaTools(tools_folder(paths), http)
+        # Windows' Smart App Control refusing them: one `video_tools_blocked` notice (the window
+        # says it in its status bar too); the features that need them say it themselves.
+        self._stop_blocked_notice = self.media_tools.when_blocked(
+            functools.partial(self.notices.post, "video_tools_blocked")
+        )
         # Phone-sized copies of 4K films, made on this PC's graphics card (NVIDIA, Intel, AMD),
         # else its processor, with the video tools' ffmpeg (app/services/phone/copies.py); the
         # phone asks, or Send to phone does. A folder library film's (Downloaded's, beside Plex
@@ -510,6 +516,7 @@ class Services:
         self.folder_library.attach(started.moves)
 
     async def aclose(self) -> None:
+        self._stop_blocked_notice()
         try:
             # What still waits (or runs) is written down for the next start.
             await self.download_queue.aclose()

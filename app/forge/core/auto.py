@@ -132,6 +132,7 @@ from app.forge.models.preset import DEFAULT_PRESETS, Preset, PresetOptions, with
 from app.forge.models.rules import Rule
 from app.forge.models.settings import ForgeSettings
 from app.i18n import N_, t, tn
+from app.services import media_tools
 
 log = logging.getLogger(__name__)
 
@@ -2035,8 +2036,12 @@ class AutoRenamer:
                 # Without the tools no trailer can be fetched: drop the planned ones too,
                 # or the executor would still try (and report a failure) for each.
                 if plan.trailers:
-                    log.info("No trailer: the trailer tools aren't downloaded yet")
-                    self._say(t(TOOLS_NOT_THERE))
+                    if media_tools.blocked():  # Windows' Smart App Control refuses them
+                        log.info("No trailer: Windows blocks the video tools")
+                        self._say(t(media_tools.BLOCKED_TEXT))
+                    else:
+                        log.info("No trailer: the trailer tools aren't downloaded yet")
+                        self._say(t(TOOLS_NOT_THERE))
                 options = plan.options.model_copy(update={"trailer": False})
                 plan = plan.model_copy(update={"options": options, "trailers": ()})
             targets = {f.item_id: f.target for f in plan.files}

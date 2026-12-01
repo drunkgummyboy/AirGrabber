@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from app.models import QBittorrentInstallResult, TorrentApp
+from app.models import QBittorrentInstallResult, RemoteKind, TorrentApp
 from app.services import torrent_app
 from app.services.torrent_app import (
     reinstall_qbittorrent,
@@ -708,6 +708,106 @@ class LinkingInstallTests(unittest.IsolatedAsyncioTestCase):
         linker = windows.linker(QBIT_EXE)
         self.assertIsNone(await TorrentAppService(linker.find).find())
         self.assertEqual(windows.writes, [])
+
+
+class InsteadTests(unittest.IsolatedAsyncioTestCase):
+    """"Use qBittorrent instead" beside another torrent program: installed (never linked),
+    offered only where AirGrabber may be pointed at it, and "Use <it> again"."""
+
+    def service(self, windows: FakeWindows, exe: str, **settings: object) -> TorrentAppService:
+        from app.models import Settings
+        from app.services.settings import SettingsService
+        from tests.test_qbittorrent_local import MemoryRepository
+
+        self.settings = SettingsService(MemoryRepository(), Settings(**settings))  # type: ignore[arg-type]
+        linker = windows.linker(exe)
+        return TorrentAppService(linker.find, linker=linker, settings=self.settings)
+
+    def deluge(self, extra: dict[tuple[str, str, str], str] | None = None) -> FakeWindows:
+        return FakeWindows(
+            {("HKCR", r"magnet\shell\open\command", ""): UTORRENT_COMMAND, **(extra or {})}
+        )
+
+    async def test_offered_only_where_airgrabber_may_be_pointed_at_it(self) -> None:
+        from app.models import DownloadMode
+
+        windows = self.deluge()
+        service = self.service(windows, UTORRENT_EXE, download_mode=DownloadMode.APP, setup_done=True)
+        app = await service.find()
+        assert app is not None and app.name != "qBittorrent"
+        self.assertTrue(service.may_use_qbittorrent_instead(app))
+        self.assertIsNone(service.instead_of(app))
+        self.assertFalse(service.may_use_qbittorrent_instead(None))
+        self.assertFalse(service.may_use_qbittorrent_instead(TorrentApp(name="qBittorrent")))
+        await self.settings.update(download_mode=DownloadMode.FOLDER)  # the user's own folder
+        self.assertFalse(service.may_use_qbittorrent_instead(app))
+        await self.settings.update(
+            download_mode=DownloadMode.REMOTE,
+            remote_kind=RemoteKind.QBITTORRENT,
+            remote_url="http://192.168.1.20:8080",
+            remote_username="admin",
+        )  # a NAS / other computer
+        self.assertFalse(service.may_use_qbittorrent_instead(app))
+        self.assertIsNone(service.instead_of(app))
+        await self.settings.update(remote_url="http://127.0.0.1:50123", remote_username="airgrabber")
+        self.assertEqual(service.instead_of(app), app.name)  # AirGrabber's own, instead of it
+        self.assertFalse(service.may_use_qbittorrent_instead(app))
+        await service.use_windows_program_again()
+        current = self.settings.current
+        self.assertIs(current.download_mode, DownloadMode.APP)
+        self.assertEqual(current.remote_url, "http://127.0.0.1:50123")  # nothing else changed
+        self.assertIsNone(service.instead_of(app))
+        self.assertTrue(service.may_use_qbittorrent_instead(app))
+        self.assertEqual(windows.writes, [])
+
+    async def test_installed_without_linking_it(self) -> None:
+        present: set[str] = set()
+        windows = self.deluge()
+
+        async def winget(*args: object, **kwargs: object) -> FakeProcess:
+            windows.add(QBIT5_INSTALL)
+            present.add(QBIT_EXE)
+            return FakeProcess(0)
+
+        self.enterContext(mock.patch.object(sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(shutil, "which", return_value=r"C:\winget.exe"))
+        spawn = mock.AsyncMock(side_effect=winget)
+        self.enterContext(mock.patch.object(asyncio, "create_subprocess_exec", spawn))
+        from app.models import Settings
+        from app.services.settings import SettingsService
+        from tests.test_qbittorrent_local import MemoryRepository
+
+        settings = SettingsService(MemoryRepository(), Settings())  # type: ignore[arg-type]
+        linker = QBittorrentLinker(
+            windows.read,
+            windows.write,
+            lambda path: path in present or path == UTORRENT_EXE,
+            windows.notify,
+            {},
+        )
+        service = TorrentAppService(linker.find, linker=linker, settings=settings)
+        self.assertIs(await service.install_for_airgrabber(), Result.INSTALLED)
+        spawn.assert_awaited_once()
+        self.assertEqual(windows.writes, [])  # Windows keeps opening links with the other one
+        app = await service.find()
+        assert app is not None
+        self.assertNotEqual(app.name, "qBittorrent")
+        self.assertIs(await service.install_for_airgrabber(), Result.INSTALLED)
+        spawn.assert_awaited_once()  # there already: no winget again
+
+    async def test_a_failed_winget_says_why(self) -> None:
+        self.enterContext(mock.patch.object(sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(shutil, "which", return_value=r"C:\winget.exe"))
+        spawn = mock.AsyncMock(return_value=FakeProcess(0x8A15000F))  # no internet
+        self.enterContext(mock.patch.object(asyncio, "create_subprocess_exec", spawn))
+        service = self.service(self.deluge(), UTORRENT_EXE)
+        self.assertIs(await service.install_for_airgrabber(), Result.OFFLINE)
+        spawn = mock.AsyncMock(return_value=FakeProcess(0))  # "done", yet nothing there
+        self.enterContext(mock.patch.object(asyncio, "create_subprocess_exec", spawn))
+        self.assertIs(await service.install_for_airgrabber(), Result.FAILED)
+        self.assertIs(
+            await TorrentAppService(lambda: None).install_for_airgrabber(), Result.FAILED
+        )
 
 
 class SetupQBittorrentEntryTests(unittest.TestCase):

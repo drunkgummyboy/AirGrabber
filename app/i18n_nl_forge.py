@@ -462,9 +462,9 @@ NL: dict[str, str] = {
     "Review them": "Nakijken",
     "Use top results": "Bovenste resultaten nemen",
     "Download trailer tools?": "Trailerhulpmiddelen downloaden?",
-    "Trailers need two free tools, yt-dlp and ffmpeg (about 110 MB, downloaded once from their "
+    "Trailers need two free tools, yt-dlp and ffmpeg (about 140 MB, downloaded once from their "
     "official GitHub pages and checked before use).":
-        "Voor trailers zijn twee gratis hulpmiddelen nodig, yt-dlp en ffmpeg (ongeveer 110 MB, "
+        "Voor trailers zijn twee gratis hulpmiddelen nodig, yt-dlp en ffmpeg (ongeveer 140 MB, "
         "één keer gedownload van hun officiële GitHub-pagina's en gecontroleerd voor gebruik).",
     "Skip trailers": "Trailers overslaan",
     "Couldn't install the trailer tools: {reason}":

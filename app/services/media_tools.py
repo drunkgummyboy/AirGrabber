@@ -6,13 +6,25 @@ background after its start (`MediaTools.run`, spawned from the main window), try
 RETRY_AFTER_S while it runs, and at the next start. When they are there, nothing happens.
 
 They live in `AppPaths.forge / "tools"` (never under `app/`): `yt-dlp.exe`, and `ffmpeg/bin/`
-(ffmpeg.exe, ffprobe.exe and their DLLs). Away from Windows (the Docker image) ffmpeg and ffprobe
-come with the system (the image's own, pinned when it is built: `ffmpeg_bin`), and only yt-dlp,
-which goes stale fast, is fetched there: its Linux build, checked the same way. Each comes from its published HTTPS source on GitHub
-(yt-dlp's own releases; yt-dlp's FFmpeg-Builds, the shared GPL build), about 110 MB together, and
-is kept only when it matches its published SHA-256 sum (INTEGRATION.md D12). MediaForge's trailers
-(app/forge/clients/trailers.py), the phone-sized copies and the Cast streams use them. The
-trailers' fetch is this one: one lock per tools folder keeps two from fetching at once.
+(ffmpeg.exe, ffprobe.exe) with `ffmpeg/build.txt` naming the build. Away from Windows (the Docker
+image) ffmpeg and ffprobe come with the system (the image's own, pinned when it is built:
+`ffmpeg_bin`), and only yt-dlp, which goes stale fast, is fetched there: its Linux build, checked
+the same way. Each comes from its published HTTPS source on GitHub: yt-dlp's own releases, kept
+only when it matches its published SHA-256 sum (INTEGRATION.md D12), and ffmpeg as one pinned
+release build (FFMPEG_BUILD: gyan.dev's static "essentials" build of a numbered FFmpeg release,
+from its GitHub mirror), kept only when it matches the SHA-256 written here. A pinned file never
+changes, so Windows' Smart App Control can come to know it; a nightly build (what 3.30 and before
+fetched, a new file every day) it never knows, and blocks. A copy holding another build gets this
+one in its place (the old one is used until then). MediaForge's trailers
+(app/forge/clients/trailers.py), its video check (app/forge/core/file_check.py), the phone-sized
+copies and the Cast streams use them. The trailers' fetch is this one: one lock per tools folder
+keeps two from fetching at once.
+
+Windows' application control (Smart App Control, App Control for Business) may still refuse to
+start them: whoever starts one tells `note_start_error` / `note_exit`, and from then on, for this
+run, they count as blocked (`blocked()`): nothing starts them again, so Windows doesn't keep
+saying so, and the features that need them say BLOCKED_TEXT (the window's status bar and the
+`video_tools_blocked` notice say it once, `when_blocked`). A new build put in place tries again.
 
 Logs never give a URL, a path or an exception's text.
 """
@@ -64,13 +76,16 @@ def ytdlp_asset(*, windows: bool, machine: str) -> str:
 
 YTDLP_URL = _YTDLP_LATEST + ytdlp_asset(windows=WINDOWS, machine=platform.machine())
 YTDLP_SUMS_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
+# ffmpeg 9.1, gyan.dev's "essentials" build (static: ffmpeg.exe and ffprobe.exe, no DLLs; with
+# libx265, NVENC, AMF, Quick Sync through libvpl, AAC and MP4), from gyan.dev's GitHub mirror. Its
+# SHA-256 is the one gyan.dev and GitHub both publish for it (checked 2026-11-30). Another build:
+# change all three, and the copies holding this one get the new one in its place.
+FFMPEG_BUILD = "9.1-essentials"
 FFMPEG_URL = (
-    "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/"
-    "ffmpeg-master-latest-win64-gpl-shared.zip"
+    "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
 )
-FFMPEG_SUMS_URL = (
-    "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/checksums.sha256"
-)
+FFMPEG_SHA256 = "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd"
+BUILD_FILE = "build.txt"  # in the ffmpeg folder: which build is there
 CHUNK = 1024 * 1024
 # MediaForge waited up to 60 s per read for the tools (the shared client's own is 10 s).
 TOOL_TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=60.0)
@@ -86,12 +101,94 @@ TOOLS_NOT_YET_TEXT = N_(
     "so try again later."
 )
 
+BLOCKED_TEXT = N_(
+    "Windows' Smart App Control blocks AirGrabber's video tools (ffmpeg), so video details, "
+    "trailers, phone-sized copies and cast sound are off."
+)
+# How Windows' application control refuses a program: at its start (OSError.winerror:
+# ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION, ERROR_ACCESS_DISABLED_BY_POLICY), or, for a DLL it
+# loads, as the exit status (STATUS_SYSTEM_INTEGRITY_POLICY_VIOLATION, STATUS_INVALID_IMAGE_HASH,
+# STATUS_ACCESS_DISABLED_BY_POLICY_*).
+BLOCKED_WINERRORS = frozenset({4551, 1260})
+BLOCKED_EXIT_STATUSES = frozenset(
+    {0xC0E90002, 0xC0000428, 0xC0000361, 0xC0000362, 0xC0000363, 0xC0000364}
+)
+
 type Progress = Callable[[str, float], None]
 
 
 class ToolInstallError(Exception):
     """yt-dlp or ffmpeg couldn't be downloaded or didn't match its published checksum (its text
     is translated and names no address)."""
+
+
+# -- blocked by Windows (this run) -------------------------------------------------------------
+
+_blocked = False
+_block_listeners: list[Callable[[], object]] = []
+
+
+def blocked() -> bool:
+    """Windows' application control refused a video tool this run: nothing starts them again."""
+    return _blocked
+
+
+def note_start_error(exc: BaseException) -> bool:
+    """A tool couldn't start: True when it was Windows' application control (then blocked)."""
+    code = getattr(exc, "winerror", None)
+    if isinstance(exc, OSError) and code in BLOCKED_WINERRORS:
+        _mark(f"start refused, {code}")
+        return True
+    return False
+
+
+def note_exit(code: int | None) -> bool:
+    """A tool ended with `code`: True when that was Windows refusing one of its DLLs."""
+    if not code:
+        return False
+    status = code & 0xFFFFFFFF
+    if status in BLOCKED_EXIT_STATUSES:
+        _mark(f"exit status 0x{status:08X}")
+        return True
+    return False
+
+
+def when_blocked(listener: Callable[[], object]) -> Callable[[], None]:
+    """`listener()` once they count as blocked (at once when they do already); the result
+    stops it."""
+    _block_listeners.append(listener)
+    if _blocked:
+        _call(listener)
+
+    def stop() -> None:
+        if listener in _block_listeners:
+            _block_listeners.remove(listener)
+
+    return stop
+
+
+def clear_block() -> None:
+    """A new build is in place (and tests): they may be tried again."""
+    global _blocked
+    _blocked = False
+
+
+def _mark(kind: str) -> None:
+    global _blocked
+    if _blocked:
+        return
+    _blocked = True
+    # The kind only: never the program's path.
+    log.warning("Video tools: Windows' application control blocks them (%s); not tried again", kind)
+    for listener in list(_block_listeners):
+        _call(listener)
+
+
+def _call(listener: Callable[[], object]) -> None:
+    try:
+        listener()
+    except Exception as exc:
+        log.warning("Video tools: a block listener failed (%s)", type(exc).__name__)
 
 
 def tools_folder(paths: AppPaths) -> Path:
@@ -124,16 +221,43 @@ def _sha256(path: Path) -> str:
 
 
 def _extract_bin(zip_path: Path, target: Path) -> None:
-    """Keep only <top>/bin/* from the ffmpeg build."""
+    """Keep only <top>/bin/* from the ffmpeg build (not ffplay, which nothing here uses)."""
     with zipfile.ZipFile(zip_path) as z:
         for info in z.infolist():
             parts = PurePosixPath(info.filename).parts
-            if len(parts) == 3 and parts[1] == "bin" and not info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                part = target / f"{parts[2]}.part"  # a start cut short leaves no half a program
-                with z.open(info) as src, part.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                os.replace(part, target / parts[2])
+            if len(parts) != 3 or parts[1] != "bin" or info.is_dir():
+                continue
+            if parts[2].lower().startswith("ffplay"):
+                continue
+            target.mkdir(parents=True, exist_ok=True)
+            part = target / f"{parts[2]}.part"  # a start cut short leaves no half a program
+            with z.open(info) as src, part.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+            os.replace(part, target / parts[2])
+
+
+def _build_in(folder: Path) -> str | None:
+    """The build an ffmpeg folder holds (None: none named; 3.30 and before wrote none)."""
+    try:
+        return (folder / BUILD_FILE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+
+
+def _put_in_place(new: Path, folder: Path) -> None:
+    """The new ffmpeg folder where the old one was; the old one only goes once the new one is
+    there. Raises OSError (the old one in use: it stays)."""
+    old = folder.with_name(folder.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if folder.exists():
+        os.replace(folder, old)
+    try:
+        os.replace(new, folder)
+    except OSError:
+        if old.exists() and not folder.exists():
+            os.replace(old, folder)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
 
 
 def _make_runnable(path: Path) -> None:
@@ -172,14 +296,16 @@ class MediaTools:
         ytdlp_url: str = YTDLP_URL,
         ytdlp_sums_url: str = YTDLP_SUMS_URL,
         ffmpeg_url: str = FFMPEG_URL,
-        ffmpeg_sums_url: str = FFMPEG_SUMS_URL,
+        ffmpeg_sha256: str = FFMPEG_SHA256,
+        ffmpeg_build: str = FFMPEG_BUILD,
         retry_after_s: float = RETRY_AFTER_S,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         """`tools_dir`: `AppPaths.forge / "tools"`. The rest: for tests."""
         self._tools = tools_dir
         self._http = http
-        self._urls = (ytdlp_url, ytdlp_sums_url, ffmpeg_url, ffmpeg_sums_url)
+        self._urls = (ytdlp_url, ytdlp_sums_url)
+        self._ffmpeg = (ffmpeg_url, ffmpeg_sha256.lower(), ffmpeg_build)
         self._retry_after_s = retry_after_s
         self._sleep = sleep
         self._failed = False  # the last background try failed (until the next one)
@@ -198,12 +324,21 @@ class MediaTools:
         return ffmpeg_bin(self._tools)
 
     def present(self) -> bool:
-        """yt-dlp, ffmpeg and ffprobe are all there."""
-        return (
-            self.ytdlp.is_file()
-            and (self.ffmpeg_bin / FFMPEG).is_file()
-            and (self.ffmpeg_bin / FFPROBE).is_file()
-        )
+        """yt-dlp, ffmpeg and ffprobe are all there (whichever ffmpeg build)."""
+        return self.ytdlp.is_file() and self._ffmpeg_there()
+
+    def _ffmpeg_there(self) -> bool:
+        return (self.ffmpeg_bin / FFMPEG).is_file() and (self.ffmpeg_bin / FFPROBE).is_file()
+
+    def _ffmpeg_current(self) -> bool:
+        """ffmpeg is this release's build (away from Windows: the system's, always)."""
+        if not WINDOWS:
+            return True
+        return self._ffmpeg_there() and _build_in(self._tools / "ffmpeg") == self._ffmpeg[2]
+
+    def complete(self) -> bool:
+        """Present, with this release's ffmpeg build: nothing to fetch."""
+        return self.ytdlp.is_file() and self._ffmpeg_current()
 
     @property
     def busy(self) -> bool:
@@ -212,8 +347,15 @@ class MediaTools:
         return held is not None and held[1].locked()
 
     def missing_text(self) -> str:
-        """What a feature that needs them says while they aren't there (translated)."""
+        """What a feature that needs them says while they aren't there, or Windows blocks them
+        (translated)."""
+        if blocked():
+            return t(BLOCKED_TEXT)
         return t(TOOLS_NOT_YET_TEXT if self._failed and not self.busy else TOOLS_COMING_TEXT)
+
+    def when_blocked(self, listener: Callable[[], object]) -> Callable[[], None]:
+        """`when_blocked` (this run's, whichever copy of the tools noticed)."""
+        return when_blocked(listener)
 
     def when_fetched(self, listener: Callable[[], Awaitable[None]]) -> None:
         """`listener()` once the background fetch (`run`) finds them there after they were
@@ -223,10 +365,11 @@ class MediaTools:
     # -- fetching ----------------------------------------------------------------------------
 
     async def ensure(self, on_progress: Progress = _quiet) -> bool:
-        """Fetch them unless they are all there: True when this call fetched them. Raises
-        ToolInstallError (nothing half-fetched left)."""
+        """Fetch what isn't there (yt-dlp; ffmpeg, or this release's build of it): True when
+        this call fetched something. Raises ToolInstallError (nothing half-fetched left; an
+        older ffmpeg build stays until the new one is in its place)."""
         async with _lock_for(self._tools):
-            if await asyncio.to_thread(self.present):
+            if await asyncio.to_thread(self.complete):
                 on_progress("done", 1.0)
                 return False
             await self._install(on_progress)
@@ -234,11 +377,15 @@ class MediaTools:
             return True
 
     async def run(self) -> None:
-        """After AirGrabber's start (spawned on the loop): fetch them when they're missing; a
-        failure tries again every RETRY_AFTER_S while AirGrabber runs. Never raises."""
-        if await asyncio.to_thread(self.present):
+        """After AirGrabber's start (spawned on the loop): fetch them when they're missing (or
+        ffmpeg is another build); a failure tries again every RETRY_AFTER_S while AirGrabber
+        runs. Never raises."""
+        if await asyncio.to_thread(self.complete):
             return
-        log.info("Video tools missing: fetching them")
+        if await asyncio.to_thread(self.present):
+            log.info("Video tools: another ffmpeg build is there, fetching this release's")
+        else:
+            log.info("Video tools missing: fetching them")
         while True:
             try:
                 await self.ensure()
@@ -295,6 +442,11 @@ class MediaTools:
         expected = sha256_for(await self._sums(sums_url, step), name)
         if expected is None:
             raise ToolInstallError(t("{step}: no published checksum for {name}", step=step, name=name))
+        await self._fetch_pinned(url, expected, dest, step, on_progress)
+
+    async def _fetch_pinned(
+        self, url: str, expected: str, dest: Path, step: str, on_progress: Progress
+    ) -> None:
         part = dest.with_name(dest.name + ".part")
         try:
             await self._download(url, part, step, on_progress)
@@ -305,36 +457,59 @@ class MediaTools:
             part.unlink(missing_ok=True)
 
     async def _install(self, on_progress: Progress) -> None:
-        ytdlp_url, ytdlp_sums, ffmpeg_url, ffmpeg_sums = self._urls
+        ytdlp_url, ytdlp_sums = self._urls
         self._tools.mkdir(parents=True, exist_ok=True)
+        fetched_ytdlp = False
+        new = self._tools / "ffmpeg.new"
         try:
             try:
-                await self._fetch_verified(ytdlp_url, ytdlp_sums, self.ytdlp, "yt-dlp", on_progress)
+                if not await asyncio.to_thread(self.ytdlp.is_file):
+                    await self._fetch_verified(
+                        ytdlp_url, ytdlp_sums, self.ytdlp, "yt-dlp", on_progress
+                    )
+                    fetched_ytdlp = True
+                    if not WINDOWS:
+                        await asyncio.to_thread(_make_runnable, self.ytdlp)
                 if not WINDOWS:
-                    await asyncio.to_thread(_make_runnable, self.ytdlp)
                     if not await asyncio.to_thread(self.present):  # ffmpeg is the system's
                         raise ToolInstallError(t("ffmpeg isn't installed on this system."))
                     log.info("Video tools fetched")
                     return
-                zip_path = self._tools / "ffmpeg.zip"
-                try:
-                    await self._fetch_verified(
-                        ffmpeg_url, ffmpeg_sums, zip_path, "ffmpeg", on_progress
-                    )
-                    await asyncio.to_thread(_extract_bin, zip_path, self.ffmpeg_bin)
-                finally:
-                    zip_path.unlink(missing_ok=True)
+                if not await asyncio.to_thread(self._ffmpeg_current):
+                    await self._install_ffmpeg(new, on_progress)
             except httpx.HTTPError as exc:
                 # Never the exception's text: it may hold the address.
                 log.warning("Video tools: download failed (%s)", type(exc).__name__)
                 raise ToolInstallError(t("Download failed: could not reach GitHub.")) from None
         except ToolInstallError:
             log.warning("Video tools couldn't be fetched")
-            self.ytdlp.unlink(missing_ok=True)
-            if WINDOWS:  # elsewhere ffmpeg is the system's: never removed
-                shutil.rmtree(self._tools / "ffmpeg", ignore_errors=True)
+            if fetched_ytdlp and not await asyncio.to_thread(self._ffmpeg_there):
+                self.ytdlp.unlink(missing_ok=True)  # a first fetch leaves nothing half there
+            shutil.rmtree(new, ignore_errors=True)  # an older ffmpeg build stays
             raise
         log.info("Video tools fetched")
+
+    async def _install_ffmpeg(self, new: Path, on_progress: Progress) -> None:
+        """This release's ffmpeg build into `ffmpeg/`, in place of whatever was there."""
+        url, sha256, build = self._ffmpeg
+        await asyncio.to_thread(shutil.rmtree, new, True)  # a start cut short
+        zip_path = self._tools / "ffmpeg.zip"
+        try:
+            await self._fetch_pinned(url, sha256, zip_path, "ffmpeg", on_progress)
+            await asyncio.to_thread(_extract_bin, zip_path, new / "bin")
+        finally:
+            zip_path.unlink(missing_ok=True)
+        if not ((new / "bin" / FFMPEG).is_file() and (new / "bin" / FFPROBE).is_file()):
+            raise ToolInstallError(t("ffmpeg: the download doesn't hold ffmpeg and ffprobe."))
+        await asyncio.to_thread((new / BUILD_FILE).write_text, build + "\n", "utf-8")
+        try:
+            await asyncio.to_thread(_put_in_place, new, self._tools / "ffmpeg")
+        except OSError as exc:  # the type only: its text holds the path
+            log.warning("Video tools: the older ffmpeg couldn't be replaced (%s)", type(exc).__name__)
+            raise ToolInstallError(
+                t("ffmpeg: the older copy is in use, so it's replaced later.")
+            ) from None
+        clear_block()  # a new build: worth a try again
 
 
 async def fetch_once(paths: AppPaths, *, http: httpx.AsyncClient | None = None) -> int:

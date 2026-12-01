@@ -481,9 +481,11 @@ class ForgeServices:
 
     def fetch_trailer_tools(self) -> None:
         """Get yt-dlp and ffmpeg in the background when a preset wants trailers and they aren't
-        there (the owner's decision: no question first, about 110 MB once). A failure is said in
+        there (the owner's decision: no question first, about 140 MB once). A failure is said in
         Activity; the next start, or the question on Forge, tries again."""
         if self._closed or self._tools_task is not None or self.trailers.tools_present():
+            return
+        if self.trailers.blocked:  # there, but Windows refuses them: nothing to fetch
             return
         self._tools_task = asyncio.get_running_loop().create_task(
             self._fetch_trailer_tools(), name="forge-trailer-tools"

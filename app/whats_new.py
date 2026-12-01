@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.31.0": (
+        N_("Find subtitles… now also works for a video you opened from Windows Explorer."),
+        N_("Settings › Torrent program can use qBittorrent instead of another program, such as Deluge, so Downloads follows them."),
+        N_("Video tools are now a fixed ffmpeg release; if Windows' Smart App Control still blocks them, AirGrabber says so once."),
+    ),
     "3.30.0": (
         N_("Settings › Pages › Spotlight can hide the spotlight: only the top row with search and the buttons stays."),
         N_("The mini player stops growing at a sensible size and sits flush against the edge of the screen."),

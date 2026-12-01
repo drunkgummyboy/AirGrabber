@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import tempfile
 import unittest
 from unittest import mock
@@ -446,6 +447,23 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(copies.available)
         self.assertEqual(copies.encoder, "nvenc")
         self.assertFalse(await copies.tools_arrived())  # once
+
+    async def test_blocked_by_windows_it_says_so(self) -> None:
+        from app.services import media_tools
+
+        class Refused(OSError):
+            winerror = 4551  # Smart App Control's refusal
+
+        media_tools.clear_block()
+        self.addCleanup(media_tools.clear_block)
+        copies = self.copies(missing_text=lambda: "blocked by Windows")
+        await copies.start()
+        self.assertTrue(copies.available)
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            media_tools.note_start_error(Refused("x"))
+        self.assertFalse(copies.available)  # hello's `phone_copies`
+        reply = await self.ask(copies, "POST", "/v1/phone-copies", key="501", kind="movie")
+        self.assertEqual((reply.status, reply.body["message"]), (409, "blocked by Windows"))
 
     async def test_bad_requests(self) -> None:
         copies = self.copies()

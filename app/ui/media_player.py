@@ -46,8 +46,11 @@ Plex, the network or AirGrabber's settings happens here, on the loop
   single-instance mailbox; docs/player/2026-11-14-open-with-design.md). It never reaches Plex:
   no markers, timeline or watched mark. Where it was left is kept on this PC (`places`,
   app/services/local_files.py's LocalPlaces: Resume / Start over asked), the next file of its
-  folder by SxxEyy plays on WantNext, hand-picked languages carry on within the folder, and its
-  menu has no Find subtitles. "Play in: VLC" doesn't apply (the user chose this player).
+  folder by SxxEyy plays on WantNext, and hand-picked languages carry on within the folder. Find
+  subtitles works for it too (3.31.0): MediaForge's service finds it by its movie hash, then by
+  what its file name says (`_file_identity`: MediaForge's parser, guessit; just the name when
+  that can't read it); the subtitle is saved beside it and no run records it. "Play in: VLC"
+  doesn't apply (the user chose this player).
   `on_idle` says no player window is open any more (a start for such a file then leaves).
 - `FindSubtitles` asks MediaForge's subtitle service (`forge_subtitles`) and sends `LoadSubtitle`
   with the file it saved beside the video, else a `Notice` in plain words. `AlwaysPick` is stored
@@ -117,6 +120,7 @@ from app.ui import palettes, theme
 from app.ui.tasks import spawn
 
 if TYPE_CHECKING:  # Forge's types only: nothing of Forge is imported at the start
+    from app.forge.models.media import ParsedMedia
     from app.forge.models.subtitles import SubtitleFetch, SubtitleIdentity
     from app.forge.runtime import ForgeRuntime
 
@@ -157,6 +161,7 @@ FILE_GONE_TEXT = N_("That video isn't there any more.")
 FINDING_FILE_TEXT = N_("Finding the file…")
 NOT_A_VIDEO_TEXT = N_("That isn't a video file.")
 FOLDER_TIMEOUT_S = 10.0  # a file from Explorer: its folder's listing (the next file) by then
+PARSE_TIMEOUT_S = 20.0  # a file from Explorer: its name read (guessit's first run builds its rules)
 
 Fallback = Literal["no_engine", "not_started"]
 _WHY: dict[tuple[Fallback, str], str] = {
@@ -493,7 +498,7 @@ class MediaPlayerHost:
 
     def play_file(self, path: str) -> None:
         """Play a video file from Explorer's "Open with" (main.py --play): no Plex; where it was
-        left on this PC, the next file of its folder, no Find subtitles. From a Tk callback."""
+        left on this PC, the next file of its folder, Find subtitles by its name. From a Tk callback."""
         self._start_local(path, from_next=False)
 
     @property
@@ -800,7 +805,6 @@ class MediaPlayerHost:
             always_subtitles=settings.always_subtitles,
             carry_audio=carry[1] if carry else "",
             carry_subtitles=carry[2] if carry else "",
-            find_subtitles=False,
         )
         session = _Session(
             title=PlexTitle(kind="movie", key="", title=name),
@@ -1173,28 +1177,25 @@ class MediaPlayerHost:
         log.info("Player: Always pick for %s changed", message.kind)
 
     async def _find_subtitles(self, window: _Window, session: _Session, language: str) -> None:
-        if session.local:  # its menu has no Find subtitles: a player from before asked
-            await _send(window.process, Notice(text=t(SUBTITLES_UNAVAILABLE_TEXT)))
-            return
         text: str | None = None
+        logged = "a file from Explorer" if session.local else logged_key(session.video.key)
         found: str | None = None
         finder = await self._subtitles()
         if finder is None:
-            log.info(
-                "Player: subtitles for %s: MediaForge is off", logged_key(session.video.key)
-            )
+            log.info("Player: subtitles for %s: MediaForge is off", logged)
             text = t(FORGE_OFF_TEXT)
         else:
             try:
-                fetched = await finder.fetch(
-                    Path(session.path), _identity(session), [language]
+                identity = (
+                    await _file_identity(session.path) if session.local else _identity(session)
                 )
+                fetched = await finder.fetch(Path(session.path), identity, [language])
             except Exception as exc:  # it never raises for OpenSubtitles or the folder
                 log.warning("Player: subtitles failed (%s)", type(exc).__name__)
                 text = t(SUBTITLES_FAILED_TEXT)
             else:
                 outcome = str(fetched.outcome)
-                log.info("Player: subtitles for %s: %s", logged_key(session.video.key), outcome)
+                log.info("Player: subtitles for %s: %s", logged, outcome)
                 if outcome in ("saved", "partly", "already"):
                     found = await asyncio.to_thread(subtitle_file, session.path, language)
                 text = None if found else _subtitle_text(outcome, fetched.message)
@@ -1264,6 +1265,44 @@ def _identity(session: _Session) -> SubtitleIdentity:
         episode=session.video.episode if episode else None,
         release=PureWindowsPath(session.path).name,
     )
+
+
+async def _file_identity(path: str) -> SubtitleIdentity:
+    """What OpenSubtitles finds a file from Explorer by: what its name says (MediaForge's parser,
+    in a thread within PARSE_TIMEOUT_S), else just its name as a film's title. Its movie hash goes
+    first anyway (ForgeSubtitles' search). Never raises."""
+    from app.forge.models.media import MediaKind
+    from app.forge.models.subtitles import SubtitleIdentity
+
+    name = PureWindowsPath(path).name
+    plain = SubtitleIdentity(kind=MediaKind.MOVIE, title=PureWindowsPath(path).stem, release=name)
+    try:
+        parsed = await asyncio.wait_for(asyncio.to_thread(_parse_name, name), PARSE_TIMEOUT_S)
+    except TimeoutError:
+        log.info("Player: a file name wasn't read in time; its name alone is asked for")
+        return plain
+    except Exception as exc:  # guessit missing or broken: the name alone
+        log.info("Player: a file name couldn't be read (%s)", type(exc).__name__)
+        return plain
+    if parsed is None or not parsed.title:
+        return plain
+    episode = parsed.kind is MediaKind.EPISODE
+    return SubtitleIdentity(
+        kind=parsed.kind,
+        title=parsed.title,
+        year=parsed.year,
+        season=parsed.season if episode else None,
+        episode=parsed.episode if episode else None,
+        release=name,
+    )
+
+
+def _parse_name(name: str) -> ParsedMedia | None:
+    """MediaForge's reading of a file name (guessit, an optional package: None without it).
+    Blocking: through `asyncio.to_thread`."""
+    from app.forge.core.parser import parse_filename, parser_ready
+
+    return parse_filename(name) if parser_ready() else None
 
 
 def _subtitle_text(outcome: str, message: str) -> str:

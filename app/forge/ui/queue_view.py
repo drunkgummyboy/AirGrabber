@@ -98,7 +98,7 @@ from typing import TYPE_CHECKING, Any, Concatenate
 
 import customtkinter as ctk
 
-from app.forge.clients.trailers import ToolInstallError
+from app.forge.clients.trailers import BLOCKED_TEXT, ToolInstallError
 from app.forge.core import fsops
 from app.forge.core.auto import (
     TOOLS_NOT_THERE,
@@ -2178,6 +2178,9 @@ class QueueView(ctk.CTkFrame):
         if not any(self.choice_for(i).options.trailer for i in items):
             return True
         without = False
+        if trailers.blocked:  # Windows' Smart App Control refuses them: no question
+            self._say(t(BLOCKED_TEXT), level=logging.WARNING)
+            return without
         if trailers.installing:  # Forge's start is fetching them: no question, no waiting
             self._say(t(TOOLS_NOT_THERE), level=logging.INFO)
             return without
@@ -2186,7 +2189,7 @@ class QueueView(ctk.CTkFrame):
             answer = await self.ask(
                 t("Download trailer tools?"),
                 t(
-                    "Trailers need two free tools, yt-dlp and ffmpeg (about 110 MB, downloaded "
+                    "Trailers need two free tools, yt-dlp and ffmpeg (about 140 MB, downloaded "
                     "once from their official GitHub pages and checked before use)."
                 ),
                 [download, t("Skip trailers")],
@@ -2384,7 +2387,8 @@ class QueueView(ctk.CTkFrame):
             i.watched is not None and self.choice_for(i).options.trailer
             for i in self._pending(only)
         ):
-            self.services.activity.say(t(TOOLS_NOT_THERE))
+            blocked = self.services.trailers.blocked
+            self.services.activity.say(t(BLOCKED_TEXT if blocked else TOOLS_NOT_THERE))
         items = self._pending(only)
         left = [
             i for i in items if i.watched is None and self._move_route(i) == (True, None)

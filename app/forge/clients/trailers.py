@@ -2,8 +2,10 @@
 
 MediaForge's `api/trailers.py` on AirGrabber's shared httpx client. The tools live in
 `AppPaths.forge / "tools"`; fetching them is AirGrabber's (app/services/media_tools.py: their two
-published HTTPS sources, each checked against its published SHA-256 sums, INTEGRATION.md D12),
-which also fetches them by itself after an install or update. This is not AirGrabber's trailer
+HTTPS sources on GitHub, yt-dlp checked against its published SHA-256 sums and ffmpeg's pinned
+build against the SHA-256 written there, INTEGRATION.md D12), which also fetches them by itself
+after an install or update. While Windows blocks them (`media_tools.blocked`) they count as not
+there, and nothing starts them again this run. This is not AirGrabber's trailer
 player: it saves a trailer file next to a renamed movie.
 """
 
@@ -27,8 +29,10 @@ from app.forge.core.settings import ForgeSettingsService
 from app.forge.models.plan import PlannedTrailer
 from app.i18n import t
 from app.services.media_tools import (
+    BLOCKED_TEXT,
     FFMPEG,
-    FFMPEG_SUMS_URL,
+    FFMPEG_BUILD,
+    FFMPEG_SHA256,
     FFMPEG_URL,
     YTDLP,
     YTDLP_SUMS_URL,
@@ -36,13 +40,17 @@ from app.services.media_tools import (
     MediaTools,
     Progress,
     ToolInstallError,
+    blocked,
     ffmpeg_bin,
+    note_exit,
+    note_start_error,
     sha256_for,
 )
 from app.services.tmdb import TMDBError
 
 __all__ = [
-    "FFMPEG_SUMS_URL",
+    "BLOCKED_TEXT",
+    "FFMPEG_SHA256",
     "FFMPEG_URL",
     "FORMAT",
     "YTDLP_SUMS_URL",
@@ -88,7 +96,8 @@ class TrailerService:
         ytdlp_url: str = YTDLP_URL,
         ytdlp_sums_url: str = YTDLP_SUMS_URL,
         ffmpeg_url: str = FFMPEG_URL,
-        ffmpeg_sums_url: str = FFMPEG_SUMS_URL,
+        ffmpeg_sha256: str = FFMPEG_SHA256,
+        ffmpeg_build: str = FFMPEG_BUILD,
         activity: ActivityFeed | None = None,
         season_trailer: Callable[[int, int], Awaitable[str | None]] | None = None,
     ) -> None:
@@ -105,7 +114,8 @@ class TrailerService:
             ytdlp_url=ytdlp_url,
             ytdlp_sums_url=ytdlp_sums_url,
             ffmpeg_url=ffmpeg_url,
-            ffmpeg_sums_url=ffmpeg_sums_url,
+            ffmpeg_sha256=ffmpeg_sha256,
+            ffmpeg_build=ffmpeg_build,
         )
 
     @property
@@ -120,8 +130,16 @@ class TrailerService:
         return self._command or [str(self._ytdlp)]
 
     def tools_present(self) -> bool:
+        """yt-dlp and ffmpeg are there, and Windows doesn't block them (`blocked`)."""
+        if blocked():
+            return False
         has_ytdlp = self._command is not None or self._ytdlp.exists()
         return has_ytdlp and (self._ffmpeg_bin / FFMPEG).exists()
+
+    @property
+    def blocked(self) -> bool:
+        """Windows' application control refused the video tools this run (BLOCKED_TEXT)."""
+        return blocked()
 
     # --- first-use install ----------------------------------------------------------------
 
@@ -146,13 +164,18 @@ class TrailerService:
 
     async def _run(self, args: Sequence[str]) -> int:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = await asyncio.create_subprocess_exec(
-            *self._base_command(),
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-            creationflags=flags,
-        )
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *self._base_command(),
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                creationflags=flags,
+            )
+        except OSError as exc:
+            if not note_start_error(exc):  # Windows blocking it: said once, never again
+                raise
+            return -1
         try:
             await asyncio.wait_for(proc.communicate(), DOWNLOAD_TIMEOUT_S)
         except TimeoutError:
@@ -167,9 +190,12 @@ class TrailerService:
         if proc.returncode:
             # Only the exit code: yt-dlp's own output names addresses and the user's folders.
             log.warning("yt-dlp failed (exit code %s)", proc.returncode)
+            note_exit(proc.returncode)
         return proc.returncode or 0
 
     async def maybe_update(self) -> None:
+        if blocked():
+            return
         if time.time() - self._settings.current.ytdlp_checked_at < UPDATE_INTERVAL_S:
             return
         await self._run(["-U"])
@@ -210,7 +236,8 @@ class TrailerService:
         args += ["-o", f"{stem}.%(ext)s", await self._source(trailer)]
 
         try:
-            if await self._run(args) != 0:
+            # Blocked by Windows (now or this run): the search link below, nothing started.
+            if not blocked() and await self._run(args) != 0 and not blocked():
                 await self._run(["-U"])  # YouTube changes often; a fresh yt-dlp usually fixes it
                 await self._run(args)
         except asyncio.CancelledError:

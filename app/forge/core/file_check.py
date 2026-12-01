@@ -169,7 +169,8 @@ class FileCheck:
         self._understood = understood
 
     def available(self) -> bool:
-        return self._ffprobe.exists()
+        """ffprobe is there, and Windows doesn't block it (`media_tools.blocked`)."""
+        return not media_tools.blocked() and self._ffprobe.exists()
 
     async def probe(self, video: Path) -> Probe | None:
         """ffprobe's reading of `video`; None without ffprobe, or when it fails."""
@@ -191,7 +192,8 @@ class FileCheck:
                 creationflags=flags,
             )
         except OSError as exc:
-            log.warning("ffprobe couldn't start: %s", type(exc).__name__)
+            if not media_tools.note_start_error(exc):  # Windows' block: logged there, once
+                log.warning("ffprobe couldn't start: %s", type(exc).__name__)
             return None
         try:
             output, _ = await asyncio.wait_for(proc.communicate(), PROBE_TIMEOUT_S)
@@ -205,7 +207,8 @@ class FileCheck:
             await asyncio.shield(proc.wait())
             raise
         if proc.returncode:
-            log.info("ffprobe couldn't read a video (exit code %s)", proc.returncode)
+            if not media_tools.note_exit(proc.returncode):
+                log.info("ffprobe couldn't read a video (exit code %s)", proc.returncode)
             return None
         return read_probe(output.decode("utf-8", "replace"))
 

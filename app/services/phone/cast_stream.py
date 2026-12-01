@@ -50,7 +50,14 @@ from urllib.parse import parse_qsl
 from app.i18n import N_, t
 from app.models.plex import LibraryKind, PlexTitle, PlexVideo
 from app.services.folder_library.playing import canonical_item, logged_key
-from app.services.media_tools import FFMPEG, FFPROBE, TOOLS_COMING_TEXT
+from app.services.media_tools import (
+    FFMPEG,
+    FFPROBE,
+    TOOLS_COMING_TEXT,
+    blocked,
+    note_exit,
+    note_start_error,
+)
 from app.services.phone.library import TIMED_OUT
 from app.services.phone.play_links import (
     PAUSE_S,
@@ -269,13 +276,17 @@ Run = Callable[[Sequence[str], float], Awaitable[tuple[int, bytes]]]
 
 
 async def _spawn(args: Sequence[str]) -> asyncio.subprocess.Process:
-    return await asyncio.create_subprocess_exec(
-        *args,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        creationflags=_NO_WINDOW,
-    )
+    try:
+        return await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=_NO_WINDOW,
+        )
+    except OSError as exc:
+        note_start_error(exc)  # Windows blocking the video tools: not tried again this run
+        raise
 
 
 async def _start(args: Sequence[str]) -> Process:
@@ -400,8 +411,9 @@ class CastStreams:
 
     @property
     def available(self) -> bool:
-        """The video tools' ffmpeg and ffprobe are there (`/v1/hello`'s `cast_sound`)."""
-        return self._ffmpeg.is_file() and self._ffprobe.is_file()
+        """The video tools' ffmpeg and ffprobe are there and Windows doesn't block them
+        (`/v1/hello`'s `cast_sound`)."""
+        return not blocked() and self._ffmpeg.is_file() and self._ffprobe.is_file()
 
     @property
     def streams(self) -> int:
@@ -521,7 +533,7 @@ class CastStreams:
     async def quick_probe(self, path: Path) -> Probed | None:
         """What a quick ffprobe (QUICK_PROBE_S) says of the file (a play link's codecs); None
         without the video tools, or when it couldn't say in time."""
-        if not self._ffprobe.is_file():
+        if blocked() or not self._ffprobe.is_file():
             return None
         return await self._probed(path, QUICK_PROBE_S, "Play link")
 
@@ -537,6 +549,7 @@ class CastStreams:
         except OSError as exc:
             log.warning("%s: ffprobe didn't start (%s)", what, type(exc).__name__)
             return None
+        note_exit(code)
         probed: Probed | None = None
         if code == 0:
             with contextlib.suppress(ValueError):

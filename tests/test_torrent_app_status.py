@@ -28,6 +28,7 @@ from app.ui import theme
 from app.ui import torrent_app_status as tas
 from app.ui.torrent_app_status import (
     DEFAULT_APPS_URL,
+    INSTEAD_BUTTON_TEXT,
     LOOK_SWITCH_TEXT,
     INSTALL_PROBLEM_TEXTS,
     LOOK_WAITING_TEXT,
@@ -53,6 +54,27 @@ class LookTests(unittest.TestCase):
         self.assertIs(found_status(QBIT, QUIET), TorrentStatus.READY)
         self.assertIs(found_status(QBIT, NOISY), TorrentStatus.SETUP_NEEDED)
         self.assertIs(found_status(QBIT, None), TorrentStatus.SETUP_NEEDED)  # unreadable: offer it
+        # AirGrabber uses its qBittorrent instead of the program Windows has: qBittorrent's state.
+        deluge = TorrentApp(name="Deluge")
+        self.assertIs(found_status(deluge, QUIET, instead=True), TorrentStatus.READY)
+        self.assertIs(found_status(deluge, NOISY, instead=True), TorrentStatus.SETUP_NEEDED)
+
+    def test_another_program_and_qbittorrent_instead(self) -> None:
+        found = torrent_look(TorrentStatus.FOUND, "Deluge", may_switch=True)
+        self.assertEqual(found.text, "✓ Deluge found")
+        self.assertTrue(found.instead_button)
+        self.assertFalse(torrent_look(TorrentStatus.FOUND, "Deluge").instead_button)
+        ready = torrent_look(TorrentStatus.READY, instead="Deluge")
+        self.assertEqual(ready.text, "✓ qBittorrent is installed and ready")
+        self.assertEqual(
+            ready.reason,
+            "AirGrabber now sends downloads to qBittorrent. Links you click in your browser still "
+            "open in Deluge.",
+        )
+        self.assertTrue(ready.back_button)
+        self.assertFalse(ready.retry_button)
+        self.assertFalse(torrent_look(TorrentStatus.READY).back_button)
+        self.assertEqual(INSTEAD_BUTTON_TEXT, "Use qBittorrent instead")
 
     def test_after_a_setup_try(self) -> None:
         self.assertIs(setup_status(QBittorrentSetupResult.DONE), TorrentStatus.READY)
@@ -149,6 +171,13 @@ class FakeTorrentApp:
         self.look = look
         self.look_answers = list(look_answers or [QBittorrentSetupResult.DONE])
         self.look_calls: list[bool] = []
+        # "Use qBittorrent instead": offered (`may_switch`); whether a setup points AirGrabber at
+        # it (`points`); the program it is used instead of once it does (`instead`).
+        self.may_switch = False
+        self.points = True
+        self.instead: str | None = None
+        self.instead_installs = 0
+        self.back = 0
 
     async def qbittorrent_look(self) -> bool | None:
         return self.look
@@ -180,7 +209,26 @@ class FakeTorrentApp:
 
     async def set_up_qbittorrent(self) -> QBittorrentSetupResult:
         self.setups += 1
-        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        done = answer in (QBittorrentSetupResult.DONE, QBittorrentSetupResult.ALREADY)
+        if done and self.points and self.app is not None and self.app.name != "qBittorrent":
+            self.instead = self.app.name
+            self.state = QUIET
+        return answer
+
+    def instead_of(self, app: TorrentApp | None) -> str | None:
+        return self.instead
+
+    def may_use_qbittorrent_instead(self, app: TorrentApp | None) -> bool:
+        return self.may_switch and self.instead is None
+
+    async def install_for_airgrabber(self) -> QBittorrentInstallResult:
+        self.instead_installs += 1
+        return self.installs.pop(0) if len(self.installs) > 1 else self.installs[0]
+
+    async def use_windows_program_again(self) -> None:
+        self.back += 1
+        self.instead = None
 
 
 class WidgetTests(unittest.IsolatedAsyncioTestCase):
@@ -273,6 +321,61 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
         await self.until(lambda: widget.status is TorrentStatus.READY)
         self.assertEqual(service.reinstalls, [False, False])  # the same choice again
         self.assertEqual(service.install_calls, 0)
+
+    async def test_use_qbittorrent_instead_and_back(self) -> None:
+        deluge = TorrentApp(name="Deluge")
+        service = FakeTorrentApp(deluge)
+        service.may_switch = True
+        widget = TorrentAppStatus(self.root, torrent_app=service, wraplength=400, reinstall=True)  # type: ignore[arg-type]
+        widget.pack()
+        widget.refresh()
+        await self.until(lambda: widget.status is TorrentStatus.FOUND)
+        self.assertTrue(widget._instead_button.winfo_manager())
+        self.assertFalse(self.reinstall_shows(widget))
+        widget._instead_button.invoke()
+        await self.until(lambda: widget.status is TorrentStatus.READY)
+        self.assertEqual((service.instead_installs, service.setups, service.install_calls), (1, 1, 0))
+        self.assertEqual(service.app, deluge)  # Windows' own choice stays
+        self.assertEqual(
+            widget._reason.cget("text"),
+            "AirGrabber now sends downloads to qBittorrent. Links you click in your browser still "
+            "open in Deluge.",
+        )
+        self.assertEqual(widget._back_button.cget("text"), "Use Deluge again")
+        self.assertTrue(widget._back_button.winfo_manager())
+        self.assertTrue(self.reinstall_shows(widget))  # an AirGrabber qBittorrent
+        self.assertFalse(widget._instead_button.winfo_manager())
+        widget._back_button.invoke()
+        await self.until(lambda: widget.status is TorrentStatus.FOUND)
+        self.assertEqual(service.back, 1)
+        self.assertTrue(widget._instead_button.winfo_manager())
+        self.assertFalse(widget._back_button.winfo_manager())
+
+    async def test_use_qbittorrent_instead_says_why_not(self) -> None:
+        service = FakeTorrentApp(
+            TorrentApp(name="Deluge"), installed=QBittorrentInstallResult.OFFLINE
+        )
+        service.may_switch = True
+        widget = self.status(service)
+        widget.refresh()
+        await self.until(lambda: widget.status is TorrentStatus.FOUND)
+        widget.use_instead()
+        await self.until(lambda: widget.status is TorrentStatus.FAILED)
+        self.assertEqual(
+            widget._reason.cget("text"),
+            "Windows couldn't download it. Check your internet connection, then try again.",
+        )
+        service.installs = [QBittorrentInstallResult.INSTALLED]
+        service.points = False  # its setup couldn't point AirGrabber at it
+        widget._retry_button.invoke()  # "Use qBittorrent instead" again, not the plain install
+        await self.until(lambda: service.setups == 1 and widget.status is TorrentStatus.FOUND)
+        self.assertEqual((service.instead_installs, service.install_calls), (2, 0))
+        self.assertEqual(
+            widget._reason.cget("text"),
+            "qBittorrent is set up, but AirGrabber couldn't send its downloads to it, so Deluge "
+            "stays in use.",
+        )
+        self.assertTrue(widget._instead_button.winfo_manager())
 
     async def test_a_set_up_qbittorrent_is_ready(self) -> None:
         widget = self.status(FakeTorrentApp(QBIT, QUIET))

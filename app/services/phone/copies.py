@@ -60,7 +60,14 @@ from typing import TYPE_CHECKING, Any, Literal
 from app.i18n import N_, t
 from app.models.plex import PlexFilmFile
 from app.services.folder_library.playing import canonical_item, parse_item
-from app.services.media_tools import FFMPEG, FFPROBE, TOOLS_COMING_TEXT
+from app.services.media_tools import (
+    FFMPEG,
+    FFPROBE,
+    TOOLS_COMING_TEXT,
+    blocked,
+    note_exit,
+    note_start_error,
+)
 from app.services.phone.server import (
     FileReply,
     Reply,
@@ -319,13 +326,17 @@ _QUIET = (
 
 
 async def _start(args: Sequence[str]) -> asyncio.subprocess.Process:
-    return await asyncio.create_subprocess_exec(
-        *args,
-        stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        creationflags=_QUIET,
-    )
+    try:
+        return await asyncio.create_subprocess_exec(
+            *args,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            creationflags=_QUIET,
+        )
+    except OSError as exc:
+        note_start_error(exc)  # Windows blocking the video tools: not tried again this run
+        raise
 
 
 async def _run(args: Sequence[str], timeout_s: float) -> tuple[int, bytes]:
@@ -339,6 +350,7 @@ async def _run(args: Sequence[str], timeout_s: float) -> tuple[int, bytes]:
             process.kill()
         await process.wait()
         return -1, b""
+    note_exit(process.returncode)
     return process.returncode or 0, out
 
 
@@ -478,7 +490,9 @@ class PhoneCopies:
         return self._encoder
 
     def _tools_there(self) -> bool:
-        return self._ffmpeg.is_file() and self._ffprobe.is_file()
+        """ffmpeg and ffprobe are there, and Windows doesn't block them (then `missing_text`
+        says so)."""
+        return not blocked() and self._ffmpeg.is_file() and self._ffprobe.is_file()
 
     def routes(self) -> dict[tuple[str, str], Route]:
         return {

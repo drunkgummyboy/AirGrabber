@@ -71,6 +71,7 @@ from app.services.download_queue import QueuedDownload
 from app.services.profiles import ProfileChange
 from app.services.background import start_background
 from app.services.program_guard import CaughtProgram, caught_notice
+from app.services.media_tools import BLOCKED_TEXT
 from app.services.stuck_downloads import StuckWatch
 from app.services.missing import MAX_PER_RUN
 from app.services.auto_download import GIVE_UP_AFTER
@@ -146,6 +147,7 @@ _UPDATE_CHECK_DELAY_S = 5  # let the pages load first
 STUCK_SWAP_TEXT = N_("{title} stopped moving: AirGrabber is fetching another release")
 IMDB_TITLE_URL = "https://www.imdb.com/title/{}/"
 _CAUGHT_STATUS_MS = 60_000  # a download removed for holding a program: its line stays a minute
+_BLOCKED_STATUS_MS = 60_000  # Windows blocking the video tools: said once, for a minute
 _DOWNLOAD_STATUS_MS = 10_000  # how long a one-click download's result stays in the status bar
 _DETAILS_WAIT_S = 5.0  # a one-click movie download waits this long for TMDB details (IMDb id)
 _UPDATE_STATUS_MS = 10_000  # how long "… is ready" / "Updated to …" stay in the status bar
@@ -630,6 +632,11 @@ class MainWindow(AsyncCTk, ctk.CTk):
         # A magnet's download that held a program, removed by the magnet guard: told, and
         # downloaded again without that release.
         self._unsubscribe_caught = services.program_guard.subscribe(self._on_program_caught)
+        # Windows' Smart App Control refusing the video tools (app/services/media_tools.py):
+        # the status bar says so once; nothing starts them again this run.
+        self._unsubscribe_blocked = services.media_tools.when_blocked(
+            lambda: self._report(t(BLOCKED_TEXT), _BLOCKED_STATUS_MS)
+        )
         # The automatic downloads: a tray notification (or the status bar) per event.
         self._auto_throttle = AutoNoticeThrottle()
         self._unsubscribe_auto = services.auto_download.subscribe(self._on_auto_event)
@@ -741,6 +748,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
         self._unsubscribe_tray()
         self._unsubscribe_stuck()
         self._unsubscribe_caught()
+        self._unsubscribe_blocked()
         self._unsubscribe_auto()
         self._unsubscribe_backup()
         self._unsubscribe_profiles()

@@ -865,12 +865,12 @@ function Enable-ForgeMenu([string]$Python) {
 }
 
 function Install-VideoTools([string]$Python) {
-    # The video tools (ffmpeg, ffprobe and yt-dlp, about 110 MB from their GitHub pages, each
+    # The video tools (ffmpeg, ffprobe and yt-dlp, about 140 MB from their GitHub pages, each
     # checked against its published checksum) for MediaForge's trailers and the phone's copies,
     # fetched by AirGrabber itself (main.py --fetch-tools, app/services/media_tools.py: exit code
     # 0 = there). Never fails the install: AirGrabber tries again by itself after it starts.
     $ErrorActionPreference = 'Continue'  # see Test-Python
-    Write-Step 'Getting the video tools (ffmpeg, about 110 MB, so this can take a few minutes)'
+    Write-Step 'Getting the video tools (ffmpeg, about 140 MB, so this can take a few minutes)'
     $code = 1
     try {
         & $Python (Join-Path $InstallDir 'main.py') --fetch-tools 2>$null | Out-Host

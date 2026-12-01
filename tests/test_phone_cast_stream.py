@@ -450,6 +450,25 @@ class PlexLinkTests(PlexTestCase):
         reply = await self.ask({"video": FOLDER_FILM_KEY}, cast)
         self.assertEqual(reply.body, {"error": "no_ffmpeg", "message": "tried again later"})
 
+    async def test_blocked_by_windows_it_says_so(self) -> None:
+        from app.services import media_tools
+
+        class Refused(OSError):
+            winerror = 4551  # Smart App Control's refusal
+
+        media_tools.clear_block()
+        self.addCleanup(media_tools.clear_block)
+        self.assertTrue(self.cast.available)
+        with self.assertLogs("app.services.media_tools", logging.WARNING):
+            media_tools.note_start_error(Refused("x"))
+        self.assertFalse(self.cast.available)  # hello's `cast_sound`
+        cast = CastStreams(
+            self.plex, self.playback, self.tools, missing_text=lambda: "blocked by Windows"
+        )
+        reply = await self.ask({"video": FOLDER_FILM_KEY}, cast)
+        self.assertEqual(reply.body, {"error": "no_ffmpeg", "message": "blocked by Windows"})
+        self.assertIsNone(await self.cast.quick_probe(self.root / "film.mkv"))
+
     async def test_no_plex(self) -> None:
         await self.settings.update(plex_token="")
         reply = await self.ask({"video": "3001"})

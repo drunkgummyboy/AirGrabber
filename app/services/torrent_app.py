@@ -14,7 +14,15 @@ Program Files folders) and links it: it writes per-user keys under HKCU\\Softwar
 `association_values`) and tells the shell. Only when no other torrent program is set: never over
 another live program, never over Windows' own choice (UserChoice, which it never touches), never
 in HKLM. Linking runs from the service's `find` (the welcome and Settings), after installing
-with winget and from main.py `--setup-qbittorrent`. The reader, writer, file check and shell
+with winget and from main.py `--setup-qbittorrent`.
+
+With another torrent program set (Deluge, µTorrent, ...), "Use qBittorrent instead" (the owner,
+3.31.0) installs qBittorrent when it isn't there (`install_for_airgrabber`: winget, never linked,
+so Windows keeps opening links with that program), then its setup points AirGrabber at its Web UI
+(app/services/qbittorrent_local.py), only where that may happen (`may_use_qbittorrent_instead`:
+APP mode or a new install, never over a NAS / folder the user chose). `instead_of` names the
+program AirGrabber uses qBittorrent instead of; "Use <it> again" (`use_windows_program_again`)
+goes back to APP mode and changes nothing else. The reader, writer, file check and shell
 notification are injectable so tests never touch the real registry. On other platforms nothing
 is detected, linked or installed.
 """
@@ -36,6 +44,7 @@ from pathlib import PureWindowsPath
 
 from app.i18n import t
 from app.models import (
+    DownloadMode,
     QBittorrentInstallResult,
     QBittorrentSetupResult,
     QBittorrentState,
@@ -662,6 +671,69 @@ class TorrentAppService:
         self, progress: Callable[[str], None] | None = None
     ) -> QBittorrentInstallResult:
         return await install_qbittorrent(progress, self._find, self._linker)
+
+    # -- qBittorrent instead of another torrent program ----------------------------------------
+
+    def instead_of(self, app: TorrentApp | None) -> str | None:
+        """The torrent program Windows opens links with (`app`) when AirGrabber sends its
+        downloads to its own qBittorrent instead of it (REMOTE, `set_up_by_airgrabber`); else
+        None."""
+        if app is None or app.name == QBITTORRENT or self._settings is None:
+            return None
+        current = self._settings.current
+        if current.download_mode is DownloadMode.REMOTE and qbittorrent_local.set_up_by_airgrabber(
+            current
+        ):
+            return app.name
+        return None
+
+    def may_use_qbittorrent_instead(self, app: TorrentApp | None) -> bool:
+        """Whether "Use qBittorrent instead" is offered: Windows opens links with another
+        program (`app`), AirGrabber doesn't use qBittorrent instead of it already, and its setup
+        may point AirGrabber at qBittorrent (APP mode, or a new install: `may_point_here`;
+        never over a NAS / folder the user chose)."""
+        if app is None or app.name == QBITTORRENT or self._settings is None:
+            return False
+        if self._linker is None or self.instead_of(app) is not None:
+            return False
+        current = self._settings.current
+        return qbittorrent_local.may_point_here(current, fresh=not current.setup_done)
+
+    async def install_for_airgrabber(
+        self, progress: Callable[[str], None] | None = None
+    ) -> QBittorrentInstallResult:
+        """"Use qBittorrent instead", first part: qBittorrent installed with winget when it
+        isn't there (Windows shows a UAC prompt), never linked: Windows keeps opening magnet
+        links and .torrent files with the program it has. INSTALLED once qbittorrent.exe is
+        there; else why not (as `install_qbittorrent`). The caller sets it up (which points
+        AirGrabber at it). Only winget's exit code is logged."""
+        linker = self._linker
+        if linker is None:
+            return QBittorrentInstallResult.FAILED
+        if await _installed(linker):
+            return QBittorrentInstallResult.INSTALLED
+
+        def started() -> None:
+            if progress is not None:
+                progress(t("Installing qBittorrent…"))
+
+        problem = await _run_winget(WINGET_COMMAND, started)
+        if problem is not None:
+            return problem
+        if not await _installed(linker):
+            log.info("winget ended, but qBittorrent isn't there")
+            return QBittorrentInstallResult.FAILED
+        log.info("qBittorrent installed beside another torrent program (not linked)")
+        return QBittorrentInstallResult.INSTALLED
+
+    async def use_windows_program_again(self) -> None:
+        """"Use <program> again": AirGrabber opens each download in Windows' torrent program
+        again (APP mode). Nothing else changes: qBittorrent, its Web UI and AirGrabber's login
+        for it stay, so "Use qBittorrent instead" points AirGrabber back at it at once."""
+        if self._settings is None:
+            return
+        await self._settings.update(download_mode=DownloadMode.APP)
+        log.info("Downloads open in Windows' torrent program again")
 
     async def reinstall_qbittorrent(
         self, *, clean: bool, progress: Callable[[str], None] | None = None
