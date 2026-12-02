@@ -23,6 +23,7 @@ import webbrowser
 import dataclasses
 from datetime import UTC, date, datetime
 import logging
+import os
 import time
 import tkinter as tk
 from collections.abc import Awaitable, Callable, Sequence
@@ -35,7 +36,7 @@ import customtkinter as ctk
 from async_tkinter_loop.mixins import AsyncCTk
 
 from app import APP_NAME, __version__
-from app.i18n import N_, month_short, number, t
+from app.i18n import N_, month_short, number, t, tn
 from app.models import (
     DownloadsOverview,
     AutoDownloaded,
@@ -72,6 +73,7 @@ from app.services.profiles import ProfileChange
 from app.services.background import start_background
 from app.services.program_guard import CaughtProgram, caught_notice
 from app.services.media_tools import BLOCKED_TEXT
+from app.services import store_python
 from app.services.stuck_downloads import StuckWatch
 from app.services.missing import MAX_PER_RUN
 from app.services.auto_download import GIVE_UP_AFTER
@@ -147,6 +149,10 @@ _UPDATE_CHECK_DELAY_S = 5  # let the pages load first
 STUCK_SWAP_TEXT = N_("{title} stopped moving: AirGrabber is fetching another release")
 IMDB_TITLE_URL = "https://www.imdb.com/title/{}/"
 _CAUGHT_STATUS_MS = 60_000  # a download removed for holding a program: its line stays a minute
+_STORE_PYTHON_STATUS_MS = 60_000  # the Microsoft Store's Python, said once: for a minute
+_REPORT_STATUS_MS = 120_000  # reports from friends arrived: two minutes
+REPORT_ARRIVED = N_("A report from a friend arrived")
+REPORTS_ARRIVED = N_("{n} reports from friends arrived")
 _BLOCKED_STATUS_MS = 60_000  # Windows blocking the video tools: said once, for a minute
 _DOWNLOAD_STATUS_MS = 10_000  # how long a one-click download's result stays in the status bar
 _DETAILS_WAIT_S = 5.0  # a one-click movie download waits this long for TMDB details (IMDb id)
@@ -182,6 +188,7 @@ _OFF_PAGE_SETTINGS = frozenset(
         "get_started_shown",
         "auto_update",
         "last_run_version",
+        "store_python_told",  # the Microsoft Store's Python, said once
         "keep_in_tray",
         "tray_notice_shown",
         "start_with_windows",
@@ -637,6 +644,8 @@ class MainWindow(AsyncCTk, ctk.CTk):
         self._unsubscribe_blocked = services.media_tools.when_blocked(
             lambda: self._report(t(BLOCKED_TEXT), _BLOCKED_STATUS_MS)
         )
+        # Reports sent to the developer arrived (the developer's PC only): said, with the folder.
+        services.report_drop.when_received(self._on_reports_received)
         # The automatic downloads: a tray notification (or the status bar) per event.
         self._auto_throttle = AutoNoticeThrottle()
         self._unsubscribe_auto = services.auto_download.subscribe(self._on_auto_event)
@@ -918,6 +927,10 @@ class MainWindow(AsyncCTk, ctk.CTk):
             on_checked=self._show_library_checked,
             # Continue watching above the tabs, and ▶ Play on its cards and on hover.
             continue_watching=self._services.plex_library.continue_watching,
+            continue_actions=self._services.plex_library,  # its cards' ⋯ menu
+            # A film Plex got wrong: "Fix match", picked from TMDB's film search.
+            fix_match=self._services.plex_library.fix_match,
+            search_films=lambda words: self._services.discovery.search_movies(words, limit=8),
             play=Play(self._services.playback, self.player, self.set_status),
             # The folder library's files it couldn't recognise, and "Tidy up in MediaForge".
             unrecognised=self._unrecognised_files,
@@ -931,6 +944,10 @@ class MainWindow(AsyncCTk, ctk.CTk):
         )
         # A video stopped (or was marked watched) in the player: Plex's row changes.
         self.player.on_stopped = self._on_player_stopped
+        # A Continue watching card marked watched or taken off, here or from a device: the same.
+        self._services.plex_library.on_continue_change(self._on_player_stopped)
+        # Plex's cards changed on their own (late film looks, Plex checked after a Fix match).
+        self._services.plex_library.on_page_change(self._on_library_page_changed)
         # MediaForge's page goes in here at its first visit (ForgeHost.open).
         self._forge_holder = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
 
@@ -994,6 +1011,13 @@ class MainWindow(AsyncCTk, ctk.CTk):
         self._plex_loader.grid_remove()
         self._version_tip = add_tooltip(self._version_label, "")  # the update badge's
 
+    def _on_library_page_changed(self) -> None:
+        """Plex's film cards changed (PlexLibraryService.on_page_change): the Library page is
+        read again, quietly, while it shows; else at its next showing."""
+        self._library_view.invalidate()
+        if self._mode is Mode.LIBRARY:
+            self._library_view.refresh_quietly()
+
     def _on_player_stopped(self) -> None:
         """Plex took a stopped video: the Library page's Continue watching read again while it
         is on screen (else it is read when the page shows)."""
@@ -1044,6 +1068,21 @@ class MainWindow(AsyncCTk, ctk.CTk):
         log.info("Swapping a stuck download (grab %s)", entry.record.id)
         self._report(t(STUCK_SWAP_TEXT, title=entry.title), _DOWNLOAD_STATUS_MS)
         self._download_entry_again(entry, True, avoid=avoid)
+
+    def _on_reports_received(self, count: int, folder: Path) -> None:
+        """Reports from friends arrived (app/services/report_drop.py): the status bar with "Open
+        the folder", and a tray notification."""
+        text = tn(REPORT_ARRIVED, REPORTS_ARRIVED, count)
+        try:
+            self.set_status(
+                text,
+                clear_after_ms=_REPORT_STATUS_MS,
+                action=(t("Open the folder"), lambda: _open_folder(folder)),
+            )
+        except tk.TclError:
+            return  # the window is going
+        if self.tray.running:
+            self.tray.notify(APP_NAME, text)
 
     def _on_program_caught(self, caught: CaughtProgram) -> None:
         """A magnet's download held a program and was removed from the torrent program (app/
@@ -1208,14 +1247,18 @@ class MainWindow(AsyncCTk, ctk.CTk):
 
     def _open_plex_film(self, title: PlexTitle) -> None:
         """A Library film card: its info window (TMDB; "Send to phone" in it while there is a
-        phone to send to), else its IMDb page."""
-        if title.tmdb_id is not None:
+        phone to send to; for a film Plex got wrong, TMDB's best guess, `guess_tmdb_id`), else
+        its IMDb page, else for a film Plex got wrong "Fix match in Plex…"."""
+        film_id = title.tmdb_id if title.tmdb_id is not None else title.guess_tmdb_id
+        if film_id is not None:
             spawn(
-                self._movie_windows.open_movie_id(title.tmdb_id, send=self._phone_send(title)),
+                self._movie_windows.open_movie_id(film_id, send=self._phone_send(title)),
                 name="library-film",
             )
         elif title.imdb_id is not None:
             webbrowser.open(IMDB_TITLE_URL.format(title.imdb_id))
+        elif title.needs_fix:
+            self._library_view.fix_match(title)
 
     # -- navigation --------------------------------------------------------------------------
 
@@ -2007,6 +2050,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             forge=self._services.forge,
             folder_library=self._services.folder_library,
             problem_reports=self._services.problem_reports,
+            report_drop=self._services.report_drop,
             server_move=server_move.shown(self._services.server_move),  # None: hidden
             library_setup=self._services.library_setup,
             section=section,
@@ -2170,8 +2214,23 @@ class MainWindow(AsyncCTk, ctk.CTk):
             self.set_status(notice, clear_after_ms=_UPDATE_STATUS_MS)
         notes = None if first_run or went_back else whats_new(last_run, __version__)
         await settings.update(last_run_version=__version__)
+        await self._tell_store_python()
         if notes is not None and self.winfo_exists():
             self._show_whats_new(notes)
+
+    async def _tell_store_python(self) -> None:
+        """The Microsoft Store's Python, said once (status bar and tray): what it can't do for
+        other programs, and how to install AirGrabber again (Settings › Updates & backup keeps
+        saying it while it is true)."""
+        settings = self._services.settings
+        if not store_python.tell_once(settings.current.store_python_told):
+            return
+        text = t(store_python.STORE_PYTHON_TEXT)
+        self.set_status(text, clear_after_ms=_STORE_PYTHON_STATUS_MS)
+        if self.tray.running:
+            self.tray.notify(t(store_python.STORE_PYTHON_TITLE), text)
+        await settings.update(store_python_told=True)
+        log.info("The Microsoft Store's Python: said once")
 
     def _show_whats_new(self, notes: WhatsNew) -> None:
         """The "What's new" dialog; when started hidden in the tray, once the window opens."""
@@ -2319,3 +2378,10 @@ class MainWindow(AsyncCTk, ctk.CTk):
         """Errors raised inside synchronous Tk callbacks (Tk would otherwise print them)."""
         log.error("Unhandled error in UI callback", exc_info=(exc, val, tb))
         self._report_task_error(val)
+
+
+def _open_folder(folder: Path) -> None:
+    """Explorer at `folder` (the reports from friends)."""
+    from app.forge.ui.file_browser import open_explorer  # light; not at AirGrabber's start
+
+    open_explorer(Path(os.path.realpath(folder)), select=False)

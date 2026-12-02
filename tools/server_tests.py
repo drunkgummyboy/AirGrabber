@@ -12,11 +12,16 @@ tests that skip themselves away from Windows.
 
 `--without-window-packages` hides those packages first, so this PC can run what the image would
 (the CI's Linux leg installs only requirements-server.txt and needs no flag).
+
+Each test gets at most TEST_LIMIT_S (`--test-limit`; 0: none): one that runs longer has every thread's
+stack written out (faulthandler, the test's own frame among them) and the run ends there with exit code 1,
+so a hang fails in minutes instead of at the CI job's timeout (the Linux leg's first runs, 2026-12-01).
 """
 
 from __future__ import annotations
 
 import argparse
+import faulthandler
 import re
 import importlib.abc
 import importlib.machinery
@@ -31,6 +36,8 @@ WINDOW_PACKAGES = frozenset(
     {"customtkinter", "async_tkinter_loop", "pystray", "webview", "vlc", "tkinter", "_tkinter"}
 )
 
+
+TEST_LIMIT_S = 300.0  # one test, at most (a hang ends the run with every thread's stack)
 
 _WINDOW_MODULE = re.compile(r"module '(app\.ui|app\.forge\.ui)(\.[\w.]+)?' has no attribute")
 _MISSING = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
@@ -92,7 +99,19 @@ def needs_window(error: BaseException | None) -> bool:
 
 
 class _ServerResult(unittest.TextTestResult):
-    """A test that needed the window's packages is a skip, not an error."""
+    """A test that needed the window's packages is a skip, not an error. Each test runs under
+    `limit_s` (faulthandler's watchdog: past it, every thread's stack and exit code 1)."""
+
+    limit_s = TEST_LIMIT_S
+
+    def startTest(self, test: unittest.TestCase) -> None:  # noqa: N802
+        if self.limit_s > 0:
+            faulthandler.dump_traceback_later(self.limit_s, exit=True)
+        super().startTest(test)
+
+    def stopTest(self, test: unittest.TestCase) -> None:  # noqa: N802
+        faulthandler.cancel_dump_traceback_later()
+        super().stopTest(test)
 
     def addError(self, test: unittest.TestCase, err: Any) -> None:  # noqa: N802
         if needs_window(err[1]):
@@ -119,7 +138,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--without-window-packages", action="store_true")
     parser.add_argument("--list-left-out", action="store_true", help="name the modules left out")
+    parser.add_argument(
+        "--test-limit", type=float, default=TEST_LIMIT_S, help="seconds one test may take (0: none)"
+    )
     args = parser.parse_args(argv)
+    _ServerResult.limit_s = args.test_limit
     if args.without_window_packages:
         hide_window_packages()
     suite, left_out = server_suite()

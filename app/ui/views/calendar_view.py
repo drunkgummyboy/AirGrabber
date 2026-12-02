@@ -10,7 +10,7 @@ on one day share a stack card (app/ui/calendar_stack.py: `stack_entries`); the p
 which stacks are unfolded for the session, so a reload (a sync, a settings change, a grab) keeps
 them open.
 
-Suggestions (💡): every day gets its best-ranked one; then each week row's quieter days get
+Suggestions (✦): every day gets its best-ranked one; then each week row's quieter days get
 more, best first, as many as fit within the row's tallest day (`extra_suggestions`), so the
 grid looks fuller without growing. A show is suggested once a week row (`take_new`), on its
 first day there. (Days with few scripted shows, such as Saturdays, are filled with popular
@@ -41,7 +41,7 @@ soonest first, one card under each day's column (`coming_up`, built with the gri
 Its controls, on the main window's row under the band (`controls_master`, `show_controls`): in the
 middle the visible dates between ❮ and ❯ (a click on them goes back to today), on the right the
 number of weeks (1–5; not on the rolling week of Settings → Looks → Calendar view, with today in
-the middle: `rolling_range`) and the 💡 Suggestions toggle. The cards follow Settings → Card size
+the middle: `rolling_range`) and the ✦ Suggestions toggle. The cards follow Settings → Card size
 (`card_scale`).
 """
 
@@ -64,6 +64,7 @@ from app.ui.calendar_cards import (
     CompactEpisodeCard,
     EpisodeActions,
     EpisodeCard,
+    STAR_ICON,
     OpenShow,
     SuggestionCard,
     have_mark,
@@ -85,11 +86,17 @@ CardStyle = Literal["full", "compact"]
 WEEK_COUNTS = tuple(range(1, 6))  # the choices of Settings.weeks_to_show
 # Shown through t().
 WEEKS_TIP = N_("How many weeks to show")
-SUGGESTIONS_TEXT = N_("💡 Suggestions")
+SUGGESTIONS_TEXT = N_("Suggestions")  # after the suggestion rows' ✦ (STAR_ICON), in one colour
 SUGGESTIONS_TIP = N_(
     "Also show one popular episode a day from a show you don't follow yet. "
     "Click + Follow on it to start following that show."
 )
+
+
+def suggestions_label() -> str:
+    """The Suggestions toggle's text: the suggestion rows' ✦, then the word (the owner,
+    2026-12-01: the same star as the rows, not a 💡)."""
+    return f"{STAR_ICON} {t(SUGGESTIONS_TEXT)}"
 
 # The box over the grid while the person follows no shows; shown through t().
 EMPTY_ICON = "📺"
@@ -506,8 +513,8 @@ class CalendarView(BaseView):
         toggle_font = theme.font(NAV_FONT_SIZE)
         self._suggestions_toggle = ctk.CTkButton(
             right,
-            text=t(SUGGESTIONS_TEXT),
-            width=round(toggle_font.measure(t(SUGGESTIONS_TEXT))) + 2 * TOGGLE_PAD_X,
+            text=suggestions_label(),
+            width=round(toggle_font.measure(suggestions_label())) + 2 * TOGGLE_PAD_X,
             height=NAV_HEIGHT,
             corner_radius=NAV_RADIUS,
             border_width=1,

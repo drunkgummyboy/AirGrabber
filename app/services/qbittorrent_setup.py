@@ -666,6 +666,15 @@ class QBittorrentSetup:
         log.info("qBittorrent's Web UI turned on for AirGrabber (port %d, this PC only)", port)
         return WebUiResult.CREATED, login
 
+    def web_ui_on(self, port: int) -> bool:
+        """The file has AirGrabber's Web UI on at `port` (read only; False when unreadable): what
+        qBittorrent reads at its start."""
+        try:
+            read = _reader(self._read())
+        except OSError:
+            return False
+        return webui.owner(read) is webui.WebUi.AIRGRABBER and webui.port_of(read) == port
+
     def legal_notice_accepted(self) -> bool:
         """qBittorrent's first-run notice was accepted (read only; False when unreadable)."""
         try:

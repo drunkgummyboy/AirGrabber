@@ -758,6 +758,8 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view._week_count.get(), "3")
         self.assertEqual(view._week_count.cget("values"), ["1", "2", "3", "4", "5"])
         self.assertEqual(view._suggestions_toggle.cget("fg_color"), theme.ACCENT)
+        # The suggestion rows' ✦ in front, not a 💡 (the owner, 2026-12-01).
+        self.assertEqual(view._suggestions_toggle.cget("text"), "✦ Suggestions")
         view._suggestions_toggle.invoke()  # as a click does
         self.assertEqual(view._suggestions_toggle.cget("fg_color"), "transparent")
         view._week_count.cget("command")("1")  # as clicking "1" does

@@ -447,6 +447,11 @@ async def refresh_from(
 ) -> bool:
     """`refresh` with Forge's presets and settings: at every Forge start and after a preset
     change. Never raises (a registry that can't be written is logged)."""
+    from app.config import store_python  # its registry is a private copy Explorer never sees
+
+    if registry is None and store_python():
+        log.info("Right-click menu left alone on the Microsoft Store's Python")
+        return False
     try:
         names = [preset.name for preset in await services.presets.list()]
         chosen = list(services.settings.current.context_menu_presets)

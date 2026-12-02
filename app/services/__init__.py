@@ -32,6 +32,7 @@ from app.services.folder_library.service import FolderLibraryService
 from app.services.images import ImageCache
 from app.services.library import LibraryService
 from app.services.library_setup import LibrarySetup
+from app.services.report_drop import ReportDrop
 from app.services.media_tools import MediaTools, tools_folder
 from app.services.notices import Notices
 from app.services.phone.accounts import PhoneAccounts
@@ -79,7 +80,7 @@ from app.services.phone.play import PhonePlay
 from app.services.phone.plex_setup import PhonePlex
 from app.services.phone.report_page import PhoneReport
 from app.services.phone.search_sites import PhoneSearchSites
-from app.services.phone.title import PhoneTitle
+from app.services.phone.title import PhoneTitle, on_list
 from app.services.phone.watchlist import PhoneWatchlist
 from app.services.phone.play_links import PlayLinks
 from app.services.phone.send_to import PhoneSendTo
@@ -103,12 +104,13 @@ from app.services.playback import (
     settings_folders,
 )
 from app.services.plex import PlexClient, PlexService
+from app.services.plex_film_fixes import FilmFixes
 from app.services.plex_library import PlexLibraryService, library_posters
 from app.services.plex_scans import PlexScansAfterMoves
 from app.services.sonarr import SonarrClient
 from app.services.profiles import ProfileService
 from app.services.prowlarr_setup import ProwlarrSetupService
-from app.services.qbittorrent_local import QBittorrentStarter
+from app.services.qbittorrent_local import QBittorrentStarter, restore_web_ui
 from app.services.qbittorrent_setup import QBittorrentSetup
 from app.services.qbittorrent_theme import ThemeFolder
 from app.services.quick_download import QuickDownloadService
@@ -147,6 +149,7 @@ class Services:
         "playback",
         "local_places",
         "problem_reports",
+        "report_drop",
         "server_move",
         "plex_scans",
         "plex_library",
@@ -320,7 +323,10 @@ class Services:
             library,
             folders=self.folder_playing,
             person=lambda: self.profiles.current_id,
+            fixes=FilmFixes(discovery),
         )
+        self.plex_library.on_continue_change(self.notices.post_continue_changed)
+        self.plex_library.on_page_change(self.notices.post_library_page)
         self.plex_posters = ImageCache(
             http, paths.posters / "plex", fetch=library_posters(self.plex.poster, images.raw)
         )
@@ -341,6 +347,12 @@ class Services:
         self.local_places = LocalPlaces(paths.root / PLACES_FILE)
         # Settings → Updates' "Report a problem": the logs in one zip on the desktop.
         self.problem_reports = ProblemReports(paths.logs, paths.root, __version__)
+        # Its "Send to the developer…": the report sealed to the developer's key and dropped on
+        # ntfy.sh; on the developer's PC the loop that picks them up (app/services/report_drop.py).
+        self.report_drop = ReportDrop(http, paths.logs, paths.root, __version__)
+        self.report_drop.when_received(
+            lambda count, _folder: self.notices.post("report_received", count=count)
+        )
         # Settings → Updates' "Move to a server…": this PC's data in one file for the server.
         # MediaForge's folders only while it runs (a client-only PC doesn't start it).
         self.server_move = ServerMoveService(paths, settings, forge_folders(forge, start=False))
@@ -504,7 +516,15 @@ class Services:
             # The actor page: a person's films and series, listed (and found) as find's results.
             **PhonePerson(find, discovery, self.profiles).routes(),
             # The title page: any TMDB film's or series' details, as find's result (and found).
-            **PhoneTitle(find, discovery, tmdb, self.profiles, play_keys).routes(),
+            **PhoneTitle(
+                find,
+                discovery,
+                tmdb,
+                self.profiles,
+                play_keys,
+                # A film TMDB deleted that is on the person's list: its saved copy (title.py).
+                stored_film=on_list(self.watchlist),
+            ).routes(),
             **shortlist.routes(),
             **self.phone_sends.routes(),
             # Send to phone for another phone, and what's on it (a manager's device).
@@ -683,7 +703,13 @@ class Services:
             # Reads the program, its address and account from the settings on every call; starts
             # the qBittorrent on this PC that AirGrabber set up when it isn't running.
             remote = RemoteDownloads(
-                settings, starter=QBittorrentStarter(find_exe=qbittorrent_executable)
+                settings,
+                starter=QBittorrentStarter(
+                    find_exe=qbittorrent_executable,
+                    # Its Web UI set up again before a start when it isn't in qBittorrent's
+                    # settings (carried over from the Store's Python, 2026-12-01).
+                    prepare=functools.partial(restore_web_ui, settings),
+                ),
             )
             downloads = DownloadService(http, db.history, settings, remote, paths.torrents)
             # The Prowlarr address and key are read from the settings on every call.

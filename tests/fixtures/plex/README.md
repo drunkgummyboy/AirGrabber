@@ -36,3 +36,8 @@ tests never call plex.tv or a real server. Every name, address, id and token in 
   `Media` length) and a clip (passed over)
 - `on_deck.json`: `GET /library/onDeck` (a server without the hub): Harbour Lights S02E03, not
   begun
+- `matches_movie.json`: `GET /library/metadata/{key}/matches?manual=1&title=tmdb-10140` from Plex's new movie
+  agent (Fix match's search): the Dawn Treader first (a `plex://movie/…` guid, its name and year), another film
+  after it
+- `matches_old_agent.json`: the same search under the old TheMovieDB agent: guids that name the TMDB id
+  (`com.plexapp.agents.themoviedb://10140?lang=en`), the wanted film second

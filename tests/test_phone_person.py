@@ -429,6 +429,11 @@ class PersonTests(PersonCase):
                 bare = {k: v for k, v in credit.items() if k not in {"character", "popularity"}}
                 self.assertEqual(bare, found[(credit["kind"], credit["id"])])
 
+    async def test_a_credit_tmdb_deleted_is_left_out(self) -> None:
+        self.tmdb.movie_details.side_effect = TMDBNotFound("TMDB /movie/{id}: not found (HTTP 404)")
+        credits = await self.credits()
+        self.assertEqual([credit["kind"] for credit in credits], ["series"])
+
     async def test_a_missing_photo_text_and_dates_are_null_or_empty(self) -> None:
         self.renee = person()
         body = await self.answer()

@@ -368,7 +368,7 @@ class OverviewWindowTests(DialogCase):
         looking = "On this PC: looking for the torrent program…"
         cards = {c.page: c for c in dialog.overview_now()}
         self.assertNotEqual(cards[PAGE_TORRENT].line, looking)
-        self.assertIs(dialog._local_torrent.status, TorrentStatus.MISSING)  # the fake finds none
+        self.assertIs(dialog._torrent.status, TorrentStatus.MISSING)  # the fake finds none
         dialog, settings = self.dialog(
             download_mode=DownloadMode.REMOTE,
             remote_kind=RemoteKind.QBITTORRENT,

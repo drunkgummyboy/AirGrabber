@@ -105,8 +105,28 @@ class FakeWeb:
         return httpx.Response(status, content=body)
 
 
+def windows_layout(test: unittest.TestCase) -> None:
+    """The Windows build's tools for this test, whatever system runs it: media_tools picks its
+    programs' names (".exe") and whether ffmpeg is fetched at import, from `sys.platform`. On the
+    CI's Linux leg these tests otherwise wait for files that never come (`run` tried again for
+    ever, 2026-12-01)."""
+    for name, value in (
+        ("WINDOWS", True),
+        ("_SUFFIX", ".exe"),
+        ("FFMPEG", "ffmpeg.exe"),
+        ("FFPROBE", "ffprobe.exe"),
+        ("YTDLP", "yt-dlp.exe"),
+    ):
+        patcher = mock.patch.object(media_tools, name, value)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+
 class MediaToolsTests(unittest.IsolatedAsyncioTestCase):
+    """Windows' tools: yt-dlp.exe and the pinned ffmpeg build (`windows_layout`)."""
+
     async def asyncSetUp(self) -> None:
+        windows_layout(self)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tools = Path(tmp.name) / "forge" / "tools"
@@ -293,6 +313,7 @@ class BlockedTests(unittest.TestCase):
     """Windows' Smart App Control refusing the tools: noticed once, not tried again this run."""
 
     def setUp(self) -> None:
+        windows_layout(self)
         clear_block()
         self.addCleanup(clear_block)
         self.told: list[str] = []
@@ -462,6 +483,7 @@ class FetchOnceTests(unittest.IsolatedAsyncioTestCase):
     """`main.py --fetch-tools`: 0 when they're there now, 1 when not; never raises."""
 
     async def test_exit_codes(self) -> None:
+        windows_layout(self)  # Windows' file names below
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         paths = AppPaths(Path(tmp.name))

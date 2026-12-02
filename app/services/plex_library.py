@@ -22,6 +22,7 @@ here logs a title.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -33,15 +34,17 @@ from app.i18n import N_, t, tn
 from app.models import FIRST_PROFILE_ID, Show
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
-from app.services.folder_library.playing import FolderPlaying
+from app.services.folder_library.playing import FolderPlaying, from_folders, is_folder_video
 from app.services.library import LibraryService
 from app.services.plex import PlexService
+from app.services.plex_film_fixes import FilmFixes
 
 log = logging.getLogger(__name__)
 
 # The Library page's two lists, never mixed: what Plex has, what the user's own folders hold.
 Shelf = Literal["plex", "downloaded"]
 
+CHECK_AFTER_MATCH_S = 20.0  # Plex's own refresh after a Fix match takes a moment
 RECENT_DAYS = 30  # Films' "Recently added": what came in this many days ago at most
 
 
@@ -259,6 +262,8 @@ class PlexLibraryService:
         *,
         folders: FolderPlaying | None = None,
         person: Callable[[], int] | None = None,
+        fixes: FilmFixes | None = None,
+        check_after_s: float = CHECK_AFTER_MATCH_S,
     ) -> None:
         """`folders`: the folder library (the Downloaded shelf's titles and Continue watching
         while it is on), for `person` (the PC's selected person; the first without it)."""
@@ -266,6 +271,33 @@ class PlexLibraryService:
         self._library = library
         self._folders = folders
         self._person = person or (lambda: FIRST_PROFILE_ID)
+        self._continue_listeners: list[Callable[[], None]] = []
+        # Plex films Plex got wrong, shown with TMDB's title and poster (plex_film_fixes.py).
+        self._fixes = fixes
+        self._check_after_s = check_after_s
+        self._page_listeners: list[Callable[[], None]] = []
+        self._checks: set[asyncio.Task[None]] = set()
+        if fixes is not None:
+            fixes.on_ready(self._page_changed)
+
+    def on_page_change(self, listener: Callable[[], None]) -> None:
+        """`listener()` when Plex's cards changed without a check of their own being asked: late
+        film looks landed, or Plex was checked again after a Fix match (the phone notice
+        `library_page`)."""
+        self._page_listeners.append(listener)
+
+    def _page_changed(self) -> None:
+        for listener in self._page_listeners:
+            listener()
+
+    def on_continue_change(self, listener: Callable[[], None]) -> None:
+        """`listener()` after a Continue watching card was marked watched or taken off (here,
+        from the window or a device); no values (the phone notice `continue_changed`)."""
+        self._continue_listeners.append(listener)
+
+    def _continue_changed(self) -> None:
+        for listener in self._continue_listeners:
+            listener()
 
     def _folder_library(self) -> FolderPlaying | None:
         """The folder library while it is on (with or without Plex)."""
@@ -327,6 +359,8 @@ class PlexLibraryService:
             if title.kind == "show"
         )
         films = tuple(title for title in titles if title.kind == "movie")
+        if chosen == "plex" and self._fixes is not None:
+            films = await self._fixes.shown(films)
         return LibraryContents(shows=shows, films=films, checked_at=checked_at)
 
     async def continue_watching(
@@ -343,6 +377,62 @@ class PlexLibraryService:
             return []
         person = profile_id if profile_id is not None else self._person()
         return await folders.continue_watching(profile_id=person)
+
+    async def continue_watched(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+        """A Continue watching card's video marked watched (owner's request 2026-12-01): the
+        episode or film the card shows, in Plex (a scrobble) or, a folder library video, for
+        `profile_id` (a device's person; without it the selected person). Raises PlexError."""
+        video = item.video
+        if is_folder_video(video):
+            folders = self._folder_library()
+            if folders is None:
+                return
+            person = profile_id if profile_id is not None else self._person()
+            await folders.mark_watched(video, profile_id=person)
+        else:
+            await self._plex.mark_watched(video.key)
+        log.info("Library: a Continue watching video marked watched")
+        self._continue_changed()
+
+    async def continue_removed(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+        """A Continue watching card taken off without marking it watched (owner's request
+        2026-12-01): Plex's own "Remove from Continue Watching", or, a folder library video, the
+        person's place back to the start (`FolderPlaying.clear_place`). Raises PlexError."""
+        video = item.video
+        if is_folder_video(video):
+            folders = self._folder_library()
+            if folders is None:
+                return
+            person = profile_id if profile_id is not None else self._person()
+            await folders.clear_place(video.key, profile_id=person)
+        else:
+            await self._plex.remove_from_continue_watching(video.key)
+        log.info("Library: a Continue watching video taken off")
+        self._continue_changed()
+
+    async def fix_match(self, title: PlexTitle, tmdb_id: int) -> bool:
+        """Plex's Fix match for a Plex film card, to the TMDB film `tmdb_id`, on the owner's
+        click (owner's findings 2026-12-02); whether Plex found it and matched. Plex is checked
+        again CHECK_AFTER_MATCH_S later (its own refresh takes a moment), then the page is told.
+        Raises PlexError, and TMDBError for a film TMDB doesn't know or can't be asked about."""
+        if self._fixes is None or title.kind != "movie" or from_folders(title):
+            return False
+        film = await self._fixes.film(tmdb_id)
+        matched = await self._plex.fix_match(title.key, tmdb_id, name=film.title, year=film.year)
+        if matched:
+            task = asyncio.create_task(self._check_later())
+            self._checks.add(task)
+            task.add_done_callback(self._checks.discard)
+        return matched
+
+    async def _check_later(self) -> None:
+        await asyncio.sleep(self._check_after_s)
+        try:
+            await self._plex.check(again=True)
+        except Exception as exc:  # noqa: BLE001 - a background check: logged, never raised
+            log.info("Library: the check after a fixed match didn't go (%s)", type(exc).__name__)
+            return
+        self._page_changed()
 
     async def follow(self, title: PlexTitle, *, profile_id: int) -> bool:
         """Follow a show from Plex; whether it was added. A show AirGrabber didn't know yet has

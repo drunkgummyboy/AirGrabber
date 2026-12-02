@@ -1,0 +1,10 @@
+{
+  "MediaContainer": {
+    "size": 2,
+    "identifier": "com.plexapp.plugins.library",
+    "SearchResult": [
+      {"guid": "com.plexapp.agents.themoviedb://411?lang=en", "name": "The Chronicles of Narnia: The Lion, the Witch and the Wardrobe", "year": 2005, "score": 90},
+      {"guid": "com.plexapp.agents.themoviedb://10140?lang=en", "name": "The Chronicles of Narnia: The Voyage of the Dawn Treader", "year": 2010, "score": 85}
+    ]
+  }
+}

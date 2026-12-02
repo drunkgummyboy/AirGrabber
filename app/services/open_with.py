@@ -7,7 +7,7 @@ default and never into UserChoice: a ProgID `AirGrabber.Video` whose command sta
     "<pythonw.exe>" "<install>\\main.py" --play "%1"
 
 (main.py hands the file to the running AirGrabber, app/single_instance.py), named in
-`Application\\ApplicationName` ("Beam", the player's own name, app/identity.py's PLAYER_NAME) with
+`Application\\ApplicationName` ("Beam Player", the player's full name, app/identity.py's PLAYER_FULL_NAME; owner 2026-12-02) with
 the player's icon (Beam's logo, app/assets/player.ico; owner, 2026-12-01; the ProgID stays), and listed in each video extension's `OpenWithProgids` (local_files.VIDEO_SUFFIXES).
 Windows then offers it in the "Open with" list; making it the default stays the user's own
 choice in Windows.
@@ -35,7 +35,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from app.identity import PLAYER_NAME
+from app.identity import PLAYER_FULL_NAME
 from app.services.local_files import VIDEO_SUFFIXES
 
 log = logging.getLogger(__name__)
@@ -165,14 +165,25 @@ def available() -> bool:
     return sys.platform == "win32"
 
 
+def can_write() -> bool:
+    """Not on the Microsoft Store's Python, whose registry is a private copy Explorer never sees
+    (app/services/store_python.py; logged once per try)."""
+    from app.services import store_python
+
+    if store_python.blocked():
+        log.info("Open with: left alone on the Microsoft Store's Python")
+        return False
+    return True
+
+
 async def apply(on: bool) -> None:
     """`refresh` from the loop (in a thread: the registry blocks), in the app's language; a
     registry that refuses is logged, never raised. Nothing away from Windows (the Docker image:
     no Explorer, no registry)."""
-    if not available():
+    if not available() or not can_write():
         return
     try:
-        await asyncio.to_thread(refresh, on, name=PLAYER_NAME)
+        await asyncio.to_thread(refresh, on, name=PLAYER_FULL_NAME)
     except OSError as exc:
         log.warning("Open with: the registry refused (%s)", type(exc).__name__)
 

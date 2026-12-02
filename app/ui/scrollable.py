@@ -17,6 +17,14 @@ from typing import Any
 
 import customtkinter as ctk
 
+# CTkScrollbar sets `_motion_center_offset` only in its click handlers, so a drag that reaches
+# its canvas without one of them (pressed beside its parts) raised AttributeError in
+# `_on_motion`, again at every move (the owner's log, 2026-12-01). With a class default of 0 such
+# a drag moves the bar as a click on its track does. Set once, here: every window with a
+# scrolling part imports this module before it makes a scrollbar.
+if not hasattr(ctk.CTkScrollbar, "_motion_center_offset"):
+    setattr(ctk.CTkScrollbar, "_motion_center_offset", 0)
+
 
 class ScrollableFrame(ctk.CTkScrollableFrame):
     def bind_all(

@@ -309,19 +309,27 @@ def _clean_name(name: str) -> str:
     return cleaned or t(PHONE_NAME_TEXT)
 
 
-class _Finder(asyncio.DatagramProtocol):
-    """Answers `AGC? <pc id>` with `AGC! <pc id> <port>`, on the home network only."""
+ANY_PC_QUESTION = b"AGC? *"
 
-    def __init__(self, pc_id: str, port: int) -> None:
+
+class _Finder(asyncio.DatagramProtocol):
+    """Answers `AGC? <pc id>` with `AGC! <pc id> <port>`, on the home network only. And `AGC? *`
+    (a device pairing with a typed invite, which doesn't know the PC's id yet; docs/docker design
+    6a, 2026-12-02) with the same answer, but only while a typed invite works (`inviting`): a PC
+    with none stays quiet, so a device's try there is never a wrong try against its invite."""
+
+    def __init__(self, pc_id: str, port: int, inviting: Callable[[], bool] = lambda: False) -> None:
         self._question = f"AGC? {pc_id}".encode()
         self._answer = f"AGC! {pc_id} {port}".encode()
+        self._inviting = inviting
         self._transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.DatagramTransport, transport)
 
     def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
-        if data == self._question and is_home_address(str(addr[0])) and self._transport:
+        asked = data == self._question or (data == ANY_PC_QUESTION and self._inviting())
+        if asked and is_home_address(str(addr[0])) and self._transport:
             self._transport.sendto(self._answer, addr)
 
     def error_received(self, exc: Exception) -> None:
@@ -726,7 +734,8 @@ class PhoneService:
         for port in self._finder_ports:
             try:
                 transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda: _Finder(pc_id, server_port), local_addr=("0.0.0.0", port)
+                    lambda: _Finder(pc_id, server_port, lambda: self._invites.alive),
+                    local_addr=("0.0.0.0", port),
                 )
             except OSError as exc:
                 failed = exc
@@ -982,6 +991,8 @@ class PhoneService:
             "events": True,  # `GET /v1/events` (app/services/notices.py): what AirGrabber did
             "devices": True,  # `/v1/devices…` (manage.py): managers list, change and unpair
             "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
+            # The finder also answers `AGC? *` while a typed invite works (Type a code, design 6a)
+            "finder_any": True,
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
             "plex_setup": True,  # `/v1/plex…` (plex_setup.py): Plex's sign-in, server, libraries
             "search_sites": True,  # `/v1/search-sites…` (search_sites.py): sites, Prowlarr, skips
@@ -1001,6 +1012,12 @@ class PhoneService:
             "shows_undo": True,
             # `/v1/library-page…` (library_page.py): the window's Library page, Continue watching
             "library_page": True,
+            # `POST /v1/library-page/continue/watched` and `…/continue/remove`, notice
+            # `continue_changed`: a Continue watching card's Mark as watched / Remove (library_page.py)
+            "continue_actions": True,
+            # Plex film cards' `needs_fix` and TMDB posters for films Plex got wrong, `POST
+            # /v1/library-page/fix-match` (managers), notice `library_page` (library_page.py)
+            "plex_fix_match": True,
             # Downloads rows' `meta`, given-up `tried_text`, Choose… and Open the folder
             "downloads_more": True,
             # `GET /v1/spotlight`, `GET /v1/status-line` (frame.py): the window's band and status bar

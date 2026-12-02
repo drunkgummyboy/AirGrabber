@@ -716,9 +716,12 @@ class CalmerTests(PageCase):
         self.assertTrue(other.selected)
         self.assertFalse(chosen.selected)
         self.assertEqual(other.underline.cget("fg_color"), theme.BRAND)
-        # Continue watching between the two rows (once it shows).
+        # Continue watching between the two rows (once it shows), at the top of the scrolling
+        # body with the tabs under it: both scroll with the cards; the header stays.
         view.continue_row.grid()
-        self.assertLess(view.header.grid_info()["row"], view.continue_row.grid_info()["row"])
+        self.assertIs(view.continue_row.master, view._body)
+        self.assertIs(row.master, view._body)
+        self.assertLess(view.header.grid_info()["row"], view._body.grid_info()["row"])
         self.assertLess(view.continue_row.grid_info()["row"], row.grid_info()["row"])
 
     async def test_a_show_card_has_the_follow_mark_and_no_buttons(self) -> None:

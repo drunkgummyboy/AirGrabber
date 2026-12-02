@@ -80,7 +80,9 @@ from app.services.folder_library.service import FolderLibraryService
 from app.services.phone.service import PhoneService
 from app.services.plex import PlexService
 from app.services.problem_report import ProblemReports
+from app.services import store_python
 from app.services.library_setup import LibrarySetup
+from app.services.report_drop import ReportDrop
 from app.services.server_move import ServerMoveService
 from app.services.tmdb import TMDBError
 # The Quality box's names, shared with Settings' Overview.
@@ -195,7 +197,6 @@ APP_TEXT = N_("Each download opens in your torrent program by itself. Best for m
 REMOTE_CHOICE = N_("Send to a torrent program on my NAS or another computer")
 REMOTE_TEXT = N_("For a NAS or home server (Synology, qBittorrent, Transmission).")
 # Under REMOTE_TEXT while the program is the qBittorrent on this PC that AirGrabber set up.
-LOCAL_QBITTORRENT_TEXT = N_("qBittorrent on this PC (set up by AirGrabber)")
 FOLDER_CHOICE = N_("Save .torrent files to a folder")
 FOLDER_TEXT = N_("For a watch folder, for example on a NAS.")
 
@@ -481,6 +482,18 @@ def size_text(value: float | None) -> str:
     return "" if value is None else number(value, "g")
 
 
+# Settings → Updates & backup's "Send to the developer…" (app/services/report_drop.py).
+SEND_REPORT_BUTTON = N_("Send to the developer…")
+SEND_REPORT_TITLE = N_("Send the report to the developer?")
+SEND_REPORT_TEXT = N_(
+    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user "
+    "name taken out. It is locked so only AirGrabber's developer can open it."
+)
+SEND_REPORT_CONFIRM = N_("Send")
+SENDING_REPORT = N_("Sending…")
+REPORT_SENT = N_("✓ Sent to the developer. Thank you!")
+
+
 # Settings → Folders' first box (app/ui/library_setup_dialog.py).
 LIBRARY_SETUP_TITLE = N_("Start with one folder")
 LIBRARY_SETUP_NOTE = N_(
@@ -495,6 +508,17 @@ class DownloadRows(NamedTuple):
     torrent_status: bool  # the torrent-program status line (+ Install qBittorrent)
     remote_form: bool  # the NAS / other computer form (program, address, account, Test)
     folder: bool  # the folder entry + Browse, and the magnet note with its link
+
+
+def shown_mode(settings: Settings) -> DownloadMode:
+    """The download choice the page lights: the stored one, except that AirGrabber's own
+    qBittorrent on this PC (stored as REMOTE at its Web UI, `set_up_by_airgrabber`) is the first
+    choice, "Open in my torrent program on this PC" (the owner, 2026-12-01: never "NAS or another
+    computer", whether "Use qBittorrent instead", a reinstall, its setup or a new install put it
+    there)."""
+    if settings.download_mode is DownloadMode.REMOTE and set_up_by_airgrabber(settings):
+        return DownloadMode.APP
+    return settings.download_mode
 
 
 def download_rows(mode: DownloadMode) -> DownloadRows:
@@ -693,6 +717,7 @@ class SettingsDialog(ctk.CTkToplevel):
         problem_reports: ProblemReports | None = None,
         server_move: ServerMoveService | None = None,
         library_setup: LibrarySetup | None = None,
+        report_drop: ReportDrop | None = None,
     ) -> None:
         """`on_restart`: restarts
         AirGrabber (the Language box's "Restart now"; without it only the note shows).
@@ -731,6 +756,8 @@ class SettingsDialog(ctk.CTkToplevel):
         self._problem_reports = problem_reports
         self._server_move = server_move
         self._library_setup = library_setup  # Folders' "Set up my library…" (none without it)
+        self._report_drop = report_drop  # "Send to the developer…" beside the report file
+        self.send_button: ctk.CTkButton | None = None
         self._server_move_dialog: ServerMoveDialog | None = None
         self._server_move_box: _Box | None = None
         self.report_button: ctk.CTkButton | None = None
@@ -781,7 +808,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self._built_width = 0  # logical, as it opened (`_fit_size`); its texts follow beyond it
         self._reflow_job: str | None = None
 
-        self._mode = ctk.StringVar(value=current.download_mode.value)
+        self._mode = ctk.StringVar(value=shown_mode(current).value)
+        # What the radio last followed from the stored settings (`_show_download_choice`).
+        self._stored_choice = (current.download_mode, set_up_by_airgrabber(current))
         self._quality_tv = ctk.StringVar(value=quality_name(current.quality_tv))
         self._quality_movie = ctk.StringVar(value=quality_name(current.quality_movie))
         self._size_tv_min = ctk.StringVar(value=size_text(current.size_tv_min_gb))
@@ -862,6 +891,7 @@ class SettingsDialog(ctk.CTkToplevel):
             "pages": self._build_pages,
             "background": self._build_background,
             "version": self._build_version,
+            "store-python": self._build_store_python,
             "go-back": self._build_go_back,
             "backup": self._build_backup,
             "server-move": self._build_server_move,
@@ -925,7 +955,6 @@ class SettingsDialog(ctk.CTkToplevel):
         # The program's status redraws the Overview from here on: not for the one `_fit_size`
         # shows only to measure the page.
         self._torrent.on_status = self.draw_overview
-        self._local_torrent.on_status = self.draw_overview
         place_over(self, master)
         activate_later(self)
 
@@ -1076,7 +1105,7 @@ class SettingsDialog(ctk.CTkToplevel):
             if forge_facts is None and not reason and self._forge_start_ended:
                 reason = t(SORTING_UNAVAILABLE)  # not "getting ready" for ever
         torrent: TorrentAppStatus | None = getattr(self, "_torrent", None)
-        local: TorrentAppStatus | None = getattr(self, "_local_torrent", None)
+        local = torrent  # AirGrabber's own qBittorrent shows under the first choice too
         return overview_cards(
             self._settings.current,
             pages=list(self._pages),
@@ -1151,16 +1180,6 @@ class SettingsDialog(ctk.CTkToplevel):
             self._radio(remote.body, t(REMOTE_CHOICE), DownloadMode.REMOTE), gap=0, sticky="w"
         )
         remote.add(remote.text(t(REMOTE_TEXT), indent=_INDENT), gap=2, sticky="w", padx=_INDENT)
-        self._local_line = remote.text(t(LOCAL_QBITTORRENT_TEXT), indent=_INDENT)
-        self._local_row = remote.take_row()
-        # That qBittorrent's status, its look and "Reinstall qBittorrent…", while it is chosen.
-        self._local_torrent = TorrentAppStatus(
-            remote.body,
-            torrent_app=self._torrent_app,
-            wraplength=box_inner() - _INDENT - INSTALL_BUTTON_WIDTH - 16,
-            reinstall=True,
-        )
-        self._local_torrent_row = remote.take_row()
         self._remote_box = remote
         self._remote_row = remote.take_row()
 
@@ -1233,7 +1252,6 @@ class SettingsDialog(ctk.CTkToplevel):
             self.committer.watch(field)
         self._remote_form.configure(corner_radius=0)
         _paint_background(self._remote_form, theme.TAB_BG)
-        self._show_local_line(self._settings.current)
         return True
 
     # -- Folders -------------------------------------------------------------------------------
@@ -1305,33 +1323,24 @@ class SettingsDialog(ctk.CTkToplevel):
         )
         return True
 
-    def _show_local_line(self, settings: Settings) -> None:
-        if set_up_by_airgrabber(settings):
-            self._local_line.grid(
-                row=self._local_row, column=0, sticky="w", padx=(_INDENT, 0), pady=(2, 0)
-            )
-        else:
-            self._local_line.grid_remove()
-
     def _show_download_choice(self, updated: Settings) -> None:
         """A download choice and remote program stored elsewhere (qBittorrent's setup pointed
-        AirGrabber at its Web UI, an Undo): the choice, its rows and the form follow."""
-        self._show_local_line(updated)
-        own = set_up_by_airgrabber(updated)
-        if not own:
-            self._local_torrent.grid_remove()
-        if self._mode.get() != updated.download_mode.value:
-            self._mode.set(updated.download_mode.value)
-            self._form_in_folder = False
-            self._show_download_rows()
-        elif (
-            own
-            and updated.download_mode is DownloadMode.REMOTE
-            and not self._local_torrent.winfo_manager()
-        ):
-            # Pointed at AirGrabber's own qBittorrent by the form, an Undo or its setup: its
-            # status shows (and the Overview's card says it) without a visit to the page.
-            self._show_download_rows()
+        AirGrabber at its Web UI, an Undo): the choice (`shown_mode`: AirGrabber's own
+        qBittorrent is the first one), its rows and the form follow. Only a stored change moves
+        the radio: a reinstall's setup storing the same again leaves it, and so does any other
+        setting stored meanwhile."""
+        stored = (updated.download_mode, set_up_by_airgrabber(updated))
+        if stored != self._stored_choice:
+            self._stored_choice = stored
+            shown = shown_mode(updated)
+            if self._mode.get() != shown.value:
+                self._mode.set(shown.value)
+                self._form_in_folder = False
+                self._show_download_rows()
+            elif shown is DownloadMode.APP:
+                # Its own qBittorrent now (or no longer): the first choice's line says which,
+                # and the Overview's card with it, without a visit to the page.
+                self._torrent.refresh()
         self._remote_form.show_stored(updated)
         self._refresh_folder_note()
 
@@ -1340,6 +1349,9 @@ class SettingsDialog(ctk.CTkToplevel):
         self._form_in_folder = False
         self._show_download_rows()
         mode = DownloadMode(self._mode.get())
+        current = self._settings.current
+        if mode is shown_mode(current) and mode is not current.download_mode:
+            return  # the first choice while AirGrabber's own qBittorrent is: it is chosen already
         self._commit(self._mode_boxes[mode], download_mode=mode)
 
     def _remote_changed(self, changes: dict[str, Any]) -> asyncio.Task[bool]:
@@ -1352,17 +1364,6 @@ class SettingsDialog(ctk.CTkToplevel):
         self._grid_download_rows(rows, form_in_folder=self._form_in_folder)
         if rows.torrent_status:
             self._torrent.refresh()  # again each time: a program may have been installed
-        if rows.remote_form and set_up_by_airgrabber(self._settings.current):
-            self._local_torrent.grid(
-                row=self._local_torrent_row,
-                column=0,
-                sticky="ew",
-                padx=(_INDENT, 0),
-                pady=(10, 0),
-            )
-            self._local_torrent.refresh()
-        else:
-            self._local_torrent.grid_remove()
 
     def _current_note(self) -> FolderNote:
         # What the remote form holds: its fields store themselves as they change.
@@ -2097,6 +2098,29 @@ class SettingsDialog(ctk.CTkToplevel):
             check.heading.bind("<Button-1>", lambda _event: self.version_clicked(), add="+")
         return True
 
+    def _build_store_python(self, page: _Page) -> bool:
+        """While AirGrabber runs on the Microsoft Store's Python (app/services/store_python.py):
+        what it can't do, and the installer's one-liner to copy (it skips that Python)."""
+        if not store_python.blocked():
+            return False
+        box = page.box(t(store_python.STORE_PYTHON_TITLE), t(store_python.STORE_PYTHON_TEXT))
+        box.add(box.text(t(store_python.INSTALL_HOW)), gap=6, sticky="w")
+        row = box.frame_row()
+        line = ctk.CTkEntry(row, width=300, font=theme.font(14), text_color=theme.TEXT)
+        line.insert(0, store_python.INSTALL_LINE)
+        line.configure(state="readonly")
+        line.pack(side="left")
+        self.install_line = line
+        self.install_copy = secondary_button(
+            row, t("Copy"), lambda: self._copy_install_line(), width=110
+        )
+        self.install_copy.pack(side="left", padx=(10, 0))
+        return True
+
+    def _copy_install_line(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(store_python.INSTALL_LINE)
+
     def _build_go_back(self, page: _Page) -> bool:
         if self._go_back_version is None:
             return False
@@ -2120,11 +2144,59 @@ class SettingsDialog(ctk.CTkToplevel):
             row, t(REPORT_BUTTON), self._make_report, width=_GO_BACK_BUTTON_WIDTH
         )
         self.report_button.pack(side="left", anchor="n")
+        if self._report_drop is not None:
+            self.send_button = secondary_button(
+                row, t(SEND_REPORT_BUTTON), self._ask_send_report, width=_GO_BACK_BUTTON_WIDTH
+            )
+            self.send_button.pack(side="left", anchor="n", padx=(10, 0))
         self.report_result = text_label(
             row, "", size=SMALL_SIZE, wraplength=box_inner() - _GO_BACK_BUTTON_WIDTH - 12
         )
         self.report_result.pack(side="left", padx=(12, 0), fill="x", expand=True)
         return True
+
+    def _ask_send_report(self) -> None:
+        """"Send to the developer…": what goes in and who gets it, then sent (report_drop.py)."""
+        drop = self._report_drop
+        if drop is None:
+            return
+        reason = drop.cannot_send()
+        if reason is not None:
+            self._show_report_result(reason, theme.DANGER)
+            return
+        from app.ui.confirm_dialog import ConfirmDialog
+
+        ConfirmDialog(
+            self,
+            title=t(SEND_REPORT_TITLE),
+            text=t(SEND_REPORT_TEXT),
+            confirm=t(SEND_REPORT_CONFIRM),
+            on_confirm=lambda: spawn(self._send_report(), name="report-send"),
+        )
+
+    async def _send_report(self) -> None:
+        from app.services.report_drop import ReportDropError
+
+        drop = self._report_drop
+        assert drop is not None
+        if self.send_button is not None:
+            self.send_button.configure(state="disabled")
+        self._show_report_result(t(SENDING_REPORT), theme.TEXT_MUTED)
+        try:
+            await drop.send()
+        except ReportDropError as exc:  # its text is plain: no address, no path
+            text, colour = str(exc), theme.DANGER
+        else:
+            text, colour = t(REPORT_SENT), theme.SUCCESS
+        if not self.winfo_exists():
+            return
+        self._show_report_result(text, colour)
+        if self.send_button is not None:
+            self.send_button.configure(state="normal")
+
+    def _show_report_result(self, text: str, colour: theme.Color) -> None:
+        if self.report_result is not None:
+            self.report_result.configure(text=text, text_color=colour)
 
     def _make_report(self) -> None:
         if self.report_button is not None:

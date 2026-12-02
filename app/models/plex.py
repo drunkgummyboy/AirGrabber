@@ -163,6 +163,16 @@ class PlexDirectoryReply(_Wire):
     locations: list[PlexLocationReply] = Field(default_factory=list, alias="Location")
 
 
+class PlexSearchResultReply(_Wire):
+    """One of /library/metadata/{key}/matches' results (Plex's Fix match search): the agent's
+    guid ("plex://movie/…", an old agent's "com.plexapp.agents.themoviedb://603?lang=en"), its
+    name and year."""
+
+    guid: str = ""
+    name: str = ""
+    year: _Index = None
+
+
 class PlexHubReply(_Wire):
     """One hub of /hubs/continueWatching (Plex's "Continue Watching": `hubIdentifier`
     "home.continue"), its items as `Metadata`."""
@@ -179,6 +189,7 @@ class PlexContainerReply(_Wire):
     directories: list[PlexDirectoryReply] = Field(default_factory=list, alias="Directory")
     metadata: list[PlexItemReply] = Field(default_factory=list, alias="Metadata")
     hubs: list[PlexHubReply] = Field(default_factory=list, alias="Hub")
+    search_results: list[PlexSearchResultReply] = Field(default_factory=list, alias="SearchResult")
 
 
 class PlexReply(_Wire):
@@ -368,6 +379,12 @@ class PlexTitle(DomainModel):
     tvdb_id: int | None = None
     imdb_id: str | None = None
     tmdb_id: int | None = None
+    # Only on the Library page's copy of a Plex film Plex got wrong (app/services/plex_film_fixes.py),
+    # never stored: TMDB's poster path shown instead of Plex's thumb, an unmatched film's best-guess TMDB id
+    # (TMDB's search found it; never `tmdb_id`, which only Plex fills), and whether its card offers Fix match.
+    poster_path: str | None = None
+    guess_tmdb_id: int | None = None
+    needs_fix: bool = False
 
 
 class PlexContinue(DomainModel):

@@ -786,7 +786,14 @@ class PosterCard(ctk.CTkFrame):
         self._show_cover(await placeholder_image(face))
         if url is None:
             return
-        cover = await images.get(url, face.size, finish=face)
+        # A poster, never a wide picture (`ImageCache.poster`; a stand-in cache in tests has
+        # only `get`).
+        from app.services.images import ImageCache as RealCache  # only for the check
+
+        if isinstance(images, RealCache):
+            cover = await images.poster(url, face.size, finish=face)
+        else:
+            cover = await images.get(url, face.size, finish=face)
         if cover is not None:
             self._show_cover(cover)
 

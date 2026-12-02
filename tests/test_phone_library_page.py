@@ -13,6 +13,7 @@ from app.models.plex import PlexContinue, PlexTitle, PlexVideo
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.server import Reply, Request
 from app.services.plex import PlexError
+from app.services.tmdb import TMDBError, TMDBNotFound
 from app.services.plex_library import LibraryContents, LibraryShow
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
@@ -43,6 +44,10 @@ class FakeLibrary:
         self.followed: list[str] = []
         self.persons: list[int | None] = []
         self.continue_error = False
+        self.changed: list[tuple[str, str, int | None]] = []  # (watched / removed, video key, person)
+        self.change_error = False
+        self.matched: list[tuple[str, int]] = []
+        self.match_answer: bool | Exception = True
 
     def shelves(self) -> tuple[str, ...]:
         return ("plex", "downloaded")
@@ -70,6 +75,22 @@ class FakeLibrary:
     async def follow(self, title: PlexTitle, *, profile_id: int) -> bool:
         self.followed.append(title.key)
         return True
+
+    async def fix_match(self, title: PlexTitle, tmdb_id: int) -> bool:
+        if isinstance(self.match_answer, Exception):
+            raise self.match_answer
+        self.matched.append((title.key, tmdb_id))
+        return self.match_answer
+
+    async def continue_watched(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+        if self.change_error:
+            raise PlexError("down")
+        self.changed.append(("watched", item.video.key, profile_id))
+
+    async def continue_removed(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+        if self.change_error:
+            raise PlexError("down")
+        self.changed.append(("removed", item.video.key, profile_id))
 
 
 class PageTests(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +162,65 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         gone = await self.ask("POST", "/v1/library-page/follow", body={"key": "99"})
         self.assertEqual((gone.status, gone.body["error"]), (404, "no_longer_there"))
         self.assertEqual((await self.ask("POST", "/v1/library-page/follow", body={})).status, 400)
+
+    async def test_fix_match_for_a_plex_film(self) -> None:
+        matched = await self.ask("POST", "/v1/library-page/fix-match", body={"key": "20", "tmdb_id": 438631})
+        self.assertEqual((matched.status, matched.body), (200, {"matched": True}))
+        self.assertEqual(self.library.matched, [("20", 438631)])
+        gone = await self.ask("POST", "/v1/library-page/fix-match", body={"key": "99", "tmdb_id": 1})
+        self.assertEqual((gone.status, gone.body["error"]), (404, "no_longer_there"))
+        for body in ({}, {"key": "20"}, {"key": "20", "tmdb_id": "1"}, {"key": "20", "tmdb_id": True},
+                     {"key": "20", "tmdb_id": 0}, {"key": 20, "tmdb_id": 1}):
+            with self.subTest(body):
+                bad = await self.ask("POST", "/v1/library-page/fix-match", body=body)
+                self.assertEqual(bad.status, 400)
+        answers: list[tuple[bool | Exception, int, str]] = [
+            (False, 404, "no_results"),
+            (TMDBNotFound("gone"), 404, "not_found"),
+            (TMDBError("down"), 502, "failed"),
+            (PlexError("down"), 502, "failed"),
+        ]
+        for answer, status, error in answers:
+            with self.subTest(error=error, status=status):
+                self.library.match_answer = answer
+                reply = await self.ask("POST", "/v1/library-page/fix-match", body={"key": "20", "tmdb_id": 1})
+                self.assertEqual((reply.status, reply.body["error"]), (status, error))
+                self.assertTrue(reply.body["message"])
+
+    async def test_fix_match_is_a_library_managers(self) -> None:
+        request = Request("POST", "/v1/library-page/fix-match", {}, {"key": "20", "tmdb_id": 1},
+                          phone(7).model_copy(update={"manager": False}))
+        reply = await self.routes[("POST", "/v1/library-page/fix-match")](request)
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual(self.library.matched, [])
+
+    async def test_a_film_card_says_whether_it_needs_a_fix(self) -> None:
+        body = (await self.ask("GET", "/v1/library-page", {"kind": "movie"})).body
+        self.assertEqual({item["key"]: item["needs_fix"] for item in body["items"]},
+                         {"20": False, "folder:movie:949": False})
+        self.assertEqual({item["guess_tmdb_id"] for item in body["items"]}, {None})
+
+    async def test_mark_watched_and_remove_from_continue_watching(self) -> None:
+        watched = await self.ask("POST", "/v1/library-page/continue/watched", body={"key": "501"})
+        self.assertEqual(watched.status, 204)
+        removed = await self.ask(
+            "POST", "/v1/library-page/continue/remove", body={"shelf": "plex", "key": "20"}
+        )
+        self.assertEqual(removed.status, 204)
+        self.assertEqual(self.library.changed, [("watched", "501", 7), ("removed", "20", 7)])
+        gone = await self.ask("POST", "/v1/library-page/continue/remove", body={"key": "999"})
+        self.assertEqual((gone.status, gone.body["error"]), (404, "no_longer_there"))
+        for body in ({}, {"key": 501}, {"key": ""}, {"key": "501", "shelf": "elsewhere"}):
+            with self.subTest(body):
+                bad = await self.ask("POST", "/v1/library-page/continue/watched", body=body)
+                self.assertEqual(bad.status, 400)
+        self.library.change_error = True
+        silent = await self.ask("POST", "/v1/library-page/continue/watched", body={"key": "501"})
+        self.assertEqual((silent.status, silent.body["error"]), (502, "failed"))
+        self.library.change_error, self.library.continue_error = False, True
+        unread = await self.ask("POST", "/v1/library-page/continue/remove", body={"key": "501"})
+        self.assertEqual(unread.status, 502)
+        self.assertEqual(len(self.library.changed), 2)
 
     async def test_the_log_never_names_a_title(self) -> None:
         with self.assertLogs("app.services.phone.library_page", "INFO") as logs:

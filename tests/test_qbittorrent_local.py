@@ -28,7 +28,12 @@ from app.services import SettingsService
 from app.services import qbittorrent_local as local
 from app.services.qbittorrent_local import (
     NOT_STARTED,
+    CLOSE_TO_FINISH,
+    NOT_FOUND,
     NOTICE_WAITING,
+    restore_web_ui,
+    STORE_PYTHON,
+    why_unreachable,
     SLOW_START,
     LocalQBittorrent,
     QBittorrentStarter,
@@ -344,6 +349,73 @@ class FakeClock:
         self.now += seconds
 
 
+NOTICE_TEXT = "[LegalNotice]\nAccepted=true\n"  # qBittorrent's own once its notice was shown
+
+
+class WhyUnreachableTests(unittest.TestCase):
+    """qBittorrent runs, its Web UI doesn't answer: the true reason, from what is true now (the
+    owner's friend, 2026-12-01: "accept its notice" though qBittorrent showed none)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "qBittorrent.ini"
+        self.setup = QBittorrentSetup(self.path, running=lambda: False)
+
+    def set_up(self, notice: bool) -> int:
+        self.path.write_text(NOTICE_TEXT if notice else "", encoding="utf-8")
+        _result, login = self.setup.set_up_web_ui(
+            port_free=lambda _port: True, new_password=lambda: "pw-1", new_salt=lambda: b"s" * 16
+        )
+        assert login is not None
+        return login.port
+
+    def test_the_microsoft_stores_python_comes_first(self) -> None:
+        port = self.set_up(notice=True)
+        self.assertEqual(why_unreachable(port, store=True, setup=self.setup), STORE_PYTHON)
+
+    def test_airgrabbers_web_ui_missing_from_the_file(self) -> None:
+        self.path.write_text(NOTICE_TEXT, encoding="utf-8")  # never set up
+        self.assertEqual(why_unreachable(8081, store=False, setup=self.setup), CLOSE_TO_FINISH)
+        port = self.set_up(notice=True)
+        # At another port than AirGrabber's settings name: the same.
+        self.assertEqual(why_unreachable(port + 1, store=False, setup=self.setup), CLOSE_TO_FINISH)
+
+    def test_the_notice_only_when_it_really_waits(self) -> None:
+        port = self.set_up(notice=False)
+        self.assertEqual(why_unreachable(port, store=False, setup=self.setup), NOTICE_WAITING)
+        port = self.set_up(notice=True)
+        self.assertIsNone(why_unreachable(port, store=False, setup=self.setup))  # the failure stands
+
+
+class RestoreWebUiTests(unittest.IsolatedAsyncioTestCase):
+    """Settings carried over from the Microsoft Store's Python say "AirGrabber's own qBittorrent
+    at 127.0.0.1:8080", but qBittorrent's real settings file has no such Web UI: set up again while
+    qBittorrent is closed, a new port and password stored."""
+
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "qBittorrent.ini"
+        self.path.write_text("[LegalNotice]\nAccepted=true\n", encoding="utf-8")
+        self.setup = QBittorrentSetup(self.path, running=lambda: False)
+
+    async def test_missing_is_set_up_again_and_stored(self) -> None:
+        settings = service(local_settings())  # 127.0.0.1:8081, from the other copy
+        with self.assertLogs(local.log, "INFO"):
+            port = await restore_web_ui(settings, 8081, setup=self.setup)
+        assert port is not None
+        self.assertTrue(self.setup.web_ui_on(port))
+        self.assertEqual(local_port(settings.current.remote_url), port)
+        self.assertTrue(set_up_by_airgrabber(settings.current))
+        self.assertIsNone(await restore_web_ui(settings, port, setup=self.setup))  # there now
+
+    async def test_only_for_its_own_qbittorrent(self) -> None:
+        nas = service(Settings(download_mode=DownloadMode.REMOTE, remote_url="http://192.168.1.20:8080"))
+        self.assertIsNone(await restore_web_ui(nas, 8080, setup=self.setup))
+        self.assertNotIn("WebUI", self.path.read_text(encoding="utf-8"))
+
+
 class StarterTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.running = FakeRunning()
@@ -358,6 +430,7 @@ class StarterTests(unittest.IsolatedAsyncioTestCase):
             find_exe=lambda: self.exe,
             running=self.running,
             notice_accepted=lambda: self.accepted,
+            diagnose=lambda _port: None if self.accepted else NOTICE_WAITING,
             launch=self.launch,
             web_ui_up=self.web_ui_up,
             timeout=5.0,
@@ -396,6 +469,38 @@ class StarterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(str(again.exception), NOTICE_WAITING)
         self.assertEqual(len(self.launches), 1)
 
+    async def test_not_installed_says_so_and_again_within_the_minute(self) -> None:
+        self.exe = None
+        with self.assertRaises(RemoteError) as raised, self.assertLogs(local.log, "INFO"):
+            await self.starter.start(8081)
+        self.assertEqual(str(raised.exception), NOT_FOUND)
+        self.clock.now += 10
+        with self.assertRaises(RemoteError) as again, self.assertLogs(local.log, "INFO"):
+            await self.starter.start(8081)
+        self.assertEqual(str(again.exception), NOT_FOUND)
+
+    async def test_its_web_ui_set_up_again_before_a_start(self) -> None:
+        asked: list[int] = []
+
+        async def prepare(port: int) -> int | None:
+            asked.append(port)
+            return 9191  # set up again: another port
+
+        self.starter._prepare = prepare
+        self.assertTrue(await self.starter.start(8081))
+        self.assertEqual(asked, [8081])
+        self.assertEqual(set(self.looks), {9191})  # waited for the new one
+
+    async def test_running_but_not_answering_says_why(self) -> None:
+        self.running.running = True
+        self.starter._diagnose = lambda _port: CLOSE_TO_FINISH
+        with self.assertRaises(RemoteError) as raised:
+            await self.starter.start(8081)
+        self.assertEqual(str(raised.exception), CLOSE_TO_FINISH)
+        self.assertEqual(self.launches, [])
+        self.starter._diagnose = lambda _port: None  # nothing explains it: the failure stands
+        self.assertFalse(await self.starter.start(8081))
+
     async def test_too_slow(self) -> None:
         self.up_after = 1000
         with self.assertRaises(RemoteError) as raised:
@@ -407,7 +512,7 @@ class StarterTests(unittest.IsolatedAsyncioTestCase):
         self.exe = None
         with self.assertRaises(RemoteError) as raised:
             await self.starter.start(8081)
-        self.assertEqual(str(raised.exception), NOT_STARTED)
+        self.assertEqual(str(raised.exception), NOT_FOUND)  # not installed: said so
         self.assertEqual(self.launches, [])
         # Not again for a minute, then once more.
         self.exe = r"C:\q\qbittorrent.exe"
@@ -580,6 +685,7 @@ class GrabEndToEndTests(unittest.IsolatedAsyncioTestCase):
             find_exe=lambda: r"C:\q\qbittorrent.exe",
             running=lambda: started,
             notice_accepted=lambda: True,
+            diagnose=lambda _port: None,
             launch=launch,
             web_ui_up=up,
         )
@@ -607,9 +713,15 @@ class ExecutableTests(unittest.TestCase):
         def read(hive: str, key: str, value: str) -> str | None:
             return values.get((hive, key, value))
 
-        self.assertEqual(qbittorrent_executable(read, lambda path: True), exe)
-        self.assertIsNone(qbittorrent_executable(read, lambda path: path != exe))
-        self.assertIsNone(qbittorrent_executable(lambda *_: None, lambda path: True))
+        self.assertEqual(qbittorrent_executable(read, lambda path: True, {}), exe)
+        self.assertIsNone(qbittorrent_executable(read, lambda path: path != exe, {}))
+        self.assertIsNone(qbittorrent_executable(lambda *_: None, lambda path: True, {}))
+        # Installed but not Windows' torrent program (beside Deluge): where it is installed.
+        installed = r"C:\Programs\qBittorrent\qbittorrent.exe"
+        found = qbittorrent_executable(
+            lambda *_: None, lambda path: path == installed, {"ProgramFiles": r"C:\Programs"}
+        )
+        self.assertEqual(found, installed)
 
 
 # -- the welcome and Settings ---------------------------------------------------------------------
@@ -669,41 +781,72 @@ class SettingsDialogTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(lambda: dialog.destroy() if dialog.winfo_exists() else None)
         return dialog, settings_service
 
-    async def test_says_qbittorrent_on_this_pc(self) -> None:
+    async def test_its_own_qbittorrent_is_the_first_choice(self) -> None:
+        # Stored as REMOTE at its Web UI, shown as "Open in my torrent program on this PC" with
+        # its status, look and "Reinstall qBittorrent…" (the owner, 2026-12-01): never as a NAS.
         dialog, _settings = self.dialog(local_settings(download_dir=self.folder))
-        self.assertEqual(dialog._local_line.winfo_manager(), "grid")
-        self.assertEqual(
-            str(dialog._local_line.cget("text")), "qBittorrent on this PC (set up by AirGrabber)"
-        )
-        nas, _ = self.dialog(Settings(download_dir=self.folder, download_mode=DownloadMode.REMOTE))
-        self.assertEqual(nas._local_line.winfo_manager(), "")
-
-    async def test_its_own_qbittorrent_can_be_reinstalled_from_there(self) -> None:
-        dialog, _settings = self.dialog(local_settings(download_dir=self.folder))
-        self.assertEqual(dialog._local_torrent.winfo_manager(), "grid")
-        self.assertTrue(dialog._local_torrent._reinstall_offered)
-        self.assertEqual(dialog._torrent.winfo_manager(), "")  # one status, not two
-        nas, _ = self.dialog(Settings(download_dir=self.folder, download_mode=DownloadMode.REMOTE))
-        self.assertEqual(nas._local_torrent.winfo_manager(), "")
-        dialog._mode.set("app")
-        dialog._mode_changed()
-        self.assertEqual(dialog._local_torrent.winfo_manager(), "")
+        self.assertEqual(dialog._mode.get(), "app")
         self.assertEqual(dialog._torrent.winfo_manager(), "grid")
+        self.assertTrue(dialog._torrent._reinstall_offered)
+        self.assertEqual(dialog._remote_form.winfo_manager(), "")  # no NAS form
+        nas, _ = self.dialog(Settings(download_dir=self.folder, download_mode=DownloadMode.REMOTE))
+        self.assertEqual(nas._mode.get(), "remote")
+        self.assertEqual(nas._torrent.winfo_manager(), "")
+        # The first choice clicked while it is so already stores nothing.
+        dialog._mode_changed()
+        await settle()
+        self.assertIs(_settings.current.download_mode, DownloadMode.REMOTE)
 
-    async def test_a_setup_while_open_shows_and_closing_keeps_it(self) -> None:
+    async def test_setup_then_reinstall_keeps_the_first_choice(self) -> None:
         dialog, settings = self.dialog(
             Settings(download_dir=self.folder, download_mode=DownloadMode.APP)
         )
         self.assertEqual(dialog._mode.get(), "app")
         # What the "Set up qBittorrent for AirGrabber" button stores.
         await settings.update(**airgrabber_changes(settings.current, LOGIN, str(self.folder)))
-        self.assertEqual(dialog._mode.get(), "remote")
-        self.assertEqual(dialog._remote_form.changes()["remote_url"], "http://127.0.0.1:8081")
-        self.assertEqual(dialog._local_line.winfo_manager(), "grid")
+        await settle()
+        self.assertEqual(dialog._mode.get(), "app")
+        self.assertEqual(dialog._remote_form.winfo_manager(), "")
+        # A reinstall's setup stores the same again: nothing moves.
+        await settings.update(**airgrabber_changes(settings.current, LOGIN, str(self.folder)))
+        await settle()
+        self.assertEqual(dialog._mode.get(), "app")
         dialog.close()  # nothing in the form undoes it
         await settle()
         self.assertTrue(set_up_by_airgrabber(settings.current))
         self.assertEqual(settings.current.remote_password.get_secret_value(), "pw-1")
+
+    async def test_instead_then_reinstall_then_use_the_other_again(self) -> None:
+        # "Use qBittorrent instead" beside Deluge (its setup points AirGrabber at the Web UI),
+        # Reinstall qBittorrent… (its setup again), then "Use Deluge again" (plain APP).
+        dialog, settings = self.dialog(
+            Settings(download_dir=self.folder, download_mode=DownloadMode.APP)
+        )
+        for _ in range(2):  # the switch's setup, then the reinstall's
+            await settings.update(**airgrabber_changes(settings.current, LOGIN, str(self.folder)))
+            await settle()
+            self.assertEqual(dialog._mode.get(), "app")
+            self.assertEqual(dialog._remote_form.winfo_manager(), "")
+        await settings.update(download_mode=DownloadMode.APP)  # "Use Deluge again"
+        await settle()
+        self.assertEqual(dialog._mode.get(), "app")
+        self.assertIs(settings.current.download_mode, DownloadMode.APP)
+        # A real change of choice still moves the radio: a NAS's address.
+        await settings.update(
+            download_mode=DownloadMode.REMOTE, remote_url="http://192.168.1.20:8080",
+            remote_username="admin",
+        )
+        await settle()
+        self.assertEqual(dialog._mode.get(), "remote")
+
+    def test_the_shown_choice(self) -> None:
+        from app.ui.settings_dialog import shown_mode
+
+        self.assertIs(shown_mode(local_settings()), DownloadMode.APP)
+        nas = Settings(download_mode=DownloadMode.REMOTE, remote_url="http://192.168.1.20:8080")
+        self.assertIs(shown_mode(nas), DownloadMode.REMOTE)
+        self.assertIs(shown_mode(Settings(download_mode=DownloadMode.FOLDER)), DownloadMode.FOLDER)
+        self.assertIs(shown_mode(Settings(download_mode=DownloadMode.APP)), DownloadMode.APP)
 
 
 if __name__ == "__main__":

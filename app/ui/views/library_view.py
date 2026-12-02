@@ -66,6 +66,7 @@ import customtkinter as ctk
 from PIL import ImageTk
 
 from app.i18n import N_, t, tn
+from app.models import Movie
 from app.models.plex import PlexContinue, PlexTitle
 from app.services import ImageCache, SettingsService
 from app.services.plex import PlexError, poster_url
@@ -95,7 +96,14 @@ from app.ui.card_scale import FULL, TEXT_MIN, CardScale, grid_item_width
 from app.ui.cards import RoundButton
 from app.ui.continue_watching import ContinueRow
 from app.ui.missing_control import MISSING_COLOR
-from app.ui.play_control import PLAY_TEXT
+from app.ui.fix_match_dialog import FIX_PILL, FIX_TIP
+from app.ui.hover_play import (  # noqa: F401  (PLAY_TAG and the rest: tests read them here)
+    HOVER_CHECK_MS,
+    PLAY_AT,
+    PLAY_PAD_X,
+    PLAY_TAG,
+    HoverPlayCard,
+)
 from app.ui.poster_card import (
     BADGE_HEIGHT,
     BADGE_INSET,
@@ -133,6 +141,7 @@ ADDING_TEXT = N_("Adding…")
 UPGRADE_TEXT = N_("⬆ Upgrade")
 UPGRADE_TIP = N_("Find a better copy: 1080p or 4K")
 FOLLOW_FAILED = N_("Couldn't follow {name}: TVmaze doesn't know it")
+CONTINUE_FAILED = N_("That didn't work, so try again in a moment.")  # a PlexError without words
 OPEN_FAILED = N_("Couldn't find {name} on TVmaze")
 MORE_TEXT = N_("Show more ({n})")
 EMPTY_TITLE = N_("Nothing from Plex yet")
@@ -182,10 +191,6 @@ TAB_NAME_PAD = 6  # under a tab's name, above its line
 SHELF_FONT_SIZE = 13
 SHELF_RADIUS = 10  # the shelf switch's track
 SHELF_PAD = 3  # the track's room around its two shelves
-HOVER_CHECK_MS = 60  # the pointer left the card or one of its parts: still on it by then?
-PLAY_AT = 0.42  # ▶ Play's place on the cover, from the card's top
-PLAY_PAD_X = 16  # ▶ Play's pill: its room left and right of the text (at the card's scale)
-PLAY_TAG = "play"  # ▶ Play's canvas items
 MARK_TAG = "follow"  # the follow mark's canvas items
 MARK_FONT_SIZE = 14  # its sign (at XL), a little larger than the gaps pill's words
 
@@ -223,6 +228,14 @@ class LibraryPlay(Protocol):
 
 
 ContinueSource = Callable[[Shelf], Awaitable[Sequence[PlexContinue]]]  # a shelf's row
+
+
+class ContinueActions(Protocol):
+    """A Continue watching card's ⋯ menu (PlexLibraryService): both raise PlexError."""
+
+    async def continue_watched(self, item: PlexContinue, *, profile_id: int) -> object: ...
+
+    async def continue_removed(self, item: PlexContinue, *, profile_id: int) -> object: ...
 
 
 def level(height: int) -> int:
@@ -403,7 +416,7 @@ class ShelfSwitch(ctk.CTkFrame):
             segment.set_selected(shelf == chosen)
 
 
-class LibraryCard(PosterCard):
+class LibraryCard(HoverPlayCard):
     """One show or film, as the other pages' poster cards (the same size, the title and its line
     on the cover's faded bottom) but without a button row: the poster only, as Get started's
     cards (the owner's choice A + 2, mockups/library-calmer.html). For a show "2 seasons · 34
@@ -429,10 +442,12 @@ class LibraryCard(PosterCard):
         on_follow: Callable[[], object] | None = None,
         on_upgrade: Callable[[], object] | None = None,
         on_play: Callable[[], object] | None = None,
+        on_fix: Callable[[], object] | None = None,
     ) -> None:
         """`following`: a show's follow mark (None: no mark, a film). `on_follow`: a click on
         its "+". `on_upgrade`: a film below 1080p's "⬆ Upgrade" pill. `on_play`: "▶ Play" over
-        the cover while the pointer is on the card."""
+        the cover while the pointer is on the card. `on_fix`: a film Plex got wrong
+        (`needs_fix`): its "Fix match" pill (app/ui/fix_match_dialog.py)."""
         url = poster_url(title)
         super().__init__(
             master,
@@ -452,16 +467,18 @@ class LibraryCard(PosterCard):
         if on_upgrade is not None:
             self._upgrade_index = len(badges)
             badges.append(Badge(t(UPGRADE_TEXT), MISSING_COLOR, t(UPGRADE_TIP)))
+        self._on_fix = on_fix
+        self._fix_index: int | None = None  # the "Fix match" pill among the badges
+        if on_fix is not None:
+            self._fix_index = len(badges)
+            badges.append(Badge(t(FIX_PILL), MISSING_COLOR, t(FIX_TIP)))
         self._set_badges(badges)
         if self._upgrade_index is not None:
             for item in self._badge_items[self._upgrade_index]:
                 self._sheet.tag_bind(item, "<Button-1>", self._upgrade_pressed, add="+")
-        self._on_play: Callable[[], object] | None = None
-        self.play_items: tuple[int, int] | None = None  # ▶ Play's pill and text on the sheet
-        self._play_photo: ImageTk.PhotoImage | None = None
-        self._play_hot = False  # the pointer is on the pill
-        self._play_cursor = ""
-        self._play_on = False  # shown (its items' state)
+        if self._fix_index is not None:
+            for item in self._badge_items[self._fix_index]:
+                self._sheet.tag_bind(item, "<Button-1>", self._fix_pressed, add="+")
         if on_play is not None:
             self._hover_play(on_play)
         self._on_follow = on_follow
@@ -599,118 +616,33 @@ class LibraryCard(PosterCard):
     def _upgrade_pressed(self, _event: Any = None) -> None:
         self.press_upgrade()
 
+    @property
+    def can_fix(self) -> bool:
+        """The card has the "Fix match" pill (a film Plex got wrong)."""
+        return self._fix_index is not None
+
+    def press_fix(self) -> None:
+        if self._on_fix is not None:
+            self._on_fix()
+
+    def _fix_pressed(self, _event: Any = None) -> None:
+        self.press_fix()
+
+    def _over_fix(self) -> bool:
+        index = self._fix_index
+        if index is None or index >= len(self._badge_items):
+            return False
+        return bool(set(self._sheet.find_withtag("current")) & set(self._badge_items[index]))
+
+    def _over_parts(self) -> bool:
+        """The follow mark, "⬆ Upgrade" and "Fix match" have their own click."""
+        return self._over_mark() or self._over_upgrade() or self._over_fix()
+
     def _over_upgrade(self) -> bool:
         index = self._upgrade_index
         if index is None or index >= len(self._badge_items):
             return False
         return bool(set(self._sheet.find_withtag("current")) & set(self._badge_items[index]))
-
-    # -- ▶ Play on hover -----------------------------------------------------------------------
-
-    def _hover_play(self, on_play: Callable[[], object]) -> None:
-        """"▶ Play" drawn on the cover (an accent pill, as the Download row's filled buttons),
-        shown while the pointer is on the card; a click on it plays, not opens."""
-        self._on_play = on_play
-        canvas = self._sheet
-        self._play_font = theme.font(row_font_size(self.scale), bold=True)
-        self.play_items = (
-            canvas.create_image(0, 0, anchor="center", state="hidden", tags=(PLAY_TAG,)),
-            canvas.create_text(
-                0, 0, anchor="center", text=t(PLAY_TEXT), state="hidden", tags=(PLAY_TAG,)
-            ),
-        )
-        canvas.tag_bind(PLAY_TAG, "<Button-1>", self._play_pressed)
-        canvas.tag_bind(PLAY_TAG, "<Enter>", lambda _event: self._set_play_hot(True))
-        canvas.tag_bind(PLAY_TAG, "<Leave>", lambda _event: self._set_play_hot(False))
-        self._follow_scale(self._draw_play)  # a new scaling, light ↔ dark
-        self._draw_play()
-        # The card's own frame: leaving across its border, or the page scrolled under the
-        # pointer, reaches it too.
-        tk.Misc.bind(self, "<Enter>", lambda _event: self.hover(True), "+")
-        tk.Misc.bind(self, "<Leave>", lambda _event: self.after(HOVER_CHECK_MS, self._left), "+")
-        canvas.bind("<Enter>", lambda _event: self.hover(True), add="+")
-
-    def _draw_play(self) -> None:
-        """The pill at the card's scaling and in the current light / dark colours."""
-        if self.play_items is None:
-            return
-        canvas, scaling, scale = self._sheet, self.scaling, self.scale
-        text = t(PLAY_TEXT)
-        width = self._play_font.measure(text) + 2 * scale.px(PLAY_PAD_X)
-        size = (max(1, round(width * scaling)), max(1, round(row_height(scale) * scaling)))
-        fill = rgb(self, theme.ACCENT_HOVER if self._play_hot else theme.ACCENT)
-        self._play_photo = ImageTk.PhotoImage(pill_image(size, 1, fill, fill), master=canvas)
-        x = round(self._units[0] * scaling) / 2
-        y = round(self._units[1] * scaling * PLAY_AT)
-        image, label = self.play_items
-        canvas.coords(image, x, y)
-        canvas.itemconfigure(image, image=self._play_photo)
-        canvas.coords(label, x, y)
-        canvas.itemconfigure(
-            label, font=self._play_font.create_scaled_tuple(scaling),
-            fill=theme.pick(theme.ON_ACCENT),
-        )
-
-    @property
-    def play_shown(self) -> bool:
-        """▶ Play is on the cover (the pointer is on the card)."""
-        return self._play_on
-
-    def hover(self, inside: bool) -> None:
-        """Show or hide "▶ Play" (the pointer came onto the card or left it)."""
-        items = self.play_items
-        if items is None:
-            return
-        if not inside:
-            self._set_play_hot(False)
-        self._play_on = inside
-        for item in items:
-            self._sheet.itemconfigure(item, state="normal" if inside else "hidden")
-        if inside:
-            self._sheet.tag_raise(PLAY_TAG)
-
-    def _set_play_hot(self, hot: bool) -> None:
-        """The pointer on the pill: the hand and the accent's hover colour."""
-        if hot == self._play_hot:
-            return
-        self._play_hot = hot
-        canvas = self._sheet
-        if hot:
-            self._play_cursor = str(canvas.cget("cursor"))
-            canvas.configure(cursor="hand2")
-        else:
-            canvas.configure(cursor=self._play_cursor)
-        self._draw_play()
-
-    def _over_play(self) -> bool:
-        items = self.play_items
-        if items is None or not self.play_shown:
-            return False
-        return bool(set(self._sheet.find_withtag("current")) & set(items))
-
-    def _play_pressed(self, _event: Any = None) -> None:
-        if self._on_play is not None and self.play_shown:
-            self._on_play()
-
-    def _clicked(self, event: Any) -> None:
-        """A click on the cover opens the title, except on ▶ Play, the follow mark or "⬆
-        Upgrade" (each its own tag binding)."""
-        if self._over_play() or self._over_mark() or self._over_upgrade():
-            return
-        super()._clicked(event)
-
-    def _left(self) -> None:
-        """The pointer left the card or one of its parts: ▶ Play goes once it is off the card."""
-        try:
-            if not self.winfo_exists():
-                return
-            x, y = self.winfo_pointerxy()
-            left, top = self.winfo_rootx(), self.winfo_rooty()
-            inside = left <= x < left + self.winfo_width() and top <= y < top + self.winfo_height()
-        except tk.TclError:
-            return
-        if not inside:
-            self.hover(False)
 
 
 class LibraryView(BaseView):
@@ -728,6 +660,9 @@ class LibraryView(BaseView):
         card_scale: Callable[[], CardScale] = lambda: FULL,
         on_checked: Callable[[str], None] = lambda text: None,
         continue_watching: ContinueSource | None = None,
+        continue_actions: ContinueActions | None = None,
+        fix_match: Callable[[PlexTitle, int], Awaitable[bool]] | None = None,
+        search_films: Callable[[str], Awaitable[Sequence[Movie]]] | None = None,
         play: LibraryPlay | None = None,
         unrecognised: Callable[[], Sequence[str]] | None = None,
         on_tidy: Callable[[Sequence[str]], None] | None = None,
@@ -741,8 +676,9 @@ class LibraryView(BaseView):
         `on_open_film(title)`: the film's info window (the same). `on_upgrade_film(title)`: a
         film below 1080p's "⬆ Upgrade" pill. `on_checked(text)`: "From Plex · checked 08:53" (the shelf's) after every load (the
         footer's). `continue_watching(shelf)`: the shelf's Continue watching row (None: no
-        row; raises PlexError); `play`: ▶ Play (the row's cards, the cards' hover button; None:
-        neither). `unrecognised()`: the folder library's files it couldn't recognise (read at
+        row; raises PlexError); `continue_actions`: its cards' ⋯ menu, "Mark as watched" and
+        "Remove from Continue watching" (None: no menu); `play`: ▶ Play (the row's and the
+        grid's cards' hover button; None: neither). `unrecognised()`: the folder library's files it couldn't recognise (read at
         every render of the Downloaded shelf); `on_tidy(paths)`: "Tidy up in MediaForge"
         (None: no section). `reach()`: the folder library's lines on folders it couldn't read
         (translated; read at every render of the Downloaded shelf). `resync()`: the header's
@@ -760,6 +696,9 @@ class LibraryView(BaseView):
         self._card_scale = card_scale
         self._on_checked = on_checked
         self._continue_watching = continue_watching
+        self._continue_actions = continue_actions
+        self._fix_match = fix_match  # a film card's "Fix match" (needs_fix), with
+        self._search_films = search_films  # TMDB's film search for it
         self._play = play
         self._unrecognised = unrecognised
         self._on_tidy = on_tidy
@@ -789,7 +728,7 @@ class LibraryView(BaseView):
         self.cards: list[LibraryCard] = []
 
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(3, weight=1)
+        self.grid_rowconfigure(1, weight=1)
         # Row 1 (the owner's choice A + 2, mockups/library-calmer.html): "Library", right beside it
         # the shelf switch (with both shelves, made then: `_show_shelves`), then at the right
         # the search box and the round ↻.
@@ -817,15 +756,28 @@ class LibraryView(BaseView):
             self.resync_button.grid(row=0, column=4, sticky="e", padx=(10, 0))
             self._resync_tip = add_tooltip(self.resync_button, t(RESYNC_TIP))
 
+        # Under the header everything scrolls together (the owner, 2026-12-01): Continue watching,
+        # the tabs and the cards, in one scrolling body.
+        self._body = ScrollableFrame(self, fg_color="transparent")
+        self._body.grid(row=1, column=0, sticky="nsew", padx=15, pady=(0, 5))
+        self._body.grid_columnconfigure(0, weight=1)
+
         # Continue watching, above the tabs: hidden until Plex names something.
-        self.continue_row = ContinueRow(self, posters=posters, on_play=self._resume)
-        self.continue_row.grid(row=1, column=0, sticky="ew", padx=15, pady=(8, 0))
+        self.continue_row = ContinueRow(
+            self._body,
+            posters=posters,
+            on_play=self._resume,
+            on_open=self._open_continue,
+            on_watched=self._continue_watched if continue_actions is not None else None,
+            on_remove=self._continue_removed if continue_actions is not None else None,
+        )
+        self.continue_row.grid(row=0, column=0, sticky="ew", pady=(8, 0))
         self.continue_row.grid_remove()
 
-        # Row 2: the Shows and Films tabs, a thin upright line, the filters as quiet words and
+        # Then the Shows and Films tabs, a thin upright line, the filters as quiet words and
         # Sort ▾ at the right; one hairline under the whole row.
-        tabs = ctk.CTkFrame(self, fg_color="transparent")
-        tabs.grid(row=2, column=0, sticky="ew", padx=15, pady=(10, 12))
+        tabs = ctk.CTkFrame(self._body, fg_color="transparent")
+        tabs.grid(row=1, column=0, sticky="ew", pady=(10, 12))
         self.kind_tabs_row = tabs
         tabs.grid_columnconfigure(4, weight=1)
         self.kind_tabs: dict[LibraryKindTab, KindTab] = {}
@@ -866,12 +818,13 @@ class LibraryView(BaseView):
         self.tabs_line.grid(row=1, column=0, columnspan=6, sticky="ew")
         self._show_kinds()
 
-        self._body = ScrollableFrame(self, fg_color="transparent")
-        self._body.grid(row=3, column=0, sticky="nsew", padx=15, pady=(0, 5))
-        self._body.grid_columnconfigure(0, weight=1)
+        # The cards (or the page's message), the "Couldn't recognise" list: made anew by each render.
+        self._cards_area = ctk.CTkFrame(self._body, fg_color="transparent")
+        self._cards_area.grid(row=2, column=0, sticky="nsew")
+        self._cards_area.grid_columnconfigure(0, weight=1)
         # The folders the folder library couldn't read: always in sight, right above the footer.
         self._reach_row = ctk.CTkFrame(self, fg_color="transparent")
-        self._reach_row.grid(row=4, column=0, sticky="ew", padx=19, pady=(0, 4))
+        self._reach_row.grid(row=2, column=0, sticky="ew", padx=19, pady=(0, 4))
         self._reach_row.grid_remove()
         self._grid: FlexGrid | None = None
         # What the grid shows from (the last render's search, filter and sort) and its size.
@@ -1062,8 +1015,42 @@ class LibraryView(BaseView):
         if self._play is not None:
             self._play.resume(item)
 
+    def _open_continue(self, item: PlexContinue) -> None:
+        """A click on a Continue watching card: the show's window or the film's info window."""
+        title = item.title
+        if title.kind == "show":
+            self._open_show(title)
+        else:
+            self._on_open_film(title)
+
+    def _continue_watched(self, item: PlexContinue) -> None:
+        """The ⋯ menu's "Mark as watched" (the row is read again on the service's notice:
+        PlexLibraryService.on_continue_change, heard by the main window)."""
+        actions = self._continue_actions
+        if actions is not None:
+            self._continue_action(actions.continue_watched, item, "watched")
+
+    def _continue_removed(self, item: PlexContinue) -> None:
+        """The ⋯ menu's "Remove from Continue watching" (read again as "Mark as watched")."""
+        actions = self._continue_actions
+        if actions is not None:
+            self._continue_action(actions.continue_removed, item, "removed")
+
+    def _continue_action(
+        self, action: Callable[..., Awaitable[object]], item: PlexContinue, what: str
+    ) -> None:
+        async def run() -> None:
+            try:
+                await action(item, profile_id=self._settings.current.current_profile)
+            except PlexError as exc:  # its text is plain and holds no address or token
+                log.info("Library: Continue watching %s failed (%s)", what, type(exc).__name__)
+                if self.winfo_exists():
+                    self._report(str(exc) or t(CONTINUE_FAILED))
+
+        self._start(run(), f"LibraryView.continue-{what}")
+
     def _clear(self) -> None:
-        for child in self._body.winfo_children():
+        for child in self._cards_area.winfo_children():
             child.destroy()
         self.cards = []
         self._grid = None
@@ -1083,7 +1070,7 @@ class LibraryView(BaseView):
         if not contents.shows and not contents.films:
             folders = self.shelf == "downloaded"
             self._message = MessagePanel(
-                self._body,
+                self._cards_area,
                 t(EMPTY_FOLDERS_TITLE if folders else EMPTY_TITLE),
                 t(EMPTY_FOLDERS_TEXT if folders else EMPTY_TEXT),
                 height=300,
@@ -1098,15 +1085,16 @@ class LibraryView(BaseView):
             items = shown_films(contents.films, self._filter, self._sort, query)
         if not items:
             self._message = ctk.CTkLabel(
-                self._body, text=t(NO_MATCH_TEXT), font=theme.font(14),
+                self._cards_area, text=t(NO_MATCH_TEXT), font=theme.font(14),
                 text_color=theme.TEXT_MUTED,
             )
             self._message.grid(row=0, column=0, pady=40)
             return
         item_width = grid_item_width(POSTER_CARD_WIDTH, scale)  # as every page's poster cards
-        grid = FlexGrid(self._body, item_width=item_width, pad_x=8, pad_y=10)
+        grid = FlexGrid(self._cards_area, item_width=item_width, pad_x=8, pad_y=10)
         grid.grid(row=0, column=0, sticky="ew")
         self._grid = grid
+        grid.on_inset = self.continue_row.set_inset  # the row lines up with the cards
         self._items = items
         self._scale = scale
         self._add_cards(0)
@@ -1130,7 +1118,7 @@ class LibraryView(BaseView):
             self.more_button.configure(text=t(MORE_TEXT, n=more))
         else:
             self.more_button = ctk.CTkButton(
-                self._body, text=t(MORE_TEXT, n=more), width=200, fg_color="transparent",
+                self._cards_area, text=t(MORE_TEXT, n=more), width=200, fg_color="transparent",
                 border_width=1, border_color=theme.EDGE, hover_color=theme.HOVER,
                 text_color=theme.BUTTON_TEXT, command=self.show_more,
             )
@@ -1152,12 +1140,24 @@ class LibraryView(BaseView):
         if item.resolution:
             line = f"{line} · {item.resolution}" if line else item.resolution
         upgrade = self._on_upgrade_film if can_upgrade(item) else None
+        fixable = item.needs_fix and self._fix_match is not None and self._search_films is not None
         return LibraryCard(
             grid, item, posters=self._posters, scale=scale, line=line,
             on_open=lambda: self._on_open_film(item),
             on_upgrade=(lambda: upgrade(item)) if upgrade is not None else None,
             on_play=(lambda: play.film(item)) if play is not None else None,
+            on_fix=(lambda: self.fix_match(item)) if fixable else None,
         )
+
+    def fix_match(self, title: PlexTitle) -> None:
+        """A film card's "Fix match": which film it is (app/ui/fix_match_dialog.py); the page
+        reloads on Plex's check after it (the main window hears `on_page_change`)."""
+        from app.ui.fix_match_dialog import FixMatchDialog
+
+        search, fix = self._search_films, self._fix_match
+        if search is None or fix is None:
+            return
+        FixMatchDialog(self.winfo_toplevel(), title, search=search, fix=fix, on_fixed=self._report)
 
     def _refresh_reach(self) -> None:
         for label in self.reach_labels:
@@ -1190,7 +1190,7 @@ class LibraryView(BaseView):
         if not paths or self._on_tidy is None or not self.winfo_exists():
             return
         on_tidy = self._on_tidy
-        section = ctk.CTkFrame(self._body, fg_color="transparent")
+        section = ctk.CTkFrame(self._cards_area, fg_color="transparent")
         section.grid(row=2, column=0, sticky="ew", padx=4, pady=(18, 16))
         section.grid_columnconfigure(0, weight=1)
         self.unrecognised_section = section

@@ -399,10 +399,15 @@ class TorrentAppStatus(ctk.CTkFrame):
         app = await self._torrent_app.find()
         other = app is not None and app.name != QBITTORRENT  # another program than qBittorrent
         instead = self._torrent_app.instead_of(app) if other else None
+        # AirGrabber's own qBittorrent (its Web UI) is what this line is about, whatever Windows
+        # opens links with (`is True`: a stand-in service in tests answers anything).
+        own = self._torrent_app.uses_own_qbittorrent() is True
         state = None
-        if instead is not None or (app is not None and app.name == QBITTORRENT):
+        if own or instead is not None or (app is not None and app.name == QBITTORRENT):
             state = await self._torrent_app.qbittorrent_state()
-        status = found_status(app, state, instead=instead is not None)
+        status = found_status(app, state, instead=own or instead is not None)
+        if own and status is TorrentStatus.READY and await self._torrent_app.own_web_ui_missing() is True:
+            status = TorrentStatus.SETUP_NEEDED  # its Web UI isn't in qBittorrent's settings
         look = None
         if status is TorrentStatus.READY:
             look = await self._torrent_app.qbittorrent_look()
@@ -412,7 +417,7 @@ class TorrentAppStatus(ctk.CTkFrame):
         self._instead = instead
         self._may_switch = other and self._torrent_app.may_use_qbittorrent_instead(app)
         self._note = ""
-        name = QBITTORRENT if instead is not None else (app.name if app is not None else "")
+        name = QBITTORRENT if own or instead is not None else (app.name if app is not None else "")
         self.show(status, name)
 
     def _install(self) -> None:
@@ -447,6 +452,8 @@ class TorrentAppStatus(ctk.CTkFrame):
         """"Use qBittorrent instead": installed when it isn't, then set up (which points
         AirGrabber at it); Windows' own choice stays."""
         if self._busy() or (self._install_task is not None and not self._install_task.done()):
+            return
+        if self._store_refused():
             return
         self._switching = True
         self._note = ""
@@ -510,6 +517,8 @@ class TorrentAppStatus(ctk.CTkFrame):
             return
         if self._install_task is not None and not self._install_task.done():
             return
+        if self._store_refused():
+            return
         self._reinstall_clean = clean
         self.show(TorrentStatus.REINSTALLING)
         # Not cancelled with the widget, like an install.
@@ -527,8 +536,21 @@ class TorrentAppStatus(ctk.CTkFrame):
         self.show(TorrentStatus.INSTALLED)
         self._set_up()  # as after an install; after a clean start, from an empty settings file
 
+    def _store_refused(self) -> bool:
+        """The Microsoft Store's Python: qBittorrent's settings can't be changed from here; the
+        line says so in plain words, and nothing is tried (`isinstance`: a stand-in service in
+        tests answers anything)."""
+        reason = self._torrent_app.blocked_reason()
+        if not isinstance(reason, str):
+            return False
+        self._switching = False
+        self._label.configure(text=reason, text_color=theme.DANGER)
+        return True
+
     def _set_up(self) -> None:
         if self._setup_task is not None and not self._setup_task.done():
+            return
+        if self._store_refused():
             return
         self.show(TorrentStatus.SETTING_UP)
         self._setup_task = spawn(self._run_setup(), name="qbittorrent-setup")
@@ -561,6 +583,9 @@ class TorrentAppStatus(ctk.CTkFrame):
     def _look_toggled(self) -> None:
         """The switch moved: apply it (one change at a time; a move while one runs is picked up
         by that one)."""
+        if self._store_refused():
+            self._look_var.set(not self._look_var.get())  # nothing changed: the switch says so
+            return
         self._look_wanted = bool(self._look_var.get())
         if self._look_task is None or self._look_task.done():
             self._look_task = spawn(self._run_look(), name="qbittorrent-look")

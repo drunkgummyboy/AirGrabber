@@ -20,6 +20,12 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.33.0": (
+        N_("Settings › Updates & backup › Send to the developer… sends a report straight to the developer, locked."),
+        N_("Continue watching: a click opens the title, ▶ plays it, and ⋯ marks it watched or takes it off the row."),
+        N_("Films Plex got wrong show their real title and poster, and Fix match puts them right in Plex."),
+        N_("qBittorrent: AirGrabber now says why it can't connect, and Reinstall qBittorrent… keeps your choice."),
+    ),
     "3.32.0": (
         N_("Settings › Folders › Set up my library… makes Downloads, Series and Movies in one place and sets everything up."),
         N_("The player has its own name and look: Beam."),

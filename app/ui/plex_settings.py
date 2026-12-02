@@ -11,7 +11,7 @@ again), what was found ("812 episodes of 24 of your series · 146 films · check
 the server menu while the account has several, a tick box per show and film library, "↻ Check
 now" and "Disconnect" (after a confirm it forgets the token, the server and what was read).
 Given the settings, two boxes on Settings → Playing (`play_page`): `play_box` holds "Play in:
-Beam / VLC" (Beam: the player's own name, app/identity.py's PLAYER_NAME) (`Settings.play_in`, docs/player/2026-11-13-pc-player-design.md),
+Beam Player / VLC" (the player's full name outside it, app/identity.py's PLAYER_FULL_NAME) (`Settings.play_in`, docs/player/2026-11-13-pc-player-design.md),
 and `explorer_box` the switch for Explorer's "Open with" (`Settings.open_with_player`,
 app/services/open_with.py, docs/player/2026-11-14-open-with-design.md), applied with it; with
 Plex or without. Both are changes as the rest of Settings' (the window's `committer`: stored at
@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 import customtkinter as ctk
 
 from app.i18n import N_, t, tn
-from app.identity import PLAYER_NAME
+from app.identity import PLAYER_FULL_NAME
 from app.models import PlayIn
 from app.models.plex import PlexCounts, PlexLibrary, PlexProblem, PlexServer, PlexStatus
 # Shared with Settings' Overview (app/services/settings_overview.py).
@@ -57,7 +57,7 @@ from app.ui.plex_connect import PlexConnectWindow
 from app.ui.settings_commit import Committer, commit_fields
 from app.ui.settings_layout import TEXT_SIZE, SettingsBox, SettingsPage, box_inner, wrap_toggle
 from app.ui.tasks import spawn
-from app.services import open_with
+from app.services import open_with, store_python
 from app.ui.watchlist_cards import searched_ago
 
 if TYPE_CHECKING:
@@ -88,7 +88,7 @@ NOT_CHECKED_TEXT = N_("Not checked yet")
 NO_LIBRARIES_TEXT = N_("No show or film libraries found on this server")
 YOUR_SERVER_TEXT = N_("your Plex server")
 PLAY_IN_TEXT = N_("Play in")
-PLAYER_TEXT = PLAYER_NAME  # a name ("Beam"): the same in every language
+PLAYER_TEXT = PLAYER_FULL_NAME  # a name ("Beam Player", outside the player): every language
 VLC_TEXT = N_("VLC")
 OPEN_WITH_TEXT = N_("Offer {player} in Explorer's \"Open with\" for any video")
 EXPLORER_TITLE = N_("Explorer")  # the Open with tick's box
@@ -230,7 +230,7 @@ class PlexBox:
             explorer = self.explorer_box = playing.box(t(EXPLORER_TITLE))
             self.open_with_box = ctk.CTkSwitch(
                 explorer.body,
-                text=t(OPEN_WITH_TEXT, player=PLAYER_NAME),
+                text=t(OPEN_WITH_TEXT, player=PLAYER_FULL_NAME),  # Open with's entry
                 variable=self._open_with,
                 height=BUTTON_HEIGHT,
                 font=theme.font(DETAIL_SIZE),
@@ -240,6 +240,15 @@ class PlexBox:
             )
             wrap_toggle(self.open_with_box, box_inner())  # a long text (Dutch's) wraps
             explorer.add(self.open_with_box, gap=10, sticky="w")
+            # The Microsoft Store's Python: Explorer would never see it (store_python.py).
+            self.open_with_refused = (
+                store_python.reason() if self._apply_open_with is None else None
+            )
+            if self.open_with_refused is not None:
+                refused = explorer.text(self.open_with_refused)
+                refused.configure(text_color=theme.DANGER)
+                explorer.add(refused, gap=6, sticky="w")
+                self.open_with_box.configure(state="disabled")
         # Filled by `show`.
         self.connect_button: ctk.CTkButton | None = None
         self.check_button: ctk.CTkButton | None = None

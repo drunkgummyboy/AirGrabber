@@ -56,7 +56,7 @@ class FakeServer:
         if self.status != 200:
             return httpx.Response(self.status, headers={"Location": "https://elsewhere.example/x"})
         path = request.url.path
-        if path in ("/:/timeline", "/:/scrobble"):
+        if path in ("/:/timeline", "/:/scrobble", "/actions/removeFromContinueWatching"):
             return httpx.Response(200)
         if path in self.pages:
             return httpx.Response(200, json=self.pages[path])
@@ -214,6 +214,20 @@ class ReportTests(PlayingTestCase):
         self.assertEqual(asked.url.params["key"], "42")
         self.assertEqual(asked.url.params["identifier"], "com.plexapp.plugins.library")
         self.assert_token_in_header_only(asked)
+
+    async def test_remove_from_continue_watching(self) -> None:
+        await self.plex.remove_from_continue_watching("42")
+        asked = self.last()
+        self.assertEqual(asked.method, "PUT")
+        self.assertEqual(asked.url.path, "/actions/removeFromContinueWatching")
+        self.assertEqual(dict(asked.url.params), {"ratingKey": "42"})
+        self.assert_token_in_header_only(asked)
+        with self.assertRaises(PlexError):
+            await self.plex.remove_from_continue_watching("../42")
+        self.server.status = 302
+        with self.assertRaises(PlexError):
+            await self.plex.remove_from_continue_watching("42")
+        self.assertEqual(len(self.server.requests), 2)  # a bad key never asked; no redirect followed
 
     async def test_report_never_logs_url(self) -> None:
         self.server.status = 500

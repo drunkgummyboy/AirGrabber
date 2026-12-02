@@ -204,6 +204,8 @@ class _TorrentApp(Protocol):
 
     async def set_qbittorrent_save_path(self, folder: str) -> QBittorrentSetupResult: ...
 
+    def blocked_reason(self) -> str | None: ...
+
 
 class _Remote(Protocol):
     def client(self) -> object: ...
@@ -358,6 +360,9 @@ class LibrarySetup:
                 return StepResult(
                     Step.PROGRAM, StepState.NOTE, t(OTHER_PROGRAM, program=program, folder=folder)
                 )
+        refused = self._torrent_app.blocked_reason()
+        if refused is not None:  # the Microsoft Store's Python: never "done" for its own copy
+            return StepResult(Step.PROGRAM, StepState.FAILED, refused)
         if own and await asyncio.to_thread(self._qbittorrent_runs):
             setter = getattr(self._remote.client(), "set_save_path", None)
             if setter is not None:

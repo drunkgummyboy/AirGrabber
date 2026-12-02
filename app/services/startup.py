@@ -127,6 +127,12 @@ async def set_enabled(
     folder = startup_dir if startup_dir is not None else default_startup_dir()
     if folder is None:
         return
+    if startup_dir is None:
+        from app.services import store_python  # its Startup folder is a private copy
+
+        if store_python.blocked():
+            log.info("Start with Windows: left alone on the Microsoft Store's Python")
+            raise StartupError(t(store_python.STORE_PYTHON_TEXT))
     link = folder / SHORTCUT_NAME
     if not on:
         try:

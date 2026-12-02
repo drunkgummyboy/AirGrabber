@@ -562,6 +562,9 @@ class Settings(BaseModel):
     # The version that ran last (stored at every start), for the "Updated to v…" notice; never
     # shown in Settings.
     last_run_version: str = ""
+    # The Microsoft Store's Python was said once (status bar and tray, app/services/
+    # store_python.py); Settings › Updates & backup keeps saying it while it is true.
+    store_python_told: bool = False
     # Closing the window keeps AirGrabber running in the tray (when the tray icon works).
     keep_in_tray: bool = True
     # The "AirGrabber keeps running" notice was shown (the first close to the tray).

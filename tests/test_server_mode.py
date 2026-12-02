@@ -178,6 +178,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         images=SimpleNamespace(prune=loop_for("poster-prune")),
         media_tools=SimpleNamespace(run=loop_for("media-tools")),
         desktop_app=SimpleNamespace(run=loop_for("desktop-app")),
+        report_drop=SimpleNamespace(run=loop_for("report-drop")),
         forge=SimpleNamespace(when_ready=forge_ready.append, start=forge_start),
         forge_services=forge_services,
         prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr")),

@@ -164,7 +164,10 @@ class PhonePerson:
                 "deathday": person.deathday.isoformat() if person.deathday else None,
                 "place_of_birth": person.place_of_birth,
                 "known_for": person.known_for,
-                "credits": [_credit_item(credit, items) for credit in credits],
+                # a title TMDB deleted is left out of the items (find's items_of)
+                "credits": [
+                    _credit_item(credit, items) for credit in credits if _key(credit) in items
+                ],
             },
         )
 
@@ -184,12 +187,15 @@ class PhonePerson:
             return None
 
 
+def _key(credit: PersonCredit) -> tuple[str, int]:
+    return ("movie" if isinstance(credit.title, Movie) else "series", credit.title.id)
+
+
 def _credit_item(
     credit: PersonCredit, items: dict[tuple[str, int], dict[str, Any]]
 ) -> dict[str, Any]:
-    kind = "movie" if isinstance(credit.title, Movie) else "series"
     return {
-        **items[(kind, credit.title.id)],
+        **items[_key(credit)],
         "character": credit.character,
         "popularity": credit.popularity,
     }

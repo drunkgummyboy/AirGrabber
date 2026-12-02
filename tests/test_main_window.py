@@ -96,6 +96,7 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "get_started_shown": True,
     "auto_update": False,
     "last_run_version": "2.0.0",
+    "store_python_told": True,
     "keep_in_tray": False,
     "tray_notice_shown": True,
     "start_with_windows": True,

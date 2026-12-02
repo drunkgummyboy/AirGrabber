@@ -23,7 +23,13 @@ points AirGrabber at it, and keeps it reachable:
   qBittorrent isn't running, AirGrabber starts qBittorrent (its exe from the registry, without
   its splash screen, minimized; in the normal way while its first-run notice still waits for the
   user, who accepts that in qBittorrent itself), waits up to START_TIMEOUT_S for its Web UI and
-  tries once more; else a plain message.
+  tries once more; else a plain message, with the true reason (`why_unreachable`): the Microsoft
+  Store's Python, which sees only a private copy of qBittorrent's settings (AirGrabber's Web UI
+  never reached the file qBittorrent reads, and qBittorrent's own "notice shown" never reaches
+  AirGrabber: the owner's friend, 2026-12-01); AirGrabber's Web UI not in the file at that port
+  (set up while qBittorrent ran, or changed since: close it, AirGrabber finishes then); only
+  then its first-run notice (qBittorrent 5.x still shows it once, `[LegalNotice] Accepted`,
+  src/app/main.cpp + legalnotice.cpp); else the failure itself.
 
 The password is AirGrabber's `remote_password` (a secret: never logged or shown); it travels in
 the Web UI's login POST body only (app/services/qbittorrent.py).
@@ -58,7 +64,9 @@ from app.services.remote import (
     RemoteTaskActions,
     RemoteTaskFiles,
 )
+from app.services import store_python as store_module
 from app.services.settings import SettingsService
+from app.services.store_python import STORE_PYTHON_TEXT
 
 log = logging.getLogger(__name__)
 
@@ -77,9 +85,18 @@ NOT_STARTED = N_(
     "again."
 )
 SLOW_START = N_("qBittorrent didn't start in time. Try again in a moment.")
+NOT_FOUND = N_(
+    "qBittorrent wasn't found on this PC. Install it in Settings › Torrent program, then try "
+    "again."
+)
 NOTICE_WAITING = N_(
     "qBittorrent is waiting for you: accept its notice in its window, then try again."
 )
+CLOSE_TO_FINISH = N_(
+    "Close qBittorrent (right-click its tray icon › Exit), then try again: AirGrabber finishes "
+    "setting it up while it's closed."
+)
+STORE_PYTHON = STORE_PYTHON_TEXT  # the one line for every such refusal (store_python.py)
 
 
 # -- AirGrabber's settings (pure) -----------------------------------------------------------------
@@ -258,6 +275,47 @@ def _notice_accepted() -> bool:
     return QBittorrentSetup().legal_notice_accepted()
 
 
+def store_blocked() -> bool:
+    return store_module.blocked()
+
+
+async def restore_web_ui(
+    settings: SettingsService, port: int, *, setup: QBittorrentSetup | None = None
+) -> int | None:
+    """AirGrabber's own qBittorrent whose Web UI isn't in qBittorrent's settings file at `port`
+    (written into another copy: the Microsoft Store's Python, before install.ps1 moved AirGrabber
+    off it and brought these settings along, the owner's friend, 2026-12-01; or the file was
+    replaced): set up again now, while qBittorrent is closed, as its setup does (a new port and
+    password, stored). The port it answers on then; None when nothing was done."""
+    current = settings.current
+    if current.download_mode is not DownloadMode.REMOTE or not set_up_by_airgrabber(current):
+        return None
+    if store_blocked():
+        return None
+    setup = setup if setup is not None else QBittorrentSetup()
+    if await asyncio.to_thread(setup.web_ui_on, port):
+        return None
+    log.info("qBittorrent's Web UI for AirGrabber isn't in its settings: setting it up again")
+    await set_up_web_ui(setup, settings, fresh=False)
+    return local_port(settings.current.remote_url)
+
+
+def why_unreachable(
+    port: int, *, store: bool | None = None, setup: QBittorrentSetup | None = None
+) -> str | None:
+    """Why qBittorrent's Web UI at `port` doesn't answer although qBittorrent runs (translated),
+    from what is true now; None when nothing explains it (the failure itself stands). Blocking:
+    reads qBittorrent's settings file. See the module notes for the order."""
+    if store_blocked() if store is None else store:
+        return t(STORE_PYTHON)
+    setup = setup if setup is not None else QBittorrentSetup()
+    if not setup.web_ui_on(port):
+        return t(CLOSE_TO_FINISH)
+    if not setup.legal_notice_accepted():
+        return t(NOTICE_WAITING)
+    return None
+
+
 class QBittorrentStarter:
     """Starts qBittorrent on this PC when its Web UI can't be reached because it isn't running
     (one start at a time). Everything it touches is injectable, so tests start nothing."""
@@ -268,6 +326,8 @@ class QBittorrentStarter:
         find_exe: Callable[[], str | None],
         running: Callable[[], bool] = qbittorrent_running,
         notice_accepted: Callable[[], bool] = _notice_accepted,
+        diagnose: Callable[[int], str | None] = why_unreachable,
+        prepare: Callable[[int], Awaitable[int | None]] | None = None,
         launch: Launcher = launch_qbittorrent,
         web_ui_up: WebUiCheck = web_ui_listening,
         timeout: float = START_TIMEOUT_S,
@@ -278,6 +338,11 @@ class QBittorrentStarter:
         self._find_exe = find_exe
         self._running = running
         self._notice_accepted = notice_accepted
+        self._diagnose = diagnose
+        # Before a start (qBittorrent closed): its Web UI set up again when it isn't in its
+        # settings file (`restore_web_ui`); the port it answers on then.
+        self._prepare = prepare
+        self._failure = NOT_STARTED  # what the last failed start said (said again for a while)
         self._launch = launch
         self._web_ui_up = web_ui_up
         self._timeout = timeout
@@ -300,18 +365,24 @@ class QBittorrentStarter:
                 recent = self._started_at is not None and now - self._started_at < RECENT_START_S
                 if recent and await self._web_ui_up(port):
                     return True
-                if not await asyncio.to_thread(self._notice_accepted):
-                    raise RemoteError(t(NOTICE_WAITING))
+                reason = await asyncio.to_thread(self._diagnose, port)
+                if reason is not None:
+                    log.info("qBittorrent runs, its Web UI doesn't answer: said why")
+                    raise RemoteError(reason)
                 return False
             if self._failed_at is not None and now - self._failed_at < RETRY_START_AFTER_S:
-                raise RemoteError(t(NOT_STARTED))
+                log.info("qBittorrent isn't running: not started again so soon after a failure")
+                raise RemoteError(t(self._failure))
+            if self._prepare is not None:
+                port = await self._prepare(port) or port
             accepted = await self._launch_now()
             if await self._wait(port):
                 self._failed_at = None
                 return True
             self._failed_at = self._clock()
             log.info("qBittorrent's Web UI didn't answer in time")
-            raise RemoteError(t(SLOW_START if accepted else NOTICE_WAITING))
+            reason = await asyncio.to_thread(self._diagnose, port)
+            raise RemoteError(reason if reason is not None else t(SLOW_START))
 
     async def _launch_now(self) -> bool:
         """Start qBittorrent: minimized once its notice was accepted, else in the normal way (the
@@ -319,8 +390,9 @@ class QBittorrentStarter:
         exe = await asyncio.to_thread(self._find_exe)
         if exe is None:
             self._failed_at = self._clock()
+            self._failure = NOT_FOUND
             log.info("qBittorrent isn't running and wasn't found")
-            raise RemoteError(t(NOT_STARTED))
+            raise RemoteError(t(NOT_FOUND))
         accepted = await asyncio.to_thread(self._notice_accepted)
         failure = ""
         try:
@@ -329,6 +401,7 @@ class QBittorrentStarter:
             failure = type(exc).__name__
         if failure:
             self._failed_at = self._clock()
+            self._failure = NOT_STARTED
             log.warning("Couldn't start qBittorrent (%s)", failure)
             raise RemoteError(t(NOT_STARTED))
         self._started_at = self._clock()

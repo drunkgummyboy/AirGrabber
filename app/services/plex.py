@@ -100,6 +100,7 @@ from app.models.plex import (
     PlexPartReply,
     PlexPin,
     PlexPinReply,
+    PlexSearchResultReply,
     PlexProblem,
     PlexReply,
     PlexResourceReply,
@@ -269,7 +270,13 @@ def poster_url(title: PlexTitle) -> str | None:
         if not thumb or thumb[:1] != "/":
             return None
         return f"{TMDB_IMAGE_BASE}{FOLDER_POSTER_SIZE}{thumb}"
+    shown = title.poster_path  # TMDB's poster for a film Plex got wrong (plex_film_fixes.py)
+    if shown and _TMDB_POSTER.fullmatch(shown):
+        return f"{TMDB_IMAGE_BASE}{FOLDER_POSTER_SIZE}{shown}"
     return f"{POSTER_PREFIX}{title.thumb}" if title.thumb else None
+
+
+_TMDB_POSTER = re.compile(r"/[A-Za-z0-9]{1,64}\.(?:jpg|png|svg)")
 
 
 def plex_title(
@@ -810,6 +817,60 @@ class PlexClient:
             answer=False,
         )
 
+    async def remove_from_continue_watching(self, uri: str, token: str, key: str) -> None:
+        """Take a title off the server's Continue Watching without marking it watched (Plex's own
+        "Remove from Continue Watching")."""
+        if not _ITEM_KEY.fullmatch(key):
+            raise PlexError("A title's key that doesn't read")
+        await self._request(
+            "PUT",
+            f"{uri}/actions/removeFromContinueWatching",
+            what="remove from continue watching",
+            token=token,
+            params={"ratingKey": key},
+            timeout=REPORT_TIMEOUT,
+            answer=False,
+        )
+
+    async def matches(
+        self, uri: str, token: str, key: str, *, title: str, year: int | None = None
+    ) -> list[PlexSearchResultReply]:
+        """Plex's Fix match search for a title (its library's agent): `title` may be
+        "tmdb-<id>", which Plex's movie agent takes as that TMDB film."""
+        if not _ITEM_KEY.fullmatch(key):
+            raise PlexError("A title's key that doesn't read")
+        params: dict[str, Any] = {"manual": 1, "title": title}
+        if year is not None:
+            params["year"] = year
+        data = await self._request(
+            "GET",
+            f"{uri}/library/metadata/{key}/matches",
+            what="matches",
+            token=token,
+            params=params,
+            timeout=SCREEN_TIMEOUT,
+        )
+        return list(_read(PlexReply, data, "matches").container.search_results)
+
+    async def match(
+        self, uri: str, token: str, key: str, result: PlexSearchResultReply
+    ) -> None:
+        """Match a title to one of `matches`' results (Plex's Fix match)."""
+        if not _ITEM_KEY.fullmatch(key) or not _MATCH_GUID.fullmatch(result.guid):
+            raise PlexError("A title's key or guid that doesn't read")
+        params: dict[str, Any] = {"guid": result.guid, "name": result.name}
+        if result.year is not None:
+            params["year"] = result.year
+        await self._request(
+            "PUT",
+            f"{uri}/library/metadata/{key}/match",
+            what="match",
+            token=token,
+            params=params,
+            timeout=SCREEN_TIMEOUT,
+            answer=False,
+        )
+
     async def fetch(
         self,
         uri: str,
@@ -1018,6 +1079,38 @@ def continue_item(
 def _answered(task: asyncio.Task[bool] | None) -> bool:
     """A connection try that is done and found the server."""
     return task is not None and task.done() and not task.cancelled() and task.result()
+
+
+_MATCH_GUID = re.compile(r"[a-z][a-z0-9.+-]{0,60}://[A-Za-z0-9._/:-]{1,120}(?:\?lang=[a-z]{2,8})?")
+
+
+def _matching(
+    results: Sequence[PlexSearchResultReply],
+    tmdb_id: int,
+    name: str,
+    year: int | None,
+    *,
+    by_name: bool = False,
+) -> PlexSearchResultReply | None:
+    """The Fix match result for the TMDB film `tmdb_id`: one whose guid names it (an old agent's
+    "themoviedb://<id>", "tmdb://<id>"); else a Plex agent's film ("plex://movie/…") from the
+    same year (one either way), by `name` too when searched by name (`by_name`); None."""
+    named = re.compile(rf"(?:tmdb|themoviedb)://{tmdb_id}(?:\?|$)")
+    for result in results:
+        if _MATCH_GUID.fullmatch(result.guid) and named.search(result.guid):
+            return result
+    for result in results:
+        if not _MATCH_GUID.fullmatch(result.guid) or not result.guid.startswith("plex://movie/"):
+            continue
+        if by_name:
+            if result.name.casefold() != name.casefold():
+                continue
+            if year is not None and result.year is not None and abs(result.year - year) > 1:
+                continue
+        elif year is None or result.year is None or abs(result.year - year) > 1:
+            continue
+        return result
+    return None
 
 
 def _read[M: BaseModel](model: type[M], data: Any, what: str) -> M:
@@ -1608,6 +1701,34 @@ class PlexService:
         didn't answer or isn't connected)."""
         uri = self._connected_uri()
         await self._client.scrobble(uri, self._server_token(), key)
+
+    async def fix_match(self, key: str, tmdb_id: int, *, name: str, year: int | None) -> bool:
+        """Plex's Fix match for the film `key`, to the TMDB film `tmdb_id` (named `name`, from
+        `year`), on the owner's click (owner's findings 2026-12-02). Plex's search by
+        "tmdb-<id>" first, else by name and year; a result is taken only when its guid names
+        that TMDB id, or it is a Plex agent's film of that name or year. Whether one was found
+        and matched. Raises PlexError (PlexUnreachable when it didn't answer or isn't
+        connected)."""
+        uri = self._connected_uri()
+        token = self._server_token()
+        chosen = _matching(
+            await self._client.matches(uri, token, key, title=f"tmdb-{tmdb_id}"), tmdb_id, name, year
+        )
+        if chosen is None:
+            found = await self._client.matches(uri, token, key, title=name, year=year)
+            chosen = _matching(found, tmdb_id, name, year, by_name=True)
+        if chosen is None:
+            log.info("Plex fix match: no result to match to")
+            return False
+        await self._client.match(uri, token, key, chosen)
+        log.info("Plex fix match: matched")
+        return True
+
+    async def remove_from_continue_watching(self, key: str) -> None:
+        """Take `key` off Plex's Continue Watching, not watched (owner's request 2026-12-01).
+        Raises PlexError (PlexUnreachable when it didn't answer or isn't connected)."""
+        uri = self._connected_uri()
+        await self._client.remove_from_continue_watching(uri, self._server_token(), key)
 
     def _connected_uri(self) -> str:
         uri = self._settings.current.plex_server_uri

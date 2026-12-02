@@ -233,6 +233,7 @@ class PairingTests(ServiceCase):
                 "events": True,  # `GET /v1/events` (app/services/notices.py)
                 "devices": True,  # `/v1/devices…` (manage.py)
                 "invites": True,  # typed invite codes (invites.py)
+                "finder_any": True,  # the finder answers `AGC? *` while an invite works
                 "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
                 "plex_setup": True,  # Settings in the app: Plex (`/v1/plex…`, plex_setup.py)
                 "search_sites": True,  # page 2: the search sites (search_sites.py)
@@ -246,6 +247,8 @@ class PairingTests(ServiceCase):
                 "downloads_count": True,  # the ⬇ badge's count (downloads_page.py)
                 "shows_undo": True,  # Undo after "Remove show" (shows.py)
                 "library_page": True,  # the window's Library page (library_page.py)
+                "continue_actions": True,  # Continue watching's Mark as watched / Remove
+                "plex_fix_match": True,  # Plex films Plex got wrong: their look and Fix match
                 "downloads_more": True,  # the Downloads page's meta line, Choose…, the folder
                 "spotlight": True,  # the window's band (frame.py)
                 "status_line": True,  # the window's status bar and badges (frame.py)
@@ -670,6 +673,19 @@ class FinderTests(ServiceCase):
         self.assertIsNone(await self.find(b"AGC? another-pc"))
         self.assertIsNone(await self.find(f"AGC? {pc_id} ".encode()))
         self.assertIsNone(await self.find(b"\xff\xfe"))
+
+    async def test_any_pc_is_answered_only_while_a_typed_invite_works(self) -> None:
+        await self.service.set_on(True)
+        pc_id = self.settings.current.phone_pc_id
+        self.assertIsNone(await self.find(b"AGC? *"))  # no invite: quiet
+        self.service._new_invite()
+        self.assertEqual(await self.find(b"AGC? *"), f"AGC! {pc_id} {self.port}".encode())
+        self.assertIsNone(await self.find(b"AGC? * "))
+        self.assertIsNone(await self.find(b"AGC? **"))
+        self.service._invites.cancel()
+        self.assertIsNone(await self.find(b"AGC? *"))
+        # Its own id is answered as before, invite or not.
+        self.assertEqual(await self.find(f"AGC? {pc_id}".encode()), f"AGC! {pc_id} {self.port}".encode())
 
     async def test_the_finder_stops_with_the_connection(self) -> None:
         await self.service.set_on(True)

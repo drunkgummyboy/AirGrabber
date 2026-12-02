@@ -482,6 +482,7 @@ class WaysInTests(SettingsWindowCase):
             problem_reports=None,
             server_move=None,
             library_setup=None,
+            report_drop=None,
             forge=forge,
         )
         window: Any = SimpleNamespace(

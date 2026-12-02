@@ -37,6 +37,7 @@ from app.forge.context_menu import MAIN_PY, MenuRegistry, MenuState
 from app.forge.ui.settings_naming import PresetsChange, on_presets_saved
 from app.forge.ui.look import app_look
 from app.i18n import N_, t
+from app.services import store_python
 from app.ui import dialog_kit, theme
 from app.ui.settings_commit import Committer, Refused, command
 from app.ui.tasks import spawn
@@ -201,6 +202,13 @@ class MenuSection:
         menu.add(self.on_box, gap=_ROW_GAP + 2, sticky="w")
         self.status_label = menu.text("")
         menu.add(self.status_label, gap=_ROW_GAP, sticky="w")
+        # The Microsoft Store's Python: Explorer would never see the menu (store_python.py).
+        self.store_reason = store_python.reason() if registry is None else None
+        if self.store_reason is not None:
+            store_label = menu.text(self.store_reason)
+            store_label.configure(text_color=theme.DANGER)
+            menu.add(store_label, gap=_ROW_GAP, sticky="w")
+            self.on_box.configure(state="disabled")
 
         menu.subheading(t(PRESETS_TITLE))
         menu.add(menu.text(t(PRESETS_TEXT)), gap=2, sticky="w")
@@ -427,7 +435,7 @@ class MenuSection:
 
     def _clicked(self) -> asyncio.Task[bool] | None:
         """The box or a preset clicked: the menu and the presets as ticked now, stored."""
-        if self._parts is None:
+        if self._parts is None or self.store_reason is not None:
             return None
         return spawn(self._change(self.on, self.ticked()), name="forge-menu-change")
 

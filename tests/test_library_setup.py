@@ -44,6 +44,10 @@ class FakeTorrentApp:
         self.app = app
         self.answer = answer
         self.save_paths: list[str] = []
+        self.blocked: str | None = None  # the Microsoft Store's Python's line
+
+    def blocked_reason(self) -> str | None:
+        return self.blocked
 
     async def find(self) -> TorrentApp | None:
         return self.app

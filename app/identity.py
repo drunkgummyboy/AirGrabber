@@ -25,9 +25,11 @@ APP_USER_MODEL_ID = "drunkgummyboy.AirGrabber"
 # player's icon (app/assets/player.ico, Beam's logo), so it isn't taken for AirGrabber (owner, 2026-11-15).
 PLAYER_APP_USER_MODEL_ID = "drunkgummyboy.AirGrabber.Player"
 
-# The player's own name (owner, 2026-12-01): its title bar, Explorer's "Open with" entry. A name, so
-# the same in every language.
+# The player's own name (owner, 2026-12-01): its title bar and its own screens. A name, so the same in every
+# language. Seen from outside the player (owner, 2026-12-02: Explorer's "Open with", the file type's description, the
+# Start menu, the installed apps, its message boxes) it is the full name.
 PLAYER_NAME = "Beam"
+PLAYER_FULL_NAME = "Beam Player"
 
 
 def set_process_app_id(app_id: str = APP_USER_MODEL_ID) -> bool:

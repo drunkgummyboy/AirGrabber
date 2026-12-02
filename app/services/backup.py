@@ -103,6 +103,7 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "setup_done",  # the welcome ran on this PC
         "get_started_shown",  # "Let's get started" opened by itself on this PC
         "last_run_version",  # the "Updated to v…" notice
+        "store_python_told",  # the Microsoft Store's Python, said once on this PC
         "tray_notice_shown",
         "start_with_windows",  # mirrors the Startup-folder shortcut on this PC
         "prowlarr_seeded_url",  # the Prowlarr on this PC that got AirGrabber's sites

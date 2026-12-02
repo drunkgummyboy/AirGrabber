@@ -72,7 +72,7 @@ jobs:
           code=0
           python -m tools.server_tests --without-window-packages 2>&1 | tee tests.log || code=$?
           if [ "$code" -ne 0 ]; then
-            grep -E '^(FAIL|ERROR): |^[A-Za-z_.]*Error: ' tests.log | head -n 9 |
+            grep -E '^(FAIL|ERROR): |^[A-Za-z_.]*Error: |^Timeout \(|^  File .*/tests/' tests.log | head -n 9 |
               while IFS= read -r line; do echo "::error::${line:0:180}"; done
           fi
           exit $code

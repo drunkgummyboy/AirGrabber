@@ -4,11 +4,14 @@ modules it leaves out, and that its packages are the window's (tests/test_docker
 from __future__ import annotations
 
 import importlib
+import io
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import tests
 from tests.test_docker_files import WINDOW_ONLY
@@ -85,6 +88,25 @@ class ServerTestsToolTests(unittest.TestCase):
             sys.modules.update(saved)
         self.assertEqual(left_out, ["faketests.test_window"])
         self.assertEqual(list(server_tests._tests(suite)), [])
+
+    def test_each_test_runs_under_the_time_limit(self) -> None:
+        """A hang ends the run with every thread's stack, not at the CI's timeout (2026-12-01)."""
+        server_tests = importlib.import_module("tools.server_tests")
+        calls: list[Any] = []
+        fake = SimpleNamespace(
+            dump_traceback_later=lambda seconds, exit: calls.append(("watch", seconds, exit)),
+            cancel_dump_traceback_later=lambda: calls.append("cancel"),
+        )
+
+        class Quick(unittest.TestCase):
+            def test_x(self) -> None:
+                calls.append("ran")
+
+        with mock.patch.object(server_tests, "faulthandler", fake):
+            result = server_tests._ServerResult(io.StringIO(), True, 0)
+            Quick("test_x").run(result)
+        self.assertEqual(calls, [("watch", server_tests.TEST_LIMIT_S, True), "ran", "cancel"])
+        self.assertTrue(result.wasSuccessful())
 
     def test_has_window_says_whether_its_packages_are_there(self) -> None:
         try:

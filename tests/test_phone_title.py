@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import unittest
+from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
@@ -15,11 +16,11 @@ import httpx
 
 from app import i18n
 from app.i18n import Language, t
-from app.models import MediaType, MovieDetails, PairedPhone, TVDetails
+from app.models import MediaType, MovieDetails, PairedPhone, TVDetails, WatchlistEntry
 from app.models.domain import CastMember, TitleExtras, TitleInfo, Video
 from app.services.discovery import DiscoveryService
 from app.services.phone.server import Reply, Request
-from app.services.phone.title import TITLE_CAST, PhoneTitle
+from app.services.phone.title import TITLE_CAST, PhoneTitle, on_list
 from app.services.tmdb import (
     FilmPage,
     TMDBAuthError,
@@ -417,6 +418,23 @@ class ErrorTests(TitleCase):
                     (reply.status, reply.body),
                     (404, {"error": "not_found", "message": t(NOT_FOUND)}),
                 )
+
+    async def test_a_film_tmdb_deleted_opens_from_the_persons_list(self) -> None:
+        """2026-12-01: "Vengadores Endgame Encore" (TMDB 1851733) was deleted on TMDB after it was put
+        on a list; the window opens the card's own film, so does the route (`tmdb_gone`)."""
+        gone = film(1851733, "Vengadores Endgame Encore")
+        lists = {self.phone.profile_id: (WatchlistEntry(movie=gone, added_at=NOW, imdb_id="tt0000001"),)}
+
+        async def by_release_of(person: int) -> tuple[WatchlistEntry, ...]:
+            return lists.get(person, ())
+
+        self.title = PhoneTitle(self.find, self.discovery, self.tmdb, self.profiles,
+                                stored_film=on_list(SimpleNamespace(by_release_of=by_release_of)))
+        page = await self.page_of("movie", 1851733)
+        self.assertEqual((page["id"], page["title"], page["tmdb_gone"]), (1851733, "Vengadores Endgame Encore", True))
+        self.assertEqual((page["imdb_id"], page["cast"], page["trailer"]), ("tt0000001", [], None))
+        other = await self.open_page({"kind": "movie", "id": "4242"})  # not on the list: still 404
+        self.assertEqual((other.status, other.body["error"]), (404, "not_found"))
 
     async def test_without_a_tmdb_key_nothing_is_asked_and_it_says_so(self) -> None:
         self.tmdb.configured = False

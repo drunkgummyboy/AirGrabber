@@ -51,6 +51,7 @@ from app.models import (
     TorrentApp,
 )
 from app.services import qbittorrent_local
+from app.services import store_python as store_module
 from app.services.qbittorrent_setup import QBittorrentSetup
 from app.services.settings import SettingsService
 
@@ -199,10 +200,14 @@ def _first_program(commands: list[str], exists: ExistsCheck) -> str | None:
 
 
 def qbittorrent_executable(
-    read: RegistryReader | None = None, exists: ExistsCheck = os.path.isfile
+    read: RegistryReader | None = None,
+    exists: ExistsCheck = os.path.isfile,
+    environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """qbittorrent.exe's path, from the same registry entries as `find_torrent_app` (the first
-    of them that opens with qBittorrent), so AirGrabber can start it. Blocking."""
+    """qbittorrent.exe's path, so AirGrabber can start it: from the same registry entries as
+    `find_torrent_app` (the first of them that opens with qBittorrent), else where it is
+    installed (`find_installed_qbittorrent`: beside another torrent program, "Use qBittorrent
+    instead", Windows opens links with that one). Blocking."""
     if read is None:
         if sys.platform != "win32":
             return None
@@ -211,7 +216,7 @@ def qbittorrent_executable(
         exe = command_executable(command)
         if exe and friendly_name(exe) == QBITTORRENT and exists(exe):
             return exe
-    return None
+    return find_installed_qbittorrent(read, exists, environ if environ is not None else os.environ)
 
 
 def _candidate_commands(read: RegistryReader) -> list[str]:
@@ -652,17 +657,32 @@ class TorrentAppService:
         *,
         settings: SettingsService | None = None,
         linker: QBittorrentLinker | None = None,
+        store: Callable[[], bool] | None = None,
     ) -> None:
+        """`store`: the Microsoft Store's Python (app/services/store_python.py); tests pass
+        their own."""
         self._find = find
         self._qbittorrent = qbittorrent if qbittorrent is not None else QBittorrentSetup()
         self._settings = settings
         self._linker = linker
+        self._store = store if store is not None else store_module.blocked
+
+    def blocked_reason(self) -> str | None:
+        """Why qBittorrent's settings can't be changed from here (the Microsoft Store's Python:
+        they would only reach its private copy), translated; None when they can."""
+        return t(store_module.STORE_PYTHON_TEXT) if self._store() else None
+
+    def _refused(self, what: str) -> bool:
+        if not self._store():
+            return False
+        log.info("qBittorrent's %s left alone: the Microsoft Store's Python", what)
+        return True
 
     async def find(self) -> TorrentApp | None:
         """The torrent program; when none is set but qBittorrent is installed, it's linked first
         (with a linker)."""
         app = await asyncio.to_thread(self._find)
-        if app is None and self._linker is not None:
+        if app is None and self._linker is not None and not self._store():
             if await asyncio.to_thread(self._linker.link_if_unlinked) is LinkOutcome.LINKED:
                 app = await asyncio.to_thread(self._find)
         return app
@@ -673,6 +693,28 @@ class TorrentAppService:
         return await install_qbittorrent(progress, self._find, self._linker)
 
     # -- qBittorrent instead of another torrent program ----------------------------------------
+
+    def uses_own_qbittorrent(self) -> bool:
+        """AirGrabber sends its downloads to the qBittorrent on this PC it set up (REMOTE at its
+        Web UI): Settings shows it as the first choice, "Open in my torrent program"."""
+        if self._settings is None:
+            return False
+        current = self._settings.current
+        return current.download_mode is DownloadMode.REMOTE and qbittorrent_local.set_up_by_airgrabber(
+            current
+        )
+
+    async def own_web_ui_missing(self) -> bool:
+        """AirGrabber's own qBittorrent's Web UI isn't in qBittorrent's settings file at the port
+        AirGrabber's settings name (carried over from the Microsoft Store's Python, or the file
+        replaced): it needs setting up again (the line offers "Set up qBittorrent for AirGrabber",
+        and a start sets it up while qBittorrent is closed)."""
+        if not self.uses_own_qbittorrent() or self._settings is None:
+            return False
+        port = qbittorrent_local.local_port(self._settings.current.remote_url)
+        if port is None:
+            return False
+        return not await asyncio.to_thread(self._qbittorrent.web_ui_on, port)
 
     def instead_of(self, app: TorrentApp | None) -> str | None:
         """The torrent program Windows opens links with (`app`) when AirGrabber sends its
@@ -708,7 +750,7 @@ class TorrentAppService:
         there; else why not (as `install_qbittorrent`). The caller sets it up (which points
         AirGrabber at it). Only winget's exit code is logged."""
         linker = self._linker
-        if linker is None:
+        if linker is None or self._refused("switch"):
             return QBittorrentInstallResult.FAILED
         if await _installed(linker):
             return QBittorrentInstallResult.INSTALLED
@@ -741,6 +783,8 @@ class TorrentAppService:
         """Install qBittorrent again over itself: RUNNING (nothing done) while it runs. `clean`:
         its settings and torrent list are set aside first (renamed, never deleted), so the setup
         afterwards starts from scratch. Then as `install_qbittorrent`; the caller sets it up."""
+        if self._refused("reinstall"):
+            return QBittorrentInstallResult.FAILED
         if await asyncio.to_thread(self._qbittorrent.running):
             return QBittorrentInstallResult.RUNNING
         if clean:
@@ -750,7 +794,18 @@ class TorrentAppService:
                 return QBittorrentInstallResult.RUNNING
             if aside is not QBittorrentSetupResult.DONE:
                 return QBittorrentInstallResult.FAILED
-        return await reinstall_qbittorrent(progress, self._find, self._linker)
+        result = await reinstall_qbittorrent(progress, self._find, self._linker)
+        if (
+            result is QBittorrentInstallResult.NOT_LINKED
+            and self.uses_own_qbittorrent()
+            and self._linker is not None
+            and await _installed(self._linker)
+        ):
+            # AirGrabber's own qBittorrent beside another program (Deluge keeps the links):
+            # reinstalled is all that counts, never "choose it in Default apps".
+            log.info("qBittorrent reinstalled beside another torrent program")
+            return QBittorrentInstallResult.INSTALLED
+        return result
 
     async def qbittorrent_state(self) -> QBittorrentState | None:
         """qBittorrent's settings file (set up for AirGrabber or not, its save folder); None
@@ -765,6 +820,8 @@ class TorrentAppService:
         """Turn qBittorrent's "Add new torrent" pop-up off and give it AirGrabber's look when it
         has no theme yet (not while qBittorrent runs); with settings, also its Web UI for
         AirGrabber (a first run that isn't done yet counts as a new install)."""
+        if self._refused("setup"):
+            return QBittorrentSetupResult.FAILED
         if self._settings is None:
             return await asyncio.to_thread(self._qbittorrent.set_up)
         fresh = not self._settings.current.setup_done
@@ -784,10 +841,14 @@ class TorrentAppService:
     async def set_qbittorrent_save_path(self, folder: str) -> QBittorrentSetupResult:
         """qBittorrent's default save folder set to `folder` in its settings file (not while
         qBittorrent runs: RUNNING)."""
+        if self._refused("save folder"):
+            return QBittorrentSetupResult.FAILED
         return await asyncio.to_thread(self._qbittorrent.set_save_path, folder)
 
     async def set_qbittorrent_look(self, on: bool) -> QBittorrentSetupResult:
         """Turn AirGrabber's look in qBittorrent on or off (not while qBittorrent runs)."""
+        if self._refused("look"):
+            return QBittorrentSetupResult.FAILED
         return await asyncio.to_thread(self._qbittorrent.set_look, on)
 
     async def refresh_qbittorrent_theme(self) -> None:

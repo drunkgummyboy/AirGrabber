@@ -947,7 +947,7 @@ NL: dict[str, str] = {
     "Select all": "Alles selecteren",
     # app/ui/views/calendar_view.py
     "How many weeks to show": "Hoeveel weken je wilt zien",
-    "💡 Suggestions": "💡 Suggesties",
+    "Suggestions": "Suggesties",
     "Also show one popular episode a day from a show you don't follow yet. Click + Follow on it to start following that show.":
         "Toon ook elke dag een populaire aflevering van een serie die je nog niet volgt. Klik erop op + Volgen om die serie te volgen.",
     "Today": "Vandaag",
@@ -1094,6 +1094,11 @@ NL: dict[str, str] = {
     "Show more ({n})": "Meer tonen ({n})",
     "See more": "Meer tonen",
     "Couldn't load more of {title} right now.": "Meer van {title} kon nu niet geladen worden.",
+    # app/ui/continue_watching.py, app/ui/views/library_view.py (Continue watching's menu)
+    'Mark as watched': 'Markeren als gezien',
+    'Remove from Continue watching': 'Uit Verder kijken halen',
+    "That didn't work, so try again in a moment.": 'Dat lukte niet, probeer het zo nog eens.',
+    'Continue watching: a click opens the title, ▶ plays it, and ⋯ marks it watched or takes it off the row.': 'Verder kijken: een klik opent de titel, ▶ speelt hem af, en ⋯ markeert hem als gezien of haalt hem uit de rij.',
     "Continue watching": "Verder kijken",
     "Nothing from Plex yet": "Nog niets uit Plex",
     "Nothing here with this search or filter.": "Niets gevonden met deze zoekopdracht of dit filter.",
@@ -1380,6 +1385,55 @@ NL: dict[str, str] = {
         "qBittorrent draait niet en AirGrabber kon het niet starten. Start qBittorrent en probeer het dan opnieuw.",
     "qBittorrent didn't start in time. Try again in a moment.":
         "qBittorrent startte niet op tijd. Probeer het zo meteen opnieuw.",
+    "Close qBittorrent (right-click its tray icon › Exit), then try again: AirGrabber finishes setting it up while it's closed.":
+        'Sluit qBittorrent (klik met rechts op het pictogram in het systeemvak › Afsluiten) en probeer het dan opnieuw: AirGrabber maakt het instellen af terwijl het gesloten is.',
+    "AirGrabber runs on the Microsoft Store's Python, which can't change other programs' or Windows' settings. Install AirGrabber again with its installer (your library comes along), then try again.":
+        "AirGrabber draait op de Python uit de Microsoft Store, die de instellingen van andere programma's en van Windows niet kan wijzigen. Installeer AirGrabber opnieuw met het installatieprogramma (je bibliotheek gaat mee) en probeer het dan opnieuw.",
+    "qBittorrent wasn't found on this PC. Install it in Settings › Torrent program, then try again.":
+        'qBittorrent is niet gevonden op deze pc. Installeer het bij Instellingen › Torrentprogramma en probeer het dan opnieuw.',
+    # app/services/report_drop.py, Settings' Send to the developer, the window's arrival notice
+    "Sending needs the cryptography package, which isn't installed. Make a report file instead and send it yourself.":
+        'Versturen heeft het pakket cryptography nodig, en dat is niet geïnstalleerd. Maak in plaats daarvan een rapportbestand en stuur het zelf.',
+    "Sending to the developer isn't set up in this version yet. Make a report file instead.":
+        'Naar de ontwikkelaar sturen is in deze versie nog niet ingesteld. Maak in plaats daarvan een rapportbestand.',
+    'The report is too big to send. Make a report file instead and send it yourself.':
+        'Het rapport is te groot om te versturen. Maak in plaats daarvan een rapportbestand en stuur het zelf.',
+    "The report couldn't be sent. Check your internet connection, then try again.":
+        'Het rapport kon niet worden verstuurd. Controleer je internetverbinding en probeer het dan opnieuw.',
+    'Send to the developer…':
+        'Naar de ontwikkelaar sturen…',
+    'Send the report to the developer?':
+        'Het rapport naar de ontwikkelaar sturen?',
+    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user name taken out. It is locked so only AirGrabber's developer can open it.":
+        'Het bevat de logboeken van AirGrabber en de versies van AirGrabber, Windows en Python, zonder je Windows-gebruikersnaam. Het is afgesloten, zodat alleen de ontwikkelaar van AirGrabber het kan openen.',
+    'Sending…':
+        'Versturen…',
+    '✓ Sent to the developer. Thank you!':
+        '✓ Verstuurd naar de ontwikkelaar. Bedankt!',
+    'A report from a friend arrived':
+        'Er is een rapport van een vriend binnengekomen',
+    '{n} reports from friends arrived':
+        'Er zijn {n} rapporten van vrienden binnengekomen',
+    'Install AirGrabber again':
+        'AirGrabber opnieuw installeren',
+    'In PowerShell, run:':
+        'Voer in PowerShell uit:',
+    'Settings › Updates & backup › Send to the developer… sends a report straight to the developer, locked.':
+        'Instellingen › Updates en back-up › Naar de ontwikkelaar sturen… stuurt een rapport, afgesloten, naar de ontwikkelaar.',
+    "Films Plex got wrong show their real title and poster, and Fix match puts them right in Plex.":
+        "Films die Plex verkeerd had, tonen hun echte titel en poster, en Koppeling herstellen zet ze ook in Plex goed.",
+    "qBittorrent: AirGrabber now says why it can't connect, and Reinstall qBittorrent… keeps your choice.":
+        "qBittorrent: AirGrabber zegt nu waarom het niet kan verbinden, en qBittorrent opnieuw installeren… houdt je keuze.",
+    # app/ui/fix_match_dialog.py (a Library film card Plex got wrong)
+    'Fix match in Plex': 'Koppeling in Plex herstellen',
+    'Fix match in Plex…': 'Koppeling in Plex herstellen…',
+    'Fix match': 'Koppeling herstellen',
+    'Plex took this file for another film: pick the right one.': 'Plex heeft dit bestand aan de verkeerde film gekoppeld: kies de juiste.',
+    'Which film is this? Plex uses the one you pick for its title and poster.': 'Welke film is dit? Plex gebruikt degene die je kiest voor de titel en de poster.',
+    'TMDB found no film by that name. Try fewer words.': 'TMDB vond geen film met die naam. Probeer minder woorden.',
+    'Asking Plex…': 'Plex vragen…',
+    "Plex couldn't match it to that film. Try another one.": 'Plex kon het niet aan die film koppelen. Probeer een andere.',
+    'Plex is fixing {name}. Its card updates in a moment.': 'Plex herstelt {name}. De kaart wordt zo bijgewerkt.',
     "qBittorrent is waiting for you: accept its notice in its window, then try again.":
         "qBittorrent wacht op je: accepteer de melding in het venster van qBittorrent en probeer het dan opnieuw.",
     # app/services/quick_download.py
@@ -2272,6 +2326,14 @@ NL: dict[str, str] = {
     "Open this link on your phone to download the AirGrabber app:": "Open deze link op je telefoon om de AirGrabber-app te downloaden:",
     "Reading the episodes from Plex…": "De afleveringen uit Plex lezen…",
     "Plex didn't answer, so try again in a moment.": "Plex antwoordde niet, dus probeer het zo nog eens.",
+    "That film isn't in Plex any more, so refresh the Library.":
+        "Die film staat niet meer in Plex, dus vernieuw de Bibliotheek.",
+    "Plex couldn't find that film to match it to, so try another one.":
+        "Plex kon die film niet vinden om hem aan te koppelen, dus probeer een andere.",
+    "TMDB doesn't know that film, so search again.": "TMDB kent die film niet, dus zoek opnieuw.",
+    "TMDB didn't answer, so try again in a moment.": "TMDB antwoordde niet, dus probeer het zo nog eens.",
+    "That isn't in Continue watching any more, so refresh the Library.":
+        "Dat staat niet meer bij Verder kijken, dus vernieuw de Bibliotheek.",
     "Plex has no episodes of this show.": "Plex heeft geen afleveringen van deze serie.",
     "Reading the episodes from your folders…": "De afleveringen uit je mappen lezen…",
     "Your folders have no episodes of this show.": "Je mappen hebben geen afleveringen van deze serie.",

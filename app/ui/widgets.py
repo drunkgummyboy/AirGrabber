@@ -437,7 +437,9 @@ class FlexGrid(ctk.CTkFrame):
     stretching margin columns share the rest. Without it, the columns start at the left.
 
     Children are re-flowed on resize only when the column count changes. Call `relayout()`
-    after adding or removing children. `set_order` shows some of them in another order.
+    after adding or removing children. `on_inset(units)` hears where the first column's card
+    starts from the grid's left edge (CTk units; the same from its right edge) after every
+    layout and resize: Continue watching lines up with the Library's cards. `set_order` shows some of them in another order.
     With `whole_rows` only full rows show: what would start a short last row stays hidden
     (TMDB's suggestions, where leaving a few out costs nothing), unless there is just one row.
     """
@@ -463,7 +465,26 @@ class FlexGrid(ctk.CTkFrame):
         self._current_cols = 0
         self._configured_cols = 0  # the grid columns `_configure_columns` last set up
         self._order: list[Any] | None = None  # set_order's children; None = all, as added
+        self.on_inset: Callable[[float], None] | None = None  # see the class docstring
         self.bind("<Configure>", self._on_resize, add="+")
+
+    def inset(self, width: float | None = None) -> float:
+        """Where the first column's card starts from the grid's left edge, in CTk units:
+        the centred block's margin and a card's own pad (`width`: the grid's, physical pixels;
+        None: as it is now)."""
+        if not self.center:
+            return float(self.pad_x)
+        shown = float(width if width is not None else self.winfo_width())
+        scaling: float = ctk.ScalingTracker.get_widget_scaling(self)
+        if shown < 10 or scaling <= 0:
+            return float(self.pad_x)
+        cols = self._current_cols or self._columns(int(shown))
+        margin = max(0.0, (shown - cols * self._slot()) / 2)
+        return margin / scaling + self.pad_x
+
+    def _tell_inset(self, width: float | None = None) -> None:
+        if self.on_inset is not None:
+            self.on_inset(self.inset(width))
 
     def _slot(self) -> float:
         """One column's width in physical pixels (Tk's); item_width / pad_x are CTk units."""
@@ -477,10 +498,10 @@ class FlexGrid(ctk.CTkFrame):
         if event.width < 10:
             return
         cols = self._columns(event.width)
-        if cols == self._current_cols:
-            return
-        self._current_cols = cols
-        self._regrid(cols)
+        if cols != self._current_cols:
+            self._current_cols = cols
+            self._regrid(cols)
+        self._tell_inset(event.width)  # the margins change with every width
 
     def _configure_columns(self, cols: int) -> None:
         """Centred: the margin columns 0 and `cols` + 1 stretch equally, the `cols` card
@@ -534,6 +555,7 @@ class FlexGrid(ctk.CTkFrame):
         cols = self._columns(width) if width > 10 else 1
         self._current_cols = cols
         self._regrid(cols)
+        self._tell_inset(width if width > 10 else None)
 
 
 class PosterImage(ctk.CTkFrame):

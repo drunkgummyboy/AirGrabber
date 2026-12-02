@@ -41,7 +41,7 @@ from app import __version__
 from app.bootstrap import version_tuple
 from app.config import in_image
 from app.i18n import t
-from app.identity import PLAYER_NAME
+from app.identity import PLAYER_FULL_NAME
 from app.models import UpdateInfo
 from app.services.install_info import Registry, ensure_uninstall_entry
 from app import update_guard
@@ -249,7 +249,7 @@ def install_archive(data: bytes, install_dir: Path, *, databases: Sequence[Path]
     well they stay as the way back, with a copy of `databases`.
     """
     if update_guard.player_open(install_dir):
-        raise UpdateError(t("Close {player} first, then try again.", player=PLAYER_NAME))
+        raise UpdateError(t("Close {player} first, then try again.", player=PLAYER_FULL_NAME))
     with _STAGING_LOCK:
         version = _unpack(data, install_dir)
         staging = install_dir / STAGING_DIR

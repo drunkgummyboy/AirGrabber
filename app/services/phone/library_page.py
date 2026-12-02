@@ -9,6 +9,19 @@ part 2; hello's `"library_page": true`), from the window's own service (app/serv
   person's places), each with where to go on from.
 - `POST /v1/library-page/follow {"shelf", "key"}`: a show card's "+" (`PlexLibraryService.follow`), for the
   device's person.
+- `POST /v1/library-page/continue/watched` and `…/continue/remove` `{"shelf", "key"}` (hello's
+  `continue_actions`; owner's request 2026-12-01): a Continue watching card (`key`: its `video.key`) marked
+  watched, or taken off without marking it (`PlexLibraryService.continue_watched` / `continue_removed`): Plex's,
+  or the device's person's place in a folder video. 204; 404 `no_longer_there` when the card isn't on the row any
+  more; 502 `failed` when Plex didn't answer. Notice `continue_changed` after either.
+- Plex film cards Plex got wrong (app/services/plex_film_fixes.py; hello's `plex_fix_match`; owner's findings
+  2026-12-02) carry TMDB's title and poster (`poster_url`) instead of a release's name and art, and `needs_fix`
+  when Plex didn't match them, with `guess_tmdb_id` (TMDB's film its search found, or null). `POST
+  /v1/library-page/fix-match {"key", "tmdb_id"}` (library managers): Plex's
+  Fix match to that TMDB film (`PlexLibraryService.fix_match`), only ever on the owner's click: 200
+  `{"matched": true}`; 404 `no_results` when Plex finds no such film to match to, `no_longer_there` for a card
+  that isn't a Plex film any more, `not_found` for a TMDB id TMDB doesn't know; 502 `failed` when Plex or TMDB
+  didn't answer. Plex is checked again a little later, then notice `library_page`.
 
 Any paired device; they need a library (the wiring's `_needs_library`). `thumb` is the Plex server's picture path
 (no token in it: the device fetches it with its own Plex token, as the Companion does); `poster_url` a folder
@@ -26,7 +39,14 @@ from app.i18n import N_, t
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
 from app.services.phone.coming_up import person_gone
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    manager_only,
+)
 from app.services.plex import PlexError, poster_url
 from app.services.plex_library import (
     FILM_FILTERS,
@@ -47,12 +67,19 @@ from app.services.plex_library import (
     shown_shows,
 )
 from app.services.profiles import ProfileService
+from app.services.tmdb import TMDBError, TMDBNotFound
 
 log = logging.getLogger(__name__)
 
 SHELVES: tuple[Shelf, ...] = ("plex", "downloaded")
 QUERY_LONGEST = 200
 GONE_TEXT = N_("That show isn't in your library any more, so refresh the Library.")
+CONTINUE_GONE_TEXT = N_("That isn't in Continue watching any more, so refresh the Library.")
+PLEX_SILENT_TEXT = N_("Plex didn't answer, so try again in a moment.")
+FILM_GONE_TEXT = N_("That film isn't in Plex any more, so refresh the Library.")
+NO_MATCH_TEXT = N_("Plex couldn't find that film to match it to, so try another one.")
+TMDB_UNKNOWN_TEXT = N_("TMDB doesn't know that film, so search again.")
+TMDB_SILENT_TEXT = N_("TMDB didn't answer, so try again in a moment.")
 
 
 def _when(moment: datetime | None) -> str | None:
@@ -100,6 +127,9 @@ def film_card(title: PlexTitle) -> dict[str, Any]:
         "line": film_line(title),  # the year
         "resolution": title.resolution,
         "can_upgrade": can_upgrade(title),  # "⬆ Upgrade" (Library's Upgrade: /v1/releases kind upgrade)
+        "needs_fix": title.needs_fix,  # Plex didn't match it: the card offers Fix match
+        # TMDB's film a needs_fix card most likely is (the info window opens it); null otherwise
+        "guess_tmdb_id": title.guess_tmdb_id,
     }
 
 
@@ -134,6 +164,9 @@ class PhoneLibraryPage:
             ("GET", "/v1/library-page"): self._page,
             ("GET", "/v1/library-page/continue"): self._continue,
             ("POST", "/v1/library-page/follow"): self._follow,
+            ("POST", "/v1/library-page/continue/watched"): self._continue_watched,
+            ("POST", "/v1/library-page/continue/remove"): self._continue_removed,
+            ("POST", "/v1/library-page/fix-match"): manager_only(self._fix_match),
         }
 
     @staticmethod
@@ -198,6 +231,70 @@ class PhoneLibraryPage:
             log.info("Library page: Continue watching didn't read (%s)", type(exc).__name__)
             items = []
         return Reply(200, {"items": [continue_card(item) for item in items]})
+
+    async def _fix_match(self, request: Request) -> Reply:
+        """Plex's Fix match for a Plex film card, to the TMDB film the owner picked."""
+        body = request.body
+        key, tmdb_id = body.get("key"), body.get("tmdb_id")
+        if (
+            not isinstance(key, str)
+            or not key
+            or not isinstance(tmdb_id, int)
+            or isinstance(tmdb_id, bool)
+            or tmdb_id <= 0
+        ):
+            return bad_request()
+        assert request.phone is not None
+        if "plex" not in self._library.shelves():
+            return error_reply(404, "no_longer_there", t(FILM_GONE_TEXT))
+        contents = await self._library.contents(profile_id=request.phone.profile_id, shelf="plex")
+        film = next((one for one in contents.films if one.key == key), None)
+        if film is None:
+            return error_reply(404, "no_longer_there", t(FILM_GONE_TEXT))
+        try:
+            matched = await self._library.fix_match(film, tmdb_id)
+        except TMDBNotFound:
+            return error_reply(404, "not_found", t(TMDB_UNKNOWN_TEXT))
+        except TMDBError as exc:
+            log.info("Library page: Fix match's film didn't read (%s)", type(exc).__name__)
+            return error_reply(502, "failed", t(TMDB_SILENT_TEXT))
+        except PlexError as exc:
+            log.info("Library page: Fix match didn't go (%s)", type(exc).__name__)
+            return error_reply(502, "failed", t(PLEX_SILENT_TEXT))
+        if not matched:
+            return error_reply(404, "no_results", t(NO_MATCH_TEXT))
+        return Reply(200, {"matched": True})
+
+    async def _continue_watched(self, request: Request) -> Reply:
+        return await self._on_continue(request, watched=True)
+
+    async def _continue_removed(self, request: Request) -> Reply:
+        return await self._on_continue(request, watched=False)
+
+    async def _on_continue(self, request: Request, *, watched: bool) -> Reply:
+        """A Continue watching card's Mark as watched (`watched`) or Remove, for the device's person."""
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        body = request.body
+        (readable, shelf), key = self._shelf(body.get("shelf")), body.get("key")
+        if not readable or not isinstance(key, str) or not key:
+            return bad_request()
+        person = request.phone.profile_id
+        try:
+            items = await self._library.continue_watching(shelf, profile_id=person)
+            item = next((one for one in items if one.video.key == key), None)
+            if item is None:
+                return error_reply(404, "no_longer_there", t(CONTINUE_GONE_TEXT))
+            if watched:
+                await self._library.continue_watched(item, profile_id=person)
+            else:
+                await self._library.continue_removed(item, profile_id=person)
+        except PlexError as exc:
+            log.info("Library page: Continue watching's change didn't go (%s)", type(exc).__name__)
+            return error_reply(502, "failed", t(PLEX_SILENT_TEXT))
+        return Reply(204, {})
 
     async def _follow(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)

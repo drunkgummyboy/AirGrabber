@@ -35,7 +35,13 @@ from app.services.downloads import GrabError
 from app.services.phone.find import FIND_LIMIT, FOUND_KEEP, PhoneFind
 from app.services.phone.server import Reply, Request
 from app.services.plex import PlexService, PlexUnreachable
-from app.services.tmdb import TMDBAuthError, TMDBClient, TMDBError, TMDBNotConfigured
+from app.services.tmdb import (
+    TMDBAuthError,
+    TMDBClient,
+    TMDBError,
+    TMDBNotConfigured,
+    TMDBNotFound,
+)
 from app.services.tvmaze import TVMazeError
 from app.services.watchlist import WatchlistService
 from tests.test_phone_coming_up import NOW, SEVERANCE, TODAY
@@ -328,6 +334,62 @@ class WhatIsFoundTests(FindCase):
         self.assertEqual(reply.status, 502)
         self.assertEqual(reply.body["message"], t(COULDNT_SEARCH))
         self.assertNotIn(TYPED, "\n".join(logs.output))
+
+    async def test_a_film_tmdb_deleted_is_left_out_through_the_real_client(self) -> None:
+        # 2026-12-01: "Vengadores Endgame Encore" (1851733) was in TMDB's search, its /movie/{id} 404.
+        gone = 1851733
+        asked: list[str] = []
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            path = request.url.path.removeprefix("/3")
+            asked.append(path)
+            if path == "/search/movie":
+                results = [
+                    {"id": ARRIVAL, "title": "Arrival", "release_date": "2025-01-10"},
+                    {"id": gone, "title": "Vengadores Endgame Encore", "release_date": "2019-04-24"},
+                ]
+                return httpx.Response(200, json={"results": results})
+            if path == "/search/tv":
+                return httpx.Response(200, json={"results": []})
+            if path == f"/movie/{ARRIVAL}":
+                return httpx.Response(200, json={"id": ARRIVAL, "imdb_id": "tt2543164"})
+            if path == f"/movie/{gone}":
+                return httpx.Response(404, json={"status_code": 34})
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+            client = TMDBClient(http, api_key=lambda: "0123456789abcdef0123456789abcdef",
+                                retry_delay=0)
+            self.discovery = DiscoveryService(client, self.tvmaze, self.library, clock=lambda: NOW)
+            self.find = self.new_find()
+            results = await self.found()
+        self.assertIn(f"/movie/{gone}", asked)
+        self.assertEqual([(item["kind"], item["id"]) for item in results], [("movie", ARRIVAL)])
+
+    async def test_a_film_tmdb_deleted_is_left_out_but_one_out_of_reach_stays(self) -> None:
+        def details(id: int) -> MovieDetails:
+            if id == 2:
+                raise TMDBNotFound("TMDB /movie/2: not found (HTTP 404)")
+            if id == 3:
+                raise TMDBError("out of reach")
+            return MovieDetails(id=id)
+
+        self.tmdb.movie_details.side_effect = details
+        self.films_found(film(1), film(2), film(3))
+        self.assertEqual([item["id"] for item in await self.found()], [1, 3])
+
+    async def test_a_series_tmdb_deleted_is_left_out_where_its_details_are_fetched(self) -> None:
+        await self.cached_show(501, tvdb_id=9001)  # Plex knows outside ids: details are fetched
+        await self.plex_has(episodes=frozenset({(501, 1, 1)}))
+
+        def details(id: int) -> TVDetails:
+            if id == 202:
+                raise TMDBNotFound("TMDB /tv/202: not found (HTTP 404)")
+            return TVDetails(id=id)
+
+        self.tmdb.tv_details.side_effect = details
+        self.shows_found(tmdb_show(201, "One"), tmdb_show(202, "Gone"), tmdb_show(203, "Three"))
+        self.assertEqual([item["id"] for item in await self.found()], [201, 203])
 
     async def test_no_links_or_keys_in_the_answer(self) -> None:
         secret = "/x.jpg?api_key=SECRET-KEY"

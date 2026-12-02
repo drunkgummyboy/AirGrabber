@@ -21,6 +21,12 @@ a film's `digital_release` (the window's "Out digitally since …"), and with a 
 Play plays, `/v1/play/{key}`) and `plex_key` (Plex's ratingKey: Send to phone), found as the window finds them
 (play_keys.py), null otherwise.
 
+A film TMDB doesn't know any more (deleted or merged there: 404) that is on the device's person's watchlist
+(added 2026-12-01: "Vengadores Endgame Encore", TMDB 1851733, deleted after it was put on a list) is answered
+from the list's saved copy, as the window opens a list card from the card's own film: find's item for it plus the
+page's keys, the TMDB-only parts empty, and `tmdb_gone: true` (the app can offer "Find it on TMDB…": `/v1/find`
+with its title). Anything else TMDB doesn't know stays 404 `not_found`.
+
 The log gets counts and kinds only: never a title, a TMDB id, a name or a character.
 """
 
@@ -28,11 +34,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable
-from typing import TYPE_CHECKING, Any, TypeVar
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from app.i18n import t
-from app.models import MovieDetails, TVDetails
+from app.models import MovieDetails, TVDetails, WatchlistEntry
 from app.models.domain import TitleExtras, TitleInfo
 from app.services.discovery import ENGLISH, DiscoveryService
 from app.services.phone.coming_up import person_gone, safe_poster
@@ -162,6 +168,21 @@ def _page(
     return page
 
 
+class _Lists(Protocol):
+    async def by_release_of(self, profile_id: int) -> tuple[WatchlistEntry, ...]: ...
+
+
+def on_list(watchlist: _Lists) -> Callable[[int, int], Awaitable[WatchlistEntry | None]]:
+    """A film on a person's list by its TMDB id (WatchlistService.by_release_of), for a film TMDB
+    no longer has."""
+
+    async def stored(tmdb_id: int, person: int) -> WatchlistEntry | None:
+        entries = await watchlist.by_release_of(person)
+        return next((entry for entry in entries if entry.movie.id == tmdb_id), None)
+
+    return stored
+
+
 class PhoneTitle:
     def __init__(
         self,
@@ -170,6 +191,7 @@ class PhoneTitle:
         tmdb: TMDBClient,
         profiles: ProfileService,
         play_keys: PlayKeys | None = None,
+        stored_film: Callable[[int, int], Awaitable[WatchlistEntry | None]] | None = None,
     ) -> None:
         """`tmdb`: only for the title's English info (its genres, as the library's route);
         `play_keys`: a film's ▶ Play and Plex keys (None: none)."""
@@ -178,6 +200,8 @@ class PhoneTitle:
         self._tmdb = tmdb
         self._profiles = profiles
         self._play_keys = play_keys
+        # A film on the person's list by its TMDB id (tmdb id, person) -> its entry; None: not there.
+        self._stored_film = stored_film
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {("GET", "/v1/title"): self._title}
@@ -206,9 +230,13 @@ class PhoneTitle:
             self._discovery.movie_details(tmdb_id),
         )
         if isinstance(got, Reply):
+            if got.status == 404 and self._stored_film is not None:
+                entry = await self._stored_film(tmdb_id, person)
+                if entry is not None:
+                    return await self._gone_film(entry, person)
             return got
         movie, extras, english, details = got
-        [item], _ = await self._find.items_of([movie], [], person)
+        [item], _ = await self._find.items_of([movie], [], person, keep_gone=True)
         info = extras.info if extras is not None else english
         runtime = (info.runtime if info is not None else None) or (
             details.runtime if details is not None else None
@@ -237,6 +265,29 @@ class PhoneTitle:
         _log(page)
         return Reply(200, page)
 
+    async def _gone_film(self, entry: WatchlistEntry, person: int) -> Reply:
+        """A film TMDB deleted, from the person's list's saved copy (see the module docstring)."""
+        movie = entry.movie
+        [item], _ = await self._find.items_of([movie], [], person, keep_gone=True)
+        page = _page(
+            item, None, None, runtime=None, seasons=None, network=None, certification=None
+        )
+        play_key = plex_key = None
+        imdb_id = entry.imdb_id or movie.imdb_id
+        if self._play_keys is not None:
+            play_key, plex_key = await self._play_keys.film(movie.id, imdb_id)
+        digital = entry.digital_release
+        page.update(
+            imdb_id=imdb_id,
+            status=None,
+            digital_release=digital.isoformat() if digital is not None else None,
+            play_key=play_key,
+            plex_key=plex_key,
+            tmdb_gone=True,
+        )
+        log.info("Phone title: a film TMDB no longer has, from the list's copy")
+        return Reply(200, page)
+
     async def _series(self, tmdb_id: int, person: int) -> Reply:
         got = await self._gather(
             self._discovery.show(tmdb_id),
@@ -247,7 +298,7 @@ class PhoneTitle:
         if isinstance(got, Reply):
             return got
         show, extras, english, details = got
-        _, [item] = await self._find.items_of([], [show], person)
+        _, [item] = await self._find.items_of([], [show], person, keep_gone=True)
         info = extras.info if extras is not None else english
         seasons = (info.seasons if info is not None else None) or (
             details.number_of_seasons if details is not None else None

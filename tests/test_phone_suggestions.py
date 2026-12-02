@@ -256,6 +256,16 @@ class WhatIsSuggestedTests(SuggestionsCase):
         self.tmdb.movie_details.side_effect = TMDBError("no details")
         self.assertEqual(await self.ids("movie"), [2])
 
+    async def test_a_film_tmdb_deleted_isnt_suggested(self) -> None:
+        def details(id: int) -> MovieDetails:
+            if id == 3:
+                raise TMDBNotFound("TMDB /movie/3: not found (HTTP 404)")
+            return MovieDetails(id=id, digital_release=TODAY)
+
+        self.tmdb.trending_movies.return_value = [film(2), film(3)]
+        self.tmdb.movie_details.side_effect = details
+        self.assertEqual(await self.ids("movie"), [2])
+
     async def test_a_kind_it_doesnt_know_is_a_bad_request(self) -> None:
         for kind in (None, "song", ""):
             with self.subTest(kind):

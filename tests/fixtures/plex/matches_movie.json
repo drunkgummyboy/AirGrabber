@@ -1,0 +1,24 @@
+{
+  "MediaContainer": {
+    "size": 2,
+    "identifier": "com.plexapp.plugins.library",
+    "mediaTagPrefix": "/system/bundle/media/flags/",
+    "SearchResult": [
+      {
+        "guid": "plex://movie/5d7768284de0ee001fcc8b9b",
+        "name": "The Chronicles of Narnia: The Voyage of the Dawn Treader",
+        "year": 2010,
+        "score": 100,
+        "lifespanEnded": false,
+        "thumb": "https://metadata-static.plex.tv/p/made-up.jpg"
+      },
+      {
+        "guid": "plex://movie/5d776b59ad5437001f79c6f0",
+        "name": "The Chronicles of Narnia: The Lion, the Witch and the Wardrobe",
+        "year": 2005,
+        "score": 81,
+        "lifespanEnded": false
+      }
+    ]
+  }
+}

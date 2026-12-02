@@ -242,7 +242,7 @@ class BoxTests(TkTestCase):
         box = await self.box(FakePlex(), settings)  # not connected: still there
         check = box.open_with_box
         assert check is not None
-        self.assertEqual(check.cget("text"), 'Offer Beam in Explorer\'s "Open with" for any video')
+        self.assertEqual(check.cget("text"), 'Offer Beam Player in Explorer\'s "Open with" for any video')
         self.assertEqual(check.get(), 1)  # on to start with
         check.toggle()  # the user's click: off
         await self.settle()

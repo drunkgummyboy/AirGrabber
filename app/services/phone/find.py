@@ -324,29 +324,47 @@ class PhoneFind:
         films, shows = films[:FIND_LIMIT], shows[:FIND_LIMIT]
         film_items, series_items = await self.items_of(films, shows, person)
         results = [*film_items, *series_items]
-        log.info("Phone find: %d films and %d series found", len(films), len(shows))
+        log.info("Phone find: %d films and %d series found", len(film_items), len(series_items))
         if not results:
             message = t("Nothing was found by that name, so try other words.")
             return Reply(200, {"results": [], "message": message})
         return Reply(200, {"results": results})
 
     async def items_of(
-        self, films: Sequence[Movie], shows: Sequence[DiscoverShow], person: int
+        self,
+        films: Sequence[Movie],
+        shows: Sequence[DiscoverShow],
+        person: int,
+        *,
+        keep_gone: bool = False,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         """These films' and series' result items, in their order, as `person` sees them; each
-        is remembered as found from here on (the actor page's credits too)."""
+        is remembered as found from here on (the actor page's credits too). One TMDB doesn't know
+        any more (its details answer 404: deleted or merged there, e.g. "Vengadores Endgame
+        Encore", 2026-12-01) is left out, unless `keep_gone` (a title page asking for that one);
+        a series only where its details are fetched anyway (with Plex's outside ids)."""
         for movie in films:
             self._films.keep(movie.id, movie)
         for show in shows:
             self._shows.keep(show.id, show)
-        return await self._film_items(films, person), await self._series_items(shows, person)
+        return (
+            await self._film_items(films, person, keep_gone),
+            await self._series_items(shows, person, keep_gone),
+        )
 
-    async def _film_items(self, films: Sequence[Movie], person: int) -> list[dict[str, Any]]:
+    async def _film_items(
+        self, films: Sequence[Movie], person: int, keep_gone: bool
+    ) -> list[dict[str, Any]]:
         if not films:
             return []
         now = self._now()
         progress = progress_now(self._status)
-        details = await details_of(self._discovery.movie_details, [movie.id for movie in films])
+        gone: set[int] = set()
+        details = await details_of(
+            self._discovery.movie_details, [movie.id for movie in films], gone
+        )
+        if not keep_gone:
+            films = [movie for movie in films if movie.id not in gone]
         plex = await self._library.plex_films()
         listed = {entry.movie_id for entry in await self._watchlist.by_release_of(person)}
         items = []
@@ -380,18 +398,21 @@ class PhoneFind:
         return "on_list" if movie_id in listed else "new"
 
     async def _series_items(
-        self, shows: Sequence[DiscoverShow], person: int
+        self, shows: Sequence[DiscoverShow], person: int, keep_gone: bool
     ) -> list[dict[str, Any]]:
         if not shows:
             return []
         today = self._now().date()
         plex = await self._library.plex_shows()
         in_plex = await self._plex_shows()
+        gone: set[int] = set()
         details = (  # the outside ids take a call per show, cached by Discovery
-            await details_of(self._discovery.tv_details, [show.id for show in shows])
+            await details_of(self._discovery.tv_details, [show.id for show in shows], gone)
             if plex.tvdb or plex.imdb or in_plex
             else {}
         )
+        if not keep_gone:
+            shows = [show for show in shows if show.id not in gone]
         followed = await self._discovery.tracked_matcher(person)
         items = []
         for show in shows:

@@ -749,7 +749,9 @@ class InsteadTests(unittest.IsolatedAsyncioTestCase):
         )  # a NAS / other computer
         self.assertFalse(service.may_use_qbittorrent_instead(app))
         self.assertIsNone(service.instead_of(app))
+        self.assertFalse(service.uses_own_qbittorrent())
         await self.settings.update(remote_url="http://127.0.0.1:50123", remote_username="airgrabber")
+        self.assertTrue(service.uses_own_qbittorrent())
         self.assertEqual(service.instead_of(app), app.name)  # AirGrabber's own, instead of it
         self.assertFalse(service.may_use_qbittorrent_instead(app))
         await service.use_windows_program_again()
@@ -757,6 +759,7 @@ class InsteadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(current.download_mode, DownloadMode.APP)
         self.assertEqual(current.remote_url, "http://127.0.0.1:50123")  # nothing else changed
         self.assertIsNone(service.instead_of(app))
+        self.assertFalse(service.uses_own_qbittorrent())
         self.assertTrue(service.may_use_qbittorrent_instead(app))
         self.assertEqual(windows.writes, [])
 
@@ -808,6 +811,56 @@ class InsteadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(
             await TorrentAppService(lambda: None).install_for_airgrabber(), Result.FAILED
         )
+
+
+class BesideAnotherProgramTests(unittest.IsolatedAsyncioTestCase):
+    """AirGrabber's own qBittorrent while Windows opens links with another program (the owner's
+    friend, 2026-12-01: Deluge): found to start it, and a reinstall is just that."""
+
+    def test_its_exe_is_found_for_a_start(self) -> None:
+        windows = FakeWindows(
+            {("HKCR", r"magnet\shell\open\command", ""): UTORRENT_COMMAND, **QBIT5_INSTALL}
+        )
+        present = {QBIT_EXE, UTORRENT_EXE}
+        self.assertEqual(
+            torrent_app.qbittorrent_executable(windows.read, lambda path: path in present),
+            QBIT_EXE,  # Deluge opens the links; qBittorrent's install keys say where it is
+        )
+
+    async def test_a_reinstall_needs_no_default_apps(self) -> None:
+        from app.models import DownloadMode, RemoteKind, Settings
+        from app.services.settings import SettingsService
+        from tests.test_qbittorrent_local import MemoryRepository
+
+        self.enterContext(mock.patch.object(sys, "platform", "win32"))
+        self.enterContext(mock.patch.object(shutil, "which", return_value=r"C:\winget.exe"))
+        self.enterContext(
+            mock.patch.object(asyncio, "create_subprocess_exec", mock.AsyncMock(return_value=FakeProcess(0)))
+        )
+        windows = FakeWindows(
+            {("HKCR", r"magnet\shell\open\command", ""): UTORRENT_COMMAND, **QBIT5_INSTALL}
+        )
+        present = {QBIT_EXE, UTORRENT_EXE}
+        linker = QBittorrentLinker(
+            windows.read, windows.write, lambda path: path in present, windows.notify, {}
+        )
+        settings = SettingsService(
+            MemoryRepository(),  # type: ignore[arg-type]
+            Settings(
+                download_mode=DownloadMode.REMOTE,
+                remote_kind=RemoteKind.QBITTORRENT,
+                remote_url="http://127.0.0.1:8080",
+                remote_username="airgrabber",
+            ),
+        )
+        setup = mock.Mock(running=mock.Mock(return_value=False))
+        service = TorrentAppService(
+            linker.find, qbittorrent=setup, settings=settings, linker=linker, store=lambda: False
+        )
+        self.assertIs(await service.reinstall_qbittorrent(clean=False), Result.INSTALLED)
+        self.assertEqual(windows.writes, [])  # Deluge keeps the links
+        plain = TorrentAppService(linker.find, qbittorrent=setup, linker=linker, store=lambda: False)
+        self.assertIs(await plain.reinstall_qbittorrent(clean=False), Result.NOT_LINKED)
 
 
 class SetupQBittorrentEntryTests(unittest.TestCase):

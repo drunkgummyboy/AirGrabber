@@ -74,6 +74,7 @@ class ImageCache:
         self._http = http
         self._directory = directory
         self._memory_items = max(0, memory_items)
+        self._wide: set[str] = set()  # urls whose picture is wider than tall (`poster`)
         self._memory: OrderedDict[_MemoryKey, Image.Image] = OrderedDict()
         self._inflight: dict[str, asyncio.Task[Image.Image | None]] = {}
         self._raw_inflight: dict[str, asyncio.Task[bytes | None]] = {}
@@ -115,6 +116,23 @@ class ImageCache:
             log.debug("Could not resize image %s to %s: %r", url, key[1], exc)
             return None
         return self._remember(key, fitted) if keep else fitted
+
+    async def poster(
+        self, url: str | None, size: tuple[int, int], *, finish: Finish | None = None
+    ) -> Image.Image | None:
+        """`get` for a poster: None for a picture wider than tall (a video frame or a backdrop,
+        as Plex holds for a film it got wrong; the owner, 2026-12-02), so the card shows its
+        title tile instead of a cropped strip of it."""
+        if not url or url in self._wide:
+            return None
+        if (url, (size[0], size[1]), finish) not in self._memory:
+            source = await self._source(url)
+            if source is None:
+                return None
+            if source.width > source.height:
+                self._wide.add(url)
+                return None
+        return await self.get(url, size, finish=finish)
 
     async def raw(self, url: str | None) -> bytes | None:
         """The original bytes of the image at `url`, from the disk cache or downloaded (and then

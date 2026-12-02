@@ -133,6 +133,8 @@ class Notices:
 
     # `video_tools_blocked` (no values): Windows' Smart App Control refuses the video tools this
     # run (app/services/media_tools.py's `when_blocked`); the app words it itself.
+    # `report_received` (`count`): reports sent to the developer arrived, on the developer's PC
+    # (app/services/report_drop.py); in its data folder's reports folder.
 
     def post_forge_rows(self) -> None:
         """MediaForge's queue bands changed by themselves (a band's library facts arrived;
@@ -154,6 +156,19 @@ class Notices:
         """Set up my library's steps changed (app/services/phone/pc_library.py). No values: the
         desktop app reads `/v1/library-setup` again."""
         self.post("library_setup")
+
+    def post_library_page(self) -> None:
+        """The Library page's Plex cards changed by themselves: films Plex got wrong got TMDB's
+        title and poster late, or Plex was checked again after a Fix match
+        (`PlexLibraryService.on_page_change`). No values: each device reads `/v1/library-page`
+        again."""
+        self.post("library_page")
+
+    def post_continue_changed(self) -> None:
+        """A Continue watching card was marked watched or taken off, from the window or a device
+        (`PlexLibraryService.on_continue_change`). No values: each device reads
+        `/v1/library-page/continue` again."""
+        self.post("continue_changed")
 
     def after(self, after_id: int) -> list[Notice]:
         """The kept notices after `after_id` (all of them for an id this run never gave)."""

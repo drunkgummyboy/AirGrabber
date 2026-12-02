@@ -244,6 +244,12 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   together, each video played from where it is (`is_folder_video`): the folder copy where both have
   one, Plex's copy when the folder's isn't there. Tests: temporary folders and fakes, never a real
   NAS, Plex or TMDB.
+- Beam's file mode (the standalone player on a file from Explorer, no token) may ask `POST /v1/play/file/subtitles`
+  (owner's OK 2026-12-01): a loopback TCP peer only, plus the per-run `file_secret` from this-pc.json in
+  `X-AirGrabber-File-Secret` (hmac.compare_digest; this-pc.json lives in the user's own %LOCALAPPDATA%, so other Windows
+  users' processes can't read it); Windows only, 10 a minute, an absolute existing video file, and the server only writes
+  `<stem>.<lang>.srt` beside it (MediaForge's rule). The path, name, language and secret are never logged. Without
+  this-pc.json (the image, the Store's Python) file mode has no Find subtitles.
 - Pairing without a QR code (docs/docker design 6 / 6a). The desktop app on this PC pairs without a code
   (`app/services/phone/this_pc.py`): on an install with the desktop app only, each start of the phone server writes `%LOCALAPPDATA%\AirGrabber\this-pc.json`
   (wherever AIRGRABBER_DATA_DIR points; never off Windows, in the image or under the Store's Python) with the PC id,

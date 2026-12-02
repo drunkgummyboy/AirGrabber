@@ -30,7 +30,7 @@ from typing import Any, TextIO
 
 from app.config import DATA_DIR_ENV
 from app.i18n import N_, set_language, t
-from app.identity import PLAYER_NAME
+from app.identity import PLAYER_FULL_NAME, PLAYER_NAME
 from app.local_files import PLACES_FILE, LocalPlaces
 from app.player_host import handover, running
 from app.player_host.file_subtitles import FileSubtitles
@@ -82,7 +82,7 @@ def message_box(text: str) -> None:
     import ctypes
 
     try:
-        ctypes.windll.user32.MessageBoxW(None, text, "AirGrabber", _MB_ICONINFORMATION)
+        ctypes.windll.user32.MessageBoxW(None, text, PLAYER_FULL_NAME, _MB_ICONINFORMATION)  # seen from outside
     except (AttributeError, OSError):
         pass
 

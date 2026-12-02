@@ -178,6 +178,9 @@ class FakeTorrentApp:
         self.instead: str | None = None
         self.instead_installs = 0
         self.back = 0
+        self.own = False  # AirGrabber's own qBittorrent (its Web UI), whatever Windows has
+        self.blocked: str | None = None  # the Microsoft Store's Python's line (none: may change)
+        self.web_ui_missing = False  # its own qBittorrent's Web UI isn't in its settings file
 
     async def qbittorrent_look(self) -> bool | None:
         return self.look
@@ -218,6 +221,15 @@ class FakeTorrentApp:
 
     def instead_of(self, app: TorrentApp | None) -> str | None:
         return self.instead
+
+    def uses_own_qbittorrent(self) -> bool:
+        return self.own or self.instead is not None
+
+    def blocked_reason(self) -> str | None:
+        return self.blocked
+
+    async def own_web_ui_missing(self) -> bool:
+        return self.web_ui_missing
 
     def may_use_qbittorrent_instead(self, app: TorrentApp | None) -> bool:
         return self.may_switch and self.instead is None
@@ -376,6 +388,54 @@ class WidgetTests(unittest.IsolatedAsyncioTestCase):
             "stays in use.",
         )
         self.assertTrue(widget._instead_button.winfo_manager())
+
+    async def test_its_own_qbittorrent_whatever_windows_has(self) -> None:
+        # Stored as its own qBittorrent: the first choice's line is qBittorrent's, ready, with
+        # "Reinstall qBittorrent…", also when Windows has no torrent program set.
+        service = FakeTorrentApp(None, QUIET)
+        service.own = True
+        widget = TorrentAppStatus(self.root, torrent_app=service, wraplength=400, reinstall=True)  # type: ignore[arg-type]
+        widget.pack()
+        widget.refresh()
+        await self.until(lambda: widget.status is TorrentStatus.READY)
+        self.assertEqual(widget._label.cget("text"), "✓ qBittorrent is installed and ready")
+        self.assertTrue(self.reinstall_shows(widget))
+        self.assertFalse(widget._back_button.winfo_manager())  # nothing to go back to
+        widget.reinstall(clean=False)
+        await self.until(lambda: service.setups == 1 and widget.status is TorrentStatus.READY)
+        self.assertTrue(service.own)  # its choice stays
+
+    async def test_its_own_qbittorrent_without_its_web_ui_offers_the_setup(self) -> None:
+        # Carried over from the Microsoft Store's Python: the settings say "its own", the real
+        # qBittorrent has no Web UI for it. "Set up qBittorrent for AirGrabber" does it again.
+        service = FakeTorrentApp(TorrentApp(name="Deluge"), QUIET)
+        service.own = True
+        service.web_ui_missing = True
+        widget = self.status(service)
+        widget.refresh()
+        await self.until(lambda: widget.status is TorrentStatus.SETUP_NEEDED)
+        self.assertTrue(self.button_shows(widget))
+        service.web_ui_missing = False
+        widget._setup_button.invoke()
+        await self.until(lambda: widget.status is TorrentStatus.READY)
+        self.assertEqual(service.setups, 1)
+
+    async def test_the_stores_python_refuses_up_front(self) -> None:
+        from app.services.store_python import STORE_PYTHON_TEXT
+
+        service = FakeTorrentApp(QBIT, NOISY)
+        service.blocked = STORE_PYTHON_TEXT
+        widget = TorrentAppStatus(self.root, torrent_app=service, wraplength=400, reinstall=True)  # type: ignore[arg-type]
+        widget.pack()
+        widget.refresh()
+        await self.until(lambda: widget.status is TorrentStatus.SETUP_NEEDED)
+        widget._setup_button.invoke()
+        self.assertEqual(widget._label.cget("text"), STORE_PYTHON_TEXT)
+        widget.reinstall(clean=True)
+        widget.use_instead()
+        await asyncio.sleep(0.05)
+        self.assertEqual((service.setups, service.reinstalls, service.instead_installs), (0, [], 0))
+        self.assertEqual(widget._label.cget("text"), STORE_PYTHON_TEXT)
 
     async def test_a_set_up_qbittorrent_is_ready(self) -> None:
         widget = self.status(FakeTorrentApp(QBIT, QUIET))

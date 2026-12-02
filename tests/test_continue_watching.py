@@ -31,6 +31,8 @@ from app.services.plex_library import (
 )
 from app.ui import theme
 from app.ui.poster_card import rgb
+from app.models import CardSize
+from app.ui.card_scale import CardScale
 from tests.plex_link import TOKEN
 from tests.test_backup_dialog import DialogTestCase
 from tests.test_media_player_host import ARK, DUNE, DUNE_VIDEO, E1, E2, E3, EPISODES, HostTestCase
@@ -175,19 +177,53 @@ class FakeService:
         return True
 
 
+class FakeActions:
+    """PlexLibraryService's Continue watching menu: what was asked, or `fail` raised."""
+
+    def __init__(self) -> None:
+        self.asked: list[tuple[str, str, int]] = []
+        self.fail: PlexError | None = None
+        self.listeners: list[Any] = []  # on_continue_change (the main window's, in the app)
+
+    async def continue_watched(self, item: PlexContinue, *, profile_id: int) -> None:
+        self.asked.append(("watched", item.video.key, profile_id))
+        self._done()
+
+    async def continue_removed(self, item: PlexContinue, *, profile_id: int) -> None:
+        self.asked.append(("removed", item.video.key, profile_id))
+        self._done()
+
+    def _done(self) -> None:
+        if self.fail is not None:
+            raise self.fail
+        for listener in self.listeners:
+            listener()
+
+
 class RowTests(DialogTestCase):
-    def make(self, source: Any, *, play: FakePlay | None = None, contents: LibraryContents | None = None) -> Any:
+    def make(
+        self,
+        source: Any,
+        *,
+        play: FakePlay | None = None,
+        contents: LibraryContents | None = None,
+        actions: FakeActions | None = None,
+    ) -> Any:
         from app.ui.views.library_view import LibraryView
 
+        self.opened_shows = mock.AsyncMock(return_value=True)
+        self.opened_films: list[str] = []
+        self.said: list[str] = []
         view = LibraryView(
             self.root,
             service=FakeService(contents or LibraryContents()),  # type: ignore[arg-type]
             posters=mock.Mock(get=mock.AsyncMock(return_value=None)),
             settings=self.settings(),
-            status=lambda text, clear_after_ms=None: None,
-            on_open_show=mock.AsyncMock(return_value=True),
-            on_open_film=lambda found: None,
+            status=lambda text, clear_after_ms=None: self.said.append(text),
+            on_open_show=self.opened_shows,
+            on_open_film=lambda found: self.opened_films.append(found.key),
             continue_watching=source,
+            continue_actions=actions,
             play=play,
         )
         view.pack(fill="both", expand=True)
@@ -210,10 +246,99 @@ class RowTests(DialogTestCase):
         assert first.progress is not None  # a quarter watched: the picker's progress line
         self.assertAlmostEqual(first.progress.get(), 0.25, places=2)
         self.assertIsNone(row.cards[1].progress)  # not begun: no line
+        # A click opens the show's window (the film's info window for a film), as the grid's
+        # cards; only ▶ Play on hover plays, where Plex left it.
         first._clicked(None)
+        await self.settle()
+        self.assertEqual(play.resumed, [])
+        opened = self.opened_shows.await_args
+        assert opened is not None
+        self.assertEqual(opened.args[0].title, "Harbour Lights")
+        row.cards[1]._clicked(None)
+        self.assertEqual(self.opened_films, [row.cards[1].item.title.key])
+        self.assertFalse(first.play_shown)
+        first._play_pressed()  # hidden: a click there is none
+        self.assertEqual(play.resumed, [])
+        first.hover(True)
+        self.assertTrue(first.play_shown)
+        first._play_pressed()
         self.assertEqual(play.resumed, ["7122"])
-        # Above the tabs.
+        # Above the tabs, and both in the page's scrolling body: they scroll with the cards.
         self.assertLess(row.grid_info()["row"], view.kind_tabs_row.grid_info()["row"])
+        self.assertIs(row.master, view._body)
+        self.assertIs(view.kind_tabs_row.master, view._body)
+
+    async def test_the_menu_marks_watched_or_removes_and_reads_the_row_again(self) -> None:
+        from app.ui.continue_watching import REMOVE_TEXT, WATCHED_TEXT
+
+        source = mock.AsyncMock(return_value=[item("7122")])
+        actions = FakeActions()
+        view = self.make(source, play=FakePlay(), actions=actions)
+        actions.listeners.append(view.refresh_continue)  # the service's notice
+        await view.load()
+        await self.settle()
+        card = view.continue_row.cards[0]
+        self.assertFalse(card.more_shown)  # only on hover
+        card.hover(True)
+        self.assertTrue(card.more_shown and card.play_shown)
+        entries = card.menu_items()
+        self.assertEqual([text for text, _action in entries], [WATCHED_TEXT, REMOVE_TEXT])
+        reads = source.await_count
+        entries[0][1]()  # Mark as watched
+        await self.settle()
+        self.assertEqual(actions.asked, [("watched", "7122", 1)])
+        self.assertEqual(source.await_count, reads + 1)  # read again on the notice
+        actions.fail = PlexUnreachable("Plex didn't answer, so try again in a moment.")
+        with self.assertLogs("app.ui.views.library_view", logging.INFO):
+            card = view.continue_row.cards[0]
+            card.menu_items()[1][1]()  # Remove from Continue watching
+            await self.settle()
+        self.assertEqual(actions.asked[-1], ("removed", "7122", 1))
+        self.assertEqual(self.said[-1], "Plex didn't answer, so try again in a moment.")
+        self.assertEqual(source.await_count, reads + 1)  # a failure: no notice, no read
+
+    async def test_the_row_lines_up_with_the_cards_below(self) -> None:
+        # Its left and right edges follow the centred grid's first and last card (the owner,
+        # 2026-12-01), also after the window or the card size changed.
+        shows = tuple(
+            LibraryShow(PlexTitle(kind="show", key=str(100 + i), title=f"Show {i}", show_id=100 + i))
+            for i in range(9)
+        )
+        view = self.make(
+            mock.AsyncMock(return_value=[item("7122")]), contents=LibraryContents(shows=shows)
+        )
+        self.root.deiconify()
+        self.root.geometry("1130x700")
+        await view.load()
+        await self.settle()
+
+        def check() -> None:
+            self.root.update()
+            row, grid = view.continue_row, view._grid
+            assert grid is not None
+            first = grid.winfo_children()[0]
+            self.assertLessEqual(abs(row.winfo_rootx() - first.winfo_rootx()), 2)
+            right = row.winfo_rootx() + row.winfo_width()
+            ends = [card.winfo_rootx() + card.winfo_width() for card in grid.winfo_children()]
+            self.assertLessEqual(abs(right - max(ends)), 2)
+            self.assertGreater(row.inset, 20)  # centred: well in from the page's edge
+
+        check()
+        self.root.geometry("1400x700")  # wider: other margins, maybe another column
+        await self.settle()
+        check()
+        view._card_scale = lambda: CardScale.of(CardSize.S)  # Settings → Card size
+        await view.load()
+        await self.settle()
+        check()
+
+    async def test_without_the_menu_no_dots(self) -> None:
+        view = self.make(mock.AsyncMock(return_value=[item("7122")]), play=FakePlay())
+        await view.load()
+        await self.settle()
+        card = view.continue_row.cards[0]
+        self.assertEqual(card.menu_items(), [])
+        self.assertIsNone(card.more_items)
 
     async def test_the_row_is_hidden_without_plex(self) -> None:
         settings = self.settings()  # no token
@@ -374,6 +499,15 @@ class StoppedGateTests(unittest.TestCase):
         window = mock.Mock(_mode=None)  # before the first page
         MainWindow._on_player_stopped(window)
         window._library_view.refresh_continue.assert_not_called()
+
+    def test_a_card_marked_or_taken_off_goes_through_the_same_gate(self) -> None:
+        # PlexLibraryService.on_continue_change (from the window's ⋯ menu or a device).
+        import inspect
+
+        from app.ui.main_window import MainWindow
+
+        source = inspect.getsource(MainWindow)
+        self.assertIn("plex_library.on_continue_change(self._on_player_stopped)", source)
 
 
 class PlayTests(HostTestCase):

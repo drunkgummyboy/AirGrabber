@@ -119,8 +119,11 @@ def _once_each(items: Iterable[T], id_of: Callable[[T], int]) -> dict[int, T]:
     return found
 
 
-async def details_of(fetch: Callable[[int], Awaitable[T]], ids: Iterable[int]) -> dict[int, T]:
-    """What TMDB says of these; one it can't say leaves only that one out."""
+async def details_of(
+    fetch: Callable[[int], Awaitable[T]], ids: Iterable[int], gone: set[int] | None = None
+) -> dict[int, T]:
+    """What TMDB says of these; one it can't say leaves only that one out. `gone` collects the ids
+    TMDB doesn't know any more (404: deleted or merged there; added 2026-12-01)."""
     wanted = list(ids)
     results = await asyncio.gather(*(fetch(id) for id in wanted), return_exceptions=True)
     found: dict[int, T] = {}
@@ -128,6 +131,8 @@ async def details_of(fetch: Callable[[int], Awaitable[T]], ids: Iterable[int]) -
         if isinstance(result, BaseException):
             if not isinstance(result, TMDBError):
                 raise result
+            if gone is not None and isinstance(result, TMDBNotFound):
+                gone.add(id)
         else:
             found[id] = result
     return found
@@ -190,8 +195,14 @@ class Suggestions:
         ]
         on_the_list = {entry.movie_id for entry in listed}
         shelf = [movie for movie in await self._shelf_films() if movie.id not in on_the_list]
-        details = await details_of(self._discovery.movie_details, [movie.id for movie in shelf])
-        entries = [*listed, *(as_entry(movie, details.get(movie.id), now) for movie in shelf)]
+        gone: set[int] = set()  # TMDB deleted them: never offered
+        details = await details_of(
+            self._discovery.movie_details, [movie.id for movie in shelf], gone
+        )
+        entries = [
+            *listed,
+            *(as_entry(movie, details.get(movie.id), now) for movie in shelf if movie.id not in gone),
+        ]
         plex = await self._library.plex_films()
         genres = await self._genre_names(MediaType.MOVIE)
         return [
