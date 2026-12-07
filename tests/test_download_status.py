@@ -60,6 +60,7 @@ from app.services.download_status import (
 from app.services.remote import DiskSpace, RemoteError
 from app.services.remote_downloads import RemoteDownloads
 from app.services.settings import SettingsService
+from tests.on_windows import WINDOWS_ONLY
 
 GB = 1024**3
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=UTC)
@@ -741,6 +742,7 @@ class MoveRuleTests(unittest.TestCase):
         options.update(values)
         return match_moves(records, moves, **options)
 
+    @WINDOWS_ONLY
     def test_folders_each_once_nested_ones_left_out(self) -> None:
         self.assertEqual(
             move_folders(FINISHED, [FINISHED.upper() + "\\", r"D:\Downloads", r"E:\Other", ""]),
@@ -749,6 +751,7 @@ class MoveRuleTests(unittest.TestCase):
         self.assertEqual(move_folders("", []), ())
         self.assertEqual(move_folders(" ", [r"E:\Other"]), (Path(r"E:\Other"),))
 
+    @WINDOWS_ONLY
     def test_shown_from_the_library_folders_name_on(self) -> None:
         libraries = (SERIES, MOVIES)
         folder = Path(SERIES) / "Gold Rush" / "Season 17"
@@ -808,6 +811,7 @@ class MoveRuleTests(unittest.TestCase):
         before = film(r"x\a.mkv", rf"{MOVIES}\G\G.mkv", when=NOW - timedelta(hours=2))
         self.assertEqual(self.match([film_grab], [before]), {})
 
+    @WINDOWS_ONLY
     def test_each_move_once_newest_grab_first(self) -> None:
         newer = record("Gold.Rush.S02E03.1080p", when=NOW - timedelta(hours=1))
         older = record("Gold.Rush.S02E03.720p", when=NOW - timedelta(days=3))
@@ -817,6 +821,7 @@ class MoveRuleTests(unittest.TestCase):
         ]
         self.assertEqual(self.match([newer, older], moves), {0: moves[0], 1: moves[1]})
 
+    @WINDOWS_ONLY
     def test_a_season_pack_takes_its_seasons_moves(self) -> None:
         pack = record("Gold.Rush.S02.1080p", season=2, episode=None)
         single = record("Gold.Rush.S02E02.1080p", episode=2, when=NOW - timedelta(hours=2))
@@ -884,6 +889,7 @@ class MovedTests(ServiceTestCase):
         self.assertIsNone(overview.entries[0].moved_to)
         self.assertEqual(self.library.asked, [])
 
+    @WINDOWS_ONLY
     async def test_a_moved_grab_says_where_and_its_folder_opens_there(self) -> None:
         await self.add(record("Gold.Rush.S02E03.720p", when=NOW - timedelta(hours=2)))
         await self.add(record("Fallout.S02E04.720p", episode=4))
@@ -905,6 +911,7 @@ class MovedTests(ServiceTestCase):
         located = await self.service.locate(overview.entries[1])
         self.assertEqual(located, Located(rf"{SERIES}\Gold Rush\Season 17", ""))
 
+    @WINDOWS_ONLY
     async def test_moves_are_read_again_only_after_a_change(self) -> None:
         await self.add(record("Gold.Rush.S02E03.720p"))
         self.forge_runs()
@@ -937,6 +944,7 @@ class MovedTests(ServiceTestCase):
         self.assertNotIn("forge.db", "\n".join(logs.output))
         self.assertNotIn(FINISHED, "\n".join(logs.output))
 
+    @WINDOWS_ONLY
     async def test_a_moved_grab_is_finished_whatever_its_program_says(self) -> None:
         # Forge moved the seeding file away: qBittorrent says "missingFiles", Transmission a
         # local error, Download Station "error" (all PROBLEM); a task removed since: not found.

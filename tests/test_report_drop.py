@@ -70,6 +70,24 @@ class ScrubTests(unittest.TestCase):
             self.assertIn("AirGrabber 3.33.0", archive.read("about.txt").decode())
 
 
+    def test_the_note_is_scrubbed_trimmed_and_cut(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            note = r"  Play fails for C:\Users\Alex\Videos\x.mkv  "
+            data = report_drop.build(logs, version="3.33.0", now=NOW, user="Alex", note=note)
+            long = report_drop.build(
+                logs, version="3.33.0", now=NOW, user="Alex", note="a" * (report_drop.NOTE_MAX + 50)
+            )
+            blank = report_drop.build(logs, version="3.33.0", now=NOW, user="Alex", note=" \n ")
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(sorted(archive.namelist()), ["about.txt", "note.txt"])
+            self.assertEqual(archive.read("note.txt").decode(), r"Play fails for C:\Users\…\Videos\x.mkv")
+        with zipfile.ZipFile(io.BytesIO(long)) as archive:
+            self.assertEqual(len(archive.read("note.txt").decode()), report_drop.NOTE_MAX)
+        with zipfile.ZipFile(io.BytesIO(blank)) as archive:
+            self.assertNotIn("note.txt", archive.namelist())  # no words: no file
+
+
 class SealTests(unittest.TestCase):
     def test_only_the_private_key_opens_it(self) -> None:
         from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -185,6 +203,19 @@ class DropTests(unittest.IsolatedAsyncioTestCase):
         last = self.ntfy.requests[-1]
         self.assertEqual(last.url.params["since"], "m3")
         self.assertEqual(len(list((self.data / "reports").iterdir())), 1)
+
+    async def test_a_note_travels_sealed_and_never_in_the_log(self) -> None:
+        words = "The player stops after ten minutes, Alex"
+        with self.assertLogs("app.services.report_drop", logging.INFO) as sent_logs:
+            await self.drop().send(words)
+        self.assertNotIn(b"ten minutes", self.ntfy.requests[0].content)  # sealed
+        self.assertNotIn("ten minutes", "\n".join(sent_logs.output))
+        write_private(self.data / KEY_FILE, self.private)
+        with self.assertLogs("app.services.report_drop", logging.INFO):
+            self.assertEqual(await self.drop().poll_once(), 1)
+        [saved] = list((self.data / "reports").iterdir())
+        with zipfile.ZipFile(saved) as archive:
+            self.assertEqual(archive.read("note.txt").decode(), words)
 
     async def test_what_stops_sending_says_why(self) -> None:
         self.assertEqual(self.drop(public_key="").cannot_send(), NOT_SET_UP_TEXT)

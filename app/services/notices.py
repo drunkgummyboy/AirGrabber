@@ -126,6 +126,11 @@ class Notices:
         (app/services/phone/downloads_page.py's `count_notices`)."""
         self.post("downloads_count", on_its_way=count)
 
+    def post_now_playing_changed(self, count: int) -> None:
+        """A TV started, stopped or changed what it plays (app/services/phone/now_playing.py): `count`
+        TVs play now. Never a title or a TV's name: each device reads `/v1/now-playing` again."""
+        self.post("now_playing_changed", count=count)
+
     def post_looks_changed(self) -> None:
         """The window's look or page choices changed (app/services/phone/looks.py), from the
         window or a device. No values: each device reads `/v1/looks` again."""

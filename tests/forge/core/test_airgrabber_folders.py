@@ -38,6 +38,8 @@ from app.i18n import Language, t
 from app.models import DownloadMode, QBittorrentState, RemoteKind, Settings
 from app.services.settings import SettingsService
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
+from tests.on_windows import WINDOWS_ONLY
 
 NAS_URL = "http://192.168.1.20:5000"
 LOCAL_QB = "http://127.0.0.1:8123"
@@ -284,6 +286,7 @@ class InUseTests(ForgeTestCase):
         self.assertEqual(self.watched(settings), [])
         self.assertEqual([u.use for u in airgrabber_uses(settings, [])], ["suggested"])
 
+    @WINDOWS_ONLY
     def test_airgrabber_uses_allows_nesting(self) -> None:
         # The rules for watched folders: a folder inside one of the owner's is watched too.
         settings = forge(
@@ -307,6 +310,7 @@ class TextTests(ForgeTestCase):
         super().setUp()
         self.addCleanup(i18n.set_language, i18n.current_language())
 
+    @WINDOWS_ONLY
     def test_reasons_and_asks(self) -> None:
         i18n.set_language(Language.EN)
         shows = folder(r"\\192.168.1.20\video\tv", "shows", program="Download Station",
@@ -457,6 +461,7 @@ class SyncTests(ForgeAsyncTestCase):
         self.addAsyncCleanup(sync.close)
         return sync, self.forge, self.airgrabber
 
+    @WINDOWS_ONLY
     async def test_first_look_stores_once(self) -> None:
         sync, fake, _ = self.make(airgrabber(subtitles_folder=r"D:\Done"))
         sync.start()
@@ -467,6 +472,7 @@ class SyncTests(ForgeAsyncTestCase):
         self.assertEqual(len(fake.updates), 1)
         self.assertEqual(self.read_states, 0)  # not AirGrabber's qBittorrent: its file unread
 
+    @WINDOWS_ONLY
     async def test_follows_airgrabbers_changes_that_matter(self) -> None:
         sync, fake, ag = self.make(airgrabber())
         sync.start()
@@ -480,6 +486,7 @@ class SyncTests(ForgeAsyncTestCase):
         await sync.settled()
         self.assertEqual(len(fake.updates), stored)
 
+    @WINDOWS_ONLY
     async def test_reads_the_qbittorrent_it_set_up_in_a_thread(self) -> None:
         threads: list[str] = []
         sync, fake, _ = self.make(local_qbittorrent())
@@ -504,6 +511,7 @@ class SyncTests(ForgeAsyncTestCase):
             await sync.refresh()
         self.assertEqual(fake.current.airgrabber.ask, "finished")
 
+    @WINDOWS_ONLY
     async def test_suggestions_are_checked_with_a_time_limit(self) -> None:
         settings = synology(remote_destination="video/tv", movie_remote_destination="video/movies")
         asked: list[str] = []
@@ -520,6 +528,7 @@ class SyncTests(ForgeAsyncTestCase):
         self.assertEqual([f.reachable for f in fake.current.airgrabber.folders], [True, False])
         self.assertEqual(InUseTests.watched(fake.current), [])  # suggestions: never watched
 
+    @WINDOWS_ONLY
     async def test_an_unreachable_suggestion(self) -> None:
         def gone(_path: str) -> bool:
             raise OSError("network name not found")
@@ -528,6 +537,7 @@ class SyncTests(ForgeAsyncTestCase):
         await sync.refresh()
         self.assertEqual([f.reachable for f in fake.current.airgrabber.folders], [False])
 
+    @WINDOWS_ONLY
     async def test_a_new_folder_makes_airgrabbers_rule_fresh(self) -> None:
         current = forge(folder(r"D:\Done"), automatic="on")
         rules = FakeRules()
@@ -556,6 +566,7 @@ class SyncTests(ForgeAsyncTestCase):
         for path in (SAVE_PATH, r"E:\Films"):
             self.assertNotIn(path, written)
 
+    @WINDOWS_ONLY
     async def test_the_mark_and_the_store_are_one_step_no_look_comes_between(self) -> None:
         steps: list[str] = []
 
@@ -576,6 +587,7 @@ class SyncTests(ForgeAsyncTestCase):
         await sync.refresh()
         self.assertEqual(steps, ["looks held", "marked fresh", "stored", "looks free"])
 
+    @WINDOWS_ONLY
     async def test_a_failed_mark_stores_nothing_and_a_later_look_tries_again(self) -> None:
         rules = FakeRules()
         rules.fail = True
@@ -594,6 +606,7 @@ class SyncTests(ForgeAsyncTestCase):
         self.assertEqual(paths(fake.current.airgrabber), [r"E:\New"])
         self.assertEqual(rules.marked, [rules.airgrabber_rule.id])
 
+    @WINDOWS_ONLY
     async def test_nothing_fresh_when_nothing_new_is_watched(self) -> None:
         for current in (
             forge(folder(r"D:\Done"), automatic="on"),  # watched already
@@ -622,6 +635,7 @@ class SyncTests(ForgeAsyncTestCase):
         self.assertEqual(paths(fake.current.airgrabber), [r"D:\Done"])
         self.assertEqual(fake.current.automatic, "on")
 
+    @WINDOWS_ONLY
     async def test_derives_again_after_an_import(self) -> None:
         sync, fake, _ = self.make(airgrabber(subtitles_folder=r"D:\Done"))
         sync.start()
@@ -641,6 +655,7 @@ class SyncTests(ForgeAsyncTestCase):
         await asyncio.sleep(0.01)
         self.assertEqual(paths(fake.current.airgrabber), [])
 
+    @WINDOWS_ONLY
     async def test_a_source_that_cannot_be_followed_still_gets_one_look(self) -> None:
         class NoSubscribe:
             current = airgrabber(subtitles_folder=r"D:\Done")
@@ -653,6 +668,7 @@ class SyncTests(ForgeAsyncTestCase):
             await sync.settled()
         self.assertEqual(paths(fake.current.airgrabber), [r"D:\Done"])
 
+    @WINDOWS_ONLY
     async def test_a_subscribe_that_fails_is_logged_and_forge_goes_on(self) -> None:
         class Broken(FakeAirGrabberSettings):
             def subscribe(self, listener: Callable[[Settings], None]) -> Callable[[], None]:

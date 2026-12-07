@@ -30,6 +30,7 @@ from app.services.torrent_app import (
     install_qbittorrent,
     link_after_install,
 )
+from tests.on_windows import WINDOWS_ONLY
 
 Result = QBittorrentInstallResult
 
@@ -161,6 +162,7 @@ class DetectionTests(unittest.TestCase):
             with self.subTest(exe=exe):
                 self.assertEqual(friendly_name(exe), name)
 
+    @WINDOWS_ONLY
     def test_command_executable(self) -> None:
         self.assertEqual(command_executable(QBIT_COMMAND), QBIT_EXE)
         self.assertEqual(

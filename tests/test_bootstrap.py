@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import sys
@@ -107,7 +108,11 @@ class VersionTests(unittest.TestCase):
 
     def test_the_project_requirements_are_met_here(self) -> None:
         # The test suite itself imports every package, so the real check must agree they are installed.
-        self.assertEqual(unmet(parse_requirements(REQUIREMENTS_FILE.read_text(encoding="utf-8"))), [])
+        # (The Docker image has no window packages: there it is docker/requirements-server.txt.)
+        file = REQUIREMENTS_FILE
+        if importlib.util.find_spec("customtkinter") is None:
+            file = REQUIREMENTS_FILE.parent / "docker" / "requirements-server.txt"
+        self.assertEqual(unmet(parse_requirements(file.read_text(encoding="utf-8"))), [])
 
 
 class InstallerTests(unittest.TestCase):

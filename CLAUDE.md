@@ -211,7 +211,10 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   `app/services/backup.py`; all `plex_*` settings are this PC's). A Plex Home or shared server's own token (plex.tv's
   `accessToken`, `plex_server_token`; `server_token()`) is the same secret: plex.tv calls take the account's token, the
   server's calls its own when it has one; it is in `MACHINE_SECRETS` too. Connections are tried in `connection_order`,
-  each local connection's plain `http://address:port` last (routers that block `*.plex.direct`). ▶ Play / the cast stream find a Plex
+  each local connection's plain `http://address:port` last (routers that block `*.plex.direct`); the
+  `/identity` check that verifies a connection is asked without the token. Phones get hello's `plex.uri` (the PC's own
+  address, https first) and `lan_uri` (plain http on the LAN, `app/services/phone/plex_address.py`): the token goes to an
+  http address only after its `/identity` answered with this server's id. ▶ Play / the cast stream find a Plex
   file as Plex names it (a Windows path), then through the path pairs `playback.path_pairs` learns (a known folder,
   Settings → Folders' or MediaForge's of either kind, whose ending is a library Location's: the leading parts that
   differ, e.g. /volume1 ↔ \\nas\; worked out per lookup, never stored; logs give counts only), then in Settings →

@@ -25,6 +25,7 @@ from app.forge.core.executor import Executor
 from app.forge.core.undo import UndoService
 from app.forge.models.history import RunSource
 from tests.forge.core.journal_base import FakePosters, HistoryTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 
 def video(path: Path, size: int) -> Path:
@@ -108,6 +109,7 @@ class FindTests(HistoryTestCase):
         )
         self.assertIsNone(quarantine_target(Path("D:/other/x.mkv"), [root]))
 
+    @WINDOWS_ONLY
     def test_a_share_root_never_gets_its_copies_inside_itself(self) -> None:
         share, drive, beside = Path("//NAS/Movies/"), Path("M:/"), Path("//NAS/Media/Series")
         extra = Copy(share / "Old" / "Dune (2021) 720p.mkv", 400)
@@ -139,6 +141,7 @@ class FindTests(HistoryTestCase):
         video(movies / "Heat (1995)" / "Heat (1995) 720p.mkv", 300)
         self.assertEqual([d.label for d in find_duplicates(None, movies)], ["Heat (1995)"])
 
+    @WINDOWS_ONLY
     def test_a_share_root_and_a_normal_library_folder_together(self) -> None:
         # Review fix 1: the chosen place is only for the share root; the other folder keeps its
         # Duplicates beside it, and its parent can't be the place (its copies would land on

@@ -33,6 +33,7 @@ from app.forge.models.preset import DEFAULT_PRESETS
 from app.i18n import t
 from tests.forge.core.test_auto_decide import MOVIES, SETTINGS, movie
 from tests.forge.core.test_auto_renamer import Clock, RenamerTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 FILM = "Dune (2021)"
 
@@ -423,6 +424,7 @@ class ReplaceTest(ReplaceCase):
 
 
 class ReplacePlanTest(unittest.TestCase):
+    @WINDOWS_ONLY
     def test_a_share_root_library_needs_a_place(self) -> None:
         root = Path("//NAS/Movies/")
         settings = SETTINGS.model_copy(update={"movies_folder": str(root)})
@@ -439,6 +441,7 @@ class ReplacePlanTest(unittest.TestCase):
         self.assertEqual(aside.target, place / "Movies" / FILM / f"{FILM}.mkv")
         self.assertEqual(run.plan.files[0].target, wanted)
 
+    @WINDOWS_ONLY
     def test_a_place_inside_the_library_is_refused(self) -> None:
         root = Path("//NAS/Movies/")
         settings = SETTINGS.model_copy(update={"movies_folder": str(root)})
@@ -449,6 +452,7 @@ class ReplacePlanTest(unittest.TestCase):
         self.assertEqual((run.plan.files, run.plan.aside), ((), ()))
         self.assertEqual(run.held, {1: t(ALREADY_THERE)})
 
+    @WINDOWS_ONLY
     def test_a_folder_with_a_parent_ignores_the_place(self) -> None:
         wanted = MOVIES / FILM / f"{FILM}.mkv"
         [run] = replace_runs(
@@ -462,6 +466,7 @@ class ReplacePlanTest(unittest.TestCase):
         self.assertEqual(run.plan.aside, ())
         self.assertEqual(run.plan.files[0].target, MOVIES / FILM / f"{FILM}.mkv")
 
+    @WINDOWS_ONLY
     def test_the_folder_the_question_names(self) -> None:
         self.assertEqual(aside_folder(MOVIES, None), MOVIES.parent / "Duplicates")
         self.assertIsNone(aside_folder(Path("//NAS/Movies/"), None))

@@ -400,6 +400,10 @@ class ShortItem(BaseModel):
     suggestion_id: int | None = None
     added_by: str
     added_at: UtcDatetime
+    # One row per film (2026-12-02): the film's TMDB id (a film's only; None: not known), and the keys
+    # of the rows for the same film that were joined into this one (a ☆ on any of them is this ★).
+    tmdb_id: int | None = None
+    other_keys: tuple[str, ...] = ()
 
 
 class PhoneOrder(BaseModel):

@@ -17,6 +17,7 @@ from app.forge.models.plan import PlanInput
 from app.forge.models.preset import PresetOptions
 from app.i18n import Language, set_language
 from tests.forge.base import ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 R = Path(r"C:\media")
 SERIES = "{ny}/{ny} - Season {s}/{ny} - {s00e00} - {en}"
@@ -127,6 +128,7 @@ class PlannerTest(ForgeTestCase):
         assert f.skip_reason == ALREADY_NAMED
         assert f.target == src
 
+    @WINDOWS_ONLY
     def test_case_only_rename_is_not_a_collision(self) -> None:
         # Review focus 1: Windows says the target "exists" because it is the same file.
         src = R / "the office (2005).mkv"
@@ -449,6 +451,7 @@ class SubtitleMovesTest(ForgeTestCase):
             [("Dune.Part.Two.2024.1080p.nl.srt", "Dune Part Two (2024).nl.srt")],
         )
 
+    @WINDOWS_ONLY
     def test_a_change_of_case_only_moves_and_the_same_name_doesnt(self) -> None:
         src = R / "Show" / "show - s01e01.mkv"
         names = ["show - s01e01.en.srt"]

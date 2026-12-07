@@ -844,10 +844,32 @@ class FlashTests(PlayerTestCase):
         self.playing(window, at=60_000)
         window.press("space")
         self.assertEqual(window.flashed, PAUSE_GLYPH)
-        self.assertEqual(window.flash_card.winfo_manager(), "place")
+        self.assertEqual(window.flash_card.winfo_manager(), "pack")  # in its own small window
         self.pump(lambda: window.flashed == "", "the sign gone")
+        self.assertEqual(window.sign.state(), "withdrawn")
         window.press("space")
         self.assertEqual(window.flashed, PLAY_GLYPH)
+
+    def test_the_sign_stays_a_while_then_fades_away(self) -> None:
+        """Owner, 2026-12-06: it went too quickly. It holds still FLASH_MS, then its window's level steps down to
+        nothing; a new sign meanwhile brings it back at full strength. No border on it."""
+        from app.media_player_window import FLASH_MS, SIGN_ALPHA
+
+        window = self.start()
+        self.engine.duration = 3_600_000
+        self.playing(window, at=60_000)
+        self.assertGreaterEqual(FLASH_MS, 1200)
+        self.assertEqual(int(window.flash_card.cget("border_width")), 0)
+        window.press("space")
+        self.root.update()
+        self.wait(FLASH_MS / 1000 * 0.8)
+        self.assertAlmostEqual(float(tk.Toplevel.wm_attributes(window.sign, "-alpha")), SIGN_ALPHA, 2)  # still whole
+        self.pump(lambda: float(tk.Toplevel.wm_attributes(window.sign, "-alpha")) < SIGN_ALPHA - 0.1, "the fade begun")
+        self.assertNotEqual(window.flashed, "")  # still there while it fades
+        window.press("space")  # another sign: whole again
+        self.root.update()
+        self.assertAlmostEqual(float(tk.Toplevel.wm_attributes(window.sign, "-alpha")), SIGN_ALPHA, 2)
+        self.pump(lambda: window.flashed == "", "the sign gone", timeout=FLASH_MS / 1000 + 2)
 
     def test_pause_sign_with_the_controls_hidden(self) -> None:
         """The sign goes on screen before the controls come back, and its time starts once it
@@ -872,7 +894,7 @@ class FlashTests(PlayerTestCase):
         self.assertEqual(signs[:1], [PAUSE_GLYPH])  # the sign first, then the controls
         self.assertTrue(window._controls_visible)
         self.assertEqual(window.flashed, PAUSE_GLYPH)
-        self.root.update_idletasks()
+        self.root.update()
         self.assertTrue(window.flash_card.winfo_ismapped())
         self.wait(FLASH_MS / 1000 * 0.6)
         self.assertEqual(window.flashed, PAUSE_GLYPH)
@@ -2662,6 +2684,88 @@ class _Pixels:
         return self.image.getchannel(name)
 
 
+class BorderlessIslandsAndRoundCloseTests(PlayerTestCase):
+    """Owner, 2026-12-06: no border on any island (the glass panels), and a ✕ whose hit area is exactly its circle."""
+
+    def shown(self, **options: Any) -> Any:
+        window = self.start(**options)
+        self.engine.duration = 3_600_000
+        self.playing(window, at=1_000)
+        window.activity()
+        self.wait(0.3)
+        window.update()
+        return window
+
+    def test_the_glass_panels_have_no_edge(self) -> None:
+        window = self.shown(glass=True)
+        window._draw_glass()
+        canvas = window._glass_canvas
+        assert canvas is not None
+        kinds = {canvas.type(item) for item in canvas.find_all()}
+        self.assertTrue({"rectangle", "oval"} <= kinds)
+        self.assertFalse(kinds & {"line", "arc"})  # no edge drawn round a panel
+        for item in canvas.find_all():
+            if canvas.type(item) in ("rectangle", "oval"):
+                self.assertEqual(str(canvas.itemcget(item, "outline")), "")
+
+    def test_a_press_in_the_circle_on_the_glass_closes_but_not_in_its_corner(self) -> None:
+        window = self.shown(glass=True)
+        button = window.close_button
+        self.assertTrue(button.winfo_ismapped())
+        left, top = button.winfo_rootx(), button.winfo_rooty()
+        width, height = button.winfo_width(), button.winfo_height()
+        self.assertEqual(width, height)  # a circle, not a pill
+        corner = SimpleNamespace(x_root=left + 1, y_root=top + 1)
+        window._on_glass_press(corner)  # the square's corner: outside the drawn circle
+        self.assertFalse(window._closed)
+        edge = SimpleNamespace(x_root=left + 3, y_root=top + height // 2)  # just inside the circle's left
+        window._on_glass_press(edge)
+        self.assertTrue(window._closed)
+
+    def test_the_circle_lights_red_on_the_glass_under_the_pointer(self) -> None:
+        from app.media_player_window import CLOSE_HOVER
+
+        window = self.shown(glass=True)
+        button = window.close_button
+        centre = SimpleNamespace(
+            x_root=button.winfo_rootx() + button.winfo_width() // 2,
+            y_root=button.winfo_rooty() + button.winfo_height() // 2,
+        )
+        window._on_glass_motion(centre)
+        self.assertIs(window._round_hot, button)
+        window._draw_glass()
+        fills = {str(window._glass_canvas.itemcget(item, "fill")) for item in window._glass_canvas.find_all()}
+        self.assertIn(CLOSE_HOVER, fills)
+        window._on_glass_motion(SimpleNamespace(x_root=button.winfo_rootx() - 50, y_root=button.winfo_rooty()))
+        self.assertIsNone(window._round_hot)
+
+    def test_the_button_itself_ignores_its_corners(self) -> None:
+        window = self.shown()  # no glass: the button is the solid circle
+        button = window.close_button
+        left, top = button.winfo_rootx(), button.winfo_rooty()
+        width, height = button.winfo_width(), button.winfo_height()
+        self.assertEqual(width, height)
+        self.assertTrue(button.hits(left + width // 2, top + height // 2))
+        self.assertFalse(button.hits(left + 1, top + 1))
+        self.assertFalse(button.hits(left + width - 1, top + height - 1))
+        button._mouse_inside = True
+        button._on_release(SimpleNamespace(x_root=left + 1, y_root=top + 1))
+        self.assertFalse(window._closed)  # a release in the corner is not a click
+        button._on_enter(SimpleNamespace(x_root=left + 1, y_root=top + 1))
+        self.assertIsNone(window._round_hot)
+        button._on_release(SimpleNamespace(x_root=left + width // 2, y_root=top + height // 2))
+        self.assertTrue(window._closed)
+
+    def test_the_mini_players_close_is_round_too(self) -> None:
+        from app.media_player_window import _RoundButton
+
+        window = self.start()
+        self.assertIsInstance(window.mini_close_button, _RoundButton)
+        self.assertEqual(
+            int(window.mini_close_button.cget("corner_radius")) * 2, int(window.mini_close_button.cget("width"))
+        )
+
+
 class DepthTests(PlayerTestCase):
     """Beam's pop-ups with depth (owner, 2026-12-01): one rule (gradient, light top edge, soft shadow), primary pills
     top-lit with a soft orange glow, the Episodes list in a well."""
@@ -2679,7 +2783,10 @@ class DepthTests(PlayerTestCase):
         bottom = picture.getpixel((108, pad + 54))[:3]
         self.assertGreater(sum(top), sum(bottom))  # lit from the top
         edge = picture.getpixel((108, pad))[:3]
-        self.assertGreater(sum(edge), sum(top))  # the light top edge
+        self.assertLess(sum(edge) - sum(top), 20)  # no light edge along the top (owner, 2026-12-06: no borders)
+        side = picture.getpixel((pad, pad + 30))[:3]
+        inside = picture.getpixel((pad + 6, pad + 30))[:3]
+        self.assertEqual(side, inside)  # nor a line round the sides
         below = [picture.getpixel((x, y))[3] for x in range(20, 196) for y in range(pad + 60, 76)]
         self.assertTrue(0.1 * len(below) < below.count(255) < 0.9 * len(below))  # the shadow under it: dithered
 

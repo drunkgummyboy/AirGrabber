@@ -12,6 +12,7 @@ from unittest import TestCase
 from app.player_host import __main__ as entry
 from app.player_host import handover
 from app.player_host.handover import EXIT_HANDED, EXIT_NOT_HANDED, ForgeRequest, PipeAbsent
+from tests.on_windows import WINDOWS_ONLY
 
 FILE = r"C:\Downloads\Lantern.Hill.S01E01.mkv"
 EXE = r"C:\Users\x\AppData\Local\Programs\AirGrabber\desktop\AirGrabber.exe"
@@ -134,6 +135,7 @@ class PiecesTests(TestCase):
     def test_pipe_name_is_the_users_lower_cased(self) -> None:
         self.assertEqual(handover.pipe_name("Beau"), "\\\\.\\pipe\\AirGrabber.Desktop.beau")
 
+    @WINDOWS_ONLY
     def test_desktop_exe_only_an_existing_full_exe_path(self) -> None:
         cases = {EXE: EXE, "1": None, "": None, "AirGrabber.exe": None, r"C:\x\AirGrabber.txt": None}
         for value, wanted in cases.items():

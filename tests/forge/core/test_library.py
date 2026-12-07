@@ -6,12 +6,14 @@ from pathlib import Path
 
 from app.forge.core.library import inside
 from tests.forge.base import ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 DOWNLOADS = r"\\NAS\Multimedia\Downloads"
 SERIES = r"\\NAS\Multimedia\Series"
 
 
 class LibraryTest(ForgeTestCase):
+    @WINDOWS_ONLY
     def test_inside_ignores_case_and_compares_whole_folder_names(self) -> None:
         assert inside(Path(DOWNLOADS), Path(r"\\nas\multimedia"))
         assert inside(Path(SERIES), Path(SERIES))

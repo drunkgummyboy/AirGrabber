@@ -26,6 +26,7 @@ from app.forge.shortcut import (
 from app.identity import APP_USER_MODEL_ID as AIRGRABBER_ID
 from app.services.powershell import HELPER_TYPE, LOAD_HELPER, NO_WINDOW, PowerShellResult, helper_env, powershell_exe
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 PROJECT = Path(__file__).resolve().parents[2]
 INSTALL = Path(r"C:\Users\Alex\AppData\Local\Programs\AirGrabber")
@@ -59,6 +60,7 @@ class SpecTests(ForgeTestCase):
         self.assertEqual(APP_USER_MODEL_ID, "drunkgummyboy.AirGrabber.MediaForge")
         self.assertNotEqual(APP_USER_MODEL_ID, AIRGRABBER_ID)
 
+    @WINDOWS_ONLY
     def test_the_shortcut(self) -> None:
         spec = shortcut_spec(INSTALL, PYTHONW, PROGRAMS)
         self.assertEqual(spec.path, str(PROGRAMS / "MediaForge.lnk"))
@@ -72,6 +74,7 @@ class SpecTests(ForgeTestCase):
     def test_the_icon_ships_with_the_app(self) -> None:
         self.assertTrue((PROJECT / shortcut.ICON_PATH.replace("\\", "/")).is_file())
 
+    @WINDOWS_ONLY
     def test_skip_reason(self) -> None:
         ours = f'"{INSTALL}\\main.py"'
         forge = f'"{INSTALL}\\main.py" --forge'
@@ -123,6 +126,7 @@ class EnsureTests(ForgeAsyncTestCase):
             install_dir=self.install, programs_dir=self.programs, marker=self.marker, python=PYTHONW, run=fake
         )
 
+    @WINDOWS_ONLY
     async def test_makes_it_once_beside_airgrabbers(self) -> None:
         self.link("AirGrabber.lnk")
         fake = FakePowerShell(PowerShellResult(0, _read_output(self.main, ""), ""))
@@ -142,6 +146,7 @@ class EnsureTests(ForgeAsyncTestCase):
         self.assertEqual(await self.ensure(again), Outcome.DONE_BEFORE)
         self.assertEqual(again.calls, [])
 
+    @WINDOWS_ONLY
     async def test_the_installers_shortcut_is_remembered(self) -> None:
         self.link("AirGrabber.lnk")
         self.link("MediaForge.lnk")
@@ -178,6 +183,7 @@ class EnsureTests(ForgeAsyncTestCase):
         self.assertEqual(outcome, Outcome.DEVELOPMENT_COPY)
         self.assertEqual(fake.calls, [])
 
+    @WINDOWS_ONLY
     async def test_failures_are_logged_never_raised(self) -> None:
         self.link("AirGrabber.lnk")
         cases = [

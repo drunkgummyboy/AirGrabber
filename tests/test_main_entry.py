@@ -23,6 +23,7 @@ from app.i18n import set_language
 from app.config import DATA_DIR_ENV, AppPaths
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, take_requests
 from main import Options, parse_options
+from tests.on_windows import WINDOWS_ONLY
 
 FILE = "C:\\Media\\Alex.S01E01.mkv"
 
@@ -178,6 +179,7 @@ class MainTests(unittest.TestCase):
             [call[0] for call in order.mock_calls], ["before_start", "ensure_requirements"]
         )
 
+    @WINDOWS_ONLY
     def test_a_handed_over_request_never_logs_or_checks_packages(self) -> None:
         with (
             mock.patch.object(main, "hand_over", return_value=None) as handed,
@@ -220,6 +222,7 @@ class MainTests(unittest.TestCase):
         self.requirements.assert_called_once()
         self.assertTrue(lock.released)
 
+    @WINDOWS_ONLY
     def test_a_first_start_keeps_the_request(self) -> None:
         lock = _FakeLock(acquired=True)
         self.requirements.return_value = True
@@ -234,6 +237,7 @@ class MainTests(unittest.TestCase):
             {"start_hidden": False, "forge_request": ForgeRequest((FILE,), None, True)},
         )
 
+    @WINDOWS_ONLY
     def test_a_play_is_handed_over_like_a_forge_request(self) -> None:
         with mock.patch.object(main, "hand_over", return_value=None) as handed:
             self.assertEqual(self.main("--play", FILE), 0)
@@ -242,6 +246,7 @@ class MainTests(unittest.TestCase):
         )
         self.logging.assert_not_called()
 
+    @WINDOWS_ONLY
     def test_a_first_start_for_a_play_keeps_it(self) -> None:
         lock = _FakeLock(acquired=True)
         self.requirements.return_value = True

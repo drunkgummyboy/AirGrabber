@@ -38,6 +38,7 @@ from app.services.powershell import (
     run_powershell,
 )
 from app.services.startup import shortcut_spec
+from tests.on_windows import WINDOWS_ONLY
 
 PROJECT = Path(__file__).resolve().parents[1]
 INSTALL = Path(r"C:\Users\Alex\AppData\Local\Programs\AirGrabber")
@@ -195,6 +196,7 @@ class DecisionTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 self.assertEqual(first_argument(arguments), expected)
 
+    @WINDOWS_ONLY
     def test_starts_this_install(self) -> None:
         main_py = f'"{INSTALL}\\main.py"'
         self.assertTrue(starts_this_install(main_py, INSTALL))
@@ -204,6 +206,7 @@ class DecisionTests(unittest.TestCase):
         self.assertFalse(starts_this_install(f'"{INSTALL}\\other.py"', INSTALL))
         self.assertFalse(starts_this_install("", INSTALL))
 
+    @WINDOWS_ONLY
     def test_skip_reason(self) -> None:
         ours = f'"{INSTALL}\\main.py"'
         self.assertIsNone(skip_reason(ours, "", INSTALL))  # fix it
@@ -266,6 +269,7 @@ class EnsureTests(unittest.TestCase):
             ensure_start_menu_app_id(install_dir=self.install, programs_dir=self.programs, run=shell)
         )
 
+    @WINDOWS_ONLY
     def test_this_install_without_the_id_is_fixed(self) -> None:
         shell = FakeShell(self.ours)
         with self.assertLogs("app.services.app_identity", "INFO"):
@@ -277,6 +281,7 @@ class EnsureTests(unittest.TestCase):
         self.assertEqual(write_env["AIRGRABBER_APPID_LNK"], str(self.link))
         self.assertEqual(write_env["AIRGRABBER_APPID_VALUE"], APP_USER_MODEL_ID)
 
+    @WINDOWS_ONLY
     def test_trailing_options_still_count_as_this_install(self) -> None:
         shell = FakeShell(self.ours + " --tray")
         with self.assertLogs("app.services.app_identity", "INFO"):
@@ -287,6 +292,7 @@ class EnsureTests(unittest.TestCase):
         self.assertIs(self._ensure(shell), Outcome.NOT_THIS_INSTALL)
         self.assertEqual(shell.scripts, [READ_SCRIPT])  # read, never written
 
+    @WINDOWS_ONLY
     def test_an_existing_id_is_left_alone(self) -> None:
         for app_id in (APP_USER_MODEL_ID, "someone.Else"):
             with self.subTest(app_id=app_id):
@@ -321,6 +327,7 @@ class EnsureTests(unittest.TestCase):
                     self.assertIs(self._ensure(shell), Outcome.FAILED)
                 self.assertEqual(shell.scripts, [READ_SCRIPT])
 
+    @WINDOWS_ONLY
     def test_a_failed_write_is_logged(self) -> None:
         shell = FakeShell(self.ours)
         shell.write = PowerShellResult(1, "", "Access is denied")

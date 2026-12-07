@@ -15,6 +15,7 @@ from app.forge.models.media import MediaKind, ParsedMedia
 from app.forge.models.rules import Rule
 from app.forge.models.settings import ForgeSettings
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 D = r"D:\Downloads"
 SETTINGS = ForgeSettings()
@@ -101,6 +102,7 @@ class ExplainTests(ForgeTestCase):
             [CheckGroup("fits", MOVIE, 1, None), CheckGroup("a_show", EPISODE, 1, None)],
         )
 
+    @WINDOWS_ONLY
     def test_a_file_in_a_folder_inside_for_a_top_folder_only_rule(self) -> None:
         rules = [Rule(folder=D, subfolders=False), Rule(folder=D)]
         inside = film("Heat.mkv", D + r"\Heat (1995)")
@@ -121,6 +123,7 @@ class ExplainTests(ForgeTestCase):
             ],
         )
 
+    @WINDOWS_ONLY
     def test_a_destinations_files_are_never_counted(self) -> None:
         # Another rule moves films into D\Sorted, and the Movies folder is in D: a look never
         # takes what is there, so the check doesn't count it either.

@@ -24,6 +24,16 @@ the last one left: backpressure). No Range: every request is a 200 from `t`. HEA
 goes away, a newer request on the same token, more than MAX_STREAMS at once (the oldest goes) and
 the server stopping each end ffmpeg, which is killed and reaped.
 
+A link made for a caller on this PC itself (loopback: the desktop app) names this PC's own home
+(LAN) address, the one on the TV's network when the body gives `tv_address` (`link_host`), since a
+TV can't reach 127.0.0.1.
+
+`POST /v1/cast-link` (`{"video", "part", "tv_address"}`; hello's `cast_link`): the same file found
+the same way, but the ORIGINAL file for a TV that plays it as it is: an ordinary play link (the
+play link server's `/p/<token>/video.<ext>`, Range, 6 h, in memory) with the subtitle files beside
+the video, and what ffprobe says (the codecs the app chooses by). No video tools needed. The Plex
+token never leaves this PC: the TV only gets the link.
+
 Never logged: a link, a token, an address, a path, a file name, a title, a TMDB id, ffmpeg's own
 words (its stderr is read so it can't block, and dropped) or an exception's text. A Plex ratingKey
 may be logged as the copies do; a folder key only as its kind.
@@ -36,6 +46,7 @@ import contextlib
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import subprocess
@@ -45,11 +56,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, Protocol
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, quote
 
 from app.i18n import N_, t
 from app.models.plex import LibraryKind, PlexTitle, PlexVideo
 from app.services.folder_library.playing import canonical_item, logged_key
+from app.services.folder_library.scan import READ_TIMEOUT_S
+from app.services.folder_library.sidecars import Sidecar, sidecars
 from app.services.media_tools import (
     FFMPEG,
     FFPROBE,
@@ -63,10 +76,13 @@ from app.services.phone.play_links import (
     PAUSE_S,
     PLAY_LINK_HOURS,
     TOKEN_BYTES,
+    Addresses,
+    PlayLinks,
     Stream,
+    link_host,
+    no_addresses,
     not_serving,
     plain_head,
-    play_url_host,
 )
 from app.services.phone.server import (
     READ_TIMEOUT,
@@ -87,6 +103,7 @@ STREAM_TYPE = "video/mp4"
 MAX_STREAMS = 2  # ffmpegs at once, across every link: a third ends the oldest
 MAX_AUDIO = 63  # the highest sound track a phone may ask for
 MAX_PART_KEY = 500
+_STREAMED_FORMATS = ("srt", "vtt")  # the subtitles a play link carries, as VTT
 MAX_START_S = 7 * 24 * 3600.0  # no film is longer than a week
 STEREO_RATE, SURROUND_RATE = "256k", "384k"
 PROBE_TIMEOUT_S = 30.0  # ffprobe reading the file's head (a NAS asleep wakes in that time)
@@ -353,6 +370,7 @@ OwnFile = Callable[[str], Awaitable[Path | Literal["timed_out"] | None]]
 @dataclass(frozen=True, slots=True)
 class _Link:
     path: Path
+    video: str  # the key the app asked for (`now_playing.py` matches its note by it)
     audio: int | None  # None: the file has no sound track
     channels: int
     hevc: bool
@@ -386,12 +404,17 @@ class CastStreams:
         start: Start = _start,
         run: Run = _run,
         now: Callable[[], datetime] = _utc_now,
+        addresses: Addresses = no_addresses,
+        streaming: Callable[[str, bool], None] | None = None,
     ) -> None:
         """`tools`: the video tools' ffmpeg bin folder (as the phone-sized copies';
         app/services/media_tools.py). `own_file(key)`: the folder library's file of a video key
         that is there now (None: no folder library). `missing_text()`: what to say while the
         tools aren't there (`MediaTools.missing_text`). `start` / `run` / `now`: for tests (no
-        real ffmpeg)."""
+        real ffmpeg). `addresses`: this PC's home addresses, for a caller on this PC
+        (`link_host`). `streaming(video, open)`: told when a stream of a video key opens or closes
+        (now_playing.py keeps a TV's note alive while one is open)."""
+        self._streaming = streaming
         self._plex = plex
         self._playback = playback
         self._ffmpeg = tools / FFMPEG
@@ -401,6 +424,8 @@ class CastStreams:
         self._start = start
         self._run = run
         self._now = now
+        self._addresses = addresses
+        self._play_links: PlayLinks | None = None  # the play link server's links (`use_links`)
         self._links: dict[str, _Link] = {}
         self._running: list[_Running] = []  # the oldest first
         self._port: int | None = None  # the play link server's, while it runs (`serving`)
@@ -408,6 +433,15 @@ class CastStreams:
     def serving(self, port: int | None) -> None:
         """The play link server listens on `port` now (None: it stopped); the links name it."""
         self._port = port
+
+    def use_links(self, links: PlayLinks) -> None:
+        """The play link server's links, where `/v1/cast-link` makes the original file's."""
+        self._play_links = links
+
+    @property
+    def can_link(self) -> bool:
+        """`/v1/cast-link` can make links (`/v1/hello`'s `cast_link`)."""
+        return self._play_links is not None
 
     @property
     def available(self) -> bool:
@@ -421,7 +455,7 @@ class CastStreams:
         return len(self._running)
 
     def routes(self) -> dict[tuple[str, str], Route]:
-        return {("POST", "/v1/cast-stream"): self._make}
+        return {("POST", "/v1/cast-stream"): self._make, ("POST", "/v1/cast-link"): self._original}
 
     def forget(self) -> None:
         """Every link stops working (the play link server stopped; its connections, and so the
@@ -435,7 +469,7 @@ class CastStreams:
             video, audio, channels, part = _wanted(request.body)
         except _Refused as refused:
             return refused.reply
-        host = play_url_host(request.local_address)
+        host = link_host(request, self._addresses)
         if host is None:
             return bad_request()  # the phone server always knows it: can't happen through it
         if not self.available:
@@ -459,7 +493,7 @@ class CastStreams:
         expires = now + timedelta(hours=PLAY_LINK_HOURS)
         logged = logged_key(video)
         self._links[token] = _Link(
-            path, sound, 6 if surround else 2, probed.video_codec == "hevc", logged, expires
+            path, video, sound, 6 if surround else 2, probed.video_codec == "hevc", logged, expires
         )
         log.info(
             "Cast stream for %s made (%s picture, %d sound tracks, %s)",
@@ -483,6 +517,67 @@ class CastStreams:
                 "audio_codec_out": "aac" if sound is not None else None,
             },
         )
+
+    async def _original(self, request: Request) -> Reply:
+        """The original file as a play link (module notes): the same file as `_make` finds, no
+        conversion and no video tools needed."""
+        try:
+            video, _audio, _channels, part = _wanted(request.body)
+        except _Refused as refused:
+            return refused.reply
+        links = self._play_links
+        host = link_host(request, self._addresses)
+        if links is None or host is None:
+            return bad_request()  # the phone server always knows its address: can't happen
+        try:
+            path, plex_duration = await self._file_of(video, part)
+        except _Refused as refused:
+            return refused.reply
+        port = links.port
+        if port is None:  # the play link server's port couldn't be bound (or it stopped)
+            return not_serving()
+        found, probed = await asyncio.gather(self._sidecars_of(path), self.quick_probe(path))
+        token, expires = links.make(path, [one.path for one in found])
+        base = f"http://{host}:{port}/p/{token}"
+        log.info("Cast link for %s made", logged_key(video))
+        return Reply(
+            200,
+            {
+                "url": f"{base}/video{quote(path.suffix.lower())}",
+                "duration_s": (probed.duration_s if probed is not None else None) or plex_duration,
+                "expires_at": expires.isoformat(),
+                # The codecs the app chooses by (null: no ffprobe, or not in time).
+                "video_codec": (probed.video_codec or None) if probed is not None else None,
+                "height": probed.height if probed is not None else None,
+                "hdr": probed.hdr if probed is not None else None,
+                "audio_codec": (
+                    probed.sound_codec(probed.default_sound) if probed is not None else None
+                ),
+                # All of them, so a subtitle's place in the link is its id in `subtitles`; the
+                # link server sends only an SRT or VTT.
+                "subtitles": [
+                    {
+                        "id": str(number),
+                        "language": one.language,
+                        "forced": one.forced,
+                        "url": f"{base}/sub/{number}.vtt",
+                    }
+                    for number, one in enumerate(found)
+                    if one.format in _STREAMED_FORMATS
+                ],
+            },
+        )
+
+    async def _sidecars_of(self, path: Path) -> list[Sidecar]:
+        """The subtitle files next to the video, in the order its folder lists them; none when
+        the folder can't be listed within READ_TIMEOUT_S."""
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                names = await asyncio.to_thread(os.listdir, path.parent)
+        except (OSError, TimeoutError, ValueError) as exc:
+            log.info("Cast link: a video's folder can't be listed: %s", type(exc).__name__)
+            return []
+        return sidecars(path, names)
 
     async def _file_of(self, video: str, part: str | None) -> tuple[Path, float | None]:
         """The video's file from this PC and Plex's length of it (None for a folder video).
@@ -605,6 +700,7 @@ class CastStreams:
             await self._end(self._running[0], "too many at once")
         me = _Running(token, task)
         self._running.append(me)
+        self._tell(link.video, True)
         helpers: list[asyncio.Task[None]] = []
         try:
             try:
@@ -634,6 +730,7 @@ class CastStreams:
                 helper.cancel()
             if me in self._running:
                 self._running.remove(me)
+            self._tell(link.video, False)
             if reaping is not None:  # to its end even when this connection is cancelled again
                 await asyncio.shield(reaping)
 
@@ -685,6 +782,10 @@ class CastStreams:
             log.info("Cast stream for %s ended (%d MB sent)", link.logged, megabytes)
         else:  # no last chunk: the TV sees it was cut short
             log.warning("Cast stream for %s: ffmpeg ended with %s", link.logged, code)
+
+    def _tell(self, video: str, open_now: bool) -> None:
+        if self._streaming is not None:
+            self._streaming(video, open_now)
 
     async def _end(self, running: _Running, why: str) -> None:
         """End a stream from outside (its connection cancelled: ffmpeg is killed and reaped),

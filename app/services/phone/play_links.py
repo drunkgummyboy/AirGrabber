@@ -14,6 +14,11 @@ order, 58762 first); this server, started and stopped with the phone connection,
 - `/c/<token>/stream.mp4[?t=<seconds>]`: a Cast sound stream (cast_stream.py, its own tokens):
   handed to `CastStreams.answer`, whose stream writes the rest of the connection itself.
 
+A link made for a caller on this PC itself (the desktop app, over loopback) names this PC's own home
+(LAN) address, never 127.0.0.1: a TV can't reach that (`link_host`): the address on the TV's own
+network when the request says the TV's (`tv_address`, in the body or the query), else the first home
+address (`this_pcs_addresses`' order). A PC without one keeps the loopback link (its own player).
+
 `GET` and `HEAD` only, one request per connection, home addresses only (`is_home_address`). Every
 answer carries `Access-Control-Allow-Origin: *` (Cast's subtitles) and DLNA's headers. A token is
 `secrets.token_urlsafe(TOKEN_BYTES)`, good for PLAY_LINK_HOURS, kept in memory only (gone with the
@@ -53,10 +58,12 @@ from app.services.phone.server import (
     FileReply,
     Refused,
     Reply,
+    Request,
     close_writer,
     error_reply,
     file_head,
     is_home_address,
+    is_loopback,
     listen,
     parse_head,
     range_span,
@@ -130,6 +137,64 @@ def play_url_host(local_address: str) -> str | None:
             return str(address.ipv4_mapped)
         return f"[{str(address).replace('%', '%25')}]"
     return str(address)
+
+
+# This PC's own home addresses, best first (service.py's `this_pcs_addresses`); tests give their own.
+Addresses = Callable[[], Sequence[str]]
+_TV_ADDRESS_LONGEST = 64
+_SAME_NETWORK_BITS = 16  # a TV that shares this many leading bits is on the same home network
+
+
+def no_addresses() -> list[str]:
+    """The default `Addresses`: none known, so a loopback caller keeps the loopback link."""
+    return []
+
+
+def tv_address_of(request: Request) -> str | None:
+    """The TV's address a request says (`tv_address` in its body, else its query); None without a
+    usable text. Only used to choose among this PC's own addresses, never put in a link or a log."""
+    value = request.body.get("tv_address")
+    if value is None:
+        value = request.query.get("tv_address")
+    if isinstance(value, str) and 0 < len(value) <= _TV_ADDRESS_LONGEST:
+        return value
+    return None
+
+
+def _bits_shared(first: ipaddress.IPv4Address, second: ipaddress.IPv4Address) -> int:
+    return 32 - (int(first) ^ int(second)).bit_length()
+
+
+def link_host(request: Request, addresses: Addresses = no_addresses) -> str | None:
+    """How a link made for `request` names this PC. A caller on another device: the address it
+    reached this PC on (`play_url_host`). A caller on this PC (loopback): this PC's own home
+    address, since a TV can't use 127.0.0.1: the one that shares the most leading bits with the
+    request's `tv_address` (at least a /16: the same home network), else the first of `addresses`;
+    with none, the loopback one as before (this PC's own player)."""
+    if not is_loopback(request.local_address):
+        return play_url_host(request.local_address)
+    own = [one for one in addresses() if not is_loopback(one) and play_url_host(one) is not None]
+    if not own:
+        return play_url_host(request.local_address)
+    chosen = own[0]
+    wanted = tv_address_of(request)
+    try:
+        tv = ipaddress.ip_address(wanted) if wanted is not None else None
+    except ValueError:
+        tv = None
+    if isinstance(tv, ipaddress.IPv6Address) and tv.ipv4_mapped is not None:
+        tv = tv.ipv4_mapped
+    if isinstance(tv, ipaddress.IPv4Address):
+        best = _SAME_NETWORK_BITS - 1
+        for one in own:
+            address = ipaddress.ip_address(one)
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            if isinstance(address, ipaddress.IPv4Address):
+                shared = _bits_shared(address, tv)
+                if shared > best:
+                    best, chosen = shared, one
+    return play_url_host(chosen)
 
 
 def not_serving() -> Reply:

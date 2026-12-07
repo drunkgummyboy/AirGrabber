@@ -38,6 +38,7 @@ from app.services.notices import Notices
 from app.services.phone.accounts import PhoneAccounts
 from app.services.phone.backup_page import PhoneBackup
 from app.services.phone.cast_stream import CastStreams
+from app.services.phone.now_playing import NowPlaying
 from app.services.phone.collection import FilmSeries
 from app.services.library_source import folders_only
 from app.services.phone.coming_up import ComingUp, GrabbedFilms
@@ -64,6 +65,7 @@ from app.services.phone.frame import PhoneFrame
 from app.services.phone.looks import PhoneLooks, looks_notices
 from app.services.phone.overview import PhoneOverview
 from app.services.phone.pc_library import PhoneLibrarySetup
+from app.services.phone.report_send import PhoneReportSend
 from app.services.phone.play_keys import PlayKeys
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.forge_activity import PhoneForgeActivity
@@ -87,7 +89,7 @@ from app.services.phone.send_to import PhoneSendTo
 from app.services.phone.sends import PhoneSends
 from app.services.phone.server import Route
 from app.services.phone.server_control import ServerControl, start_command
-from app.services.phone.service import PhoneService
+from app.services.phone.service import PhoneService, this_pcs_addresses
 from app.services.phone.settings import PhoneSettings
 from app.services.phone.shortlist import Shortlist
 from app.services.phone.shows import PhoneShows
@@ -384,7 +386,7 @@ class Services:
         # (`run` from the UI). What it may ask besides pairing comes from `routes_factory`.
         grabbed_films = GrabbedFilms(self.download_status)
         suggestions = Suggestions(library, self.watchlist, discovery, self.profiles, settings)
-        shortlist = Shortlist(settings, self.profiles, suggestions)
+        shortlist = Shortlist(settings, self.profiles, suggestions, plex_film=self._plex_film)
         # The phone's search: films and series by name, also what the library hasn't; what it
         # found (by TMDB id, this run only) is what PhoneDownloads may fetch and /v1/follow follow.
         find = PhoneFind(
@@ -432,16 +434,21 @@ class Services:
         # Cast sound streams for Cast TVs (app/services/phone/cast_stream.py): the picture copied,
         # the sound made AAC by the video tools' ffmpeg, from the file as ▶ Play finds it on this
         # PC (a folder video's as the copies' own file); served by the play link server under /c/.
+        # What plays on a TV, for every app's remote (now_playing.py); a cast sound stream keeps its note alive.
+        playing = NowPlaying(self.notices.post_now_playing_changed)
         cast = CastStreams(
             self.plex,
             self.playback,
             self.media_tools.ffmpeg_bin,
             own_file=functools.partial(_own_cast_file, self.folder_playing),
             missing_text=self.media_tools.missing_text,
+            addresses=this_pcs_addresses,
+            streaming=playing.streaming,
         )
         # Play links (plain http) to a folder video for the phone's player and TVs: one set,
         # made by the library's route, served by the server the phone connection runs.
         play_links = PlayLinks(cast=cast)
+        cast.use_links(play_links)  # the original file's links for a TV (`/v1/cast-link`)
         phone_library = PhoneLibrary(
             settings,
             self.folder_playing,
@@ -451,6 +458,7 @@ class Services:
             tmdb,
             play_links=play_links,
             probe=cast.quick_probe,  # a play link's codecs, by the video tools' ffprobe
+            addresses=this_pcs_addresses,  # a caller on this PC gets the PC's home address
         )
         self.phone_forge = PhoneForge(forge, self.profiles)  # closed in aclose()
         # The hidden server's stop / restart for the desktop app on this PC (app/server_mode.py
@@ -547,7 +555,7 @@ class Services:
             **self.notices.routes(),
             **shows.missing_routes(),
         }
-        phone_routes = {**phone_routes, **copies.routes(), **cast.routes()}
+        phone_routes = {**phone_routes, **copies.routes(), **cast.routes(), **playing.routes()}
         # Stage 4: what a device's player plays (its file or a play link, where to start, the
         # show's episodes) and where it got to (Plex's timeline, the folders' places).
         play = PhonePlay(
@@ -561,6 +569,7 @@ class Services:
             subtitles=lambda: forge.services.subtitles if forge.services is not None else None,
             # The standalone player's file mode: this run's secret from this-pc.json (this_pc.py).
             file_secret_ok=lambda secret: self.phone.file_secret_ok(secret),
+            addresses=this_pcs_addresses,
         )
         phone_routes.update(play.routes())
         # Settings in the app, page 2: the built-in sites, Prowlarr, words and groups to skip.
@@ -592,6 +601,7 @@ class Services:
             settings,
             paths,
             self.profiles,
+            plex_servers=lambda: self.plex.known_servers,
             routes_factory=lambda: phone_routes,
             # My shows and Settings' pages answer without a library too: the Plex page is how
             # a fresh server gets one.
@@ -634,6 +644,8 @@ class Services:
                 **play.file_routes(),
                 # Set up my library… on this PC (pc_library.py), for the desktop app.
                 **PhoneLibrarySetup(self.library_setup, self.notices.post_library_setup).routes(),
+                # "Send to the developer…" and the reports folder (report_send.py), for the desktop app.
+                **PhoneReportSend(self.report_drop).routes(),
                 # Settings → Overview's cards, as the window makes them (overview.py).
                 **PhoneOverview(
                     settings,
@@ -753,6 +765,13 @@ class Services:
             await services.torrent_app.refresh_qbittorrent_theme()  # after an update: new files
             cleanup.pop_all()
         return services
+
+    async def _plex_film(self, key: str) -> int | None:
+        """A Plex film's TMDB id by its ratingKey, as Plex's last check stored it (the
+        shortlist's one row per film)."""
+        found = await self._db.plex.titles_by_key([("movie", key)])
+        title = found.get(("movie", key))
+        return title.tmdb_id if title is not None else None
 
     @property
     def station(self) -> RemoteDownloads:

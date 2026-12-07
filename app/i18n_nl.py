@@ -1404,8 +1404,10 @@ NL: dict[str, str] = {
         'Naar de ontwikkelaar sturen…',
     'Send the report to the developer?':
         'Het rapport naar de ontwikkelaar sturen?',
-    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user name taken out. It is locked so only AirGrabber's developer can open it.":
-        'Het bevat de logboeken van AirGrabber en de versies van AirGrabber, Windows en Python, zonder je Windows-gebruikersnaam. Het is afgesloten, zodat alleen de ontwikkelaar van AirGrabber het kan openen.',
+    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user name taken out, and what you write below. It is locked so only AirGrabber's developer can open it.":
+        'Het bevat de logboeken van AirGrabber en de versies van AirGrabber, Windows en Python, zonder je Windows-gebruikersnaam, en wat je hieronder schrijft. Het is afgesloten, zodat alleen de ontwikkelaar van AirGrabber het kan openen.',
+    'What went wrong? (optional)':
+        'Wat ging er mis? (niet verplicht)',
     'Sending…':
         'Versturen…',
     '✓ Sent to the developer. Thank you!':
@@ -1418,6 +1420,15 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 3.34.0 (app/whats_new.py)
+    "Send to the developer… now has a box where you can say what went wrong.":
+        "Naar de ontwikkelaar sturen… heeft nu een vak waarin je kunt zeggen wat er misging.",
+    "Continue watching shows what you watched last first.":
+        "Verder kijken toont wat je het laatst keek als eerste.",
+    "Beam: the pause sign stays a moment longer and fades away, and the controls have no outline.":
+        "Beam: het pauzeteken blijft iets langer staan en vervaagt, en de bediening heeft geen rand meer.",
+    "Beam: the ✕ in the corner is round, and a click on it always closes.":
+        "Beam: de ✕ in de hoek is rond, en een klik erop sluit altijd.",
     'Settings › Updates & backup › Send to the developer… sends a report straight to the developer, locked.':
         'Instellingen › Updates en back-up › Naar de ontwikkelaar sturen… stuurt een rapport, afgesloten, naar de ontwikkelaar.',
     "Films Plex got wrong show their real title and poster, and Fix match puts them right in Plex.":
@@ -2326,6 +2337,7 @@ NL: dict[str, str] = {
     "Open this link on your phone to download the AirGrabber app:": "Open deze link op je telefoon om de AirGrabber-app te downloaden:",
     "Reading the episodes from Plex…": "De afleveringen uit Plex lezen…",
     "Plex didn't answer, so try again in a moment.": "Plex antwoordde niet, dus probeer het zo nog eens.",
+    "Reports from friends don't arrive on this PC.": "Rapporten van vrienden komen niet op deze pc binnen.",
     "That film isn't in Plex any more, so refresh the Library.":
         "Die film staat niet meer in Plex, dus vernieuw de Bibliotheek.",
     "Plex couldn't find that film to match it to, so try another one.":

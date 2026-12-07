@@ -5,9 +5,11 @@ and a fake LibraryService; never a live TMDB, TVMaze or NAS."""
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -32,6 +34,13 @@ FIXTURES = Path(__file__).parent / "fixtures" / "folder_library"
 NOW = 1_800_000_000.0  # the fake clock
 OLD = NOW - 3600  # written an hour ago: settled
 QUIET_S = 600.0
+
+# What Linux says of a mounted share that went away (scan.py's _POSIX_CONNECTION_ERRNOS); none on Windows.
+POSIX_SHARE_ERRNOS = tuple(
+    getattr(errno, name)
+    for name in ("ESTALE", "EHOSTDOWN", "EHOSTUNREACH", "ENETDOWN", "ENETUNREACH", "ENOTCONN", "EREMOTEIO")
+    if hasattr(errno, name)
+)
 
 
 class FolderTestCase(unittest.IsolatedAsyncioTestCase):
@@ -417,19 +426,27 @@ class ReadFolderTests(FolderTestCase):
         films = self.folder("Films")
         self.touch(films, "Dune (2021)/Dune (2021).mkv")
         self.touch(films, "Heat (1995)/Heat (1995).mkv")
-        for error in (
-            OSError(None, "network name no longer available", None, 64),
-            OSError(None, "bad network path", None, 53),
-            OSError(None, "semaphore timeout", None, 121),
-            TimeoutError("no answer"),
-        ):
+        errors: list[BaseException] = [TimeoutError("no answer")]
+        if sys.platform == "win32":
+            errors += [
+                OSError(None, "network name no longer available", None, 64),
+                OSError(None, "bad network path", None, 53),
+                OSError(None, "semaphore timeout", None, 121),
+            ]
+        else:  # the Docker image's mounts: what Linux says of an NFS or SMB share that went away
+            errors += [OSError(code, "the share went away") for code in POSIX_SHARE_ERRNOS]
+        for error in errors:
             with self.subTest(error=error), self.failing_folder("Heat (1995)", error):
                 found = await self.read(films, "movie")
                 self.assertEqual((found.reached, found.files), (False, ()))
         # Every network error Windows gives for a share that went away (the final review's
-        # list too): the whole folder isn't reached, never half of it.
-        for code in (21, 51, 53, 54, 55, 58, 59, 64, 65, 67, 121, 240, 1167, 1222, 1225, 1231,
-                     1232, 1236, 2250):
+        # list too): the whole folder isn't reached, never half of it. (`winerror` is Windows'.)
+        for code in (
+            (21, 51, 53, 54, 55, 58, 59, 64, 65, 67, 121, 240, 1167, 1222, 1225, 1231, 1232, 1236,
+             2250)
+            if sys.platform == "win32"
+            else ()
+        ):
             error = OSError(None, "the share went away", None, code)
             with self.subTest(code=code), self.failing_folder("Heat (1995)", error):
                 found = await self.read(films, "movie")

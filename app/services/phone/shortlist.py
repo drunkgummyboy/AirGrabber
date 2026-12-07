@@ -12,13 +12,21 @@ web address or a Plex path without a query, never a token. A `suggestion_id` is 
 was offered (`Suggestions.offered`), else the row just can't be downloaded from: the id is what a
 later tap goes by. The other fields are only for showing; nothing is ever searched for by them.
 
+One row per film (owner's finding 2026-12-02: a film starred from Find before it reached Plex, then from the
+Library, was on the list twice): a film's TMDB id is the phone's `tmdb_id`, else its `suggestion_id`, else the
+one Plex's last check stored for its `plex_key` (`plex_film`). A new row for a film already there is joined to it,
+at the older one's place and with who added it first; the Plex row wins (it plays), with the other's poster and
+TMDB title. Rows stored twice before are joined at the next read. Each item says every key it answers to
+(`keys`), so a ★ shows on the Find card and the Library card alike, and taking off by any of them takes it off.
+
 Nothing here logs.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+import re
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from typing import TypeGuard
 from urllib.parse import urlsplit
@@ -34,6 +42,48 @@ from app.services.settings import SettingsService
 MAX_ITEMS = 50  # "3 or 4" in practice; this only keeps the settings a sensible size
 MAX_TEXT = 500  # characters of a key, a title, a picture's address or a Plex key
 _YEARS = range(1800, 2201)
+_PLEX_KEY = re.compile(r"(?:/library/metadata/)?(\d{1,12})")
+
+
+def _same_film(one: ShortItem, other: ShortItem) -> bool:
+    return one.kind == other.kind == "movie" and one.tmdb_id is not None and one.tmdb_id == other.tmdb_id
+
+
+def _keys(item: ShortItem) -> tuple[str, ...]:
+    return (item.key, *item.other_keys)
+
+
+def _joined(older: ShortItem, newer: ShortItem) -> ShortItem:
+    """Two rows of one film as one: the Plex row's (it plays; else the older), at the older's
+    place, with who added it first, every key, and what either knows."""
+    kept, other = (newer, older) if newer.plex_key and not older.plex_key else (older, newer)
+    keys = [key for key in dict.fromkeys((*_keys(kept), *_keys(other))) if key != kept.key]
+    tmdb = other if kept.plex_key and not other.plex_key else kept  # TMDB's title, not a file's
+    return kept.model_copy(
+        update={
+            "other_keys": tuple(keys),
+            "title": tmdb.title,
+            "year": tmdb.year if tmdb.year is not None else kept.year,
+            "poster_url": kept.poster_url or other.poster_url,
+            "suggestion_id": (
+                kept.suggestion_id if kept.suggestion_id is not None else other.suggestion_id
+            ),
+            "added_by": older.added_by,
+            "added_at": older.added_at,
+        }
+    )
+
+
+def merged(items: Sequence[ShortItem]) -> tuple[ShortItem, ...]:
+    """The rows with each film once, in their order (see the module docstring)."""
+    rows: list[ShortItem] = []
+    for item in items:
+        same = next((index for index, row in enumerate(rows) if _same_film(row, item)), None)
+        if same is None:
+            rows.append(item)
+        else:
+            rows[same] = _joined(rows[same], item)
+    return tuple(rows)
 
 
 def _whole_number(value: object) -> TypeGuard[int]:
@@ -65,12 +115,16 @@ class Shortlist:
         profiles: ProfileService,
         suggestions: Suggestions,
         *,
+        plex_film: Callable[[str], Awaitable[int | None]] | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        """`now`: for tests."""
+        """`plex_film`: a Plex film's TMDB id by its ratingKey, as Plex's last check stored it
+        (None: not known; without it, Plex rows are joined only by what the phone sent). `now`: for
+        tests."""
         self._settings = settings
         self._profiles = profiles
         self._suggestions = suggestions
+        self._plex_film = plex_film
         self._now = now
         self._lock = asyncio.Lock()
 
@@ -88,9 +142,35 @@ class Shortlist:
             200,
             {
                 "version": current.phone_shortlist_version,
-                "items": [item.model_dump(mode="json") for item in current.phone_shortlist],
+                "items": [_shown(item) for item in current.phone_shortlist],
             },
         )
+
+    async def _film_of(self, item: ShortItem) -> int | None:
+        """The row's film's TMDB id (see the module docstring); None for a series."""
+        if item.kind != "movie":
+            return None
+        if item.tmdb_id is not None:
+            return item.tmdb_id
+        if item.suggestion_id is not None:
+            return item.suggestion_id
+        found = _PLEX_KEY.fullmatch(item.plex_key or "")
+        if found is None or self._plex_film is None:
+            return None
+        return await self._plex_film(found.group(1))
+
+    async def _with_film(self, item: ShortItem) -> ShortItem:
+        film = await self._film_of(item)
+        return item if film == item.tmdb_id else item.model_copy(update={"tmdb_id": film})
+
+    async def _healed(self) -> None:
+        """Call with the lock held: rows stored twice for one film (before 2026-12-02) joined."""
+        items = self._settings.current.phone_shortlist
+        if not any(item.kind == "movie" and item.tmdb_id is None for item in items):
+            return
+        known = tuple([await self._with_film(item) for item in items])
+        if known != items:
+            await self._save(merged(known))
 
     async def _save(self, items: tuple[ShortItem, ...]) -> None:
         """Call with the lock held, and only for a real change."""
@@ -100,7 +180,12 @@ class Shortlist:
         )
 
     async def _read(self, request: Request) -> Reply:
-        return person_gone(request.phone, self._profiles) or self._answer()
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        async with self._lock:
+            await self._healed()
+        return self._answer()
 
     async def _add(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
@@ -115,13 +200,18 @@ class Shortlist:
         ):
             item = item.model_copy(update={"suggestion_id": None})
         async with self._lock:
+            await self._healed()
+            item = await self._with_film(item)
             items = self._settings.current.phone_shortlist
-            if not any(row.key == item.key for row in items):
-                if len(items) >= MAX_ITEMS:
+            if not any(item.key in _keys(row) for row in items):
+                same = any(_same_film(row, item) for row in items)
+                if len(items) >= MAX_ITEMS and not same:
                     return error_reply(
                         400, "bad_request", t("The shortlist is full, so clear it first.")
                     )
-                await self._save((*items, item))
+                joined = merged((*items, item))
+                if joined != items:
+                    await self._save(joined)
         return self._answer()
 
     async def _take_off(self, request: Request) -> Reply:
@@ -131,7 +221,7 @@ class Shortlist:
         key = request.query["key"]
         async with self._lock:
             items = self._settings.current.phone_shortlist
-            kept = tuple(row for row in items if row.key != key)
+            kept = tuple(row for row in items if key not in _keys(row))
             if len(kept) != len(items):
                 await self._save(kept)
         return self._answer()
@@ -153,6 +243,7 @@ class Shortlist:
         kind, title = body.get("kind"), body.get("title")
         year, suggestion_id = body.get("year"), body.get("suggestion_id")
         picture, plex_key = body.get("poster_url"), body.get("plex_key")
+        tmdb_id = body.get("tmdb_id")
         if (
             not _text(key)
             or kind not in ("movie", "series")
@@ -161,6 +252,7 @@ class Shortlist:
             or not (suggestion_id is None or _whole_number(suggestion_id))
             or not (picture is None or isinstance(picture, str))
             or not (plex_key is None or _text(plex_key))
+            or not (tmdb_id is None or (_whole_number(tmdb_id) and tmdb_id > 0))
         ):
             return None
         person = self._profiles.get(request.phone.profile_id)
@@ -172,6 +264,14 @@ class Shortlist:
             poster_url=_safe_picture(picture) if picture is not None else None,
             plex_key=plex_key,
             suggestion_id=suggestion_id,
+            tmdb_id=tmdb_id if kind == "movie" else None,
             added_by=(person.name if person is not None else None) or request.phone.name,
             added_at=self._now(),
         )
+
+
+def _shown(item: ShortItem) -> dict[str, object]:
+    """A row as the phone reads it: its fields, and every key it answers to (`keys`: its own first)."""
+    shown: dict[str, object] = item.model_dump(mode="json", exclude={"other_keys"})
+    shown["keys"] = list(_keys(item))
+    return shown

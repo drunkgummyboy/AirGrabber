@@ -68,7 +68,7 @@ class FakeLibrary:
         if self.continue_error:
             raise PlexError("down")
         video = PlexVideo(key="501", file="", season=2, episode=3, title="Who Is Alive?",
-                          view_offset_ms=600_000, duration_ms=3_000_000)
+                          view_offset_ms=600_000, duration_ms=3_000_000, last_viewed_at=1_764_500_000)
         return [PlexContinue(title=SEVERANCE, video=video),
                 PlexContinue(title=DUNE, video=PlexVideo(key="20", file="", view_offset_ms=0, duration_ms=0))]
 
@@ -147,6 +147,7 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((severance["kind"], severance["line"], severance["progress"]),
                          ("show", "S02E03 · Who Is Alive?", 0.2))
         self.assertEqual(severance["video"]["view_offset_ms"], 600_000)
+        self.assertEqual((severance["last_viewed_at"], dune["last_viewed_at"]), (1_764_500_000, None))
         self.assertEqual((dune["kind"], dune["line"], dune["progress"]), ("movie", "2021", None))
         self.assertEqual(self.library.persons, [7])
         self.library.continue_error = True

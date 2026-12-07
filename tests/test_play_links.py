@@ -430,6 +430,29 @@ class RouteTests(LibraryCase):
         self.assertTrue(subtitle.body.startswith(b"WEBVTT"))
         self.assertIn(b"Hoi", subtitle.body)
 
+    async def test_a_caller_on_this_pc_gets_the_pcs_home_address(self) -> None:
+        library = PhoneLibrary(
+            self.settings, self.playing, self.db.library_files, self.db.watch_places,
+            cast(Any, self.discovery), cast(Any, self.tmdb), play_links=self.links,
+            addresses=lambda: ["10.0.0.7", "192.168.1.20"],
+        )
+
+        async def ask(body: dict[str, Any], local: str) -> Reply:
+            request = Request(
+                "POST", "/v1/library/movie:438631/play-link", {"key": "movie:438631"}, body,
+                self.phone, {}, local_address=local,
+            )
+            reply = await library.routes()[PLAY_LINK](request)
+            assert isinstance(reply, Reply), reply
+            return reply
+
+        reply = await ask({}, "127.0.0.1")  # the desktop app: a TV can't reach 127.0.0.1
+        self.assertTrue(reply.body["url"].startswith(f"http://10.0.0.7:{self.play_port}/p/"))
+        reply = await ask({"tv_address": "192.168.1.55"}, "127.0.0.1")  # the TV's own network
+        self.assertTrue(reply.body["url"].startswith(f"http://192.168.1.20:{self.play_port}/p/"))
+        reply = await ask({"tv_address": "10.0.0.9"}, "192.168.1.20")  # a phone: where it came in
+        self.assertTrue(reply.body["url"].startswith(f"http://192.168.1.20:{self.play_port}/p/"))
+
     async def test_an_ipv6_address_goes_in_brackets(self) -> None:
         for local, host in (
             ("fe80::1", "[fe80::1]"),

@@ -17,6 +17,7 @@ from app.forge.models.rules import Rule
 from app.forge.models.settings import AirGrabberFolder
 from app.i18n import Language, set_language, t
 from tests.forge.core.test_rules_page import RulesPageCase
+from tests.on_windows import WINDOWS_ONLY
 
 DONE = AirGrabberFolder(path=r"D:\Torrents", why="qbittorrent", program="qBittorrent")
 SUGGESTED = AirGrabberFolder(
@@ -54,6 +55,7 @@ class IgnoredTest(BoxesCase):
         self.assertEqual((box.rows, box.empty), ((), t("Nothing ignored.")))
         self.assertEqual((box.title, box.stop_label), (t("Ignored"), t("Stop ignoring")))
 
+    @WINDOWS_ONLY
     async def test_entries_by_name_and_stop_with_undo(self) -> None:
         folder = Path(r"D:\Downloads\Samples")
         await self.ignored.ignore(folder, folder=True)
@@ -159,6 +161,7 @@ class PureTest(BoxesCase):
         )
         self.assertEqual(rule_for_folder(r"E:\In", None).folder, r"E:\In")
 
+    @WINDOWS_ONLY
     def test_watched_by_a_rule(self) -> None:
         rules = [Rule(folder="E:\\In\\"), Rule(folder=r"F:\Other", airgrabber=True)]
         self.assertTrue(watched_by_a_rule(r"e:\in", rules))

@@ -36,8 +36,10 @@ from app.services.library import LibraryService
 from app.services.phone.coming_up import (
     JUST_GRABBED_S,
     LOOKUPS_AT_ONCE,
+    NO_ID_S,
     ComingUp,
     GrabbedFilms,
+    _NewestFirst,
 )
 from app.services.phone.server import Reply, Request
 from app.services.profiles import ProfileService
@@ -715,3 +717,159 @@ class ComingUpTests(PhoneCase):
                 items = await self.items()
                 self.assertIsNone(items[0]["poster_url"])
                 self.assertNotIn("SECRET", json.dumps(items))
+
+
+class TmdbLookupTests(PhoneCase):
+    """The TMDB ids of the shows (2026-12-06: a cold 60-day ask took tens of seconds): known ids at
+    once, the rest looked up in the background, an ask waiting only so long."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.asked: list[int] = []
+        self.delays: dict[int, float] = {}
+        self.answers: dict[int, int | None] = {}
+        self.failing = False
+
+        async def tmdb_id_of(one: Show) -> int | None:
+            self.asked.append(one.id)
+            await asyncio.sleep(self.delays.get(one.id, 0.0))
+            if self.failing:
+                raise RuntimeError("TMDB is down")
+            return self.answers.get(one.id, 9000 + one.id)
+
+        self.service = ComingUp(
+            self.library,
+            self.watchlist,
+            cast(DownloadStatusService, self.status),
+            self.grabs,
+            self.quick,
+            self.queue,
+            self.profiles,
+            self.films,
+            now=lambda: NOW,
+            clock=lambda: self.seconds,
+            tmdb_id_of=tmdb_id_of,
+        )
+        self.addAsyncCleanup(self.service.settle)
+
+    async def shows(self, count: int) -> None:
+        for one in range(1, count + 1):
+            await self.db.library.save_show(
+                show(id=one, name=f"Show {one}"),
+                [Episode(id=one * 10, show_id=one, season=1, number=1, air_date=date(2026, 11, 9 + one))],
+            )
+            await self.db.library.track(one, profile_id=self.person)
+
+    async def ask(self, **query: str) -> Reply:
+        request = Request("GET", "/v1/coming-up", query, {}, self.phone)
+        reply = await self.service.routes()[("GET", "/v1/coming-up")](request)
+        json.dumps(reply.body)
+        self.assertEqual(reply.status, 200, reply.body)
+        return reply
+
+    def ids(self, reply: Reply) -> dict[int, int | None]:
+        items = cast(list[dict[str, Any]], reply.body["items"])
+        return {item["id"]: item["tmdb_id"] for item in items}
+
+    async def test_an_ask_waits_only_so_long_and_the_next_has_the_rest(self) -> None:
+        await self.shows(2)
+        self.delays[2] = 0.4
+        with mock.patch("app.services.phone.coming_up.LOOKUP_WAIT_S", 0.05):
+            first = await self.ask(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(self.ids(first), {1: 9001, 2: None})
+        self.assertIs(first.body["tmdb_pending"], True)
+        await self.service.settle()
+        second = await self.ask(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(self.ids(second), {1: 9001, 2: 9002})
+        self.assertIs(second.body["tmdb_pending"], False)
+        self.assertEqual(sorted(self.asked), [1, 2])  # each looked up once
+
+    async def test_without_a_lookup_nothing_is_pending(self) -> None:
+        await self.shows(1)
+        self.service._tmdb_id_of = None
+        reply = await self.ask(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(self.ids(reply), {1: None})
+        self.assertIs(reply.body["tmdb_pending"], False)
+
+    async def test_asks_at_the_same_time_share_one_lookup_per_show(self) -> None:
+        await self.shows(3)
+        for one in (1, 2, 3):
+            self.delays[one] = 0.05
+        window = {"from": "2026-11-07", "days": "21"}
+        replies = await asyncio.gather(self.ask(**window), self.ask(**window), self.ask(**window))
+        self.assertEqual([self.ids(reply) for reply in replies], [{1: 9001, 2: 9002, 3: 9003}] * 3)
+        self.assertEqual(sorted(self.asked), [1, 2, 3])
+
+    async def test_no_id_is_asked_again_only_after_a_while(self) -> None:
+        await self.shows(1)
+        self.answers[1] = None
+        window = {"from": "2026-11-07", "days": "21"}
+        self.assertEqual(self.ids(await self.ask(**window)), {1: None})
+        await self.service.settle()
+        await self.ask(**window)
+        await self.service.settle()
+        self.assertEqual(self.asked, [1])
+        self.seconds += NO_ID_S + 1
+        self.answers[1] = 777  # TMDB knows it now
+        await self.ask(**window)
+        await self.service.settle()
+        self.assertEqual(self.ids(await self.ask(**window)), {1: 777})
+        self.assertEqual(self.asked, [1, 1])
+
+    async def test_a_lookup_that_fails_never_stops_the_list(self) -> None:
+        await self.shows(2)
+        self.failing = True
+        reply = await self.ask(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(self.ids(reply), {1: None, 2: None})
+        self.assertIs(reply.body["tmdb_pending"], False)
+        await self.service.settle()
+        await asyncio.sleep(0)
+        self.assertEqual((self.service._lookups, self.service._background), ({}, set()))  # nothing kept
+        await self.ask(**{"from": "2026-11-07", "days": "21"})  # not hammered again at once
+        self.assertEqual(sorted(self.asked), [1, 2])
+
+    async def test_the_first_ask_has_the_coming_shows_looked_up_in_the_background(self) -> None:
+        await self.shows(5)
+        reply = await self.ask(**{"from": "2026-11-10", "days": "1"})  # only show 1's day
+        self.assertEqual(self.ids(reply), {1: 9001})
+        await self.service.settle()
+        self.assertEqual(sorted(self.asked), [1, 2, 3, 4, 5])
+        later = await self.ask(**{"from": "2026-11-07", "days": "21"})
+        self.assertEqual(len(self.ids(later)), 5)
+        self.assertEqual(sorted(self.asked), [1, 2, 3, 4, 5])  # all there: nothing asked again
+
+    async def test_a_small_ask_goes_before_the_queue_of_a_big_one(self) -> None:
+        await self.shows(4)
+        self.service._slots = _NewestFirst(1)
+        for one in (1, 2, 3, 4):
+            self.delays[one] = 0.03
+        big = asyncio.create_task(self.ask(**{"from": "2026-11-07", "days": "21"}))
+        await asyncio.sleep(0.01)  # one in flight, three queued
+        small = await self.ask(**{"from": "2026-11-13", "days": "1"})  # show 4's day
+        self.assertEqual(self.ids(small), {4: 9004})
+        self.assertEqual(self.asked[:2], [1, 4])
+        await big
+
+    async def test_the_newest_first_gate_hands_places_out_and_survives_a_cancel(self) -> None:
+        gate = _NewestFirst(1)
+        await gate.enter(0)
+        order: list[int] = []
+
+        async def wait(key: int, *, urgent: bool = True) -> None:
+            await gate.enter(key, urgent=urgent)
+            order.append(key)
+            gate.leave()
+
+        tasks = [
+            asyncio.create_task(wait(1)),
+            asyncio.create_task(wait(2, urgent=False)),
+            asyncio.create_task(wait(3)),
+            asyncio.create_task(wait(4)),
+        ]
+        await asyncio.sleep(0)
+        tasks[3].cancel()  # gone while waiting
+        gate.bump(1)  # 1 is wanted again: first
+        gate.leave()  # the first holder is done
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self.assertEqual(order, [1, 3, 2])  # urgent newest first, the background one last
+        await gate.enter(5)  # and every place is back

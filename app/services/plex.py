@@ -63,7 +63,8 @@ server once (`_reach` within SCREEN_REACH_S; asked again only at a new address) 
 Plex is away (`_on_screen`).
 
 Secrets: the token (the account's and a server's own) goes in the X-Plex-Token header only, never in a URL, log line, message or
-exception text. Request URLs are never logged, no httpx exception (which may carry a URL) is
+exception text, and never to an address that hasn't named the chosen server first: the /identity check that
+verifies an address (`_answers`) is asked without it (an address may be plain http). Request URLs are never logged, no httpx exception (which may carry a URL) is
 chained to or left as the context of a PlexError, and redirects are never followed (a header
 would travel along). Logs name ids and counts only.
 """
@@ -626,11 +627,11 @@ class PlexClient:
 
     # -- the server ------------------------------------------------------------------------
 
-    async def identity(self, uri: str, token: str) -> str | None:
-        """The server's machine identifier, as the server at `uri` names it."""
-        data = await self._request(
-            "GET", f"{uri}/identity", what="identity", token=token, timeout=IDENTITY_TIMEOUT
-        )
+    async def identity(self, uri: str) -> str | None:
+        """The server's machine identifier, as the server at `uri` names it. Asked WITHOUT the
+        token (/identity needs none): it is how an address is verified, and a token must not
+        travel to an address (often plain http) before it is."""
+        data = await self._request("GET", f"{uri}/identity", what="identity", timeout=IDENTITY_TIMEOUT)
         return _read(PlexReply, data, "identity").container.machine_identifier
 
     async def libraries(
@@ -1019,6 +1020,7 @@ def _video(
         intro=intro,
         credits_ms=credits_ms,
         markers_known=markers_known,
+        last_viewed_at=item.last_viewed_at if item.last_viewed_at and item.last_viewed_at > 0 else None,
     )
 
 
@@ -1225,6 +1227,13 @@ class PlexService:
     def connected(self) -> bool:
         """A token is stored (`plex_connected`)."""
         return plex_connected(self._settings.current)
+
+    @property
+    def known_servers(self) -> tuple[PlexServer, ...]:
+        """plex.tv's last list of the servers the account may use (empty before it came, or
+        after a disconnect), with their connections: what the phone's Plex address is worked
+        out from (app/services/phone/plex_address.py)."""
+        return self._servers
 
     @property
     def checking(self) -> bool:
@@ -1806,7 +1815,7 @@ class PlexService:
         try:
             if stored and chosen:
                 tries[stored] = asyncio.create_task(
-                    self._answers(stored, chosen, self._server_token())
+                    self._answers(stored, chosen)
                 )
                 await asyncio.wait({tries[stored], listing}, return_when=asyncio.FIRST_COMPLETED)
                 if tries[stored].done() and tries[stored].result():
@@ -1821,10 +1830,9 @@ class PlexService:
             candidates = [stored] if stored else []
             if server is not None:
                 candidates += [c.uri for c in connection_order(server) if c.uri != stored]
-            at_server = self._server_token()
             for uri in candidates:
                 if uri not in tries:
-                    tries[uri] = asyncio.create_task(self._answers(uri, chosen, at_server))
+                    tries[uri] = asyncio.create_task(self._answers(uri, chosen))
             pending = set(tries.values())
             while pending:
                 _done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -1964,9 +1972,10 @@ class PlexService:
             raise PlexUnreachable(f"Plex didn't answer in time ({what})")
         return await call(found, self._server_token())
 
-    async def _answers(self, uri: str, machine_id: str, token: str) -> bool:
+    async def _answers(self, uri: str, machine_id: str) -> bool:
+        """The server at `uri` names itself `machine_id` (its /identity, asked without a token)."""
         try:
-            found = await self._client.identity(uri, token)
+            found = await self._client.identity(uri)
         except PlexError:
             return False
         return found == machine_id

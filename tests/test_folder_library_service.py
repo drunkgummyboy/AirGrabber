@@ -39,6 +39,7 @@ from app.services.library import LibraryService
 from app.services.settings import SettingsService
 from app.services.tmdb import TMDBClient
 from tests.test_folder_scan import FakeTMDB
+from tests.on_windows import WINDOWS_ONLY
 
 NOW = 1_800_000_000.0  # the fake clock's start
 OLD = NOW - 3600  # written an hour before: settled
@@ -308,6 +309,7 @@ class FolderLibraryServiceTests(ServiceTestCase):
         self.assertEqual(self.time.now, NOW + CHECK_EVERY_S)
         self.assertEqual(service.status.films, 2)
 
+    @WINDOWS_ONLY
     async def test_a_move_brings_a_check(self) -> None:
         service = self.make()
         await service.switch_on([str(self.films)], [])
@@ -540,6 +542,7 @@ class FolderRulesTests(ServiceTestCase):
         await self.until(lambda: self.has("folder:movie:329865"))
         self.assertEqual(self.time.sleeps, [QUIET_S + ARRIVING_MARGIN_S])
 
+    @WINDOWS_ONLY
     async def test_nested_and_removed_folders(self) -> None:
         inner = self.folder("Films/4K")
         heat = self.touch(inner, "Heat (1995) - 2160p.mkv")

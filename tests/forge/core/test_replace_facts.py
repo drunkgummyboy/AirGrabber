@@ -22,6 +22,7 @@ from app.forge.core.replace_facts import (
 )
 from app.forge.models.media import MediaKind, ParsedMedia
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 GB = 1024**3
 LIBRARY = Path(r"\\NAS\Movies\Dune (2021)\Dune (2021).mkv")
@@ -36,6 +37,7 @@ def held(name: str = "Dune.2021.2160p.WEB.mkv", quality: str | None = "2160p H.2
 
 
 class FactsTests(ForgeTestCase):
+    @WINDOWS_ONLY
     def test_the_library_copy_and_both_sizes_from_the_disk(self) -> None:
         on_disk = {LIBRARY.with_suffix(".mp4"): 4 * GB, Path(r"D:\dl\Dune.mkv"): 18 * GB}
         facts = read_sizes(
@@ -58,6 +60,7 @@ class FactsTests(ForgeTestCase):
         self.assertEqual((facts.library_name, facts.library_size, facts.download_size),
                          ("Dune (2021).mkv", 300, 500))  # fmt: skip
 
+    @WINDOWS_ONLY
     def test_the_guard_knows_a_copy_by_its_drive_or_share(self) -> None:
         self.assertEqual(place_of(LIBRARY), place_of(Path(r"\\nas\movies\Heat\Heat.mkv")))
         self.assertNotEqual(place_of(LIBRARY), place_of(Path(r"\\NAS\Series\Show\x.mkv")))
@@ -120,6 +123,7 @@ class ReadInTimeTests(ForgeAsyncTestCase):
             ),
         )
 
+    @WINDOWS_ONLY
     async def test_a_nas_asleep_leaves_the_sizes_out(self) -> None:
         release = threading.Event()
         self.addCleanup(release.set)

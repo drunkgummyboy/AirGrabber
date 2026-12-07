@@ -14,6 +14,7 @@ from unittest import mock
 
 from app.services.phone import firewall
 from app.services.phone.firewall import NetworkFacts, check_network, read_facts, this_python
+from tests.on_windows import WINDOWS_ONLY
 
 PYTHON = r"C:\Users\Alex\AppData\Local\Programs\Python\Python313\pythonw.exe"
 OTHER = r"C:\Program Files\Some Game\game.exe"
@@ -51,6 +52,7 @@ class ReadingTests(unittest.TestCase):
         # Not knowing the network, any rule for it counts.
         self.assertTrue(self.blocked("", rule(PYTHON, "Public")))
 
+    @WINDOWS_ONLY
     def test_paths_compare_as_windows_does(self) -> None:
         shouting = PYTHON.upper()
         self.assertTrue(self.blocked("Public", rule(f'"{shouting}"')))

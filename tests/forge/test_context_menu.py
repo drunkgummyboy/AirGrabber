@@ -31,6 +31,7 @@ from app.forge.models.preset import DEFAULT_PRESETS, Preset
 from app.forge.models.settings import ForgeSettings
 from app.i18n import Language
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase, RealContextMenuWrite
+from tests.on_windows import WINDOWS_ONLY
 
 PYTHONW = r"C:\Users\Jürgen Smit\AppData\Local\Programs\Python\Python313\pythonw.exe"
 INSTALLED = Path(r"C:\Users\Jürgen Smit\AppData\Local\Programs\AirGrabber\main.py")
@@ -171,6 +172,7 @@ class EntriesTests(ForgeTestCase):
         self.assertIn(store + r"\MediaForge_Movie]", text)
         self.assertFalse(context_menu.legacy_installed(FakeRegistry()))
 
+    @WINDOWS_ONLY
     def test_command_prefix_uses_pythonw_and_main_py(self) -> None:
         python = self.tmp / "Python313" / "python.exe"
         python.parent.mkdir()

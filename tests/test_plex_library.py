@@ -29,6 +29,7 @@ from app.services.plex_library import (
     checked_text,
     follow_line,
     gaps_text,
+    last_watched_first,
     library_posters,
     page_slice,
     show_line,
@@ -520,6 +521,22 @@ class FolderContentsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await service.contents(profile_id=1), LibraryContents())
 
 
+class ContinueOrderTests(unittest.TestCase):
+    """Continue watching newest watched first (owner's note 2026-11-29)."""
+
+    @staticmethod
+    def card(key: str, viewed: int | None) -> PlexContinue:
+        return PlexContinue(
+            title=title("A", key="1"), video=PlexVideo(key=key, file="", last_viewed_at=viewed)
+        )
+
+    def test_newest_first_none_last_and_ties_keep_their_order(self) -> None:
+        cards = [self.card("a", None), self.card("b", 100), self.card("c", 300), self.card("d", None),
+                 self.card("e", 300), self.card("f", 200)]
+        self.assertEqual([c.video.key for c in last_watched_first(cards)], ["c", "e", "f", "b", "a", "d"])
+        self.assertEqual(last_watched_first([]), [])
+
+
 class ShelvesTests(unittest.IsolatedAsyncioTestCase):
     """Two shelves (docs/folder-library/2026-11-16-alongside-plex-design.md): what Plex has and
     what the folders hold, each its own list."""
@@ -545,8 +562,10 @@ class ShelvesTests(unittest.IsolatedAsyncioTestCase):
             async def checked_at(self) -> datetime:
                 return NOW
 
+            rows: list[PlexContinue] = [plex_next]
+
             async def continue_watching(self) -> list[PlexContinue]:
-                return [plex_next]
+                return self.rows
 
         class Folders:
             on = True
@@ -583,6 +602,11 @@ class ShelvesTests(unittest.IsolatedAsyncioTestCase):
         # Continue watching per shelf: Plex's, or the folders' for the PC's person.
         self.assertEqual(await service.continue_watching("plex"), [plex_next])
         self.assertEqual(await service.continue_watching("downloaded"), [folder_next])
+        # Newest watched first on each shelf (a row Plex or the folders gave in another order).
+        older = plex_next.model_copy(update={"video": plex_next.video.model_copy(update={"last_viewed_at": 10})})
+        newer = plex_next.model_copy(update={"video": plex_next.video.model_copy(update={"last_viewed_at": 20})})
+        Plex.rows = [older, newer]
+        self.assertEqual(await service.continue_watching("plex"), [newer, older])
         self.assertEqual(people, [2])
         # Without a shelf: the main one (Plex's).
         self.assertEqual(await service.contents(profile_id=1), on_plex)

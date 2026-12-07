@@ -31,6 +31,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -343,6 +344,13 @@ def remove_tree(path: Path) -> None:
 
 
 def clear_read_only(function: Callable[[str], object], path: str, _exc: BaseException) -> None:
-    """rmtree helper: Windows refuses to delete read-only files and folders."""
+    """rmtree helper: Windows refuses to delete read-only files and folders. Elsewhere (the Docker
+    image, a NAS share) removing an entry takes its folder writable, and a folder it can open."""
+    if sys.platform != "win32":
+        with contextlib.suppress(OSError):
+            os.chmod(os.path.dirname(path) or ".", stat.S_IRWXU)
+        os.chmod(path, stat.S_IRWXU if os.path.isdir(path) else stat.S_IRUSR | stat.S_IWUSR)
+        function(path)
+        return
     os.chmod(path, stat.S_IWRITE)
     function(path)

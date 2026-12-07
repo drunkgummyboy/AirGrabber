@@ -22,6 +22,7 @@ from app.forge.core.fsops import (
     write_new_file,
 )
 from tests.forge.base import ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 
 class FsopsTest(ForgeTestCase):
@@ -235,6 +236,7 @@ def other_share(a: str, b: str, real_rename: Callable[[str, str], None] = os.ren
     raise OSError(errno.EXDEV, "not the same device")
 
 
+@WINDOWS_ONLY
 class WindowsCopyTest(ForgeTestCase):
     """A move between shares through the native copy (CopyFile2 on Windows), faked here."""
 

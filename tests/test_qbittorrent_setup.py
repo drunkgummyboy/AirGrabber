@@ -42,6 +42,7 @@ from app.services.qbittorrent_setup import (
 )
 from app.services.qbittorrent_theme import SOURCE_DIR, ThemeFolder, shipped_files
 from app.services.torrent_app import TorrentAppService
+from tests.on_windows import WINDOWS_ONLY
 
 FIXTURES = Path(__file__).parent / "fixtures" / "qbittorrent"
 NEW_KEY, OLD_KEY = DIALOG_KEYS
@@ -168,6 +169,7 @@ class QBittorrent4Tests(SetupTestCase):
 
 
 class FileTests(SetupTestCase):
+    @WINDOWS_ONLY
     def test_a_missing_file_and_folder_are_made(self) -> None:
         self.assertEqual(
             self.setup.state(),
@@ -235,6 +237,7 @@ class FileTests(SetupTestCase):
         with self.assertLogs(qs.log, "WARNING"):
             self.assertIs(blocked.set_up(), QBittorrentSetupResult.FAILED)
 
+    @WINDOWS_ONLY
     def test_the_settings_file_is_in_appdata(self) -> None:
         self.assertEqual(
             settings_file(r"C:\Users\Alex\AppData\Roaming"),
@@ -272,6 +275,7 @@ class IniTextTests(unittest.TestCase):
         )
         self.assertEqual(set_values("", QUIET_VALUES).count("\r\n"), 5)
 
+    @WINDOWS_ONLY
     def test_the_save_folder_falls_back_to_downloads(self) -> None:
         self.assertEqual(save_path(None, HOME), r"C:\Users\Alex\Downloads")
         self.assertEqual(save_path("[BitTorrent]\nSession\\DefaultSavePath=\n", HOME), r"C:\Users\Alex\Downloads")
@@ -426,6 +430,7 @@ class ThemeTestCase(SetupTestCase):
 
 
 class ThemeSetupTests(ThemeTestCase):
+    @WINDOWS_ONLY
     def test_a_new_qbittorrent_gets_airgrabbers_look(self) -> None:
         self.assertIs(self.setup.set_up(), QBittorrentSetupResult.DONE)
         self.assert_copied()
@@ -470,6 +475,7 @@ class ThemeSetupTests(ThemeTestCase):
         self.assertFalse(self.theme.target.exists())  # nothing copied
         self.assertIs(self.setup.set_up(), QBittorrentSetupResult.ALREADY)
 
+    @WINDOWS_ONLY
     def test_the_users_own_theme_turned_off_is_kept_by_the_setup(self) -> None:
         self.write(fixture("settings_5_own_theme.ini").replace(
             b"UseCustomUITheme=true", b"UseCustomUITheme=false"
@@ -483,6 +489,7 @@ class ThemeSetupTests(ThemeTestCase):
         self.assertEqual(self.theme_on(), "true")
         self.assert_copied()
 
+    @WINDOWS_ONLY
     def test_turned_off_stays_off(self) -> None:
         self.write(fixture("settings_5.ini"))
         self.setup.set_up()
@@ -555,6 +562,7 @@ class ThemeSetupTests(ThemeTestCase):
         self.assertIs(plain.set_up(), QBittorrentSetupResult.DONE)
         self.assertIsNone(self.theme_path())
 
+    @WINDOWS_ONLY
     def test_run_setup_with_the_data_folder(self) -> None:
         """main.py's way in, with the real defaults: only the settings file's place and the
         process list are patched."""

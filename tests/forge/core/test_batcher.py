@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from app.forge.core.batcher import QUIET_S, ConfirmBatcher
+from tests.on_windows import WINDOWS_ONLY
 
 Batch = tuple[str | None, list[Path]]
 
@@ -50,6 +51,7 @@ class BatcherTests(unittest.TestCase):
     def test_the_default_quiet_time_is_400_ms(self) -> None:
         self.assertAlmostEqual(QUIET_S, 0.4)
 
+    @WINDOWS_ONLY
     def test_the_same_path_twice_is_kept_once(self) -> None:
         b = self.batcher
         b.add(["C:/Films/Dune.2021.mkv"], None, now=1.0)

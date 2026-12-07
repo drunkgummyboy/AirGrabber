@@ -57,7 +57,7 @@ from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.local_files import VIDEO_SUFFIXES
 from app.services.subtitle_identity import file_identity
 from app.services.folder_library.sidecars import Sidecar, sidecars
-from app.services.phone.play_links import PlayLinks, play_url_host
+from app.services.phone.play_links import Addresses, PlayLinks, link_host, no_addresses
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -189,10 +189,12 @@ class PhonePlay:
         file_secret_ok: Callable[[str], bool] = lambda _secret: False,
         windows: Callable[[], bool] = lambda: sys.platform == "win32",
         clock: Callable[[], float] = time.monotonic,
+        addresses: Addresses = no_addresses,
     ) -> None:
         """`settings`: the current settings (Always pick). `locate`: PlaybackService's.
         `own_file`: a folder video's best file that is there now (TIMED_OUT: a share didn't
-        answer). `names_in` (blocking, run in a thread): a folder's file names; for tests."""
+        answer). `names_in` (blocking, run in a thread): a folder's file names; for tests.
+        `addresses`: this PC's home addresses, for a caller on this PC (`link_host`)."""
         self._settings = settings
         self._plex = plex
         self._folders = folders
@@ -206,6 +208,7 @@ class PhonePlay:
         self._file_secret_ok = file_secret_ok  # this run's file-mode secret (this_pc.py)
         self._windows = windows
         self._clock = clock
+        self._addresses = addresses
         self._file_asks: deque[float] = deque()  # the file mode's asks of the last minute
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -453,7 +456,7 @@ class PhonePlay:
         found = await self._sidecars_of(path)
         url: str | None = None
         links = self._play_links
-        host = play_url_host(request.local_address)
+        host = link_host(request, self._addresses)
         port = links.port if links is not None else None
         if links is not None and port is not None and host is not None:
             token, _expires = links.make(path, [one.path for one in found])
@@ -621,7 +624,7 @@ class PhonePlay:
         """A new play link carrying the video and this one subtitle (a link's list is fixed when
         made); None for a format the link server doesn't stream (ASS / SSA: the path only)."""
         links = self._play_links
-        host = play_url_host(request.local_address)
+        host = link_host(request, self._addresses)
         port = links.port if links is not None else None
         if links is None or port is None or host is None:
             return None

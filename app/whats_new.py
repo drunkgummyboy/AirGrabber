@@ -20,6 +20,12 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.34.0": (
+        N_("Send to the developer… now has a box where you can say what went wrong."),
+        N_("Continue watching shows what you watched last first."),
+        N_("Beam: the pause sign stays a moment longer and fades away, and the controls have no outline."),
+        N_("Beam: the ✕ in the corner is round, and a click on it always closes."),
+    ),
     "3.33.0": (
         N_("Settings › Updates & backup › Send to the developer… sends a report straight to the developer, locked."),
         N_("Continue watching: a click opens the title, ▶ plays it, and ⋯ marks it watched or takes it off the row."),

@@ -33,7 +33,7 @@ from app.services.phone.cast_stream import (
     read_probe,
     stream_args,
 )
-from app.services.phone.play_links import PLAY_LINK_HOURS, PLAY_PORT, PlayLinks
+from app.services.phone.play_links import PLAY_LINK_HOURS, PLAY_PORT, PlayLinks, link_host
 from app.services.phone.server import Reply, Request
 from app.services.phone.service import PhoneService
 from app.services.playback import LibraryFolders, Located, PlaybackService, PlayOutcome, PlayProblem
@@ -43,6 +43,7 @@ from tests.test_plex import LOCAL_HTTPS, FakePlex, PlexTestCase, fixture
 
 NOW = datetime(2026, 11, 21, 20, 0, tzinfo=UTC)
 ROUTE = ("POST", "/v1/cast-stream")
+LINK_ROUTE = ("POST", "/v1/cast-link")
 SERIES = r"\\Alex-NAS\video\TV"
 MOVIES = r"\\Alex-NAS\video\Movies"
 DUNE_HERE = MOVIES + r"\Dune Part Two (2024)\Dune Part Two (2024).mkv"
@@ -286,7 +287,7 @@ class PlexLinkTests(PlexTestCase):
         self.tools = tools_in(self.root)
         self.cast = self.make()
 
-    def make(self, tools: Path | None = None) -> CastStreams:
+    def make(self, tools: Path | None = None, **more: Any) -> CastStreams:
         async def own_file(key: str) -> Path | Literal["timed_out"] | None:
             self.asked_own.append(key)
             return self.own.get(key)
@@ -299,9 +300,27 @@ class PlexLinkTests(PlexTestCase):
             start=self.programs.start,
             run=self.programs.run,
             now=lambda: NOW,
+            **more,
         )
         cast.serving(PLAY_PORT)  # as the play link server says once it listens there
         return cast
+
+    async def linked(self, **more: Any) -> tuple[CastStreams, PlayLinks, int]:
+        """A cast whose play link server really listens (on a free port), for `/v1/cast-link`."""
+        cast = self.make(**more)
+        links = PlayLinks(cast=cast, now=lambda: NOW)
+        cast.use_links(links)
+        port = _free_port()
+        await links.start(port)
+        self.addAsyncCleanup(links.stop)
+        return cast, links, port
+
+    async def ask_link(
+        self, body: dict[str, Any], cast: CastStreams, local_address: str = HOME
+    ) -> Reply:
+        reply = await cast.routes()[LINK_ROUTE](request(body, local_address))
+        assert isinstance(reply, Reply), reply
+        return reply
 
     async def ask(self, body: dict[str, Any], cast: CastStreams | None = None) -> Reply:
         reply = await (cast or self.cast).routes()[ROUTE](request(body))
@@ -591,6 +610,202 @@ class PlexLinkTests(PlexTestCase):
         self.assertIn("ended with 1", text)
 
 
+    # -- `/v1/cast-link`: the original file as a play link for a TV --------------------------------
+
+    async def test_the_original_file_as_a_play_link(self) -> None:
+        cast, links, port = await self.linked()
+        reply = await self.ask_link({"video": "3001"}, cast)
+        self.assertEqual(reply.status, 200, reply.body)
+        token = urlsplit(str(reply.body["url"])).path.split("/")[2]
+        self.assertEqual(reply.body["url"], f"http://{HOME}:{port}/p/{token}/video.mkv")
+        link = links._link(token)
+        assert link is not None
+        self.assertEqual(link.video, Path(DUNE_HERE))  # the 4K version, as ▶ Play finds it
+        self.assertEqual(
+            reply.body,
+            {
+                "url": reply.body["url"],
+                "duration_s": 9960.25,
+                "expires_at": (NOW + timedelta(hours=PLAY_LINK_HOURS)).isoformat(),
+                "video_codec": "hevc",
+                "height": 2160,
+                "hdr": False,
+                "audio_codec": "truehd",
+                "subtitles": [],
+            },
+        )
+        self.assertEqual(self.programs.started, [])  # nothing is converted
+        asked = [one.url.path for one in self.fake.requests]
+        self.assertFalse(any("/library/parts/" in path for path in asked))  # never read via Plex
+        dumped = json.dumps(reply.body)
+        for private in ("Dune", "Alex-NAS", "volume1"):
+            self.assertNotIn(private, dumped)
+
+    async def test_the_link_serves_the_original_with_range(self) -> None:
+        video = self.root / "Film (2023).mkv"
+        video.write_bytes(bytes(range(40)))
+        (self.root / "Film (2023).en.srt").write_text(
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n", encoding="utf-8"
+        )
+        (self.root / "Film (2023).nl.forced.srt").write_text("x", encoding="utf-8")
+        (self.root / "Film (2023).eng.ass").write_text("x", encoding="utf-8")
+        self.own[FOLDER_FILM_KEY] = video
+        cast, _links, port = await self.linked()
+        reply = await self.ask_link({"video": FOLDER_FILM_KEY}, cast)
+        self.assertEqual(reply.status, 200, reply.body)
+        path = urlsplit(str(reply.body["url"])).path
+        got = await fetch(port, "GET", path, "Range: bytes=2-5\r\n")
+        self.assertEqual((got.status, got.body), (206, bytes([2, 3, 4, 5])))
+        self.assertEqual(got.headers["content-range"], "bytes 2-5/40")
+        whole = await fetch(port, "GET", path)
+        self.assertEqual((whole.status, len(whole.body)), (200, 40))
+        shown = {
+            (one["language"], one["forced"]) for one in reply.body["subtitles"]
+        }  # the .ass one isn't streamed: only an SRT / VTT
+        self.assertEqual(shown, {("en", False), ("nl", True)})
+        ids = sorted(one["id"] for one in reply.body["subtitles"])
+        self.assertEqual(len(ids), 2)
+        english = next(one for one in reply.body["subtitles"] if one["language"] == "en")
+        vtt = await fetch(port, "GET", urlsplit(english["url"]).path)
+        self.assertEqual(vtt.status, 200)
+        self.assertTrue(vtt.body.startswith(b"WEBVTT"))
+
+    async def test_a_link_for_the_phones_part_and_an_episode(self) -> None:
+        cast, links, _port = await self.linked()
+        reply = await self.ask_link({"video": "3001", "part": DUNE_1080_PART}, cast)
+        token = urlsplit(str(reply.body["url"])).path.split("/")[2]
+        link = links._link(token)
+        assert link is not None
+        self.assertEqual(link.video, Path(DUNE_1080_HERE))
+        reply = await self.ask_link({"video": "42"}, cast)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(reply.body["duration_s"], 9960.25)  # ffprobe's word first
+        self.programs.probe = {"streams": [{"codec_type": "video", "codec_name": "h264"}]}
+        reply = await self.ask_link({"video": "42"}, cast)
+        self.assertEqual(reply.body["duration_s"], 2700.0)  # else Plex's
+
+    async def test_a_link_needs_no_video_tools(self) -> None:
+        cast, _links, _port = await self.linked(tools=self.root / "none")
+        self.assertFalse(cast.available)
+        reply = await self.ask_link({"video": "3001"}, cast)
+        self.assertEqual(reply.status, 200, reply.body)  # the file as it is: nothing to convert
+        self.assertEqual(
+            (reply.body["video_codec"], reply.body["height"], reply.body["audio_codec"]),
+            (None, None, None),  # no ffprobe: the codecs aren't said
+        )
+
+    async def test_a_link_is_refused_or_not_found_like_a_stream(self) -> None:
+        cast, links, _port = await self.linked()
+        for body in ({}, {"video": 3001}, {"video": "../1"}, {"video": "3001", "part": ""}):
+            with self.subTest(body=body):
+                reply = await self.ask_link(body, cast)
+                self.assertEqual((reply.status, reply.body["error"]), (400, "bad_request"))
+        self.here.clear()  # nothing is on this PC's shares
+        for body in ({"video": "3999"}, {"video": "3001"}):  # not in Plex; not on a share
+            reply = await self.ask_link(body, cast)
+            self.assertEqual(reply.status, 404, reply.body)
+            self.assertEqual(reply.body, {"error": "not_found", "message": t(NOT_FOUND_TEXT)})
+        await links.stop()  # the play link server isn't running: no link would work
+        self.here.add(DUNE_HERE)
+        reply = await self.ask_link({"video": "3001"}, cast)
+        self.assertEqual((reply.status, reply.body["error"]), (503, "failed"))
+        wired_nowhere = self.make()  # `use_links` was never called
+        reply = await self.ask_link({"video": "3001"}, wired_nowhere)
+        self.assertEqual(reply.status, 400)
+        self.assertFalse(wired_nowhere.can_link)
+        self.assertTrue(cast.can_link)
+        reply = await self.ask_link({"video": "3001"}, cast, local_address="8.8.8.8")
+        self.assertEqual(reply.status, 400)
+
+    async def test_a_caller_on_this_pc_gets_this_pcs_home_address(self) -> None:
+        mine = ["10.0.0.7", "192.168.1.20", "100.64.1.2"]
+        cast, _links, port = await self.linked(addresses=lambda: mine)
+        stream = await cast.routes()[ROUTE](request({"video": "3001"}, "127.0.0.1"))
+        assert isinstance(stream, Reply)
+        self.assertEqual(stream.status, 200, stream.body)
+        self.assertTrue(str(stream.body["url"]).startswith(f"http://10.0.0.7:{port}/c/"))
+        link = await self.ask_link({"video": "3001", "tv_address": "192.168.1.55"}, cast, "127.0.0.1")
+        self.assertTrue(str(link.body["url"]).startswith(f"http://192.168.1.20:{port}/p/"))
+        stream = await cast.routes()[ROUTE](
+            request({"video": "3001", "tv_address": "192.168.1.55"}, "127.0.0.1")
+        )
+        assert isinstance(stream, Reply)
+        self.assertTrue(str(stream.body["url"]).startswith(f"http://192.168.1.20:{port}/c/"))
+        # A phone elsewhere keeps the address it reached the PC on.
+        other = await self.ask_link({"video": "3001", "tv_address": "10.0.0.99"}, cast, "192.168.1.20")
+        self.assertTrue(str(other.body["url"]).startswith(f"http://192.168.1.20:{port}/p/"))
+        # A PC with no home address keeps the loopback link (its own player).
+        alone, _links2, port2 = await self.linked(addresses=lambda: [])
+        link = await self.ask_link({"video": "3001"}, alone, "127.0.0.1")
+        self.assertTrue(str(link.body["url"]).startswith(f"http://127.0.0.1:{port2}/p/"))
+
+    async def test_a_link_is_never_logged(self) -> None:
+        cast, _links, port = await self.linked()
+        with self.assertLogs("app", logging.INFO) as logs:
+            reply = await self.ask_link({"video": "3001", "tv_address": "192.168.1.55"}, cast)
+        joined = "\n".join(logs.output)
+        token = urlsplit(str(reply.body["url"])).path.split("/")[2]
+        for private in (token, HOME, "192.168.1.55", str(port), "Dune", "Alex-NAS", ".mkv"):
+            self.assertNotIn(private, joined)
+
+
+# -- the address a link names --------------------------------------------------------------------
+
+
+class LinkHostTests(unittest.TestCase):
+    def host(
+        self, local: str, own: list[str], body: dict[str, Any] | None = None, **query: str
+    ) -> str | None:
+        asked = Request("POST", "/x", dict(query), body or {}, None, {}, local_address=local)
+        return link_host(asked, lambda: own)
+
+    def test_another_device_gets_the_address_it_reached_the_pc_on(self) -> None:
+        self.assertEqual(self.host("192.168.1.20", ["10.0.0.7"]), "192.168.1.20")
+        self.assertEqual(self.host("::ffff:192.168.1.20", []), "192.168.1.20")
+        self.assertEqual(self.host("fd00::7", []), "[fd00::7]")
+        self.assertIsNone(self.host("8.8.8.8", ["10.0.0.7"]))
+        self.assertIsNone(self.host("", ["10.0.0.7"]))
+
+    def test_this_pc_without_addresses_keeps_the_loopback_one(self) -> None:
+        self.assertEqual(self.host("127.0.0.1", []), "127.0.0.1")
+        self.assertEqual(self.host("::1", []), "[::1]")
+        self.assertEqual(self.host("127.0.0.1", ["127.0.0.1", "8.8.8.8"]), "127.0.0.1")
+
+    def test_this_pc_gets_the_first_home_address(self) -> None:
+        own = ["192.168.1.20", "10.0.0.7", "fd00::7"]
+        self.assertEqual(self.host("127.0.0.1", own), "192.168.1.20")
+        self.assertEqual(self.host("::1", own), "192.168.1.20")
+        self.assertEqual(self.host("127.0.0.1", ["fd00::7"]), "[fd00::7]")
+
+    def test_the_address_on_the_tvs_network_wins(self) -> None:
+        own = ["10.0.0.7", "192.168.1.20", "192.168.56.1", "100.64.1.2"]
+        for tv, wanted in (
+            ("192.168.1.55", "192.168.1.20"),  # the same /24
+            ("192.168.56.3", "192.168.56.1"),
+            ("100.64.9.9", "100.64.1.2"),  # Tailscale's
+            ("10.0.9.9", "10.0.0.7"),  # the same /16 only
+            ("::ffff:192.168.1.55", "192.168.1.20"),
+            ("172.16.5.5", "10.0.0.7"),  # no network of its own: the first
+            ("fd00::55", "10.0.0.7"),  # no IPv6 match rule: the first
+            ("not an address", "10.0.0.7"),
+            ("", "10.0.0.7"),
+        ):
+            with self.subTest(tv=tv):
+                self.assertEqual(self.host("127.0.0.1", own, {"tv_address": tv}), wanted)
+        self.assertEqual(self.host("127.0.0.1", own, {"tv_address": 5}), "10.0.0.7")  # not text
+        self.assertEqual(self.host("127.0.0.1", own, {"tv_address": "x" * 65}), "10.0.0.7")
+
+    def test_the_query_says_it_too_and_the_body_wins(self) -> None:
+        own = ["10.0.0.7", "192.168.1.20"]
+        self.assertEqual(self.host("127.0.0.1", own, tv_address="192.168.1.55"), "192.168.1.20")
+        both = self.host("127.0.0.1", own, {"tv_address": "10.0.0.9"}, tv_address="192.168.1.55")
+        self.assertEqual(both, "10.0.0.7")
+
+    def test_addresses_that_are_no_home_address_are_skipped(self) -> None:
+        own = ["8.8.8.8", "127.0.0.1", "not an address", "192.168.1.20"]
+        self.assertEqual(self.host("127.0.0.1", own), "192.168.1.20")
+
+
 # -- the stream ----------------------------------------------------------------------------------
 
 
@@ -619,6 +834,11 @@ class StreamCase(unittest.IsolatedAsyncioTestCase):
         async def own_file(key: str) -> Path | None:
             return Path(FOLDER_FILM)
 
+        self.streaming: list[tuple[str, bool]] = []
+
+        def streaming(video: str, open_now: bool) -> None:
+            self.streaming.append((video, open_now))
+
         self.cast = CastStreams(
             StubPlex(),
             StubPlayback(),
@@ -627,6 +847,7 @@ class StreamCase(unittest.IsolatedAsyncioTestCase):
             start=self.programs.start,
             run=self.programs.run,
             now=lambda: self.now,
+            streaming=streaming,
         )
         self.links = PlayLinks(cast=self.cast)
         self.port = _free_port()
@@ -827,6 +1048,23 @@ class StreamTests(StreamCase):
         await _close(writer)
         await self.until(lambda: process.killed and self.cast.streams == 0)
 
+    async def test_now_playing_hears_a_stream_open_and_close(self) -> None:
+        path = await self.link()
+        _, writer, _ = await self.open_stream(path)
+        self.assertEqual(self.streaming, [(FOLDER_FILM_KEY, True)])
+        await _close(writer)
+        await self.until(lambda: self.cast.streams == 0)
+        self.assertEqual(self.streaming, [(FOLDER_FILM_KEY, True), (FOLDER_FILM_KEY, False)])
+
+    async def test_a_seek_closes_one_stream_and_opens_the_next(self) -> None:
+        path = await self.link()
+        await self.open_stream(path)
+        await self.open_stream(f"{path}?t=60")
+        self.assertEqual(
+            self.streaming,
+            [(FOLDER_FILM_KEY, True), (FOLDER_FILM_KEY, False), (FOLDER_FILM_KEY, True)],
+        )
+
     async def test_a_tv_gone_while_ffmpeg_is_opening_the_file(self) -> None:
         path = await self.link()
         self.programs.script = lambda process: None  # nothing yet
@@ -886,6 +1124,33 @@ class HelloTests(ServiceCase):
 
     async def test_no_cast_sound_without_it(self) -> None:
         self.assertFalse(await self.hello_says(self.root / "nothing"))
+
+    async def test_cast_link_once_the_links_are_wired(self) -> None:
+        await self.settings.update(**PLEX)
+        cast = CastStreams(StubPlex(), StubPlayback(), self.root / "nothing")
+        says: list[bool] = []
+        for wired in (False, True):
+            if wired:
+                cast.use_links(PlayLinks(cast=cast))
+            self.service = PhoneService(
+                self.settings,
+                self.paths,
+                self.profiles,
+                routes_factory=lambda: cast.routes(),
+                port=self.port,
+                finder_port=self.finder_port,
+                addresses=lambda: [HOME],
+                cast=cast,
+            )
+            self.addAsyncCleanup(self.service.aclose)
+            await self.service.set_on(True)
+            status, body = await self.pair()
+            self.assertEqual(status, 200)
+            status, hello = await self.ask("GET", "/v1/hello", token=body["token"])
+            self.assertEqual(hello["cast_link"], body["cast_link"])
+            says.append(bool(hello["cast_link"]))
+            await self.service.set_on(False)
+        self.assertEqual(says, [False, True])
 
 
 if __name__ == "__main__":

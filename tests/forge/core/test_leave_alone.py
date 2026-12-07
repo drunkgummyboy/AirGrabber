@@ -19,6 +19,7 @@ from app.forge.core.owner_waits import file_key
 from app.forge.db.ignored import IgnoredRepo
 from app.i18n import Language, set_language, t
 from tests.forge.core.test_hand_queue import EPISODE, FILM, HandQueueCase
+from tests.on_windows import WINDOWS_ONLY
 
 SECOND = EPISODE.replace("S01E02.Theseus", "S01E01.No.Strings")
 
@@ -54,6 +55,7 @@ class ChoicesTest(LeaveCase):
         self.assertEqual((choices.files_label, choices.folder), ("Leave this file alone", ""))
         self.assertEqual(choices.folder_label, "")
 
+    @WINDOWS_ONLY
     async def test_downloads_in_one_folder_of_a_watched_folder(self) -> None:
         pack = self.folders.downloads / "VisionQuest.S01"
         pack.mkdir()
@@ -103,6 +105,7 @@ class LeaveTest(LeaveCase):
         self.assertTrue(self.ignored.snapshot().ignored(path))
         self.assertTrue(path.exists())  # nothing on disk changes
 
+    @WINDOWS_ONLY
     async def test_the_whole_folder(self) -> None:
         pack = self.folders.downloads / "VisionQuest.S01"
         pack.mkdir()
@@ -123,6 +126,7 @@ class LeaveTest(LeaveCase):
         self.assertEqual((left.problem, left.message), (True, t(NO_FOLDER)))
         self.assertIsNotNone(self.queue.get(item_id))
 
+    @WINDOWS_ONLY
     async def test_the_log_gives_counts_only(self) -> None:
         file = self.folders.download(EPISODE)
         [item_id] = await self.watched(file)
@@ -134,6 +138,7 @@ class LeaveTest(LeaveCase):
 
 
 class FolderForTest(LeaveCase):
+    @WINDOWS_ONLY
     async def test_a_file_right_in_the_watched_folder_or_two_folders(self) -> None:
         loose = self.folders.downloads / EPISODE
         loose.write_bytes(b"video")

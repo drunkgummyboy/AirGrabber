@@ -30,6 +30,7 @@ from app.services.startup import (
     shortcut_command,
     shortcut_spec,
 )
+from tests.on_windows import WINDOWS_ONLY
 
 INSTALL = Path(r"C:\Users\Alex\AppData\Local\Programs\AirGrabber")
 PYTHON = Path(r"C:\Users\Alex\AppData\Local\Programs\Python\Python313\python.exe")
@@ -37,6 +38,7 @@ STARTUP = Path(r"C:\Users\Alex\AppData\Roaming\Microsoft\Windows\Start Menu\Prog
 
 
 class ShortcutSpecTests(unittest.TestCase):
+    @WINDOWS_ONLY
     def test_spec(self) -> None:
         spec = shortcut_spec(INSTALL, PYTHON, STARTUP)
         self.assertEqual(
@@ -52,6 +54,7 @@ class ShortcutSpecTests(unittest.TestCase):
             ),
         )
 
+    @WINDOWS_ONLY
     def test_as_the_server(self) -> None:
         spec = shortcut_spec(INSTALL, PYTHON, STARTUP, server=True)
         self.assertEqual(
@@ -145,6 +148,7 @@ class EnableTests(unittest.TestCase):
             )
         )
 
+    @WINDOWS_ONLY
     def test_on_then_off(self) -> None:
         self.assertFalse(is_enabled(startup_dir=self.folder))
         self._set(True)
@@ -160,12 +164,14 @@ class EnableTests(unittest.TestCase):
         self._set(False)
         self.assertFalse(is_enabled(startup_dir=self.folder))
 
+    @WINDOWS_ONLY
     def test_on_again_rewrites_the_shortcut(self) -> None:
         self._set(True)
         self._set(True)
         self.assertEqual(len(self.written), 2)
         self.assertTrue(is_enabled(startup_dir=self.folder))
 
+    @WINDOWS_ONLY
     def test_pythonw_beside_python(self) -> None:
         pythonw = self.python_dir / "pythonw.exe"
         pythonw.write_bytes(b"")
@@ -176,6 +182,7 @@ class EnableTests(unittest.TestCase):
         self._set(True)  # as install.ps1 does
         self.assertEqual(self.written[0].target, str(self.python))
 
+    @WINDOWS_ONLY
     def test_missing_startup_folder_is_created(self) -> None:
         self.folder.rmdir()
         self._set(True)

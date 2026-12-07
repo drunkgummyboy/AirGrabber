@@ -17,6 +17,7 @@ from app.services.local_files import (
     next_file,
     video_names,
 )
+from tests.on_windows import WINDOWS_ONLY
 
 FOLDER = "\\\\NAS\\Vidéo\\Lantern Hill"
 
@@ -36,6 +37,7 @@ class NextFileTests(unittest.TestCase):
         "Holiday 2025.mp4",
     )
 
+    @WINDOWS_ONLY
     def test_the_next_episode_of_the_same_show(self) -> None:
         self.assertEqual(
             next_file(path("Lantern.Hill.S01E02.mkv"), self.NAMES), path("Lantern.Hill.S01E03.mkv")

@@ -139,6 +139,7 @@ class PlexItemReply(_Wire):
     view_count: _Index = Field(default=None, alias="viewCount")  # watched once or more: above 0
     # Playing: where it was left and how long it is (milliseconds), its intro / credits markers.
     view_offset: _Index = Field(default=None, alias="viewOffset")
+    last_viewed_at: _Index = Field(default=None, alias="lastViewedAt")  # Unix seconds
     duration: _Index = None
     markers: list[PlexMarkerReply] = Field(default_factory=list, alias="Marker")
 
@@ -358,6 +359,9 @@ class PlexVideo(DomainModel):
     intro: tuple[int, int] | None = None
     credits_ms: int | None = None
     markers_known: bool = False
+    # When it was last watched, Unix seconds (Plex's lastViewedAt; a folder video's place's own time):
+    # Continue watching's order. None: not known.
+    last_viewed_at: int | None = None
 
 
 class PlexTitle(DomainModel):

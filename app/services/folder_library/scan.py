@@ -38,9 +38,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
@@ -80,6 +82,17 @@ _SKIPPED_AT_TOP = frozenset({"duplicates"})  # duplicates.py's QUARANTINE
 _CONNECTION_ERRORS = frozenset({
     21, 51, 53, 54, 55, 58, 59, 64, 65, 67, 121, 240, 1167, 1222, 1225, 1231, 1232, 1236, 2250,
 })
+# The same on Linux (the Docker image: a NAS share mounted over NFS or SMB): errno ESTALE, EHOSTDOWN,
+# EHOSTUNREACH, ENETDOWN, ENETUNREACH, ENETRESET, ENOTCONN, ESHUTDOWN, ECOMM, EREMOTEIO. (Timeouts and refused or
+# reset connections are TimeoutError / ConnectionError already.) Never consulted on Windows.
+_POSIX_CONNECTION_ERRNOS = frozenset(
+    code
+    for name in (
+        "ESTALE", "EHOSTDOWN", "EHOSTUNREACH", "ENETDOWN", "ENETUNREACH", "ENETRESET", "ENOTCONN",
+        "ESHUTDOWN", "ECOMM", "EREMOTEIO",
+    )
+    if (code := getattr(errno, name, None)) is not None
+)
 _scandir = os.scandir  # the walk's listing (a seam: tests make one folder fail)
 _NOT_A_COPY = re.compile(
     r"(?:^|[ ._\-\[(])(sample|trailer|featurette|behind ?the ?scenes|deleted ?scenes?|extras?)"
@@ -256,6 +269,8 @@ def _connection_lost(error: OSError, root: str) -> bool:
     if isinstance(error, TimeoutError | ConnectionError):
         return True
     if getattr(error, "winerror", None) in _CONNECTION_ERRORS:
+        return True
+    if sys.platform != "win32" and error.errno in _POSIX_CONNECTION_ERRNOS:
         return True
     try:
         return not os.path.isdir(root)

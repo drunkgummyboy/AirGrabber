@@ -209,7 +209,10 @@ class PairingTests(ServiceCase):
                 "api_version": 1,
                 "app_version": __version__,
                 "plex": {
+                    # What the PC itself uses, and beside it the LAN address its plex.direct
+                    # name spells, plain (plex_address.py).
                     "uri": PLEX["plex_server_uri"],
+                    "lan_uri": "http://192.168.1.5:32400",
                     "token": PLEX_TOKEN,
                     "server_id": "a1b2",
                     "server_name": "Alex-NAS",
@@ -222,6 +225,7 @@ class PairingTests(ServiceCase):
                 "title": True,  # and the title page (`/v1/title`)
                 "settings": True,  # and the phone's Settings screen (`/v1/settings`)
                 "cast_sound": False,  # no Cast sound streams here
+                "cast_link": False,  # no cast links here either
                 # Where the phone checks for, and fetches, a newer Companion.
                 "app_update": {
                     "version_url": (
@@ -234,6 +238,10 @@ class PairingTests(ServiceCase):
                 "devices": True,  # `/v1/devices…` (manage.py)
                 "invites": True,  # typed invite codes (invites.py)
                 "finder_any": True,  # the finder answers `AGC? *` while an invite works
+                "shortlist_keys": True,  # one row per film, `keys` per item (shortlist.py)
+                "report_send": True,  # "Send to the developer…" (report_send.py)
+                "report_note": True,  # …with the sender's own words (the optional `note`)
+                "now_playing": True,  # what plays on a TV (`/v1/now-playing`, now_playing.py)
                 "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
                 "plex_setup": True,  # Settings in the app: Plex (`/v1/plex…`, plex_setup.py)
                 "search_sites": True,  # page 2: the search sites (search_sites.py)

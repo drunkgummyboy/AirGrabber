@@ -87,6 +87,7 @@ from app import __version__
 from app.config import AppPaths, in_image
 from app.i18n import N_, t
 from app.models import PairedPhone, Profile
+from app.models.plex import PlexServer
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.companion_app import app_update
@@ -98,6 +99,7 @@ from app.services.phone.invites import InviteCode, fingerprint_short, server_pro
 from app.services.phone.library import PLEX_LIBRARY_TEXT as PLEX_LIBRARY_TEXT  # re-exported
 from app.services.phone.manage import DeviceRoutes
 from app.services.phone.play_links import PLAY_PORTS, PlayLinks
+from app.services.phone.plex_address import phone_plex_address
 from app.services.phone.sends import PhoneSends
 from app.services.phone.server import (
     LOOPBACK,
@@ -358,6 +360,7 @@ class PhoneService:
         this_pc: ThisPcHandover | None = None,
         desktop_app: Callable[[], bool] = desktop_app_installed,
         clock: Callable[[], datetime] | None = None,
+        plex_servers: Callable[[], Sequence[PlexServer]] = tuple,
     ) -> None:
         """`routes_factory`: the routes of everything else the phone may ask (read at each
         start), each answering only while there is a library (`_needs_library`);
@@ -367,7 +370,9 @@ class PhoneService:
         keeps phones out (firewall.py's `check_network`; none: never asked). `this_pc`: the
         handover file for the desktop app on this PC (this_pc.py; none: in %LOCALAPPDATA%).
         `desktop_app`: whether this install has the desktop app (blocking, asked once in a
-        thread). `clock`: the typed invites' (invites.py; none: the real one). `port`,
+        thread). `plex_servers`: plex.tv's last list of Plex servers (PlexService's
+        `known_servers`), for the Plex address the phone is handed (plex_address.py).
+        `clock`: the typed invites' (invites.py; none: the real one). `port`,
         `finder_port`, `play_port`, `addresses`, `clock`: for tests."""
         self._settings = settings
         self._paths = paths
@@ -378,6 +383,7 @@ class PhoneService:
         self._finder_ports = _ports(finder_port)
         self._addresses = addresses
         self._network_check = network_check
+        self._plex_servers = plex_servers
         self._network: NetworkFacts | None = None  # the last check's word (None: none yet)
         # "window", or "server" for a start without one (`main.py --server`, set before `run`):
         # hello's `server.kind` (docs/docker/2026-11-22-server-design.md, 11).
@@ -986,6 +992,8 @@ class PhoneService:
             "settings": True,  # `/v1/settings` (settings.py): the phone's Settings screen
             # `/v1/cast-stream` (cast_stream.py): MediaForge's ffmpeg is there to convert sound
             "cast_sound": self._cast is not None and self._cast.available,
+            # `/v1/cast-link` (cast_stream.py): the original file as a play link for a TV
+            "cast_link": self._cast is not None and self._cast.can_link,
             # Where the phone checks for and fetches a newer Companion (companion_app.py).
             "app_update": app_update(),
             "events": True,  # `GET /v1/events` (app/services/notices.py): what AirGrabber did
@@ -993,6 +1001,14 @@ class PhoneService:
             "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
             # The finder also answers `AGC? *` while a typed invite works (Type a code, design 6a)
             "finder_any": True,
+            # `/v1/shortlist` keeps one row per film; each item says every key it answers to (`keys`)
+            "shortlist_keys": True,
+            # `/v1/report/drop`, `/send`, `/received/open` (report_send.py): "Send to the developer…"
+            "report_send": True,
+            # `POST /v1/report/send`'s optional `note` is written into the report (report_send.py)
+            "report_note": True,
+            # `/v1/now-playing` (now_playing.py): what plays on a TV, to reopen its remote from any app
+            "now_playing": True,
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
             "plex_setup": True,  # `/v1/plex…` (plex_setup.py): Plex's sign-in, server, libraries
             "search_sites": True,  # `/v1/search-sites…` (search_sites.py): sites, Prowlarr, skips
@@ -1084,13 +1100,25 @@ class PhoneService:
         return about
 
     def _plex_details(self) -> dict[str, str] | None:
-        """How the phone reaches Plex; None until AirGrabber has found its server itself."""
+        """How the phone reaches Plex; None until AirGrabber has found its server itself.
+        `uri` is the address the PC itself uses, or a LAN address when that is this PC's own
+        loopback; `lan_uri` (only when there is a different one) a plain LAN address for a
+        phone that can't use `uri` (plex_address.py, contract part 29)."""
         current = self._settings.current
         if not plex_connected(current) or not current.plex_server_uri:
             return None
-        return {
-            "uri": current.plex_server_uri,
+        uri, lan = phone_plex_address(
+            current.plex_server_uri,
+            self._plex_servers(),
+            current.plex_server_id,
+            self._addresses,
+        )
+        details = {
+            "uri": uri,
             "token": server_token(current),  # the server's own when it has one (shared, Home)
             "server_id": current.plex_server_id,
             "server_name": current.plex_server_name,
         }
+        if lan is not None and lan != uri:
+            details["lan_uri"] = lan
+        return details

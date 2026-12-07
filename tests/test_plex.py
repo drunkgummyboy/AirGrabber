@@ -799,7 +799,11 @@ class CheckTests(PlexTestCase):
         self.assertEqual(self.settings.current.plex_server_token.get_secret_value(), "")
         self.assertEqual([s.machine_id for s in status.servers], [SERVER_ID, SHARED_ID])
         server_calls = [r for r in self.fake.requests if r.url.host != "plex.tv"]
-        self.assertTrue(all(r.headers.get("X-Plex-Token") == TOKEN for r in server_calls))
+        identities = [r for r in server_calls if r.url.path == "/identity"]
+        self.assertTrue(identities)
+        self.assertTrue(all("X-Plex-Token" not in r.headers for r in identities))  # asked without
+        rest = [r for r in server_calls if r.url.path != "/identity"]
+        self.assertTrue(all(r.headers.get("X-Plex-Token") == TOKEN for r in rest))
 
     async def test_a_shared_or_home_server_takes_its_own_token(self) -> None:
         self.fake.resources_data = [resource(owned=False, home=True)]
@@ -812,6 +816,9 @@ class CheckTests(PlexTestCase):
         self.assertEqual(current.plex_server_token.get_secret_value(), SERVER_TOKEN)
         self.assertEqual(server_token(current), SERVER_TOKEN)
         for request in self.fake.requests:  # plex.tv the account's, the server its own
+            if request.url.path == "/identity":  # the check that names the server: no token
+                self.assertNotIn("X-Plex-Token", request.headers)
+                continue
             wanted = TOKEN if request.url.host == "plex.tv" else SERVER_TOKEN
             self.assertEqual(request.headers.get("X-Plex-Token"), wanted)
             self.assertNotIn(SERVER_TOKEN, str(request.url))
@@ -825,6 +832,9 @@ class CheckTests(PlexTestCase):
         await self.plex.check()
         self.assertTrue(self.fake.requests)
         for request in self.fake.requests:
+            if request.url.path == "/identity":
+                self.assertNotIn("X-Plex-Token", request.headers)
+                continue
             wanted = TOKEN if request.url.host == "plex.tv" else SERVER_TOKEN
             self.assertEqual(request.headers.get("X-Plex-Token"), wanted)
         await self.plex.disconnect()

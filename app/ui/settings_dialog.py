@@ -487,8 +487,10 @@ SEND_REPORT_BUTTON = N_("Send to the developer…")
 SEND_REPORT_TITLE = N_("Send the report to the developer?")
 SEND_REPORT_TEXT = N_(
     "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user "
-    "name taken out. It is locked so only AirGrabber's developer can open it."
+    "name taken out, and what you write below. It is locked so only AirGrabber's developer can "
+    "open it."
 )
+SEND_REPORT_NOTE = N_("What went wrong? (optional)")
 SEND_REPORT_CONFIRM = N_("Send")
 SENDING_REPORT = N_("Sending…")
 REPORT_SENT = N_("✓ Sent to the developer. Thank you!")
@@ -2171,10 +2173,13 @@ class SettingsDialog(ctk.CTkToplevel):
             title=t(SEND_REPORT_TITLE),
             text=t(SEND_REPORT_TEXT),
             confirm=t(SEND_REPORT_CONFIRM),
-            on_confirm=lambda: spawn(self._send_report(), name="report-send"),
+            note_label=t(SEND_REPORT_NOTE),
+            on_confirm_note=lambda note: spawn(self._send_report(note), name="report-send"),
         )
 
-    async def _send_report(self) -> None:
+    async def _send_report(self, note: str = "") -> None:
+        """`note`: what the user said went wrong ("" for nothing), up to confirm_dialog.NOTE_LIMIT
+        characters (the same as report_drop.NOTE_MAX); it goes into the sealed report."""
         from app.services.report_drop import ReportDropError
 
         drop = self._report_drop
@@ -2183,7 +2188,7 @@ class SettingsDialog(ctk.CTkToplevel):
             self.send_button.configure(state="disabled")
         self._show_report_result(t(SENDING_REPORT), theme.TEXT_MUTED)
         try:
-            await drop.send()
+            await drop.send(note=note)
         except ReportDropError as exc:  # its text is plain: no address, no path
             text, colour = str(exc), theme.DANGER
         else:

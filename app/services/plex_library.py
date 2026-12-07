@@ -371,12 +371,12 @@ class PlexLibraryService:
         selected person); none for a shelf that isn't on. Raises PlexError."""
         chosen = self._shelf(shelf)
         if chosen == "plex":
-            return await self._plex.continue_watching()
+            return last_watched_first(await self._plex.continue_watching())
         folders = self._folder_library()
         if chosen != "downloaded" or folders is None:
             return []
         person = profile_id if profile_id is not None else self._person()
-        return await folders.continue_watching(profile_id=person)
+        return last_watched_first(await folders.continue_watching(profile_id=person))
 
     async def continue_watched(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
         """A Continue watching card's video marked watched (owner's request 2026-12-01): the
@@ -453,6 +453,15 @@ class PlexLibraryService:
 
 def _ended(show: Show | None) -> bool:
     return show is not None and (show.status or "").casefold() == "ended"
+
+
+def last_watched_first(items: Sequence[PlexContinue]) -> list[PlexContinue]:
+    """Continue watching newest first (owner's note 2026-11-29: "ordered last watched first"), by
+    when each video was last watched; one without a time last, the rest in the order they came."""
+    return sorted(
+        items,
+        key=lambda item: -(item.video.last_viewed_at or 0) if item.video.last_viewed_at else 1,
+    )
 
 
 def library_counts(contents: LibraryContents) -> tuple[int, int]:

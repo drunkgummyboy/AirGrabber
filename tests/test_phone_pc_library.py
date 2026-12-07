@@ -13,6 +13,7 @@ from app.models import PairedPhone
 from app.services.library_setup import LibraryPlan, Step, StepResult, StepState, Suggestion
 from app.services.phone.pc_library import PhoneLibrarySetup
 from app.services.phone.server import Reply, Request
+from tests.on_windows import WINDOWS_ONLY
 
 NOW = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
 HERE = "127.0.0.1"
@@ -59,6 +60,7 @@ class LibrarySetupTests(unittest.IsolatedAsyncioTestCase):
         request = Request(method, path, query or {}, body or {}, phone(manager), peer_address=peer)
         return await self.routes[(method, path)](request)
 
+    @WINDOWS_ONLY
     async def test_the_suggestion_and_free_space(self) -> None:
         body = (await self.ask("GET", "/v1/library-setup")).body
         self.assertEqual(Path(body["base"]), Path("D:/Media"))
@@ -68,6 +70,7 @@ class LibrarySetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(free.body["free_bytes"], 42)
         self.assertEqual((await self.ask("GET", "/v1/library-setup/free", query={"base": "relative"})).status, 400)
 
+    @WINDOWS_ONLY
     async def test_a_run_and_qbittorrents_retry(self) -> None:
         started = await self.ask("POST", "/v1/library-setup/run", body={"base": "D:\\Media"})
         self.assertEqual(started.status, 202)

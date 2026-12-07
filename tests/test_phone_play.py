@@ -189,6 +189,28 @@ class PlexTests(PlayCase):
         body = (await self.get("plex:123", peer="127.0.0.1")).body
         self.assertEqual(body["source"]["path"], str(self.video_file))
 
+    async def test_over_loopback_the_link_names_this_pcs_home_address(self) -> None:
+        self.plex_episode()
+        page = PhonePlay(
+            lambda: self.settings, self.plex, self.folders, self.locate, self.own_file,
+            self.links, addresses=lambda: ["10.0.0.7", HOME],
+        )
+        handler = page.routes()[("GET", "/v1/play/{key}")]
+
+        async def ask(query: dict[str, str]) -> dict[str, Any]:
+            reply = await handler(
+                Request("GET", "/v1/play/{key}", {"key": "plex:123", **query}, {}, phone(),
+                        local_address="127.0.0.1", peer_address="127.0.0.1")
+            )
+            return reply.body
+
+        body = await ask({})
+        self.assertTrue(body["source"]["url"].startswith("http://10.0.0.7:58762/p/"))
+        self.assertEqual(body["source"]["path"], str(self.video_file))  # its own player's path
+        body = await ask({"tv_address": HOME[:-1] + "9"})  # the TV's network: this one's
+        self.assertTrue(body["source"]["url"].startswith(f"http://{HOME}:58762/p/"))
+        self.assertTrue(body["subtitles"][0]["url"].startswith(f"http://{HOME}:58762/p/"))
+
     async def test_a_film_with_its_year_and_no_episodes(self) -> None:
         film = PlexVideo(key="55", file="/srv/Heat.mkv", title="Heat", duration_ms=10)
         self.plex.items["55"] = PlexPlayItem("movie", film, None, "", 1995)

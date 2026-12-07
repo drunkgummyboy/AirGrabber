@@ -37,11 +37,12 @@ from app.services.phone.copies import (
     progress_seconds,
     read_probe,
 )
+from app.services import media_tools
 from app.services.media_tools import TOOLS_COMING_TEXT
 from app.services.phone.server import FileReply, Reply, Request
 from app.services.plex import PlexUnreachable
 
-FFMPEG = Path("tools") / "ffmpeg.exe"
+FFMPEG = Path("tools") / media_tools.FFMPEG  # "ffmpeg.exe" on Windows, "ffmpeg" in the image
 FILM_BYTES = b"x" * 5000
 
 
@@ -192,7 +193,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.root = Path(tmp.name)
         self.tools = self.root / "tools"
         self.tools.mkdir()
-        for name in ("ffmpeg.exe", "ffprobe.exe"):
+        for name in (media_tools.FFMPEG, media_tools.FFPROBE):
             (self.tools / name).write_bytes(b"")
         self.folder = self.root / "phone-copies"
         self.plex = FakePlex()
@@ -221,7 +222,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         return copies
 
     async def fake_run(self, args: Sequence[str], _timeout: float) -> tuple[int, bytes]:
-        if Path(args[0]).name == "ffprobe.exe":
+        if Path(args[0]).name == media_tools.FFPROBE:
             return 0, json.dumps(self.probe).encode()
         tried = codec_of(args)
         self.tried.append(tried)
@@ -330,7 +331,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((reply.status, reply.body["error"]), (409, "failed"))
 
     async def test_without_ffmpeg_nothing_is_offered(self) -> None:
-        (self.tools / "ffprobe.exe").unlink()
+        (self.tools / media_tools.FFPROBE).unlink()
         copies = self.copies()
         await copies.start()
         self.assertFalse(copies.available)
@@ -383,6 +384,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_ten_bit_film_goes_to_an_encoder_that_does_ten_bits(self) -> None:
         # The AMD card does 8 bits only: the 10-bit film goes to the processor, an 8-bit one stays.
+        self.enterContext(mock.patch("app.services.phone.copies.ENCODERS", WINDOWS_ENCODERS))  # AMF is Windows'
         self.working = {("hevc_amf", False), ("libx265", True), ("libx265", False)}
         copies = self.copies()
         await copies.start()
@@ -430,7 +432,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("libx265", self.conversions[2])
 
     async def test_without_the_tools_they_are_on_their_way_and_tried_when_they_come(self) -> None:
-        (self.tools / "ffmpeg.exe").unlink()
+        (self.tools / media_tools.FFMPEG).unlink()
         copies = self.copies(missing_text=lambda: "on their way")
         await copies.start()
         self.assertFalse(copies.available)
@@ -442,7 +444,7 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         reply = await self.ask(plain, "POST", "/v1/phone-copies", key="501", kind="movie")
         self.assertEqual(reply.body["message"], TOOLS_COMING_TEXT)
         self.assertFalse(await self.copies().tools_arrived())  # not started: nothing tried
-        (self.tools / "ffmpeg.exe").write_bytes(b"")
+        (self.tools / media_tools.FFMPEG).write_bytes(b"")
         self.assertTrue(await copies.tools_arrived())
         self.assertTrue(copies.available)
         self.assertEqual(copies.encoder, "nvenc")

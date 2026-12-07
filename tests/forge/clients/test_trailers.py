@@ -38,6 +38,7 @@ from app.forge.models.plan import PlannedTrailer
 from app.services.tmdb import TMDBError
 from tests.forge.base import ForgeTestCase
 from tests.forge.db.base import ForgeDbTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 FAKE_YTDLP = str(Path(__file__).parent / "fake_ytdlp.py")
 WEB = "https://tools.example"
@@ -201,6 +202,7 @@ class DownloadTest(TrailerTestCase):
         assert (self.tmp / "Dune Part Two (2024) - Trailer.MP4").read_bytes() == b"mine"
         assert calls(self.argv) == []
 
+    @WINDOWS_ONLY
     async def test_command_has_expected_args(self) -> None:
         bin_dir = self.tmp / "tools" / "ffmpeg" / "bin"
         svc = self.service()
@@ -272,6 +274,7 @@ class UpdateTest(TrailerTestCase):
 
 
 class InstallTest(TrailerTestCase):
+    @WINDOWS_ONLY
     async def test_install_verifies_checksum_and_extracts_only_bin(self) -> None:
         zipped = _zip(
             {
@@ -298,6 +301,7 @@ class InstallTest(TrailerTestCase):
         stored = await self.repo.load()
         assert stored.trailer_tools_ok and stored.ytdlp_checked_at > 0
 
+    @WINDOWS_ONLY
     async def test_install_follows_redirects(self) -> None:
         # GitHub's latest/download links answer with a redirect to the real file.
         exe = self.serve_good_tools()
@@ -360,6 +364,7 @@ class InstallTest(TrailerTestCase):
         assert all(WEB not in line for line in logs.output)
         assert not list((self.tmp / "tools").glob("*"))
 
+    @WINDOWS_ONLY
     async def test_install_twice_at_once_downloads_once(self) -> None:
         self.serve_good_tools()
         svc = self.service(ytdlp_command=None, **self.tool_urls)
@@ -385,6 +390,7 @@ class PureTest(ForgeTestCase):
             "https://www.youtube.com/results?search_query=Fast+%26+Furious+official+trailer"
         )
 
+    @WINDOWS_ONLY
     def test_blocked_by_windows_they_count_as_not_there(self) -> None:
         from app.services import media_tools
 

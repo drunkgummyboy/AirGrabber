@@ -65,6 +65,8 @@ class ServiceTests(PlayingTestCase):
         self.assertEqual(continue_line(orchard), "2025")
         self.assertEqual(saltmarsh.video.duration_ms, 3300000)
         self.assertEqual(continue_line(saltmarsh), "S01E05 · Low Water")
+        # When each was last watched (Plex's lastViewedAt, Unix seconds); none for one Plex gave no time.
+        self.assertEqual([item.video.last_viewed_at for item in found], [1762770000, 1762760000, None])
         [asked] = self.server.requests
         self.assertEqual(asked.url.path, HUB)
         self.assertEqual(asked.headers["X-Plex-Token"], TOKEN)

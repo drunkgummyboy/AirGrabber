@@ -8,6 +8,7 @@ import asyncio
 import dataclasses
 import json
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -900,7 +901,9 @@ class SourceNameTest(ForgeOverPhoneCase):
 
     async def test_path_key_is_the_same_for_one_file_and_differs_for_another(self) -> None:
         file = Path("C:/Downloads/Some.File.mkv")
-        self.assertEqual(path_key(file), path_key(Path("c:\\downloads\\SOME.FILE.mkv")))
+        if sys.platform == "win32":  # the way Windows compares paths; elsewhere case counts
+            self.assertEqual(path_key(file), path_key(Path("c:\\downloads\\SOME.FILE.mkv")))
+        self.assertEqual(path_key(file), path_key(Path("C:/Downloads/./Some.File.mkv")))
         self.assertNotEqual(path_key(file), path_key(Path("C:/Downloads/Other.File.mkv")))
         self.assertRegex(path_key(file), r"^[0-9a-f]{32}$")
         self.assertRegex(path_key(Path("C:/odd\udc80name.mkv")), r"^[0-9a-f]{32}$")

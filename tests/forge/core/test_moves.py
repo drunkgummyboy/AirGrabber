@@ -41,6 +41,7 @@ from tests.forge.core.journal_base import FakePosters
 from tests.forge.core.test_auto_renamer import Clock, RenamerTestCase
 from tests.forge.db.base import ForgeDbTestCase
 from tests.forge.db.test_database import MEDIAFORGE_1_3_SCHEMA
+from tests.on_windows import WINDOWS_ONLY
 
 GOLD_RUSH = 34634  # made-up TMDB ids
 DUNE = 438631
@@ -129,6 +130,7 @@ class MovesTestCase(ForgeDbTestCase):
 
 
 class FoldersTest(ForgeTestCase):
+    @WINDOWS_ONLY
     def test_roots_and_the_kinds_they_hold(self) -> None:
         settings = ForgeSettings(series_folder=r"D:\Lib", movies_folder=r"D:\Lib\Movies")
         roots = library_roots(settings)
@@ -145,6 +147,7 @@ class FoldersTest(ForgeTestCase):
         self.assertEqual(library_kinds(Path(r"D:\Lib\Gold Rush\x.mkv"), roots), roots[0])
         self.assertIsNone(library_kinds(Path(r"D:\Library2\x.mkv"), roots))  # whole names only
 
+    @WINDOWS_ONLY
     def test_one_folder_for_both_holds_both_kinds(self) -> None:
         settings = ForgeSettings(series_folder=r"\\nas\video", movies_folder="\\\\NAS\\Video\\")
         [(_root, kinds)] = library_roots(settings)
@@ -300,6 +303,7 @@ class JournalTest(MovesTestCase):
 
 
 class ReadersTest(MovesTestCase):
+    @WINDOWS_ONLY
     async def test_moves_from_a_folder_and_only_below_it(self) -> None:
         self.media = {1: film("Dune", DUNE), 2: episode("Gold Rush", 1, 1, GOLD_RUSH)}
         other = self.tmp / "Downloads2"
@@ -313,6 +317,7 @@ class ReadersTest(MovesTestCase):
         self.assertEqual(move.tmdb_id, GOLD_RUSH)
         self.assertEqual(await self.moves.moves_from(self.tmp / "Down"), [])  # whole names only
 
+    @WINDOWS_ONLY
     async def test_targets_in_reads_the_records_below_the_folders(self) -> None:
         self.media = {1: film("Dune", DUNE), 2: episode("Gold Rush", 1, 1, GOLD_RUSH)}
         dune = self.movies / "Dune (2021)" / "Dune (2021).mkv"

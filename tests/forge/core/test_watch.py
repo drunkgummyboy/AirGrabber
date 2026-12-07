@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.forge.core.watch import QUIET_S, Settling, Watcher, candidates, is_sample
 from tests.forge.base import ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 
 class Clock:
@@ -97,6 +98,7 @@ class WatchTest(ForgeTestCase):
         b = video(self.tmp / "top.mp4")
         assert sorted(candidates(self.tmp)) == sorted([a, b])
 
+    @WINDOWS_ONLY
     def test_pruned_folders_are_not_walked(self) -> None:
         # Where files are moved to (a destination inside a watched folder): never read.
         keep = video(self.tmp / "top.mkv")

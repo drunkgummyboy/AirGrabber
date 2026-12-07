@@ -34,6 +34,7 @@ Nothing here logs. A `poster_url` that could hold a secret isn't sent.
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -80,6 +81,18 @@ SUGGESTION_POOL = 2 * SUGGESTION_CAP
 # TMDB ids looked up at once: one at a time a fresh server took ~13 s for a month's suggestions
 # (2026-11-30, 223 shows), so the desktop's first calendar came up empty; 8 at once took ~2 s.
 LOOKUPS_AT_ONCE = 8
+# An ask waits at most this long for the lookups it needs (2026-12-06: a cold start with 250 shows took
+# ~9 s for a 60-day window, and longer on TMDB's slow days); a lookup that isn't back by then goes on in
+# the background, the ask answers with `tmdb_id: null` for those shows and `tmdb_pending: true`, and the
+# next ask finds them done. A show TMDB has no id for (or couldn't answer for) is asked again after
+# NO_ID_S; one it answered for stays known for the run.
+LOOKUP_WAIT_S = 2.5
+NO_ID_S = 120.0
+# The first ask of a person starts (WARM_EVERY_S apart at most) a background pass that looks up every
+# show airing in the next WARM_DAYS, WARM_AT_ONCE at a time, so later asks find the ids already there.
+WARM_DAYS = 70
+WARM_AT_ONCE = 6
+WARM_EVERY_S = 600.0
 _TargetKey = tuple[MediaType, int, int | None, int | None]
 
 _YEAR_AT_THE_END = re.compile(r"^(.+) \((\d{4})\)$")
@@ -196,6 +209,60 @@ class GrabbedFilms:
         )
 
 
+class _NewestFirst:
+    """LOOKUPS_AT_ONCE places for the TMDB lookups, given to the newest waiter first: the ask the
+    phone is waiting on now goes before the tail of an older, bigger one (a 60-day row asked a
+    moment ago must not hold up one day). The oldest ones are covered by `LOOKUP_WAIT_S`. A waiter
+    asked for again (`bump`: a newer ask wants the show an older one queued) moves to the front,
+    and the background pass's waiters (`urgent` False) only get a place when no ask's is waiting."""
+
+    def __init__(self, size: int) -> None:
+        self._free = size
+        self._waiting: list[_Waiter] = []
+
+    def bump(self, key: int) -> None:
+        """The waiter for `key`, if one, is an ask's now and goes first."""
+        for place, waiter in enumerate(self._waiting):
+            if waiter.key == key:
+                waiter.urgent = True
+                self._waiting.append(self._waiting.pop(place))
+                return
+
+    async def enter(self, key: int, *, urgent: bool = True) -> None:
+        if self._free > 0 and not self._waiting:
+            self._free -= 1
+            return
+        waiter = _Waiter(key, urgent, asyncio.get_running_loop().create_future())
+        self._waiting.append(waiter)
+        try:
+            await waiter.turn
+        except BaseException:
+            if waiter in self._waiting:
+                self._waiting.remove(waiter)
+            elif not waiter.turn.cancelled():  # had its place, but was cancelled before using it
+                self.leave()
+            raise
+
+    def leave(self) -> None:
+        while self._waiting:
+            first = next(
+                (place for place in range(len(self._waiting) - 1, -1, -1) if self._waiting[place].urgent),
+                len(self._waiting) - 1,
+            )
+            waiter = self._waiting.pop(first)
+            if not waiter.turn.done():
+                waiter.turn.set_result(None)
+                return
+        self._free += 1
+
+
+@dataclass(eq=False, slots=True)
+class _Waiter:
+    key: int
+    urgent: bool
+    turn: asyncio.Future[None]
+
+
 class ComingUp:
     def __init__(
         self,
@@ -230,6 +297,12 @@ class ComingUp:
         self._now = now
         self._clock = clock
         self._grabbed_at: dict[_TargetKey, float] = {}
+        # A (TVMaze) show's TMDB id as last answered, and when; lookups in flight (shared by every ask).
+        self._ids: dict[int, tuple[int | None, float]] = {}
+        self._lookups: dict[int, asyncio.Task[int | None]] = {}
+        self._slots = _NewestFirst(LOOKUPS_AT_ONCE)
+        self._warmed: dict[int, float] = {}
+        self._background: set[asyncio.Task[Any]] = set()
         downloads.subscribe_grabs(self._on_grab)
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -249,10 +322,13 @@ class ComingUp:
         if window is None:
             return bad_request()
         start, end = window
-        items = await self._episodes(request.phone.profile_id, start, end, now)
+        items, pending = await self._episodes(request.phone.profile_id, start, end, now)
+        self._warm(request.phone.profile_id)  # after this ask's own lookups are queued: they go first
         items += await self._films(request.phone.profile_id, start, end, today)
         if request.query.get("suggestions") == "1":
-            items += await self._suggestions(request.phone.profile_id, start, end, today)
+            more, late = await self._suggestions(request.phone.profile_id, start, end, today)
+            items += more
+            pending = pending or late
         # By day, then what's on that day in a steady order; no date comes last.
         items.sort(
             key=lambda item: (
@@ -262,11 +338,13 @@ class ComingUp:
                 item["episode"] or 0,
             )
         )
-        return Reply(200, {"items": items})
+        # `tmdb_pending` (added 2026-12-06): some `tmdb_id`s are null only because their lookup is still
+        # running; asking again a few seconds later has them.
+        return Reply(200, {"items": items, "tmdb_pending": pending})
 
     async def _episodes(
         self, person: int, start: date, end: date, now: datetime
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         entries = await self._library.calendar(start, end, profile_id=person)
         # Had: the main source's (Plex's, or the folders' alone), and on the PC, not in Plex yet
         # (a recent grab, or beside Plex what only the user's own folders have).
@@ -276,9 +354,9 @@ class ComingUp:
         progress = progress_now(self._status)
         # The PC card's pill (calendar_parity): missing, new, or what is had, by the PC's rules;
         # none without a library (the owner's 3.1.0 rule).
-        notes = await self._notes(person, start, end, now)
+        notes = await self._notes(person, start, end, now, in_plex, on_its_way)
         items = []
-        tmdb_ids = await self._tmdb_ids(entry.show for entry in entries)
+        tmdb_ids, pending = await self._tmdb_ids(entry.show for entry in entries)
         # `order`: the PC calendar's own order (airing time, then name; `library.calendar`), which
         # a day's cards keep there; the reply itself is sorted by title within a day.
         for order, entry in enumerate(entries):
@@ -321,26 +399,132 @@ class ComingUp:
             if state == "downloading":
                 item["progress"] = progress.episode(entry.show.id, episode.season, episode.number)
             items.append(item)
-        return items
+        return items, pending
 
-    async def _tmdb_ids(self, shows: Iterable[Show]) -> dict[int, int | None]:
-        """Each (TVMaze) show's TMDB id, one lookup per show, LOOKUPS_AT_ONCE at a time (the
-        lookup caches its answers too); all None without a lookup."""
+    async def _tmdb_ids(self, shows: Iterable[Show]) -> tuple[dict[int, int | None], bool]:
+        """Each (TVMaze) show's TMDB id, and whether some are still being looked up. Known ids
+        come at once (`_ids`); the rest are looked up LOOKUPS_AT_ONCE at a time, across every ask
+        (`_lookup`: one lookup per show, however many asks want it), and an ask waits for them at
+        most LOOKUP_WAIT_S: a lookup not back by then goes on in the background and its show is
+        None here, with the second value True. All None without a lookup."""
         distinct = {show.id: show for show in shows}
+        if self._tmdb_id_of is None:
+            return dict.fromkeys(distinct), False
+        ids: dict[int, int | None] = {}
+        waiting: dict[int, asyncio.Task[int | None]] = {}
+        for show_id, show in distinct.items():
+            known = self._known(show_id)
+            if known is None:
+                waiting[show_id] = self._lookup(show)
+            else:
+                ids[show_id] = known[0]
+        pending = False
+        if waiting:
+            done, _ = await asyncio.wait(waiting.values(), timeout=LOOKUP_WAIT_S)
+            for show_id, task in waiting.items():
+                if task in done:
+                    ids[show_id] = task.result()
+                else:
+                    ids[show_id] = None
+                    pending = True
+        return ids, pending
+
+    def _known(self, show_id: int) -> tuple[int | None] | None:
+        """(its TMDB id,) when the answer is there and still good, else None."""
+        found = self._ids.get(show_id)
+        if found is None:
+            return None
+        tmdb_id, when = found
+        if tmdb_id is None and self._clock() - when >= NO_ID_S:
+            return None
+        return (tmdb_id,)
+
+    def _lookup(self, show: Show, *, urgent: bool = True) -> asyncio.Task[int | None]:
+        """The lookup of this show's TMDB id in flight, or a new one. `urgent`: an ask wants it (the
+        background pass doesn't, and never moves one up)."""
+        task = self._lookups.get(show.id)
+        if task is not None:
+            if urgent:
+                self._slots.bump(show.id)  # asked for again: this ask is the newest to want it
+        else:
+            task = asyncio.create_task(self._look_up(show, urgent), name="coming-up-tmdb-id")
+            self._lookups[show.id] = task
+            task.add_done_callback(functools.partial(self._lookup_done, show.id))
+        return task
+
+    def _lookup_done(self, show_id: int, task: asyncio.Task[int | None]) -> None:
+        if self._lookups.get(show_id) is task:
+            del self._lookups[show_id]
+
+    async def _look_up(self, show: Show, urgent: bool) -> int | None:
         lookup = self._tmdb_id_of
-        if lookup is None:
-            return dict.fromkeys(distinct)
-        slots = asyncio.Semaphore(LOOKUPS_AT_ONCE)
+        assert lookup is not None
+        await self._slots.enter(show.id, urgent=urgent)
+        try:
+            known = self._known(show.id)
+            if known is not None:  # answered while this one waited for its turn
+                return known[0]
+            try:
+                tmdb_id = await lookup(show)
+            except Exception:  # the lookup says its own failures as None; nothing else may stop a list
+                tmdb_id = None
+            self._ids[show.id] = (tmdb_id, self._clock())
+            return tmdb_id
+        finally:
+            self._slots.leave()
 
-        async def one(show: Show) -> int | None:
-            async with slots:
-                return await lookup(show)
+    def _warm(self, person: int) -> None:
+        """Start the background pass that looks up the ids of the person's coming shows (at most
+        once in WARM_EVERY_S), so the next asks find them."""
+        if self._tmdb_id_of is None:
+            return
+        now = self._clock()
+        last = self._warmed.get(person)
+        if last is not None and now - last < WARM_EVERY_S:
+            return
+        self._warmed[person] = now
+        task = asyncio.create_task(self._warm_up(person), name="coming-up-warm")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
 
-        ids = await asyncio.gather(*(one(show) for show in distinct.values()))
-        return dict(zip(distinct, ids, strict=True))
+    async def _warm_up(self, person: int) -> None:
+        try:
+            today = self._now().date()
+            entries = await self._library.calendar(
+                today, today + timedelta(days=WARM_DAYS), profile_id=person
+            )
+        except Exception:  # a pass that can't read the calendar just doesn't warm anything
+            return
+        queue = [
+            show
+            for show in {entry.show.id: entry.show for entry in entries}.values()
+            if self._known(show.id) is None
+        ]
+
+        async def worker() -> None:
+            while queue:
+                show = queue.pop()
+                if self._known(show.id) is None:
+                    await self._lookup(show, urgent=False)
+
+        await asyncio.gather(*(worker() for _ in range(WARM_AT_ONCE)), return_exceptions=True)
+
+    async def settle(self) -> None:
+        """Wait for the background lookups (tests)."""
+        while True:
+            tasks = [one for one in (*self._background, *self._lookups.values()) if not one.done()]
+            if not tasks:
+                return
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _notes(
-        self, person: int, start: date, end: date, now: datetime
+        self,
+        person: int,
+        start: date,
+        end: date,
+        now: datetime,
+        in_plex: frozenset[int],
+        downloaded: frozenset[int],
     ) -> Callable[[int], Note | None]:
         """Each episode's pill as the PC's calendar card has it (`card_note`): missing wins,
         then new, then in the main source ("in_plex", or "in_library" with the folders alone),
@@ -349,8 +533,6 @@ class ComingUp:
             return lambda _episode: None
         missing = await self._library.missing_between(start, end, profile_id=person, now=now)
         new = await self._library.new_between(start, end, profile_id=person, now=now)
-        in_plex = await self._library.plex_between(start, end)
-        downloaded = await self._library.downloaded_between(start, end, today=now.date())
         had: Note = "in_library" if self._folders_only() else "in_plex"
 
         def note(episode: int) -> Note | None:
@@ -368,7 +550,7 @@ class ComingUp:
 
     async def _suggestions(
         self, person: int, start: date, end: date, today: date
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], bool]:
         """The PC calendar's per-day suggestions (shows the person doesn't follow), best first
         within a day (`rank` 0, 1, …), at most SUGGESTION_CAP a day and no show twice on a day;
         none for the week rows (7 days from `start`) that have passed (`suggestion_start`). The
@@ -376,7 +558,7 @@ class ComingUp:
         row's busiest, no show twice in a week row."""
         first = suggestion_start(start, end, today=today)
         if first is None:
-            return []
+            return [], False
         entries = await self._library.suggestions(
             first, end, profile_id=person, per_day=SUGGESTION_POOL
         )
@@ -388,7 +570,7 @@ class ComingUp:
             picks = ranked.setdefault(day, [])
             if len(picks) < SUGGESTION_CAP and all(one.show.id != entry.show.id for one in picks):
                 picks.append(entry)
-        tmdb_ids = await self._tmdb_ids(
+        tmdb_ids, pending = await self._tmdb_ids(
             entry.show for picks in ranked.values() for entry in picks
         )
         items: list[dict[str, Any]] = []
@@ -411,7 +593,7 @@ class ComingUp:
                         "network": entry.show.network or None,  # the PC tip's source (2026-11-30)
                     }
                 )
-        return items
+        return items, pending
 
     async def _films(
         self, person: int, start: date, end: date, today: date

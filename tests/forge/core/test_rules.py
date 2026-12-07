@@ -44,6 +44,7 @@ from app.forge.models.settings import AirGrabberDownloads, AirGrabberFolder, For
 from app.i18n import Language
 from app.i18n_nl_forge import NL
 from tests.forge.base import ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 D = r"D:\Downloads"
 E = r"E:\Torrents"
@@ -93,6 +94,7 @@ class MatchingTests(ForgeTestCase):
         self.assertFalse(fits(Rule(folder=D, quality="not_4k"), film_4k))
         self.assertTrue(fits(Rule(folder=D, quality="not_4k"), show))
 
+    @WINDOWS_ONLY
     def test_first_fit_from_the_top(self) -> None:
         rules = [
             Rule(id=1, folder=D, take="films", quality="4k", films=to_4k()),
@@ -106,6 +108,7 @@ class MatchingTests(ForgeTestCase):
         assert show is not None
         self.assertEqual((show.number, show.rule.id), (3, 3))
 
+    @WINDOWS_ONLY
     def test_top_folder_only_skips_the_folders_inside(self) -> None:
         [entry] = watch_list([Rule(folder=D, subfolders=False)], SETTINGS)
         self.assertTrue(holds(entry, Path(D, "x.mkv")))
@@ -115,6 +118,7 @@ class MatchingTests(ForgeTestCase):
         [deep] = watch_list([Rule(folder=D)], SETTINGS)
         self.assertTrue(holds(deep, Path(D, "rel", "x.mkv")))
 
+    @WINDOWS_ONLY
     def test_nested_folders_are_offered_to_each_rule(self) -> None:
         courses = D + r"\Courses"
         rules = [Rule(id=1, folder=D, take="shows"), Rule(id=2, folder=courses)]
@@ -123,6 +127,7 @@ class MatchingTests(ForgeTestCase):
         self.assertEqual(taken_by(courses + r"\Show.S01E01.mkv", watch), 1)
         self.assertIsNone(found(D + r"\Dune.2021.mkv", watch))
 
+    @WINDOWS_ONLY
     def test_listing_roots_list_a_nested_folder_once(self) -> None:
         rules = [
             Rule(folder=D, take="shows"),
@@ -153,6 +158,7 @@ class CheckTests(ForgeTestCase):
         [notes] = rule_notes([rule], settings, presets=NAMES)
         return [note.text for note in notes if note.level == "refuse"]
 
+    @WINDOWS_ONLY
     def test_refusals(self) -> None:
         moves_to = RuleTarget(preset="Movie (Folder)", to="folder", folder=r"D:\Movies")
         same_as_destination = Rule(folder=r"D:\Movies", take="films", films=moves_to)
@@ -203,6 +209,7 @@ class CheckTests(ForgeTestCase):
         self.assertEqual(self.refusals(shows_only, settings), [])
         self.assertEqual(self.refusals(no_folder.model_copy(update={"stays": True}), settings), [])
 
+    @WINDOWS_ONLY
     def test_a_rule_below_a_wider_one_never_gets_a_file(self) -> None:
         notes = rule_notes(
             [Rule(folder=D, take="films"), Rule(folder=D, take="films", quality="4k")],
@@ -270,6 +277,7 @@ class CheckTests(ForgeTestCase):
         )
         self.assertEqual(series, [RuleNote("warn", "⚠ Choose your Series folder under Folders.")])
 
+    @WINDOWS_ONLY
     def test_unreachable_folders_warn(self) -> None:
         away = {os.path.normcase(MOVIES)}
         [notes] = rule_notes([Rule(folder=D)], SETTINGS, presets=NAMES, unreachable=away)
@@ -310,6 +318,7 @@ class CheckTests(ForgeTestCase):
         )
         self.assertEqual(len(again), 1)
 
+    @WINDOWS_ONLY
     def test_moving_into_a_watched_folder_is_said(self) -> None:
         sorted_ = RuleTarget(preset="Movie (Folder)", to="folder", folder=D + r"\Sorted")
         rules = [Rule(folder=D), Rule(folder=E, take="films", films=sorted_)]
@@ -327,6 +336,7 @@ class CheckTests(ForgeTestCase):
         self.assertEqual(rule_notes(off, SETTINGS, presets=NAMES)[0], [])
         self.assertEqual(i18n.t(MOVED_INTO, n=2), notes[0][-1].text)
 
+    @WINDOWS_ONLY
     def test_watching_inside_what_another_rule_moves_to_is_said(self) -> None:
         moved_into = RuleNote("info", i18n.t(MOVED_INTO, n=2))
         to_e = RuleTarget(preset="Movie (Folder)", to="folder", folder=E)
@@ -346,6 +356,7 @@ class CheckTests(ForgeTestCase):
         off = Rule(folder=D, take="films", films=to_e, on=False)
         self.assertEqual(rule_notes([Rule(folder=E), off], SETTINGS, presets=NAMES), [[], []])
 
+    @WINDOWS_ONLY
     def test_note_order(self) -> None:
         rule = Rule(
             folder=SERIES,
@@ -371,6 +382,7 @@ class CheckTests(ForgeTestCase):
             ],
         )
 
+    @WINDOWS_ONLY
     def test_airgrabbers_rule_watches_each_of_its_folders(self) -> None:
         settings = with_airgrabber(r"D:\Done", r"F:\Films", MOVIES_4K + r"\in", SERIES + r"\x")
         rules = [
@@ -389,6 +401,7 @@ class CheckTests(ForgeTestCase):
         off = rules[:2] + [rules[2].model_copy(update={"on": False})]
         self.assertFalse(any(w.rule.airgrabber for w in watch_list(off, settings)))
 
+    @WINDOWS_ONLY
     def test_newly_watched_is_airgrabbers_rules_new_folders(self) -> None:
         rules = [Rule(id=1, folder=E), Rule(id=9, airgrabber=True)]
         before = with_airgrabber(r"D:\Done")
@@ -404,6 +417,7 @@ class CheckTests(ForgeTestCase):
         mine = [Rule(id=1, folder=E), Rule(id=2, folder=r"G:\New"), Rule(id=9, airgrabber=True)]
         self.assertEqual(newly_watched(before, before, mine), [])
 
+    @WINDOWS_ONLY
     def test_uncovered_are_the_rules_a_gone_destination_or_a_new_folder_exposes(self) -> None:
         sorted_ = r"D:\Downloads\Sorted"
         watching = Rule(id=1, folder=D, take="films")
@@ -439,6 +453,7 @@ class CheckTests(ForgeTestCase):
         # New rules (no id yet) are fresh anyway.
         self.assertEqual(uncovered([], SETTINGS, [Rule(folder=D)], SETTINGS), [])
 
+    @WINDOWS_ONLY
     def test_destinations_and_record_roots(self) -> None:
         c = r"C:\Courses"
         rules = [

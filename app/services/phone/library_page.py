@@ -6,7 +6,7 @@ part 2; hello's `"library_page": true`), from the window's own service (app/serv
   the shows with their follow, gaps and ended, the films with their quality and Upgrade. Without `shelf`: the main
   one (Plex's first); `kind` defaults to shows, `filter` to all, `sort` to recently added.
 - `GET /v1/library-page/continue?shelf=`: the shelf's Continue watching row (Plex's; on Downloaded the device's
-  person's places), each with where to go on from.
+  person's places), each with where to go on from, newest watched first (`last_viewed_at`, epoch seconds).
 - `POST /v1/library-page/follow {"shelf", "key"}`: a show card's "+" (`PlexLibraryService.follow`), for the
   device's person.
 - `POST /v1/library-page/continue/watched` and `…/continue/remove` `{"shelf", "key"}` (hello's
@@ -148,6 +148,8 @@ def continue_card(item: PlexContinue) -> dict[str, Any]:
             "view_offset_ms": video.view_offset_ms,  # where to go on from
             "duration_ms": duration,
         },
+        # When it was last watched, epoch seconds (the row is newest first by it); null: not known
+        "last_viewed_at": video.last_viewed_at,
         "progress": (
             round(min(max(video.view_offset_ms / duration, 0.0), 1.0), 3) if duration > 0 else None
         ),

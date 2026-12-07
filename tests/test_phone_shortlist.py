@@ -10,7 +10,7 @@ from unittest import mock
 
 from app.database import Database
 from app.i18n import t
-from app.models import Settings
+from app.models import Settings, ShortItem
 from app.services.backup import settings_for_backup
 from app.services.phone.server import PhoneServer, Reply, Request
 from app.services.phone.shortlist import MAX_ITEMS, Shortlist
@@ -36,6 +36,29 @@ SEVERANCE = {
 }
 
 
+BAG = {  # starred on Find before it reached Plex (the owner's list, 2026-12-02)
+    "kind": "movie",
+    "title": "The Man with the Bag",
+    "year": 2026,
+    "poster_url": "https://image.tmdb.org/t/p/w342/bag.jpg",
+    "plex_key": None,
+    "suggestion_id": 1137888,
+}
+BAG_IN_PLEX = {  # then on the Library, once it was in Plex: Plex's ratingKey, no TMDB id sent
+    "kind": "movie",
+    "title": "The.Man.With.The.Bag.2026.2160p.AMZN.WEB-DL",
+    "year": 2026,
+    "poster_url": None,
+    "plex_key": "77665",
+    "suggestion_id": None,
+}
+PLEX_FILMS = {"77665": 1137888}  # what Plex's last check stored: ratingKey → TMDB id
+
+
+async def plex_film(key: str) -> int | None:
+    return PLEX_FILMS.get(key)
+
+
 class ShortlistCase(PhoneCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
@@ -44,7 +67,7 @@ class ShortlistCase(PhoneCase):
         self.service = self.new_service(self.settings)
 
     def new_service(self, settings: SettingsService) -> Shortlist:
-        return Shortlist(settings, self.profiles, self.suggestions, now=lambda: NOW)
+        return Shortlist(settings, self.profiles, self.suggestions, plex_film=plex_film, now=lambda: NOW)
 
     async def ask(
         self, method: str, key: str | None = None, body: dict[str, Any] | None = None
@@ -71,7 +94,11 @@ class ChangeTests(ShortlistCase):
         self.assertEqual(reply.status, 200, reply.body)
         item = reply.body["items"][0]
         added_at = item.pop("added_at")
-        self.assertEqual(item, {"key": "movie-438631", **DUNE, "added_by": "Pixel"})
+        self.assertEqual(
+            item,
+            {"key": "movie-438631", **DUNE, "added_by": "Pixel", "tmdb_id": 438631,
+             "keys": ["movie-438631"]},
+        )
         self.assertTrue(added_at.startswith("2026-11-07T12:00:00"), added_at)
 
     async def test_who_added_it_is_the_persons_name_once_they_have_one(self) -> None:
@@ -97,7 +124,8 @@ class ChangeTests(ShortlistCase):
             "file:///C:/thumb.jpg",
         ):
             with self.subTest(poster):
-                reply = await self.ask("PUT", poster, {**DUNE, "poster_url": poster})
+                film = {**DUNE, "suggestion_id": None, "poster_url": poster}  # no film to join to
+                reply = await self.ask("PUT", poster, film)
                 row = next(item for item in reply.body["items"] if item["key"] == poster)
                 self.assertIsNone(row["poster_url"])
 
@@ -137,7 +165,7 @@ class ChangeTests(ShortlistCase):
         self.assertEqual(seen, [0, 1, 1, 1, 2, 3, 4, 4])
 
     async def test_two_changes_at_once_lose_neither(self) -> None:
-        await self.ask("PUT", "first", DUNE)
+        await self.ask("PUT", "first", {**DUNE, "suggestion_id": 1})
         await asyncio.gather(
             self.ask("PUT", "movie-438631", DUNE),
             self.ask("PUT", "show-77", SEVERANCE),
@@ -149,12 +177,72 @@ class ChangeTests(ShortlistCase):
 
     async def test_it_has_an_end_and_says_what_to_do(self) -> None:
         for number in range(MAX_ITEMS):
-            await self.ask("PUT", f"key-{number}", DUNE)
+            await self.ask("PUT", f"key-{number}", {**DUNE, "suggestion_id": number + 1})
         reply = await self.ask("PUT", "one-more", DUNE)
         self.assertEqual(reply.status, 400)
         self.assertEqual(reply.body["message"], t("The shortlist is full, so clear it first."))
         self.assertEqual(len(await self.keys()), MAX_ITEMS)
         self.assertEqual((await self.ask("PUT", "key-0", DUNE)).status, 200)
+        # Another key for a film already there joins it: no new row, so not refused.
+        self.assertEqual((await self.ask("PUT", "plex/1", {**DUNE, "suggestion_id": 1})).status, 200)
+        self.assertEqual(len(await self.keys()), MAX_ITEMS)
+
+    async def test_one_row_per_film_tmdb_first_then_plex(self) -> None:
+        await self.ask("PUT", "pc/movie/1137888", BAG)
+        await self.ask("PUT", "show-77", SEVERANCE)
+        reply = await self.ask("PUT", "plex/77665", BAG_IN_PLEX)
+        bag, severance = reply.body["items"]
+        self.assertEqual(severance["key"], "show-77")
+        # The Plex row (it plays), at the first one's place, TMDB's title and poster, both keys.
+        self.assertEqual((bag["key"], bag["plex_key"], bag["keys"]),
+                         ("plex/77665", "77665", ["plex/77665", "pc/movie/1137888"]))
+        self.assertEqual((bag["title"], bag["poster_url"], bag["tmdb_id"]),
+                         ("The Man with the Bag", BAG["poster_url"], 1137888))
+        self.assertEqual(bag["suggestion_id"], 1137888)
+        # A ☆ again on either card changes nothing; taking it off by either key takes it off.
+        version = reply.body["version"]
+        self.assertEqual((await self.ask("PUT", "pc/movie/1137888", BAG)).body["version"], version)
+        self.assertEqual((await self.ask("PUT", "plex/77665", BAG_IN_PLEX)).body["version"], version)
+        self.assertEqual(await self.keys(), ["plex/77665", "show-77"])
+        self.assertEqual(
+            [item["key"] for item in (await self.ask("DELETE", "pc/movie/1137888")).body["items"]],
+            ["show-77"],
+        )
+
+    async def test_one_row_per_film_plex_first_then_tmdb(self) -> None:
+        await self.ask("PUT", "plex/77665", BAG_IN_PLEX)
+        reply = await self.ask("PUT", "pc/movie/1137888", BAG)
+        [bag] = reply.body["items"]
+        self.assertEqual((bag["key"], bag["keys"]), ("plex/77665", ["plex/77665", "pc/movie/1137888"]))
+        self.assertEqual((bag["title"], bag["poster_url"]), ("The Man with the Bag", BAG["poster_url"]))
+        self.assertEqual((await self.ask("DELETE", "plex/77665")).body["items"], [])
+
+    async def test_a_film_stored_twice_before_is_joined_at_the_next_read(self) -> None:
+        stored = await self.ask("PUT", "plex/76740", {**BAG_IN_PLEX, "title": "Spider-Man", "plex_key": "76740"})
+        self.assertEqual(stored.status, 200)
+        # As the owner's list was: the same film under both keys, saved before rows knew their film.
+        rows = [
+            *self.settings.current.phone_shortlist,
+            ShortItem(key="pc/movie/1137888", kind="movie", title="The Man with the Bag", year=2026,
+                      poster_url=BAG["poster_url"], suggestion_id=1137888, added_by="Pixel", added_at=NOW),
+            ShortItem(key="plex/77665", kind="movie", title="The Man with the Bag", year=2026,
+                      plex_key="77665", added_by="Sam", added_at=NOW),
+        ]
+        rows[0] = rows[0].model_copy(update={"tmdb_id": None})
+        await self.settings.update(phone_shortlist=tuple(rows), phone_shortlist_version=7)
+        reply = await self.ask("GET")
+        self.assertEqual([item["keys"] for item in reply.body["items"]],
+                         [["plex/76740"], ["plex/77665", "pc/movie/1137888"]])
+        self.assertEqual(reply.body["items"][1]["added_by"], "Pixel")  # who picked it first
+        self.assertEqual(reply.body["version"], 8)
+        self.assertEqual((await self.ask("GET")).body["version"], 8)  # healed once
+
+    async def test_a_series_or_a_film_of_unknown_id_is_never_joined(self) -> None:
+        await self.ask("PUT", "a", {**DUNE, "suggestion_id": None})
+        await self.ask("PUT", "b", {**DUNE, "suggestion_id": None})
+        await self.ask("PUT", "show-77", SEVERANCE)
+        await self.ask("PUT", "show-78", {**SEVERANCE, "suggestion_id": 5, "tmdb_id": 5})
+        self.assertEqual(await self.keys(), ["a", "b", "show-77", "show-78"])
 
     async def test_what_cant_be_read_is_a_bad_request(self) -> None:
         for change in (
@@ -169,6 +257,9 @@ class ChangeTests(ShortlistCase):
             {"year": 12},
             {"poster_url": 12},
             {"plex_key": 12},
+            {"tmdb_id": "1137888"},
+            {"tmdb_id": 0},
+            {"tmdb_id": True},
             {"plex_key": "x" * 501},
             {"suggestion_id": "1"},
             {"suggestion_id": True},

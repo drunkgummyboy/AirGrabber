@@ -4,13 +4,14 @@ temporary folders; the built folder's two processes import from it alone."""
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 
 from app.player_host.install import PLAYER_ENTRIES
 # Imported by name: mypy reads tools/ as top-level modules (it has no __init__.py).
@@ -75,6 +76,7 @@ class BuildTests(TestCase):
             ["customtkinter>=5.2", "Pillow", "httpx", "python_vlc==3.0.21"],
         )
 
+    @skipUnless(importlib.util.find_spec("customtkinter"), "the player's window needs customtkinter")
     def test_the_built_folder_imports_from_itself_alone(self) -> None:
         folder = self.root / "player"
         build(folder)

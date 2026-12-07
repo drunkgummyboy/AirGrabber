@@ -3,7 +3,8 @@ upload to me", "Locked drop, no accounts").
 
 Sending (Settings › Updates & backup, "Send to the developer…"): the same report as "Make a report
 file" (app/services/problem_report.py: the logs and about.txt) with the Windows user name taken out
-of every path (`scrub`: C:\\Users\\<name>\\ → C:\\Users\\…\\), sealed to the developer's PUBLIC key
+of every path (`scrub`: C:\\Users\\<name>\\ → C:\\Users\\…\\), and the user's own optional words
+about the problem (`note`, at most NOTE_MAX characters, scrubbed the same way) as note.txt, sealed to the developer's PUBLIC key
 (`seal`: an ephemeral X25519 key per report, HKDF-SHA256, ChaCha20-Poly1305; only the private key
 opens it), and uploaded as an attachment to a fixed ntfy.sh topic (TOPIC). The key and the topic
 are public by design: what lies on the topic is unreadable without the private key. Needs
@@ -28,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import io
 import json
 import logging
@@ -59,6 +61,8 @@ PUBLIC_KEY = "mJ42VupnkW0Ox1eJkFkCo1zXnsPE/QD6O27U7+HL8SE="
 KEY_FILE = "report-key.private"  # in the data folder, on the developer's PC only
 STATE_FILE = "report-drop.json"  # the last message seen (`since`)
 REPORTS_FOLDER = "reports"
+NOTE_FILE = "note.txt"  # in the zip: what the sender wrote about the problem (optional)
+NOTE_MAX = 2000  # characters
 MAGIC = b"AGR1"  # a sealed report's first bytes (its version)
 INFO = b"AirGrabber report drop v1"
 MAX_BYTES = 14 * 1024 * 1024  # under ntfy.sh's attachment limit (15 MB)
@@ -92,11 +96,17 @@ def scrub(text: str, user: str | None = None) -> str:
     return text
 
 
-def build(logs: Path, *, version: str, now: datetime, user: str | None = None) -> bytes:
-    """The report as a zip in memory: about.txt and the logs there are, each scrubbed. Blocking."""
+def build(
+    logs: Path, *, version: str, now: datetime, user: str | None = None, note: str = ""
+) -> bytes:
+    """The report as a zip in memory: about.txt, the sender's `note` (note.txt, when there is
+    one: trimmed, cut at NOTE_MAX characters) and the logs there are, each scrubbed. Blocking."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(ABOUT_FILE, about_text(version, now))
+        words = note.strip()[:NOTE_MAX].strip()
+        if words:
+            archive.writestr(NOTE_FILE, scrub(words, user))
         for name in LOG_FILES:
             source = logs / name
             if source.is_file():
@@ -218,14 +228,19 @@ class ReportDrop:
             return t(NOT_SET_UP_TEXT)
         return None
 
-    async def send(self) -> None:
-        """Build, scrub, seal and upload the report. Raises ReportDropError (plain words)."""
+    async def send(self, note: str = "") -> None:
+        """Build, scrub, seal and upload the report, with the sender's optional `note`. Raises
+        ReportDropError (plain words). The note is never logged."""
         reason = self.cannot_send()
         if reason is not None:
             raise ReportDropError(reason)
         now = self._now()
         user = self._user()
-        plain = await asyncio.to_thread(build, self._logs, version=self._version, now=now, user=user)
+        plain = await asyncio.to_thread(
+            functools.partial(
+                build, self._logs, version=self._version, now=now, user=user, note=note
+            )
+        )
         public = base64.b64decode(self._public_key)
         sealed = await asyncio.to_thread(seal, plain, public)
         if len(sealed) > MAX_BYTES:

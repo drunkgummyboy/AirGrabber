@@ -27,6 +27,7 @@ from app.i18n import Language, set_language, t
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
 from tests.forge.core.test_auto_renamer import Clock, RenamerTestCase
 from tests.forge.db.base import ForgeDbTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 DL = Path(r"D:\Downloads")
 
@@ -36,6 +37,7 @@ def entry(path: Path, folder: bool = False) -> IgnoredPath:
 
 
 class RepoTest(ForgeDbTestCase):
+    @WINDOWS_ONLY
     async def test_add_list_remove(self) -> None:
         repo = IgnoredRepo(self.db)
         assert await repo.list() == []
@@ -54,6 +56,7 @@ class RepoTest(ForgeDbTestCase):
         assert not await repo.remove(DL / "holiday.mp4")
         assert [e.path for e in await repo.list()] == [DL / "Python Course"]
 
+    @WINDOWS_ONLY
     def test_ignore_key(self) -> None:
         assert ignore_key(r"D:\Downloads\Course\\") == ignore_key("d:/downloads/course")
         assert ignore_key("D:\\") == "d:\\"
@@ -85,6 +88,7 @@ class MigrationTest(ForgeAsyncTestCase):
 
 
 class MatchingTest(ForgeTestCase):
+    @WINDOWS_ONLY
     def test_files_and_folders(self) -> None:
         ignored = IgnoreList([entry(DL / "clip.mp4"), entry(DL / "Course", folder=True)])
         assert ignored
@@ -99,6 +103,7 @@ class MatchingTest(ForgeTestCase):
         assert not ignored.folder_ignored(DL)
         assert not IgnoreList()
 
+    @WINDOWS_ONLY
     def test_the_whole_folder_is_the_one_right_under_the_watched_folder(self) -> None:
         assert top_folder(DL / "Course" / "Part 2" / "05.mp4", DL) == DL / "Course"
         assert top_folder(DL / "Season.Pack" / "e01.mkv", DL) == DL / "Season.Pack"
@@ -113,6 +118,7 @@ class ServiceTest(ForgeDbTestCase):
         self.addCleanup(set_language, Language.EN)
         set_language(Language.EN)
 
+    @WINDOWS_ONLY
     async def test_ignore_says_so_without_the_path_and_stop_ignoring(self) -> None:
         feed = ActivityFeed()
         service = IgnoreService(IgnoredRepo(self.db), activity=feed)
@@ -175,6 +181,7 @@ class GoneTest(ForgeTestCase):
 
 
 class CandidatesTest(ForgeTestCase):
+    @WINDOWS_ONLY
     def test_ignored_files_and_folders_are_no_candidates(self) -> None:
         root = self.tmp / "dl"
         for name in ("Dune.2021.mkv", "clip.mp4", "Course/01.mp4", "Course/Part 2/02.mp4",

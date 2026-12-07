@@ -69,7 +69,14 @@ from app.services.folder_library.sidecars import CONTENT_TYPES, VTT_TYPE, Sideca
 from app.services.library_source import folders_on
 from app.services.phone.coming_up import safe_poster
 from app.services.phone.play_links import MAX_SUBTITLE_BYTES as MAX_SUBTITLE_BYTES
-from app.services.phone.play_links import PlayLinks, not_serving, play_url_host, subtitle_bytes
+from app.services.phone.play_links import (
+    Addresses,
+    PlayLinks,
+    link_host,
+    no_addresses,
+    not_serving,
+    subtitle_bytes,
+)
 from app.services.phone.play_links import file_size as _size_of
 from app.services.phone.play_links import video_type as _video_type
 from app.services.phone.server import (
@@ -232,9 +239,11 @@ class PhoneLibrary:
         *,
         play_links: PlayLinks | None = None,
         probe: Probe | None = None,
+        addresses: Addresses = no_addresses,
     ) -> None:
         """`play_links`: the link server's links (one, shared with the phone connection, which
-        runs it). `probe`: a quick ffprobe for a play link's codecs (none: they are null)."""
+        runs it). `probe`: a quick ffprobe for a play link's codecs (none: they are null).
+        `addresses`: this PC's home addresses, for a caller on this PC (`link_host`)."""
         self._settings = settings
         self._playing = playing
         self._files = files
@@ -243,6 +252,7 @@ class PhoneLibrary:
         self._tmdb = tmdb
         self._play_links = play_links if play_links is not None else PlayLinks()
         self._probe = probe
+        self._addresses = addresses
 
     def routes(self) -> dict[tuple[str, str], Route]:
         return {
@@ -388,7 +398,7 @@ class PhoneLibrary:
         return DataReply(VTT_TYPE if convert else CONTENT_TYPES[sidecar.format], data)
 
     async def _play_link(self, request: Request) -> Reply:
-        host = play_url_host(request.local_address)
+        host = link_host(request, self._addresses)
         if host is None:
             return bad_request()  # the phone server always knows it: can't happen through it
         found = await self._reachable_copy(request.query.get("key", ""))

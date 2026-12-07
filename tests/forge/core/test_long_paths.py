@@ -17,6 +17,7 @@ from app.forge.models.plan import PlanInput
 from app.forge.models.preset import PresetOptions
 from app.models.tmdb import TMDBTitle
 from tests.forge.base import ForgeAsyncTestCase, ForgeTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 EXTENDED = "\\\\?\\"
 
@@ -33,6 +34,7 @@ class LongPathsTest(ForgeTestCase):
         self.enterContext(mock.patch.object(module, name, spy))
         return seen
 
+    @WINDOWS_ONLY
     def test_walk_uses_extended_paths_and_returns_normal_ones(self) -> None:
         (self.tmp / "sub").mkdir()
         (self.tmp / "sub" / "a.mkv").write_bytes(b"v")
@@ -41,6 +43,7 @@ class LongPathsTest(ForgeTestCase):
         assert walked and all(w.startswith(EXTENDED) for w in walked)
         assert (self.tmp / "sub", ["a.mkv"]) in result
 
+    @WINDOWS_ONLY
     def test_planner_checks_existence_with_extended_paths(self) -> None:
         checked = self.record(os.path, "lexists")
         parsed = ParsedMedia(source_name="x.mkv", kind=MediaKind.MOVIE, title="Dune")
@@ -51,12 +54,14 @@ class LongPathsTest(ForgeTestCase):
         planner.build_plan([item], "{ny}", PresetOptions())
         assert checked and all(c.startswith(EXTENDED) for c in checked)
 
+    @WINDOWS_ONLY
     def test_cleanup_walks_with_extended_paths(self) -> None:
         (self.tmp / "Thumbs.db").write_bytes(b"j")
         walked = self.record(os, "walk")
         assert cleanup.find_cleanup_targets(self.tmp) == [self.tmp / "Thumbs.db"]
         assert walked and all(w.startswith(EXTENDED) for w in walked)
 
+    @WINDOWS_ONLY
     def test_scan_walks_with_extended_paths_and_returns_normal_ones(self) -> None:
         (self.tmp / "sub").mkdir()
         (self.tmp / "sub" / "a.mkv").write_bytes(b"v")

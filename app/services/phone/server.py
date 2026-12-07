@@ -113,6 +113,7 @@ ErrorCode = Literal[
     "rule_refused",  # 409: a rule on Sorting would be refused (forge_pages.py, folder_setup.py)
     "naming_refused",  # 409: a preset / language / match change refused (forge_pages.py)
     "not_local",  # 403: only the app on this PC itself may (server_control.py)
+    "cannot_send",  # 409: this PC can't send a report to the developer (report_send.py)
 ]
 
 

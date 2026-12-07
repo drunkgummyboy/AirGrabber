@@ -342,4 +342,5 @@ def _video(item: str, file: LibraryFile, place: WatchPlace | None, title: str = 
         view_offset_ms=place.position_ms if place is not None else 0,
         duration_ms=(place.duration_ms or 0) if place is not None else 0,
         markers_known=True,
+        last_viewed_at=int(place.updated_at.timestamp()) if place is not None else None,
     )

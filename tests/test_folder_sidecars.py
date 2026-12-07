@@ -10,7 +10,7 @@ from app.forge.core.subtitles import SUBTITLE_EXTENSIONS
 from app.services.folder_library import sidecars as sidecars_module
 from app.services.folder_library.sidecars import Sidecar, sidecars, srt_to_vtt
 
-VIDEO = Path(r"\\nas\films\Film (2020)\Film.mkv")
+VIDEO = Path("/nas/films/Film (2020)/Film.mkv")  # only its name counts here
 
 
 class SidecarTests(unittest.TestCase):
