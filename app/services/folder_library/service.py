@@ -44,6 +44,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
+from app import power
+from app.health import RECORD
 from app.database import FolderRepository, LibraryFileRepository
 from app.models.folder_library import FolderLibraryStatus, LibraryFile, SwitchOutcome
 from app.models.plex import PlexTitle
@@ -329,8 +331,11 @@ class FolderLibraryService:
             log.warning("Reading the folder library's last result failed (%s)", type(exc).__name__)
         while True:
             if self._on():
+                await power.wait_for_mains(self._sleep)  # a full read: not on battery
+            if self._on():
                 with contextlib.suppress(Exception):  # logged by its type (`_retrieved`)
-                    await self.check()
+                    with RECORD.loop_run("folder-library"):
+                        await self.check()
             await self._sleep(CHECK_EVERY_S)
 
     def check_soon(self, delay_s: float = 0) -> None:

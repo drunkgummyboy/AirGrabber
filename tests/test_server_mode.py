@@ -14,7 +14,9 @@ from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
+from app.health import RECORD
 from app.models import (
     AutoDownloaded,
     AutoError,
@@ -175,7 +177,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         server_control=ServerControl(),
         download_again=SimpleNamespace(entry=lambda entry, avoid=(): True),
         program_guard=FakeGuard(loop_for("program-guard")),
-        images=SimpleNamespace(prune=loop_for("poster-prune")),
+        images=SimpleNamespace(run_pruning=loop_for("poster-prune")),
         media_tools=SimpleNamespace(run=loop_for("media-tools")),
         desktop_app=SimpleNamespace(run=loop_for("desktop-app")),
         report_drop=SimpleNamespace(run=loop_for("report-drop")),
@@ -245,6 +247,14 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         services = _fake_services(started=started)
         requests = Requests()
         server = self._server(services, requests)
+
+        async def health() -> None:  # the health numbers' loop is no service's (app/health.py)
+            started.append("health")
+            await _forever()
+
+        patcher = patch.object(RECORD, "run", health)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         running = asyncio.create_task(server.run())
         for _ in range(50):
             await asyncio.sleep(0.001)

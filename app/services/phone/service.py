@@ -83,6 +83,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
+from app.health import RECORD
 from app import __version__
 from app.config import AppPaths, in_image
 from app.i18n import N_, t
@@ -584,7 +585,8 @@ class PhoneService:
                     async with self._lock:
                         # It may have been turned off while waiting for the lock.
                         if self.on:
-                            await self._start()
+                            with RECORD.loop_run("phone"):
+                                await self._start()
                     self._notify()
             elif self._server is None and await self._wants_local():
                 async with self._lock:
@@ -986,6 +988,8 @@ class PhoneService:
             "library": self.library_source,
             "folders": folders_on(self._settings.current),
             "phone_copies": self.copies is not None and self.copies.available,
+            # `GET /v1/phone-copies` and `DELETE …?cancel=1` (copies.py): the copies list and Cancel
+            "phone_copy_list": self.copies is not None,
             "find": True,  # `/v1/find` (find.py); an older PC has no such key
             "person": True,  # `/v1/person` (person.py), and `progress` on what's downloading
             "title": True,  # `/v1/title` (title.py): any TMDB title's page
@@ -1007,6 +1011,8 @@ class PhoneService:
             "report_send": True,
             # `POST /v1/report/send`'s optional `note` is written into the report (report_send.py)
             "report_note": True,
+            # `POST /v1/report/send`'s optional `app_health`: the app's own numbers (health.py, part 32)
+            "report_health": True,
             # `/v1/now-playing` (now_playing.py): what plays on a TV, to reopen its remote from any app
             "now_playing": True,
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows

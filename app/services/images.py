@@ -1,4 +1,9 @@
-"""Poster cache: decoded, resized images in memory over the raw downloaded bytes on disk."""
+"""Poster cache: decoded, resized images in memory over the raw downloaded bytes on disk.
+
+A file's modified time says when the poster was last used (written at most once a day: Windows'
+last-access time is often off). What wasn't used for six months goes (`prune`, once a day) and
+is downloaded again when it is needed.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +14,10 @@ import hashlib
 import io
 import logging
 import os
+import re
+import stat
 import tempfile
+import time
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Protocol
@@ -18,11 +26,21 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image, ImageOps
 
+from app.health import RECORD
+
 log = logging.getLogger(__name__)
 
 MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024
 _SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
 _DEFAULT_SUFFIX = ".jpg"
+
+LIBRARY_FOLDER = "plex"  # the Library page's own cache, inside the posters folder
+_DAY_S = 24 * 60 * 60
+UNUSED_AFTER_S = 183 * _DAY_S  # six months
+_MARK_EVERY_S = _DAY_S
+PRUNE_EVERY_S = _DAY_S
+# What the cache writes (`_file_name`, `_write_atomic`'s temporary file): nothing else is removed.
+_OWN_FILE = re.compile(r"[0-9a-f]{40}\.(?:jpe?g|png|webp|gif)|\.[0-9a-f]{40}-[^.]*\.tmp")
 
 
 class Finish(Protocol):
@@ -65,12 +83,15 @@ class ImageCache:
         memory_items: int = 300,
         max_concurrent: int = 6,
         fetch: Callable[[str], Awaitable[bytes | None]] | None = None,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         """`fetch`: gets a "url"'s bytes instead of an HTTP GET (the Library page's Plex
         posters: PlexService.poster, the token in its header only)."""
         if max_concurrent < 1:
             raise ValueError("max_concurrent must be at least 1")
         self._fetcher = fetch
+        self._clock = clock
+        self._marked: dict[str, float] = {}  # url -> when `_used` last marked its file
         self._http = http
         self._directory = directory
         self._memory_items = max(0, memory_items)
@@ -105,6 +126,7 @@ class ImageCache:
         cached = self._memory.get(key)
         if cached is not None:
             self._memory.move_to_end(key)
+            self._used(url)
             return cached
 
         source = await self._source(url)
@@ -123,7 +145,10 @@ class ImageCache:
         """`get` for a poster: None for a picture wider than tall (a video frame or a backdrop,
         as Plex holds for a film it got wrong; the owner, 2026-12-02), so the card shows its
         title tile instead of a cropped strip of it."""
-        if not url or url in self._wide:
+        if not url:
+            return None
+        if url in self._wide:
+            self._used(url)
             return None
         if (url, (size[0], size[1]), finish) not in self._memory:
             source = await self._source(url)
@@ -151,12 +176,36 @@ class ImageCache:
         # A cancelled caller must not cancel the load the other callers are still awaiting.
         return await asyncio.shield(task)
 
-    async def prune(self, max_bytes: int = 300 * 1024 * 1024) -> int:
-        """Delete the least recently used files until the directory holds at most `max_bytes`.
+    async def prune(self) -> int:
+        """Delete the cache's files not used for six months, here and in the Library page's folder.
 
-        Returns the number of files deleted.
+        Returns the number of files deleted. In a worker thread: listing and checking thousands
+        of files (a virus scanner looking on) takes long enough to hold up the window.
         """
-        return await asyncio.to_thread(_prune, self._directory, max_bytes)
+        return await asyncio.to_thread(_prune, self._directory, self._clock() - UNUSED_AFTER_S)
+
+    async def run_pruning(
+        self, *, sleep: Callable[[float], Awaitable[object]] = asyncio.sleep
+    ) -> None:
+        """`prune` now and then once a day, until cancelled."""
+        while True:
+            try:
+                with RECORD.loop_run("poster-prune"):
+                    removed = await self.prune()
+            except OSError as exc:  # the type only: the message holds a path
+                log.warning("Could not tidy the poster cache: %s", type(exc).__name__)
+            else:
+                if removed:
+                    log.info("Removed %d posters not used for six months", removed)
+            await sleep(PRUNE_EVERY_S)
+
+    def _used(self, url: str) -> None:
+        """A use that didn't read the file (from memory): mark it too, once a day. A stat and
+        at most one write of a local file, so on the loop."""
+        now = self._clock()
+        if now - self._marked.get(url, 0.0) >= _MARK_EVERY_S:
+            self._marked[url] = now
+            _mark_used(self._directory / _file_name(url), now)
 
     async def _source(self, url: str) -> Image.Image | None:
         """The full-size decoded image, loaded once for every concurrent caller of this url."""
@@ -191,7 +240,7 @@ class ImageCache:
         and an exception nobody retrieves would only be reported at garbage collection."""
         path = self._directory / _file_name(url)
         try:
-            image = await asyncio.to_thread(_read_cached, path)
+            image = await asyncio.to_thread(_read_cached, path, self._clock())
         except _CorruptFile as exc:
             log.debug("Deleted corrupt cached image for %s (%s); downloading it again", url, exc)
         except Exception as exc:
@@ -206,7 +255,7 @@ class ImageCache:
         when cancelled)."""
         path = self._directory / _file_name(url)
         try:
-            data = await asyncio.to_thread(_read_cached_bytes, path)
+            data = await asyncio.to_thread(_read_cached_bytes, path, self._clock())
         except _CorruptFile as exc:
             log.debug("Deleted corrupt cached image for %s (%s); downloading it again", url, exc)
         except Exception as exc:
@@ -311,7 +360,14 @@ def _fit(source: Image.Image, size: tuple[int, int], finish: Finish | None) -> I
     return fitted if finish is None else finish(fitted)
 
 
-def _read_cached(path: Path) -> Image.Image | None:
+def _mark_used(path: Path, now: float) -> None:
+    """Set the file's modified time to `now`, unless it was set less than a day ago."""
+    with contextlib.suppress(OSError):
+        if now - os.stat(path).st_mtime >= _MARK_EVERY_S:
+            os.utime(path, (now, now))
+
+
+def _read_cached(path: Path, now: float) -> Image.Image | None:
     """Decode a cache file and mark it recently used; None when there is no such file.
 
     A file that fails to decode is deleted and reported as `_CorruptFile`.
@@ -326,12 +382,11 @@ def _read_cached(path: Path) -> Image.Image | None:
         with contextlib.suppress(OSError):
             path.unlink()
         raise _CorruptFile(repr(exc)) from exc
-    with contextlib.suppress(OSError):
-        os.utime(path)
+    _mark_used(path, now)
     return image
 
 
-def _read_cached_bytes(path: Path) -> bytes | None:
+def _read_cached_bytes(path: Path, now: float) -> bytes | None:
     """A cache file's bytes, checked to decode, and the file marked recently used; None when
     there is no such file. A file that fails to decode is deleted and reported as `_CorruptFile`.
     """
@@ -345,8 +400,7 @@ def _read_cached_bytes(path: Path) -> bytes | None:
         with contextlib.suppress(OSError):
             path.unlink()
         raise _CorruptFile(repr(exc)) from exc
-    with contextlib.suppress(OSError):
-        os.utime(path)
+    _mark_used(path, now)
     return data
 
 
@@ -362,34 +416,29 @@ def _write_atomic(path: Path, data: bytes) -> None:
         raise
 
 
-def _prune(directory: Path, max_bytes: int) -> int:
-    files: list[tuple[float, int, str]] = []
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                try:
-                    if entry.is_file(follow_symlinks=False):
-                        # os.stat rather than entry.stat(): Windows' directory listing can
-                        # lag behind a recent os.utime.
-                        stat = os.stat(entry.path)
-                        files.append((stat.st_mtime, stat.st_size, entry.path))
-                except OSError:
-                    continue  # vanished while listing
-    except FileNotFoundError:
-        return 0
-
-    total = sum(size for _, size, _ in files)
+def _prune(directory: Path, before: float) -> int:
+    """Delete the cache's own files last used before `before`, in `directory` and its
+    `LIBRARY_FOLDER` (never through a link or junction: that could lead anywhere)."""
+    folders = [directory]
+    library = directory / LIBRARY_FOLDER
+    if not (os.path.islink(library) or os.path.isjunction(library)):
+        folders.append(library)
     deleted = 0
-    for _, size, file in sorted(files):
-        if total <= max_bytes:
-            break
+    for folder in folders:
         try:
-            os.unlink(file)
+            with os.scandir(folder) as entries:
+                names = [entry.name for entry in entries if _OWN_FILE.fullmatch(entry.name)]
         except FileNotFoundError:
-            pass  # removed meanwhile: it no longer takes space either
-        except OSError:
-            continue  # in use (Windows); it still counts toward the total
-        else:
-            deleted += 1
-        total -= size
+            continue
+        for name in names:
+            file = os.path.join(folder, name)
+            try:
+                # Asked right before deleting (not entry.stat(): Windows' directory listing can
+                # lag behind a recent os.utime).
+                status = os.stat(file, follow_symlinks=False)
+                if stat.S_ISREG(status.st_mode) and status.st_mtime < before:
+                    os.unlink(file)
+                    deleted += 1
+            except OSError:
+                continue  # vanished meanwhile, or in use (Windows)
     return deleted

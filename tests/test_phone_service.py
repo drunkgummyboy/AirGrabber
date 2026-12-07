@@ -241,6 +241,8 @@ class PairingTests(ServiceCase):
                 "shortlist_keys": True,  # one row per film, `keys` per item (shortlist.py)
                 "report_send": True,  # "Send to the developer…" (report_send.py)
                 "report_note": True,  # …with the sender's own words (the optional `note`)
+                "phone_copy_list": False,  # no copy maker here
+                "report_health": True,  # …and the app's own numbers (the optional `app_health`)
                 "now_playing": True,  # what plays on a TV (`/v1/now-playing`, now_playing.py)
                 "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
                 "plex_setup": True,  # Settings in the app: Plex (`/v1/plex…`, plex_setup.py)

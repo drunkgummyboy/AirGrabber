@@ -1404,8 +1404,17 @@ NL: dict[str, str] = {
         'Naar de ontwikkelaar sturen…',
     'Send the report to the developer?':
         'Het rapport naar de ontwikkelaar sturen?',
-    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user name taken out, and what you write below. It is locked so only AirGrabber's developer can open it.":
-        'Het bevat de logboeken van AirGrabber en de versies van AirGrabber, Windows en Python, zonder je Windows-gebruikersnaam, en wat je hieronder schrijft. Het is afgesloten, zodat alleen de ontwikkelaar van AirGrabber het kan openen.',
+    "It holds AirGrabber's logs, its, Windows' and Python's versions and how well it has been running (memory and timings), with your Windows user name taken out, and what you write below. It is locked so only AirGrabber's developer can open it.":
+        'Het bevat de logboeken van AirGrabber, de versies van AirGrabber, Windows en Python en hoe goed het liep (geheugen en tijden), zonder je Windows-gebruikersnaam, en wat je hieronder schrijft. Het is afgesloten, zodat alleen de ontwikkelaar van AirGrabber het kan openen.',
+    # Lighter on battery (app/power.py)
+    'Waits for the charger.':
+        'Wacht op de lader.',
+    'Cancelled on the PC.':
+        'Geannuleerd op de pc.',
+    'Phone-sized, waits for the charger':
+        'Telefoonformaat, wacht op de lader',
+    'The video tools are fetched once the laptop is plugged in.':
+        'De videotools worden opgehaald zodra de laptop aan de lader ligt.',
     'What went wrong? (optional)':
         'Wat ging er mis? (niet verplicht)',
     'Sending…':
@@ -1421,6 +1430,12 @@ NL: dict[str, str] = {
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
     # What's new in 3.34.0 (app/whats_new.py)
+    "On battery AirGrabber saves power: big jobs wait for the charger, and checks run less often.":
+        'Op de batterij spaart AirGrabber stroom: grote klussen wachten op de lader, en controles lopen minder vaak.',
+    "Send to the developer… also says how well AirGrabber has been running (memory and timings), never what you watch.":
+        'Naar de ontwikkelaar sturen… vertelt ook hoe goed AirGrabber liep (geheugen en tijden), nooit wat je kijkt.',
+    "Posters you haven't seen for six months are cleared from the cache and come back when needed.":
+        'Posters die je zes maanden niet hebt gezien, worden uit de cache gehaald en komen terug wanneer nodig.',
     "Send to the developer… now has a box where you can say what went wrong.":
         "Naar de ontwikkelaar sturen… heeft nu een vak waarin je kunt zeggen wat er misging.",
     "Continue watching shows what you watched last first.":

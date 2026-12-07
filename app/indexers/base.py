@@ -21,6 +21,7 @@ from typing import Annotated, ClassVar, TypeVar
 import httpx
 from pydantic import BaseModel, BeforeValidator, ConfigDict, ValidationError
 
+from app.health import RECORD
 from app.i18n import t, tn
 from app.models.domain import SearchKind, SearchRequest, TorrentRelease
 
@@ -175,9 +176,11 @@ class BaseIndexer(ABC):
             retryable = True
             try:
                 async with self._slots:
-                    response = await self._http.get(
-                        url, params=params, headers=request_headers, timeout=request_timeout
-                    )
+                    with RECORD.call(f"search.{self.name}") as call:
+                        response = await self._http.get(
+                            url, params=params, headers=request_headers, timeout=request_timeout
+                        )
+                        call.status(response.status_code)
             except httpx.UnsupportedProtocol as exc:  # e.g. no http(s)://; retrying won't help
                 error_name = type(exc).__name__
                 retryable = False

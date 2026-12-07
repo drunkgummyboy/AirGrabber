@@ -8,7 +8,9 @@ import json
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from app.models import PairedPhone
 from app.services.phone.report_send import PhoneReportSend
@@ -29,6 +31,7 @@ class FakeDrop:
         self.error: str | None = None
         self.sent = 0
         self.notes: list[str] = []
+        self.from_apps: list[Mapping[str, Any] | None] = []
         self.receiving = False
         self.reports_folder = folder / "reports"
         self.gate: asyncio.Event | None = None
@@ -38,8 +41,9 @@ class FakeDrop:
     def cannot_send(self) -> str | None:
         return self.problem
 
-    async def send(self, note: str = "") -> None:
+    async def send(self, note: str = "", *, from_app: Mapping[str, Any] | None = None) -> None:
         self.notes.append(note)
+        self.from_apps.append(from_app)
         self.at_once += 1
         self.most_at_once = max(self.most_at_once, self.at_once)
         try:
@@ -113,6 +117,18 @@ class ReportSendTests(unittest.IsolatedAsyncioTestCase):
         with self.assertLogs("app", "INFO") as logs:
             await self.ask("POST", "/v1/report/send", body={"note": "secret words about the player"})
         self.assertNotIn("secret words", "\n".join(logs.output))
+
+    async def test_the_apps_health_goes_along_cleaned(self) -> None:
+        await self.ask(
+            "POST",
+            "/v1/report/send",
+            body={"app_health": {"app": "windows", "version": "42", "title": "A private title"}},
+        )
+        await self.ask("POST", "/v1/report/send", body={"app_health": "not an object"})
+        await self.ask("POST", "/v1/report/send")
+
+        self.assertEqual(self.drop.from_apps, [{"app": "windows", "version": "42"}, None, None])
+        self.assertEqual(self.drop.sent, 3)  # a health that doesn't fit never refuses a report
 
     async def test_what_cant_be_sent_says_why(self) -> None:
         self.drop.problem = "Sending isn't set up."

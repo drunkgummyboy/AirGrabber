@@ -62,6 +62,8 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
+from app import power
+from app.health import RECORD
 from app.database import LibraryRepository
 from app.models import (
     AutoDownloaded,
@@ -165,10 +167,11 @@ class AutoDownloadService:
         the loop carries on."""
         while True:
             try:
-                await self.run_once()
+                with RECORD.loop_run("auto-download"):
+                    await self.run_once()
             except Exception:
                 log.exception("Auto-download run failed")
-            await asyncio.sleep(interval_s)
+            await asyncio.sleep(power.pace(interval_s))
 
     def paused(self) -> bool:
         """The tray menu's pause is on (Settings' `auto_paused_until` is still to come)."""

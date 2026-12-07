@@ -9,11 +9,15 @@ import logging
 import tempfile
 import unittest
 from unittest import mock
+from unittest.mock import patch
 from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app import power
 from app.i18n import t
+from app.models import PairedPhone
 from app.models.plex import PlexFilmFile
 from app.services.phone.copies import (
     CONVERT_FAILED_TEXT,
@@ -186,7 +190,9 @@ class FakePlex:
             await write(FILM_BYTES[start : start + 1000])
 
 
-class JobTests(unittest.IsolatedAsyncioTestCase):
+class CopiesCase(unittest.IsolatedAsyncioTestCase):
+    """The copies with a fake Plex and fake programs."""
+
     async def asyncSetUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -259,6 +265,8 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.01)
         self.fail("the copy never finished")
 
+
+class JobTests(CopiesCase):
     async def test_a_copy_from_asking_to_dropping(self) -> None:
         copies = self.copies()
         await copies.start()
@@ -301,6 +309,54 @@ class JobTests(unittest.IsolatedAsyncioTestCase):
         await copies.drop("601")
         self.assertIsNone(copies.state_of("601"))
         self.assertEqual(list(self.folder.iterdir()), [])
+
+    async def test_on_battery_a_new_copy_waits_for_the_charger(self) -> None:
+        battery = [True]
+        with (
+            patch.object(power, "on_battery", lambda: battery[0]),
+            patch.object(power, "MAINS_LOOK_S", 0.01),
+        ):
+            copies = self.copies()
+            await copies.start()
+            await self.ask(copies, "POST", "/v1/phone-copies", key="501", kind="movie")
+            await asyncio.sleep(0.1)
+            waiting = await self.ask(copies, "GET", "/v1/phone-copies/501")
+            self.assertEqual(
+                waiting.body,
+                {
+                    "key": "501",
+                    "state": "waiting",
+                    "progress": 0,
+                    "waits_for_charger": True,
+                    "message": "Waits for the charger.",
+                },
+            )
+            self.assertTrue(copies.waits_for_charger("501"))
+            self.assertEqual(self.conversions, [])
+
+            battery[0] = False
+            body = await self.made(copies)
+
+        self.assertEqual(body["state"], "ready")
+        self.assertNotIn("waits_for_charger", body)
+        self.assertFalse(copies.waits_for_charger("501"))
+
+    async def test_a_copy_dropped_while_it_waits_for_the_charger_is_never_made(self) -> None:
+        battery = [True]
+        with (
+            patch.object(power, "on_battery", lambda: battery[0]),
+            patch.object(power, "MAINS_LOOK_S", 0.01),
+        ):
+            copies = self.copies()
+            await copies.start()
+            copies.make("501")
+            await asyncio.sleep(0.05)
+            await copies.drop("501")
+            copies.make("601")
+            battery[0] = False
+            await self.made(copies, "601")
+
+        self.assertEqual(len(self.conversions), 1)
 
     async def test_progress_fetching_then_converting(self) -> None:
         copies = self.copies()
@@ -880,3 +936,220 @@ class NasGraphicsTests(unittest.TestCase):
                 self.assertIn("-c:v hevc_vaapi -rc_mode VBR", joined)
                 self.assertIn(f"-profile:v {profile}", joined)
                 self.assertNotIn("-hwaccel", joined)  # the processor decodes
+
+
+def phone(id: str = "m", name: str = "This PC", *, manager: bool = True) -> PairedPhone:
+    return PairedPhone(
+        id=id, name=name, token_hash="h" + id, profile_id=1,
+        paired_at=datetime(2026, 12, 7, tzinfo=UTC), manager=manager,
+    )  # fmt: skip
+
+
+class FakeSends:
+    """PhoneSends as the copies see it: who has an open phone-sized order for what."""
+
+    def __init__(self) -> None:
+        self.names = {"p": "Pixel", "k": "Kim's phone", "m": "This PC"}
+        self.orders: dict[str, list[tuple[str, str]]] = {}
+        self.withdrawn: list[str] = []
+
+    def phone_names(self) -> dict[str, str]:
+        return self.names
+
+    def copy_orders(self, key: str) -> list[tuple[str, str]]:
+        return list(self.orders.get(key, []))
+
+    async def withdraw_copy(self, key: str) -> None:
+        self.withdrawn.append(key)
+        self.orders.pop(key, None)
+
+
+class ListAndCancelTests(CopiesCase):
+    """The desktop app's list of phone-sized copies, and a manager's Cancel (`?cancel=1`)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.sends = FakeSends()
+        self.pixel = phone("p", "Pixel", manager=False)
+        self.hold = asyncio.Event()  # set: conversions finish
+        self.hold.set()
+        self.started = asyncio.Event()
+
+    async def fake_convert(
+        self, args: Sequence[str], duration: float, progress: Callable[[float], None]
+    ) -> int:
+        self.started.set()
+        if not self.hold.is_set():
+            progress(0.2)
+            self.now += 60
+            progress(0.4)
+            await self.hold.wait()
+        return await super().fake_convert(args, duration, progress)
+
+    async def running(self) -> PhoneCopies:
+        copies = self.copies()
+        copies.use_sends(self.sends)
+        await copies.start()
+        return copies
+
+    async def post(self, copies: PhoneCopies, asker: PairedPhone, key: str = "501", **body: Any) -> Any:
+        request = Request(
+            "POST", "/v1/phone-copies", {}, {"key": key, "kind": "movie", **body}, asker
+        )
+        return await copies.routes()["POST", "/v1/phone-copies"](request)
+
+    async def listed(self, copies: PhoneCopies, asker: PairedPhone | None = None) -> Any:
+        request = Request("GET", "/v1/phone-copies", {}, {}, asker or phone())
+        return await copies.routes()["GET", "/v1/phone-copies"](request)
+
+    async def cancel(
+        self, copies: PhoneCopies, key: str = "501", asker: PairedPhone | None = None
+    ) -> Any:
+        path = f"/v1/phone-copies/{key}"
+        request = Request("DELETE", path, {"key": key, "cancel": "1"}, {}, asker or phone())
+        return await copies.routes()["DELETE", "/v1/phone-copies/{key}"](request)
+
+    async def test_the_list_says_what_is_made_for_whom(self) -> None:
+        self.hold.clear()
+        copies = await self.running()
+        await self.post(copies, self.pixel, title="  Dune \n Part Two ")
+        await self.started.wait()
+        self.sends.orders["601"] = [("k", "Arrival")]
+        copies.make("601")
+
+        reply = await self.listed(copies)
+
+        self.assertEqual(reply.status, 200)
+        first, second = reply.body["copies"]
+        progress = FETCH_SHARE + round(0.4 * (100 - FETCH_SHARE))
+        self.assertEqual(
+            first,
+            {
+                "key": "501", "title": "Dune Part Two", "phones": ["Pixel"],
+                "state": "converting", "progress": progress, "size": None, "message": None,
+                "seconds_left": 90,  # 40% of the converting took 60 s
+            },
+        )  # fmt: skip
+        self.assertEqual(
+            (second["key"], second["title"], second["phones"], second["state"]),
+            ("601", "Arrival", ["Kim's phone"], "waiting"),
+        )
+        self.assertIsNone(second["seconds_left"])
+
+        self.hold.set()
+        await self.made(copies, "501")
+        await self.made(copies, "601")
+        ready = (await self.listed(copies)).body["copies"][0]
+        self.assertEqual(
+            (ready["state"], ready["progress"], ready["size"], ready["seconds_left"]),
+            ("ready", 100, 10, None),
+        )
+
+    async def test_the_list_on_battery_says_it_waits_for_the_charger(self) -> None:
+        with (
+            patch.object(power, "on_battery", lambda: True),
+            patch.object(power, "MAINS_LOOK_S", 0.01),
+        ):
+            copies = await self.running()
+            await self.post(copies, self.pixel)
+            [row] = (await self.listed(copies)).body["copies"]
+        self.assertTrue(row["waits_for_charger"])
+        self.assertEqual(row["message"], "Waits for the charger.")
+        self.assertIsNone(row["title"])
+
+    async def test_only_a_manager_lists_or_cancels(self) -> None:
+        copies = await self.running()
+        await self.post(copies, self.pixel)
+        await self.made(copies)
+
+        listed = await self.listed(copies, self.pixel)
+        cancelled = await self.cancel(copies, asker=self.pixel)
+
+        self.assertEqual((listed.status, listed.body["error"]), (403, "not_manager"))
+        self.assertEqual((cancelled.status, cancelled.body["error"]), (403, "not_manager"))
+        self.assertEqual(copies.state_of("501"), ("ready", 100, None))
+        self.assertEqual(self.sends.withdrawn, [])
+
+    async def test_cancel_stops_it_and_the_phones_next_ask_hears_so(self) -> None:
+        self.hold.clear()
+        copies = await self.running()
+        self.sends.orders["501"] = [("p", "Dune")]
+        await self.post(copies, self.pixel)
+        await self.started.wait()
+
+        reply = await self.cancel(copies)
+
+        self.assertEqual(reply.status, 204)
+        self.assertEqual(self.sends.withdrawn, ["501"])
+        self.assertEqual((await self.listed(copies)).body, {"copies": []})
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["501.cancelled"])
+        told = await self.post(copies, self.pixel)
+        self.assertEqual(
+            (told.status, told.body["state"], told.body["message"]),
+            (200, "failed", "Cancelled on the PC."),
+        )
+        self.assertEqual(self.conversions, [])  # not made after all
+
+    async def test_asked_again_after_hearing_it_starts_anew(self) -> None:
+        copies = await self.running()
+        await self.post(copies, self.pixel)
+        await self.made(copies)
+        await self.cancel(copies)
+
+        first = await self.post(copies, self.pixel)
+        other = await self.post(copies, phone("k", "Kim's phone"))
+        again = await self.post(copies, self.pixel)  # taken along once more
+
+        self.assertEqual((first.body["state"], other.body["state"]), ("failed", "failed"))
+        self.assertEqual(again.body["state"], "waiting")
+        self.assertEqual((await self.made(copies))["state"], "ready")
+        self.assertEqual([p.name for p in self.folder.iterdir()], ["501.mkv"])
+
+    async def test_the_pc_sending_it_again_starts_anew(self) -> None:
+        copies = await self.running()
+        copies.make("501")
+        await self.made(copies)
+        await self.cancel(copies)
+
+        self.assertTrue(copies.make("501"))
+
+        self.assertEqual((await self.made(copies))["state"], "ready")
+        self.assertEqual(len(self.conversions), 2)
+
+    async def test_a_cancel_outlasts_a_restart(self) -> None:
+        copies = await self.running()
+        copies.make("501")
+        await self.made(copies)
+        await self.cancel(copies)
+        await copies.aclose()
+
+        again = await self.running()
+        told = await self.post(again, self.pixel)
+
+        self.assertEqual(
+            (told.body["state"], told.body["message"]), ("failed", "Cancelled on the PC.")
+        )
+        self.assertEqual((await self.listed(again)).body, {"copies": []})
+
+    async def test_cancelling_what_isnt_there_only_drops_the_order(self) -> None:
+        copies = await self.running()
+        self.sends.orders["601"] = [("p", "Arrival")]
+
+        reply = await self.cancel(copies, "601")
+
+        self.assertEqual(reply.status, 204)
+        self.assertEqual(self.sends.withdrawn, ["601"])
+        self.assertIsNone(copies.state_of("601"))
+        self.assertEqual((await self.cancel(copies, "..")).status, 204)
+
+    async def test_the_phones_own_delete_still_just_drops_it(self) -> None:
+        copies = await self.running()
+        await self.post(copies, self.pixel)
+        await self.made(copies)
+
+        dropped = await self.ask(copies, "DELETE", "/v1/phone-copies/501")
+
+        self.assertEqual(dropped.status, 204)
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.assertEqual(self.sends.withdrawn, [])
+        self.assertIsNone(copies.state_of("501"))

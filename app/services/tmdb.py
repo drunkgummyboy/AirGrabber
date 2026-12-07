@@ -22,6 +22,7 @@ from typing import Generic, TypeVar
 import httpx
 from pydantic import ValidationError
 
+from app.health import RECORD
 from app.i18n import t
 from app.models.domain import (
     CastMember,
@@ -508,7 +509,9 @@ class TMDBClient:
             retryable = True
             try:
                 async with self._slots:
-                    response = await self._http.get(url, params=query, headers=headers)
+                    with RECORD.call("tmdb") as call:
+                        response = await self._http.get(url, params=query, headers=headers)
+                        call.status(response.status_code)
             except httpx.TransportError as exc:  # connection failures and timeouts
                 error_name = type(exc).__name__
             except httpx.RequestError as exc:  # e.g. an undecodable body; retrying won't help

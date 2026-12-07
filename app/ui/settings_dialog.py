@@ -486,9 +486,9 @@ def size_text(value: float | None) -> str:
 SEND_REPORT_BUTTON = N_("Send to the developer…")
 SEND_REPORT_TITLE = N_("Send the report to the developer?")
 SEND_REPORT_TEXT = N_(
-    "It holds AirGrabber's logs and its, Windows' and Python's versions, with your Windows user "
-    "name taken out, and what you write below. It is locked so only AirGrabber's developer can "
-    "open it."
+    "It holds AirGrabber's logs, its, Windows' and Python's versions and how well it has been "
+    "running (memory and timings), with your Windows user name taken out, and what you write below. "
+    "It is locked so only AirGrabber's developer can open it."
 )
 SEND_REPORT_NOTE = N_("What went wrong? (optional)")
 SEND_REPORT_CONFIRM = N_("Send")

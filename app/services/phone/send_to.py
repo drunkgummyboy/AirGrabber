@@ -83,6 +83,8 @@ class PhoneSendTo:
                 if state is not None
                 else None
             )
+            if state is not None and self._sends.waits_for_charger(order):
+                body["copy"]["waits_for_charger"] = True
             orders.append(body)
         return Reply(
             200,

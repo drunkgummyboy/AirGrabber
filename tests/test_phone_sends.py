@@ -18,6 +18,7 @@ from app.services.phone.sends import MAX_ITEMS, PhoneSends, read_item
 from app.services.phone.server import Request
 from app.services.plex import PlexClient, PlexError, PlexUnreachable
 from app.ui.phone_contents import (
+    CHARGER_TEXT,
     MADE_TEXT,
     MAKE_FAILED_TEXT,
     NOT_HEARD_TEXT,
@@ -66,6 +67,10 @@ class FakeCopies:
         self.made: list[str] = []
         self.dropped: list[str] = []
         self.states: dict[str, tuple[str, int, str | None]] = {}
+        self.on_battery: set[str] = set()
+
+    def waits_for_charger(self, key: str) -> bool:
+        return key in self.on_battery
 
     def make(self, key: str) -> bool:
         self.made.append(key)
@@ -614,6 +619,20 @@ class PhoneSizedTests(SendsCase):
         await self.sends.cancel(order.id)
         self.assertEqual(self.copies.dropped, ["movie:603"])
 
+    async def test_what_the_copies_list_hears_of_the_orders(self) -> None:
+        await self.sends.send_film(self.alex, FILM_4K, phone_sized=True)
+        await self.sends.send_film(self.kim, FILM_4K, phone_sized=True)
+        await self.sends.send_film(self.alex, FILM)  # as Plex has it: no copy's business
+        self.assertEqual(self.sends.phone_names(), {"a": "Alex's phone", "k": "Kim's phone"})
+        title = self.sends.orders_for("a")[0].title
+        self.assertEqual(self.sends.copy_orders("601"), [("a", title), ("k", title)])
+        self.assertEqual(self.sends.copy_orders("501"), [])
+        await self.sends.withdraw_copy("601")
+        self.assertEqual(self.sends.copy_orders("601"), [])
+        self.assertEqual([o.key for o in self.sends.orders_for("a")], ["501"])
+        self.assertEqual(self.sends.orders_for("k"), ())
+        self.assertEqual(self.copies.dropped, [])  # the cancel itself saw to the copy
+
     async def test_a_restart_makes_what_is_still_wanted(self) -> None:
         await self.sends.send_film(self.alex, FILM_4K, phone_sized=True)
         await self.sends.send_film(self.alex, FILM)
@@ -672,6 +691,10 @@ class PhoneSizedWindowTests(WindowCase):
         self.addCleanup(window.close)
         self.assertEqual(window.rows, ["Arrival | Phone-sized"])
         self.assertIsNotNone(window._look_again)  # looked at again while it is being made
+        self.copies.on_battery.add("601")
+        window.refresh()
+        self.assertEqual(window.rows, [f"Arrival | {CHARGER_TEXT}"])
+        self.copies.on_battery.clear()
         self.copies.states["601"] = ("converting", 40, None)
         window.refresh()
         self.assertEqual(window.rows, ["Arrival | Making it phone-sized 40%"])

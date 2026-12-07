@@ -7,6 +7,8 @@
 - `POST /v1/report/send` (library managers: it sends this PC's logs off the PC): the window's send, one at a time.
   Body `{"note": "…"}`, optional: what the sender says is wrong (a string of at most NOTE_MAX characters; empty or
   missing sends none; anything else is 400), written into the sealed zip as note.txt. Never logged.
+  `"app_health": {…}`, optional (hello's `report_health`; contract part 32): the app's own numbers, written as
+  app-health.json after `health.app_health` kept only the agreed ones; what doesn't fit is dropped, never refused.
   200 `{"sent": true}`; 409 `cannot_send` with the reason; 502 `failed` with ReportDropError's plain sentence.
 - `POST /v1/report/received/open` (the app on this PC only, Windows only): Explorer at the reports folder, as the
   window's "Open the folder" on its status line. 204; 404 `not_found` on a PC that receives none; 409 `failed`
@@ -20,11 +22,12 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from app.i18n import N_, t
+from app.health import app_health
 from app.services.phone.downloads_page import NOT_OPENED_TEXT
 from app.services.phone.pc_settings import here_only, on_windows, windows_only
 from app.services.phone.server import (
@@ -47,7 +50,7 @@ class Drop(Protocol):
 
     def cannot_send(self) -> str | None: ...
 
-    async def send(self, note: str = "") -> None: ...
+    async def send(self, note: str = "", *, from_app: Mapping[str, Any] | None = None) -> None: ...
 
     @property
     def receiving(self) -> bool: ...
@@ -103,7 +106,7 @@ class PhoneReportSend:
             return error_reply(409, "cannot_send", problem)
         async with self._sending:
             try:
-                await self._drop.send(note)
+                await self._drop.send(note, from_app=app_health(request.body.get("app_health")))
             except ReportDropError as exc:  # plain words, no address or path
                 return error_reply(502, "failed", str(exc))
         assert request.phone is not None

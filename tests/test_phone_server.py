@@ -17,6 +17,7 @@ from unittest import mock
 from app.config import AppPaths
 from app.database import Database
 from app.services import SettingsService
+from app.health import Health
 from app.services.phone import server as server_module
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.devices import DeviceStore
@@ -622,6 +623,42 @@ class HandlerTests(ServerCase):
         with mock.patch.object(server_module, "READ_TIMEOUT", 0.1):
             answer = await self._call("GET", "/v1/slow", token=self.token)
         self.assertEqual(answer.status, 200)
+
+
+class HealthTests(ServerCase):
+    """Slow or failed routes go into the health record by their pattern only (health.py)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.seconds = 0.0
+        self.health = Health(clock=lambda: self.seconds)
+        patcher = mock.patch.object(server_module, "RECORD", self.health)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_a_slow_and_a_failed_route_are_counted_without_their_values(self) -> None:
+        async def slow(_request: Request) -> Reply:
+            self.seconds += 3
+            return Reply(200, {"ok": True})
+
+        async def broken(_request: Request) -> Reply:
+            raise RuntimeError("D:/Films/Secret film.mkv")
+
+        await self._start(
+            {("GET", "/v1/slow/{id}"): slow, ("GET", "/v1/broken"): broken, ("GET", "/v1/events"): slow}
+        )
+        await self._call("GET", "/v1/slow/secret-id?q=secret", token=self.token)
+        with self.assertLogs(server_module.log, "ERROR"):
+            await self._call("GET", "/v1/broken", token=self.token)
+        await self._call("GET", "/v1/events", token=self.token)  # waits by design
+        await self._call("GET", "/v1/hello", token=self.token)  # quick and fine
+
+        routes = self.health.as_dict()["routes"]
+
+        self.assertEqual(sorted(routes), ["GET /v1/broken", "GET /v1/slow/{id}"])
+        self.assertEqual(routes["GET /v1/slow/{id}"], {"calls": 1, "slow": 1, "failed": 0, "max_s": 3.0})
+        self.assertEqual(routes["GET /v1/broken"]["failed"], 1)
+        self.assertNotIn("secret", json.dumps(self.health.as_dict()).lower())
 
 
 def bound_port_of(listening: asyncio.Server) -> int:

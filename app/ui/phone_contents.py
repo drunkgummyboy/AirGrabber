@@ -68,6 +68,7 @@ REMOVE_ALL_TEXT = N_("Remove all")
 MAKING_TEXT = N_("Making it phone-sized {percent}%")
 MADE_TEXT = N_("Phone-sized, ready")
 PHONE_SIZED_TEXT = N_("Phone-sized")
+CHARGER_TEXT = N_("Phone-sized, waits for the charger")
 MAKE_FAILED_TEXT = N_("Phone-sized copy failed")
 MAKING_LOOK_MS = 4000  # how often a copy being made is looked at again
 COPYING_COUNT_TEXT = N_("{n} copying")
@@ -129,11 +130,15 @@ def state_text(item: PhoneItem, removing: bool) -> str:
     return size_text(item.size)
 
 
-def copy_text(state: tuple[str, int, str | None] | None, phone_sized: bool) -> tuple[str, bool]:
+def copy_text(
+    state: tuple[str, int, str | None] | None, phone_sized: bool, waits_for_charger: bool = False
+) -> tuple[str, bool]:
     """A waiting order's row: how far this PC is with its phone-sized copy, and whether that
     failed. ("", False) for an order that isn't phone-sized."""
     if not phone_sized:
         return "", False
+    if waits_for_charger:
+        return t(CHARGER_TEXT), False
     if state is None or state[0] == "waiting":
         return t(PHONE_SIZED_TEXT), False
     name, progress, _ = state
@@ -293,7 +298,9 @@ class PhoneContentsWindow(ctk.CTkToplevel):
                     making = copy is not None and copy[0] in ("waiting", "fetching", "converting")
                     if making and self._look_again is None:
                         self._look_again = self.after(MAKING_LOOK_MS, self.refresh)
-                    text, failed = copy_text(copy, order.phone_sized)
+                    text, failed = copy_text(
+                        copy, order.phone_sized, self._sends.waits_for_charger(order)
+                    )
                     row = self._row(
                         row, episode_label(order) if show else item_label(order), text, order.id,
                         t(CANCEL_TEXT), partial(self._cancel, order.id), failed=failed,

@@ -16,6 +16,7 @@ from typing import Literal, TypeVar
 import httpx
 from pydantic import TypeAdapter, ValidationError
 
+from app.health import RECORD
 from app.i18n import t
 from app.models.domain import Episode, Show
 from app.models.tvmaze import (
@@ -145,7 +146,9 @@ class TVMazeClient:
             cause: Exception | None = None
             try:
                 async with self._slots:
-                    response = await self._http.get(url, params=params)
+                    with RECORD.call("tvmaze") as call:
+                        response = await self._http.get(url, params=params)
+                        call.status(response.status_code)
             except httpx.TransportError as exc:  # connection failures and timeouts
                 cause = exc
                 reason = _describe(exc)

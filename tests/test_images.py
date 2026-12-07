@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import io
 import os
+import sys
 import tempfile
 import unittest
 import warnings
@@ -13,11 +14,13 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 from PIL import Image
 
-from app.services.images import MAX_DOWNLOAD_BYTES, ImageCache
+from app.health import Health
+from app.services.images import LIBRARY_FOLDER, MAX_DOWNLOAD_BYTES, ImageCache
 
 POSTER = "https://static.tvmaze.com/uploads/images/medium_portrait/1/1.jpg"
 SIZE = (102, 150)
@@ -316,16 +319,220 @@ class ImageCacheTests(CacheCase):
         expected = sorted(self.cache_file(url, suffix).name for url, suffix in cases.items())
         self.assertEqual(self.stored_files(), expected)
 
-    async def test_prune_deletes_oldest_first(self) -> None:
+
+DAY = 24 * 60 * 60
+NOW = 2_000_000_000.0  # the fake clock's start
+
+
+def cache_name(n: int, suffix: str = ".jpg") -> str:
+    return hashlib.sha1(str(n).encode()).hexdigest() + suffix
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = NOW
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def put(path: Path, days_unused: float) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    when = NOW - days_unused * DAY
+    os.utime(path, (when, when))
+    return path
+
+
+def link_folder(link: Path, target: Path) -> None:
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+class PruneTests(CacheCase):
+    """Posters not used for six months go; everything else stays."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.clock = Clock()
+        self.cache = ImageCache(self.http, self.directory, clock=self.clock)
+
+    async def test_only_posters_unused_for_six_months_go(self) -> None:
+        recent = put(self.directory / cache_name(1), 1)
+        almost = put(self.directory / cache_name(2, ".png"), 182)
+        old = put(self.directory / cache_name(3), 184)
+        ancient = put(self.directory / cache_name(4, ".webp"), 900)
+        self.assertEqual(await self.cache.prune(), 2)
+        self.assertEqual(
+            [path.exists() for path in (recent, almost, old, ancient)], [True, True, False, False]
+        )
+
+    async def test_the_library_pages_posters_are_tidied_too(self) -> None:
+        old = put(self.directory / LIBRARY_FOLDER / cache_name(1), 200)
+        recent = put(self.directory / LIBRARY_FOLDER / cache_name(2), 3)
+        self.assertEqual(await self.cache.prune(), 1)
+        self.assertEqual((old.exists(), recent.exists()), (False, True))
+
+    async def test_nothing_but_the_caches_own_files_goes(self) -> None:
+        stay = [
+            put(self.directory / "my-notes.txt", 900),
+            put(self.directory / "holiday.jpg", 900),
+            put(self.directory / "other" / cache_name(1), 900),  # not a folder of the cache's
+            put(self.directory.parent / cache_name(2), 900),  # beside the poster folder
+        ]
+        self.assertEqual(await self.cache.prune(), 0)
+        self.assertTrue(all(path.exists() for path in stay))
+
+    async def test_a_linked_folder_is_not_followed(self) -> None:
+        outside = put(self.directory.parent / "elsewhere" / cache_name(1), 900)
+        link_folder(self.directory / LIBRARY_FOLDER, outside.parent)
+        self.assertEqual(await self.cache.prune(), 0)
+        self.assertTrue(outside.exists())
+
+    async def test_a_file_being_written_stays_and_an_old_leftover_goes(self) -> None:
+        stem = cache_name(1).removesuffix(".jpg")
+        writing = put(self.directory / f".{stem}-abc123.tmp", 0)
+        leftover = put(self.directory / f".{stem}-zzz999.tmp", 400)
+        self.assertEqual(await self.cache.prune(), 1)
+        self.assertEqual((writing.exists(), leftover.exists()), (True, False))
+
+    async def test_a_file_that_cannot_go_does_not_stop_the_others(self) -> None:
+        held = put(self.directory / cache_name(1), 200)
+        other = put(self.directory / cache_name(2), 200)
+        real = os.unlink
+
+        def refuse_held(path: str) -> None:
+            if os.path.basename(path) == held.name:
+                raise PermissionError("in use")
+            real(path)
+
+        with mock.patch("app.services.images.os.unlink", refuse_held):
+            self.assertEqual(await self.cache.prune(), 1)
+        self.assertEqual((held.exists(), other.exists()), (True, False))
+
+    async def test_a_missing_folder_is_nothing_to_do(self) -> None:
+        self.directory.rmdir()
+        self.assertEqual(await self.cache.prune(), 0)
+
+
+class LastUsedTests(CacheCase):
+    """The file's modified time says when a poster was last used, written at most once a day."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.clock = Clock()
+        self.server.serve(POSTER, encode())
+        self.assertIsNotNone(await self.make_cache().get(POSTER, SIZE))
+        self.path = self.cache_file(POSTER)
+
+    def cache_at_now(self) -> ImageCache:
+        return ImageCache(self.http, self.directory, clock=self.clock)
+
+    def used(self, when: float) -> None:
+        os.utime(self.path, (when, when))
+
+    async def test_reading_marks_the_file_at_most_once_a_day(self) -> None:
+        for read in ("get", "raw"):
+            with self.subTest(read):
+                self.used(NOW - DAY / 2)
+                await self.read(read)
+                self.assertAlmostEqual(self.path.stat().st_mtime, NOW - DAY / 2, delta=1)
+                self.used(NOW - 2 * DAY)
+                await self.read(read)
+                self.assertAlmostEqual(self.path.stat().st_mtime, NOW, delta=1)
+
+    async def read(self, how: str) -> None:
+        cache = self.cache_at_now()
+        if how == "get":
+            self.assertIsNotNone(await cache.get(POSTER, SIZE))
+        else:
+            self.assertIsNotNone(await cache.raw(POSTER))
+
+    async def test_use_from_memory_counts_too(self) -> None:
+        # AirGrabber can stay open for months: a poster only ever read from memory must not look
+        # unused.
+        cache = self.cache_at_now()
+        self.used(NOW)
+        await cache.get(POSTER, SIZE)
+        self.clock.now = NOW + 200 * DAY
+        await cache.get(POSTER, SIZE)
+        self.assertAlmostEqual(self.path.stat().st_mtime, NOW + 200 * DAY, delta=1)
+        self.assertEqual(await cache.prune(), 0)
+        self.used(NOW)  # already marked today: not written again
+        await cache.get(POSTER, SIZE)
+        self.assertAlmostEqual(self.path.stat().st_mtime, NOW, delta=1)
+
+    async def test_a_removed_poster_downloads_again(self) -> None:
+        self.used(NOW - 200 * DAY)
+        cache = self.cache_at_now()
+        self.assertEqual(await cache.prune(), 1)
+        self.server.requests.clear()
+        self.assertIsNotNone(await cache.get(POSTER, SIZE))
+        self.assertEqual(len(self.server.requests), 1)
+        self.assertTrue(self.path.exists())
+
+
+class PruningLoopTests(CacheCase):
+    async def test_it_tidies_at_the_start_and_then_every_day(self) -> None:
+        clock = Clock()
+        cache = ImageCache(self.http, self.directory, clock=clock)
+        first = put(self.directory / cache_name(1), 200)
+        second = put(self.directory / cache_name(2), 182.5)
+        waits: list[float] = []
+
+        class Enough(Exception):
+            pass
+
+        async def sleep(seconds: float) -> None:
+            waits.append(seconds)
+            if len(waits) == 1:
+                self.assertEqual((first.exists(), second.exists()), (False, True))
+                clock.now += seconds
+                return
+            raise Enough
+
+        with self.assertLogs("app.services.images", "INFO") as logs:
+            with self.assertRaises(Enough):
+                await cache.run_pruning(sleep=sleep)
+        self.assertFalse(second.exists())
+        self.assertEqual(waits, [DAY, DAY])
+        self.assertEqual(len(logs.output), 2)
+        for line in logs.output:  # counts only
+            self.assertNotIn(first.stem, line)
+            self.assertNotIn(second.stem, line)
+            self.assertNotIn(str(self.directory), line)
+
+    async def test_a_failed_round_does_not_end_the_loop(self) -> None:
         cache = self.make_cache()
-        mtimes = {"a.jpg": 4_000_000, "b.jpg": 1_000_000, "c.jpg": 3_000_000, "d.jpg": 2_000_000}
-        for name, mtime in mtimes.items():
-            path = self.directory / name
-            path.write_bytes(b"x" * 100)
-            os.utime(path, (mtime, mtime))
-        self.assertEqual(await cache.prune(max_bytes=400), 0)
-        self.assertEqual(await cache.prune(max_bytes=250), 2)
-        self.assertEqual(self.stored_files(), ["a.jpg", "c.jpg"])
+        rounds: list[float] = []
+
+        class Enough(Exception):
+            pass
+
+        async def sleep(seconds: float) -> None:
+            rounds.append(seconds)
+            if len(rounds) == 2:
+                raise Enough
+
+        def broken(*_args: object) -> int:
+            raise PermissionError(13, "denied", str(self.directory))
+
+        record = Health()
+        with mock.patch("app.services.images._prune", broken), mock.patch(
+            "app.services.images.RECORD", record
+        ):
+            with self.assertLogs("app.services.images", "WARNING") as logs:
+                with self.assertRaises(Enough):
+                    await cache.run_pruning(sleep=sleep)
+        self.assertEqual(len(rounds), 2)
+        # Each round is in the health record, like every other background loop's.
+        loop = record.as_dict()["loops"]["poster-prune"]
+        self.assertEqual((loop["runs"], loop["failed"]), (2, 2))
+        self.assertNotIn(str(self.directory), "\n".join(logs.output))
 
 
 class RawTests(CacheCase):

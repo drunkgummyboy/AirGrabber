@@ -31,6 +31,8 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, NamedTuple, ParamSpec
 
+from app import power
+from app.health import RECORD
 from app.database import HistoryRepository, LibraryRepository
 from app.models import (
     CalendarEntry,
@@ -968,10 +970,11 @@ class LibraryService:
         await asyncio.sleep(initial_delay)
         while True:
             try:
-                await self.sync(progress)
+                with RECORD.loop_run("library-sync"):
+                    await self.sync(progress)
             except Exception:
                 log.exception("Library sync failed")
-            await asyncio.sleep(interval.total_seconds())
+            await asyncio.sleep(power.pace(interval.total_seconds()))
 
     # -- shared tasks --------------------------------------------------------------------------
 

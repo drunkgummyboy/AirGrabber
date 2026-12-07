@@ -46,6 +46,8 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from app import power
+from app.health import RECORD
 from app import APP_NAME, __version__
 from app.i18n import N_, t
 
@@ -96,6 +98,7 @@ TOOLS_COMING_TEXT = N_(
     "AirGrabber is still getting its video tools (ffmpeg) for this PC, so try again in a few "
     "minutes."
 )
+TOOLS_ON_BATTERY_TEXT = N_("The video tools are fetched once the laptop is plugged in.")
 TOOLS_NOT_YET_TEXT = N_(
     "AirGrabber couldn't get its video tools (ffmpeg) for this PC yet and tries again by itself, "
     "so try again later."
@@ -351,6 +354,8 @@ class MediaTools:
         (translated)."""
         if blocked():
             return t(BLOCKED_TEXT)
+        if power.on_battery() and not self.busy:
+            return t(TOOLS_ON_BATTERY_TEXT)
         return t(TOOLS_NOT_YET_TEXT if self._failed and not self.busy else TOOLS_COMING_TEXT)
 
     def when_blocked(self, listener: Callable[[], object]) -> Callable[[], None]:
@@ -387,8 +392,10 @@ class MediaTools:
         else:
             log.info("Video tools missing: fetching them")
         while True:
+            await power.wait_for_mains(self._sleep)  # a big fetch: not on battery
             try:
-                await self.ensure()
+                with RECORD.loop_run("media-tools"):
+                    await self.ensure()
             except ToolInstallError:  # its own warning said why, without the address
                 self._failed = True
             except Exception as exc:  # the type only: a message could hold a path

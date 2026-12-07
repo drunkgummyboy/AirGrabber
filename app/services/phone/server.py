@@ -43,6 +43,7 @@ from urllib.parse import parse_qsl, unquote
 
 from app.i18n import N_, t
 from app.models import PairedPhone
+from app.health import RECORD
 from app.services.phone.devices import DeviceStore
 
 log = logging.getLogger(__name__)
@@ -67,6 +68,8 @@ _WARN_EVERY = 60.0  # seconds between warnings about one kind of refused connect
 # No device token: pairing, and the standalone player's Find subtitles for a file from Explorer
 # (play.py: a loopback peer with this run's file-mode secret from this-pc.json).
 _PUBLIC_ROUTES = frozenset({("POST", "/v1/pair"), ("POST", "/v1/play/file/subtitles")})
+# These wait by design, so their length says nothing about AirGrabber's health.
+_WAITING_ROUTES = frozenset({("GET", "/v1/events")})
 # What a Companion can do, said on every request as a comma-separated list
 # (docs/folder-library/2026-11-16-companion-contract.md).
 CAPABILITY_HEADER = "x-companion-can"
@@ -676,7 +679,13 @@ class PhoneServer:
         query = dict(parse_qsl(query_text, keep_blank_values=True)) | path_values
         request = Request(method, path, query, body, phone, headers, local_address, peer_address)
         try:
-            reply = await handler(request)
+            if (method, pattern) in _WAITING_ROUTES:
+                reply = await handler(request)
+            else:
+                with RECORD.route(f"{method} {pattern}") as call:
+                    reply = await handler(request)
+                    if isinstance(reply, Reply):
+                        call.status(reply.status)
             if isinstance(reply, FileReply):
                 return _Answer(file_head(reply), file=reply)
             if isinstance(reply, DataReply):

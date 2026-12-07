@@ -29,7 +29,7 @@ from app.services.given_up import GivenUpService
 from app.services.downloads import DownloadService, GrabError
 from app.services.folder_library.playing import FolderPlaying
 from app.services.folder_library.service import FolderLibraryService
-from app.services.images import ImageCache
+from app.services.images import LIBRARY_FOLDER, ImageCache
 from app.services.library import LibraryService
 from app.services.library_setup import LibrarySetup
 from app.services.report_drop import ReportDrop
@@ -330,7 +330,7 @@ class Services:
         self.plex_library.on_continue_change(self.notices.post_continue_changed)
         self.plex_library.on_page_change(self.notices.post_library_page)
         self.plex_posters = ImageCache(
-            http, paths.posters / "plex", fetch=library_posters(self.plex.poster, images.raw)
+            http, paths.posters / LIBRARY_FOLDER, fetch=library_posters(self.plex.poster, images.raw)
         )
         # ▶ Play in the info windows: Plex's file found as Plex names it (Plex on this PC), in
         # Settings → Folders' folders or through MediaForge's Series / Movies folders (read from
@@ -426,6 +426,7 @@ class Services:
         )
         # Send to phone (the Library page) and each phone's menu of what it holds.
         self.phone_sends = PhoneSends(settings, copies=copies)
+        copies.use_sends(self.phone_sends)  # the desktop app's list of copies, and its Cancel
         # Tools that came after the start: the encoders tried, the waiting copies made.
         self.media_tools.when_fetched(functools.partial(_tools_arrived, copies, self.phone_sends))
         # The folder library for a Companion that knows it, whenever the folders are on (without

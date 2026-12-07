@@ -38,6 +38,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from app import power
 from app.config import AppPaths
 from app.forge.clients.opensubtitles import APP_API_KEY, OpenSubtitlesClient, effective_api_key
 from app.forge.clients.posters import CachedPosters
@@ -573,6 +574,7 @@ class ForgeServices:
     async def _fetch_trailer_tools(self) -> None:
         try:
             if any(preset.options.trailer for preset in await self.presets.list()):
+                await power.wait_for_mains()  # a big fetch: not on battery
                 await self.trailers.install_tools(lambda _step, _fraction: None)
         except ToolInstallError as exc:  # its text is translated and names no address
             log.warning("Couldn't install the trailer tools at the start")

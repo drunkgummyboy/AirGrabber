@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from app import desktop_install, windows_user
+from app import desktop_install, power, windows_user
 from app.player_host import host as player_host
 from app.services import desktop_app, open_with, playback
 from app.services.phone import this_pc
@@ -90,6 +90,11 @@ else:
     HAS_WINDOW = True
 
 __all__ = ["HAS_WINDOW", "REAL_ICONBITMAP", "forget_root"]
+
+
+# This PC's power (app/power.py) is never read: every test is on mains unless it says
+# otherwise, also on a laptop running its suite on battery.
+power._read_status = lambda: None
 
 
 def _refuse_desktop(*_args: Any, **_kwargs: Any) -> None:

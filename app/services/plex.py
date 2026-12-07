@@ -86,8 +86,10 @@ from typing import Any, Literal, NamedTuple
 import httpx
 from pydantic import BaseModel, SecretStr, TypeAdapter, ValidationError
 
+from app import power
 from app import APP_NAME, __version__
 from app.database import PlexRepository
+from app.health import RECORD
 from app.models.plex import (
     LibraryKind,
     PlexConnection,
@@ -525,14 +527,16 @@ class PlexClient:
         error_name = ""
         response: httpx.Response | None = None
         try:
-            response = await self._http.request(
-                method,
-                url,
-                params=params,
-                headers=self._headers(token, headers),
-                timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
-                follow_redirects=False,
-            )
+            with RECORD.call(f"plex.{what}") as call:
+                response = await self._http.request(
+                    method,
+                    url,
+                    params=params,
+                    headers=self._headers(token, headers),
+                    timeout=timeout if timeout is not None else httpx.USE_CLIENT_DEFAULT,
+                    follow_redirects=False,
+                )
+                call.status(response.status_code)
         except httpx.HTTPError as exc:
             error_name = type(exc).__name__
         if response is None:
@@ -1370,10 +1374,11 @@ class PlexService:
         while True:
             if self.connected:
                 try:
-                    await self.check()
+                    with RECORD.loop_run("plex"):
+                        await self.check()
                 except Exception:
                     log.exception("Plex check failed")
-            await self._sleep(interval_s)
+            await self._sleep(power.pace(interval_s))
 
     def check_later(self, delay_s: float) -> None:
         """One check about `delay_s` seconds from now (after a scan: the Library page and the

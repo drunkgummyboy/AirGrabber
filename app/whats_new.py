@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "3.35.0": (
+        N_("On battery AirGrabber saves power: big jobs wait for the charger, and checks run less often."),
+        N_("Send to the developer… also says how well AirGrabber has been running (memory and timings), never what you watch."),
+        N_("Posters you haven't seen for six months are cleared from the cache and come back when needed."),
+    ),
     "3.34.0": (
         N_("Send to the developer… now has a box where you can say what went wrong."),
         N_("Continue watching shows what you watched last first."),

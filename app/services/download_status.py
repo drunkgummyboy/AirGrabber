@@ -73,6 +73,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
+from app import power
+from app.health import RECORD
 from app.database import HistoryRepository
 from app.i18n import t
 from app.models import (
@@ -749,8 +751,8 @@ class DownloadStatusService:
         if self._visible:
             return VISIBLE_INTERVAL_S
         if self.latest is not None and self.latest.in_progress:
-            return BUSY_INTERVAL_S
-        return IDLE_INTERVAL_S
+            return power.pace(BUSY_INTERVAL_S)
+        return power.pace(IDLE_INTERVAL_S)
 
     async def run_periodic(self, *, start_delay_s: float = START_DELAY_S) -> None:
         """Check now and then for as long as AirGrabber runs (MainWindow starts it)."""
@@ -758,7 +760,8 @@ class DownloadStatusService:
         while True:
             self._wake.clear()
             try:
-                await self.check()
+                with RECORD.loop_run("download-status"):
+                    await self.check()
             except Exception:
                 log.exception("Checking the downloads failed")
             await self._sleep(self.interval())

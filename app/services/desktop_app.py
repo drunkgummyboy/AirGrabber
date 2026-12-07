@@ -43,6 +43,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app import power
+from app.health import RECORD
 from app import desktop_install as files
 from app.config import in_image
 from app.i18n import t
@@ -226,7 +228,8 @@ class DesktopAppService:
             try:
                 if self._clock() >= next_check:
                     next_check = self._clock() + CHECK_EVERY_S
-                    await self.check()
+                    with RECORD.loop_run("desktop-app"):
+                        await self.check()
                 await self.restart_if_asked()
             except Exception as exc:  # the type only: a message could hold a path
                 log.warning("The desktop app's check failed (%s)", type(exc).__name__)
@@ -241,7 +244,7 @@ class DesktopAppService:
             return
         await asyncio.to_thread(self._go_back_if_failing)
         await asyncio.to_thread(self._put_in_place, release)
-        if self._wants_fetch(release):
+        if self._wants_fetch(release) and not power.on_battery():  # a big fetch
             try:
                 await self.ensure(release)
             except DesktopFetchError:

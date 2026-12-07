@@ -4,7 +4,9 @@ upload to me", "Locked drop, no accounts").
 Sending (Settings › Updates & backup, "Send to the developer…"): the same report as "Make a report
 file" (app/services/problem_report.py: the logs and about.txt) with the Windows user name taken out
 of every path (`scrub`: C:\\Users\\<name>\\ → C:\\Users\\…\\), and the user's own optional words
-about the problem (`note`, at most NOTE_MAX characters, scrubbed the same way) as note.txt, sealed to the developer's PUBLIC key
+about the problem (`note`, at most NOTE_MAX characters, scrubbed the same way) as note.txt, how well the
+engine ran as health.json (app/health.py: numbers and fixed names only) and, from an app that sends
+it, its own numbers as app-health.json, sealed to the developer's PUBLIC key
 (`seal`: an ephemeral X25519 key per report, HKDF-SHA256, ChaCha20-Poly1305; only the private key
 opens it), and uploaded as an attachment to a fixed ntfy.sh topic (TOPIC). The key and the topic
 are public by design: what lies on the topic is unreadable without the private key. Needs
@@ -37,7 +39,7 @@ import os
 import re
 import secrets
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from importlib.util import find_spec
 from pathlib import Path
@@ -46,6 +48,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from app.i18n import N_, t
+from app.health import RECORD
 from app.services.problem_report import ABOUT_FILE, LOG_FILES, about_text
 
 if TYPE_CHECKING:
@@ -63,6 +66,8 @@ STATE_FILE = "report-drop.json"  # the last message seen (`since`)
 REPORTS_FOLDER = "reports"
 NOTE_FILE = "note.txt"  # in the zip: what the sender wrote about the problem (optional)
 NOTE_MAX = 2000  # characters
+HEALTH_FILE = "health.json"  # in the zip: the engine's own numbers (app/health.py)
+APP_HEALTH_FILE = "app-health.json"  # in the zip: the sending app's numbers, cleaned (health.app_health)
 MAGIC = b"AGR1"  # a sealed report's first bytes (its version)
 INFO = b"AirGrabber report drop v1"
 MAX_BYTES = 14 * 1024 * 1024  # under ntfy.sh's attachment limit (15 MB)
@@ -97,16 +102,27 @@ def scrub(text: str, user: str | None = None) -> str:
 
 
 def build(
-    logs: Path, *, version: str, now: datetime, user: str | None = None, note: str = ""
+    logs: Path,
+    *,
+    version: str,
+    now: datetime,
+    user: str | None = None,
+    note: str = "",
+    health: Mapping[str, Any] | None = None,
+    from_app: Mapping[str, Any] | None = None,
 ) -> bytes:
     """The report as a zip in memory: about.txt, the sender's `note` (note.txt, when there is
-    one: trimmed, cut at NOTE_MAX characters) and the logs there are, each scrubbed. Blocking."""
+    one: trimmed, cut at NOTE_MAX characters), the `health` numbers and the app's (`from_app`),
+    and the logs there are, each scrubbed. Blocking."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         archive.writestr(ABOUT_FILE, about_text(version, now))
         words = note.strip()[:NOTE_MAX].strip()
         if words:
             archive.writestr(NOTE_FILE, scrub(words, user))
+        for file, numbers in ((HEALTH_FILE, health), (APP_HEALTH_FILE, from_app)):
+            if numbers is not None:
+                archive.writestr(file, scrub(json.dumps(numbers, indent=1), user))
         for name in LOG_FILES:
             source = logs / name
             if source.is_file():
@@ -204,7 +220,9 @@ class ReportDrop:
         user: Callable[[], str | None] = windows_user,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         crypto: Callable[[], bool] = available,
+        health: Callable[[], Mapping[str, Any]] = RECORD.as_dict,
     ) -> None:
+        self._health = health
         self._http = http
         self._logs = logs
         self._data = data
@@ -228,17 +246,30 @@ class ReportDrop:
             return t(NOT_SET_UP_TEXT)
         return None
 
-    async def send(self, note: str = "") -> None:
-        """Build, scrub, seal and upload the report, with the sender's optional `note`. Raises
-        ReportDropError (plain words). The note is never logged."""
+    async def send(self, note: str = "", *, from_app: Mapping[str, Any] | None = None) -> None:
+        """Build, scrub, seal and upload the report, with the sender's optional `note` and the
+        sending app's numbers (`from_app`). Raises ReportDropError (plain words). The note is never
+        logged."""
         reason = self.cannot_send()
         if reason is not None:
             raise ReportDropError(reason)
         now = self._now()
         user = self._user()
+        try:
+            health: Mapping[str, Any] | None = self._health()
+        except Exception as exc:  # the report goes without it
+            log.warning("Report: the health numbers couldn't be read (%s)", type(exc).__name__)
+            health = None
         plain = await asyncio.to_thread(
             functools.partial(
-                build, self._logs, version=self._version, now=now, user=user, note=note
+                build,
+                self._logs,
+                version=self._version,
+                now=now,
+                user=user,
+                note=note,
+                health=health,
+                from_app=from_app,
             )
         )
         public = base64.b64decode(self._public_key)
@@ -283,7 +314,8 @@ class ReportDrop:
             return
         while True:
             try:
-                await self.poll_once()
+                with RECORD.loop_run("report-drop"):
+                    await self.poll_once()
             except Exception as exc:  # the type only: a message could hold an address
                 log.warning("Report drop: a poll failed (%s)", type(exc).__name__)
             await self._sleep(POLL_S)

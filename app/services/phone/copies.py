@@ -9,6 +9,13 @@ AirGrabber fetches the film's tallest version from Plex over the home network an
 ready by the time the phone comes home; cancelling that order drops it (`drop`). One job at a time; the files live in AirGrabber's local data folder (`phone-copies`),
 never on a synced drive. A copy nobody touched for STALE_DAYS goes.
 
+The desktop app lists them (`GET /v1/phone-copies`, managers: key, title, the phones that asked or
+were sent it, state, progress, size, message, seconds left while converting) and a manager cancels
+one (`DELETE /v1/phone-copies/<key>?cancel=1`): stopped, its files gone, its Send to phone orders
+withdrawn (`use_sends`). The phone's worker keeps asking, so the cancel stays as a failed job
+("Cancelled on the PC."), kept over a restart by an empty `<key>.cancelled` file and not listed.
+Each phone hears it once; asking again (taken along once more) or being sent it again starts anew.
+
 A folder library film (docs/folder-library/2026-11-16-companion-contract.md) has a video key
 ("movie:603", playing.py's `film_item`) instead of a ratingKey: nothing is fetched, the copy is
 converted straight from the PC's own file that is there now (`local_source`, a stat in a worker
@@ -31,6 +38,10 @@ E-AC-3 640k; subtitles and fonts copied; Matroska out. NVIDIA's decodes and scal
 The others decode and scale (`scale`) on the processor. A card that fails a film falls back to
 the processor's encoder once. A film in Dolby Vision only (no HDR10 picture under it) fails with a
 plain sentence rather than wrong colours.
+
+On a laptop running on its battery a copy not yet started waits for the charger (app/power.py);
+one already being made finishes. Its status then says `waits_for_charger: true` with a plain
+`message`.
 
 ffmpeg and ffprobe come with AirGrabber (app/services/media_tools.py, `AppPaths.forge / "tools" /
 "ffmpeg" / "bin"`): without them, or when nothing encodes, `available` is False and
@@ -55,8 +66,9 @@ import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
+from app import power
 from app.i18n import N_, t
 from app.models.plex import PlexFilmFile
 from app.services.folder_library.playing import canonical_item, parse_item
@@ -76,6 +88,8 @@ from app.services.phone.server import (
     bad_request,
     error_reply,
     file_range,
+    manager_only,
+    not_manager,
 )
 
 if TYPE_CHECKING:
@@ -100,6 +114,8 @@ SOUND_RATE = "640k"
 OUT_BYTES_PER_S = 10_000_000 / 8  # the peak rate: room kept on the disk for the copy
 DISK_MARGIN = 2 * 1024**3
 PROBE_TIMEOUT_S = 30.0
+LEFT_AFTER_S, LEFT_AFTER_SHARE = 5.0, 0.01  # converting this long and far: seconds left are said
+MAX_TITLE = 200  # characters of a title kept for the list
 COPY_TYPE = "video/x-matroska"
 # Send to phone's key rule: a Plex ratingKey or a folder video's key (the copies narrow it to
 # a film's, `_film_key`).
@@ -134,6 +150,8 @@ def _pixels_filter(encoder: Encoder, ten_bit: bool) -> str:
 
 State = Literal["waiting", "fetching", "converting", "ready", "failed"]
 
+WAITS_FOR_CHARGER_TEXT = N_("Waits for the charger.")
+CANCELLED_TEXT = N_("Cancelled on the PC.")
 NOT_POSSIBLE_TEXT = N_("This PC can't make phone-sized copies.")
 NOT_THERE_TEXT = N_("Plex doesn't have this film any more.")
 NOT_THERE_TEXT_FOLDERS = N_("This film isn't in your folders any more.")
@@ -401,6 +419,11 @@ class _Job:
     size: int | None = None
     message: str | None = None
     touched: float = field(default_factory=time.time)
+    title: str | None = None  # as a phone named it; never logged
+    askers: dict[str, None] = field(default_factory=dict)  # phone ids, in the order they asked
+    cancelled: bool = False  # a manager's Cancel: failed, and not listed
+    told: set[str] = field(default_factory=set)  # the phones that heard of the cancel
+    converting_since: float | None = None
 
     def answer(self) -> dict[str, Any]:
         answer: dict[str, Any] = {"key": self.key, "state": self.state, "progress": self.progress}
@@ -408,12 +431,25 @@ class _Job:
             answer["size"] = self.size
         if self.state == "failed" and self.message:
             answer["message"] = self.message
+        if self.state == "waiting" and power.on_battery():
+            answer["waits_for_charger"] = True
+            answer["message"] = t(WAITS_FOR_CHARGER_TEXT)
         return answer
 
 
 Run = Callable[[Sequence[str], float], Awaitable[tuple[int, bytes]]]
 Convert = Callable[[Sequence[str], float, Callable[[float], None]], Awaitable[int]]
 LocalSource = Callable[[str], Awaitable[Path | None]]
+
+
+class Sends(Protocol):
+    """Send to phone as the list and Cancel see it (sends.py)."""
+
+    def phone_names(self) -> dict[str, str]: ...
+
+    def copy_orders(self, key: str) -> list[tuple[str, str]]: ...
+
+    async def withdraw_copy(self, key: str) -> None: ...
 
 
 def _stem(key: str) -> str:
@@ -478,6 +514,11 @@ class PhoneCopies:
         self._ten_bit_encoder: Encoder | None = None  # the first that does 10 bits
         self._missing_text = missing_text
         self._started = False
+        self._sends: Sends | None = None
+
+    def use_sends(self, sends: Sends) -> None:
+        """Send to phone, for the list's phones and titles and what Cancel withdraws."""
+        self._sends = sends
 
     @property
     def available(self) -> bool:
@@ -496,6 +537,7 @@ class PhoneCopies:
 
     def routes(self) -> dict[tuple[str, str], Route]:
         return {
+            ("GET", "/v1/phone-copies"): manager_only(self._list),
             ("POST", "/v1/phone-copies"): self._ask,
             ("GET", "/v1/phone-copies/{key}"): self._status,
             ("GET", "/v1/phone-copies/{key}/file"): self._file,
@@ -589,6 +631,8 @@ class PhoneCopies:
                 self._jobs[key] = _Job(
                     key, "ready", 100, size=stat.st_size, touched=stat.st_mtime
                 )
+            elif rest == "cancelled" and _film_key(key) == key:
+                self._jobs[key] = self._cancelled_job(key, path.stat().st_mtime)
             else:
                 with contextlib.suppress(OSError):
                     await asyncio.to_thread(path.unlink)
@@ -598,7 +642,12 @@ class PhoneCopies:
 
     def make(self, key: str) -> bool:
         """Start a copy of this film (a Plex ratingKey or a folder film's video key) unless there
-        is one: False when this PC can't (`available`) or the key is no film's."""
+        is one: False when this PC can't (`available`) or the key is no film's. One cancelled
+        before is started anew."""
+        film = _film_key(key)
+        old = self._jobs.get(film) if film is not None else None
+        if old is not None and old.cancelled and self.available:
+            self._uncancel(old.key)
         return self._want(key) is not None
 
     def state_of(self, key: str) -> tuple[State, int, str | None] | None:
@@ -607,11 +656,42 @@ class PhoneCopies:
         job = self._jobs.get(film) if film is not None else None
         return None if job is None else (job.state, job.progress, job.message)
 
+    def waits_for_charger(self, key: str) -> bool:
+        """This film's copy isn't started and won't be while the PC runs on its battery."""
+        found = self.state_of(key)
+        return found is not None and found[0] == "waiting" and power.on_battery()
+
     async def drop(self, key: str) -> None:
         """No longer wanted: stopped when it is being made, its files gone."""
         film = _film_key(key)
         if film is not None:
             await self._forget(film)
+
+    async def cancel(self, key: str) -> None:
+        """A manager's Cancel: stopped when it is being made, its files gone, and a failed job
+        left that says so (see the module docstring). Nothing to cancel: nothing happens."""
+        film = _film_key(key)
+        job = self._jobs.get(film) if film is not None else None
+        if film is None or job is None or job.cancelled:
+            return
+        # In place before anything is awaited, so the phone's next ask makes no new copy.
+        left = self._jobs[film] = self._cancelled_job(film, self._clock())
+        await self._stop(film)
+        await asyncio.to_thread(self._remove_files, film)
+        if self._jobs.get(film) is left:
+            with contextlib.suppress(OSError):
+                await asyncio.to_thread(self._marker(film).touch)
+        log.info("Phone-sized copy %s cancelled on the PC", _logged(film))
+
+    def _cancelled_job(self, key: str, touched: float) -> _Job:
+        return _Job(
+            key, "failed", message=t(CANCELLED_TEXT), cancelled=True, touched=touched
+        )
+
+    def _uncancel(self, key: str) -> None:
+        del self._jobs[key]
+        with contextlib.suppress(OSError):
+            self._marker(key).unlink()
 
     def _want(self, wanted: str) -> _Job | None:
         key = _film_key(wanted)
@@ -637,6 +717,14 @@ class PhoneCopies:
             return bad_request()  # only a film's: a Plex ratingKey or "movie:<tmdb>"
         if title is not None and (not isinstance(title, str) or len(title) > 300):
             return bad_request()
+        phone_id = request.phone.id if request.phone is not None else ""
+        film = _film_key(key)
+        old = self._jobs.get(film) if film is not None else None
+        if old is not None and old.cancelled:
+            if phone_id in old.told and self.available:  # heard it: taken along once more
+                self._uncancel(old.key)
+            else:
+                old.told.add(phone_id)
         job = self._want(key)
         if job is None:
             if not self._tools_there():  # on their way (or tried again later)
@@ -644,7 +732,45 @@ class PhoneCopies:
                 text = missing() if missing is not None else t(TOOLS_COMING_TEXT)
                 return error_reply(409, "failed", text)
             return error_reply(409, "failed", t(NOT_POSSIBLE_TEXT))
+        if phone_id:
+            job.askers[phone_id] = None
+        if title:
+            job.title = " ".join(title.split())[:MAX_TITLE] or job.title
         return Reply(200, job.answer())
+
+    async def _list(self, request: Request) -> Reply:
+        """The copies for the desktop app, the first asked first (a cancelled one isn't)."""
+        names = self._sends.phone_names() if self._sends is not None else {}
+        jobs = [job for job in self._jobs.values() if not job.cancelled]
+        return Reply(200, {"copies": [self._row(job, names) for job in jobs]})
+
+    def _row(self, job: _Job, names: dict[str, str]) -> dict[str, Any]:
+        orders = self._sends.copy_orders(job.key) if self._sends is not None else []
+        wanted = dict.fromkeys([*(phone for phone, _ in orders), *job.askers])
+        answer = job.answer()
+        row: dict[str, Any] = {
+            "key": job.key,
+            "title": job.title or next((title for _, title in orders if title), None),
+            "phones": [names[phone] for phone in wanted if phone in names],
+            "state": job.state,
+            "progress": job.progress,
+            "size": answer.get("size"),
+            "message": answer.get("message"),
+            "seconds_left": self._seconds_left(job),
+        }
+        if answer.get("waits_for_charger"):
+            row["waits_for_charger"] = True
+        return row
+
+    def _seconds_left(self, job: _Job) -> int | None:
+        """How long the converting still takes, going by how it went so far."""
+        if job.state != "converting" or job.converting_since is None:
+            return None
+        share = (job.progress - FETCH_SHARE) / (100 - FETCH_SHARE)
+        spent = self._clock() - job.converting_since
+        if share < LEFT_AFTER_SHARE or spent < LEFT_AFTER_S:
+            return None
+        return round(spent * (1 - share) / share)
 
     async def _status(self, request: Request) -> Reply:
         job = self._job(request)
@@ -672,7 +798,14 @@ class PhoneCopies:
 
     async def _drop(self, request: Request) -> Reply:
         film = _film_key(request.query.get("key", ""))
-        if film is not None:
+        if request.query.get("cancel") == "1":  # the desktop app's Cancel, not the phone's own
+            if request.phone is None or not request.phone.manager:
+                return not_manager()
+            if film is not None:
+                await self.cancel(film)
+                if self._sends is not None:
+                    await self._sends.withdraw_copy(film)
+        elif film is not None:
             await self._forget(film)
         return Reply(204, {})
 
@@ -684,21 +817,29 @@ class PhoneCopies:
         """The job gone (stopped when it runs) and its files with it."""
         if self._jobs.pop(key, None) is None:
             return
+        await self._stop(key)
+        await asyncio.to_thread(self._remove_files, key)
+        log.info("Phone-sized copy %s dropped", _logged(key))
+
+    async def _stop(self, key: str) -> None:
+        """The conversion running for `key`, if it is this one's, stopped."""
         current = self._current
         if current is not None and current[0] == key:
             current[1].cancel()
             await asyncio.gather(current[1], return_exceptions=True)
-        await asyncio.to_thread(self._remove_files, key)
-        log.info("Phone-sized copy %s dropped", _logged(key))
 
     # -- the work ------------------------------------------------------------------------------
 
     def _copy(self, key: str) -> Path:
         return self._folder / f"{_stem(key)}.mkv"
 
+    def _marker(self, key: str) -> Path:
+        """The empty file that keeps a cancel over a restart."""
+        return self._folder / f"{_stem(key)}.cancelled"
+
     def _remove_files(self, key: str) -> None:
         stem = _stem(key)
-        for name in (f"{stem}.mkv", f"{stem}.mkv.part", f"{stem}.source"):
+        for name in (f"{stem}.mkv", f"{stem}.mkv.part", f"{stem}.source", f"{stem}.cancelled"):
             with contextlib.suppress(OSError):
                 (self._folder / name).unlink()
 
@@ -718,6 +859,9 @@ class PhoneCopies:
             job = self._jobs.get(key)
             if job is None or job.state != "waiting":
                 continue  # dropped meanwhile
+            await power.wait_for_mains()  # encoding is heavy; one already running finishes
+            if self._jobs.get(key) is not job or job.state != "waiting":
+                continue  # dropped while it waited for the charger
             task = asyncio.create_task(self._make(job), name="phone-copy")
             self._current = (key, task)
             try:
@@ -836,6 +980,7 @@ class PhoneCopies:
                     code,
                 )
                 job.progress = FETCH_SHARE
+            job.converting_since = self._clock()
             code = await self._convert(args, duration, converted)
             if code == 0:
                 break

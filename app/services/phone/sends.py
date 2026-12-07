@@ -229,6 +229,39 @@ class PhoneSends:
             return None
         return self._copies.state_of(order.key)
 
+    def waits_for_charger(self, order: PhoneOrder) -> bool:
+        """A phone-sized order whose copy waits until this PC is plugged in again."""
+        return (
+            order.phone_sized
+            and self._copies is not None
+            and self._copies.waits_for_charger(order.key)
+        )
+
+    # -- what the phone-sized copies ask (copies.py's `Sends`) ---------------------------------
+
+    def phone_names(self) -> dict[str, str]:
+        return {phone.id: phone.name for phone in self._settings.current.phone_devices}
+
+    def copy_orders(self, key: str) -> list[tuple[str, str]]:
+        """(phone id, title) of each open phone-sized order for this film."""
+        return [
+            (order.phone_id, order.title)
+            for order in self._settings.current.phone_orders
+            if order.key == key and order.action == "take" and order.phone_sized
+        ]
+
+    async def withdraw_copy(self, key: str) -> None:
+        """The copy was cancelled on the PC: the orders still waiting for it go."""
+        async with self._lock:
+            orders = self._settings.current.phone_orders
+            kept = tuple(
+                order
+                for order in orders
+                if not (order.key == key and order.action == "take" and order.phone_sized)
+            )
+            if len(kept) != len(orders):
+                await self._settings.update(phone_orders=kept)
+
     # -- what the PC does ----------------------------------------------------------------------
 
     async def send_film(self, phone: PairedPhone, film: PlexTitle, *, phone_sized: bool = False) -> int:

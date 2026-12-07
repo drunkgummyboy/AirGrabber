@@ -90,6 +90,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
 
+from app import power
 from app.forge.core import fsops
 from app.forge.core.activity import ActivityFeed, say_to
 from app.forge.core.duplicates import free_aside, place_problem, quarantine_target
@@ -1238,7 +1239,7 @@ class AutoRenamer:
                     await asyncio.wait_for(self._wake.wait(), pause)
                 except TimeoutError:
                     pass
-                wait = self._interval
+                wait = power.pace(self._interval)
         finally:
             self._next_look_at = None
             self._answer_scan(None)  # stopped in between: nobody keeps waiting

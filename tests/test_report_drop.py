@@ -17,6 +17,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import httpx
 
@@ -86,6 +87,23 @@ class ScrubTests(unittest.TestCase):
             self.assertEqual(len(archive.read("note.txt").decode()), report_drop.NOTE_MAX)
         with zipfile.ZipFile(io.BytesIO(blank)) as archive:
             self.assertNotIn("note.txt", archive.namelist())  # no words: no file
+
+
+    def test_the_health_numbers_go_in_as_their_own_files(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            logs = Path(folder)
+            data = report_drop.build(
+                logs, version="3.34.0", now=NOW, user="Alex",
+                health={"up_s": 5}, from_app={"app": "windows", "memory_mb": 200},
+            )
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(
+                sorted(archive.namelist()), ["about.txt", "app-health.json", "health.json"]
+            )
+            self.assertEqual(json.loads(archive.read("health.json")), {"up_s": 5})
+            self.assertEqual(
+                json.loads(archive.read("app-health.json")), {"app": "windows", "memory_mb": 200}
+            )
 
 
 class SealTests(unittest.TestCase):
@@ -170,6 +188,27 @@ class DropTests(unittest.IsolatedAsyncioTestCase):
             self.http, self.logs, self.data, "3.33.0", topic=TOPIC, base=BASE,
             now=lambda: NOW, user=lambda: "Alex", **extra,
         )
+
+    async def test_the_engines_health_goes_with_what_is_sent(self) -> None:
+        seen: list[bytes] = []
+        drop = self.drop(health=lambda: {"up_s": 7})
+        def keep(plain: bytes, _key: bytes) -> bytes:
+            seen.append(plain)
+            return b"x"
+
+        with patch.object(report_drop, "seal", keep):
+            await drop.send("words", from_app={"app": "windows"})
+        with zipfile.ZipFile(io.BytesIO(seen[0])) as archive:
+            self.assertEqual(json.loads(archive.read("health.json")), {"up_s": 7})
+            self.assertEqual(json.loads(archive.read("app-health.json")), {"app": "windows"})
+
+    async def test_a_health_record_that_fails_never_stops_the_report(self) -> None:
+        def broken() -> dict[str, Any]:
+            raise RuntimeError("no")
+
+        await self.drop(health=broken).send()
+
+        self.assertEqual(self.ntfy.requests[0].method, "PUT")
 
     async def test_sent_sealed_and_received_once(self) -> None:
         with self.assertLogs("app.services.report_drop", logging.INFO) as sent_logs:

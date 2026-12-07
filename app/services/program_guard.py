@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import NamedTuple
 
+from app.health import RECORD
 from app.database import HistoryRepository
 from app.i18n import t
 from app.models import (
@@ -207,7 +208,8 @@ class ProgramGuard:
         while True:
             self._wake.clear()
             try:
-                await self.check_due()
+                with RECORD.loop_run("program-guard"):
+                    await self.check_due()
             except Exception:
                 log.exception("Magnet guard: a check failed")
             await self._sleep(self._next_wait())
