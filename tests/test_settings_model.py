@@ -18,6 +18,7 @@ from pydantic import SecretStr, ValidationError
 from app.database import Database
 from app import windows_user
 from app.models import (
+    CalendarLayout,
     CardSize,
     DownloadMode,
     QualityProfile,
@@ -335,6 +336,24 @@ class NewSettingsDefaultsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(loaded.remote_kind, RemoteKind.SYNOLOGY)
         await db.settings.save(loaded)  # and from then on it is stored
         self.assertIs((await db.settings.load()).remote_kind, RemoteKind.SYNOLOGY)
+
+    async def test_a_new_install_starts_with_the_rolling_week(self) -> None:
+        self.assertIs(Settings().calendar_layout, CalendarLayout.ROLLING)
+        db = await self.database({})
+        self.assertIs((await db.settings.load()).calendar_layout, CalendarLayout.ROLLING)
+
+    async def test_stored_settings_without_a_calendar_view_keep_weeks(self) -> None:
+        db = await self.database(OLD_STORED)
+        loaded = await db.settings.load()
+        self.assertIs(loaded.calendar_layout, CalendarLayout.WEEKS)
+        await db.settings.save(loaded)  # and from then on it is stored
+        self.assertIs((await db.settings.load()).calendar_layout, CalendarLayout.WEEKS)
+
+    async def test_a_stored_calendar_view_stays(self) -> None:
+        for layout in CalendarLayout:
+            with self.subTest(layout=layout):
+                db = await self.database({**OLD_STORED, "calendar_layout": layout.value})
+                self.assertIs((await db.settings.load()).calendar_layout, layout)
 
     async def test_a_stored_program_stays(self) -> None:
         for kind in RemoteKind:

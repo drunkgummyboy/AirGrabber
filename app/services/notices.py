@@ -19,7 +19,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.models import (
     AutoDownloaded,
@@ -28,13 +28,37 @@ from app.models import (
     AutoGaveUp,
     AutoMovieDownloaded,
     AutoMovieGaveUp,
+    ProwlarrSetupResult,
+    Settings,
 )
 from app.services.phone.server import Handler, Reply, Request, bad_request
+from app.update_guard import WentBack
+
+if TYPE_CHECKING:
+    from app.services.program_guard import CaughtProgram
 
 KEEP = 200  # notices kept (this run only)
 WAIT_MAX_S = 25.0  # the longest `GET /v1/events?wait=` waits for a new one
 
 NoticeValue = str | int | None
+
+
+def folder_notices(post: Callable[[str], object], initial: Settings) -> Callable[[Settings], None]:
+    """A SettingsService listener that `post`s "folders" when the library's folder lists or
+    "Count what's in them" changed (from `initial` on), whoever changed them."""
+
+    def listed(settings: Settings) -> tuple[bool, tuple[str, ...], tuple[str, ...]]:
+        return settings.folder_library_on, settings.film_folders, settings.series_folders
+
+    last = [listed(initial)]
+
+    def heard(settings: Settings) -> None:
+        now = listed(settings)
+        if now != last[0]:
+            last[0] = now
+            post("folders")
+
+    return heard
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,11 +122,53 @@ class Notices:
         kind, values = auto_values(event)
         self.post(kind, **values)
 
+    def post_program_caught(self, caught: CaughtProgram) -> None:
+        """A magnet's download held a program and was removed (app/services/program_guard.py).
+        `file_name`: only while the file may still be there ("don't open it, delete it");
+        `again`: 1 when another release is fetched for it."""
+        self.post(
+            "program_caught",
+            title=caught.title,
+            file_may_remain=caught.file_may_remain,
+            file_name=caught.file_name if caught.file_may_remain else None,
+            again=int(caught.entry is not None),
+        )
+
+    def post_went_back(self, went: WentBack) -> None:
+        """The last start went back to an older version (app/update_guard.py): `asked` 1 when the
+        user asked for it, 0 when the newer one didn't start."""
+        self.post("went_back", left=went.left, back=went.back, asked=int(went.asked))
+
+    def post_prowlarr_setup(self, result: ProwlarrSetupResult) -> None:
+        """What the automatic Prowlarr setup at a start did; nothing when it did nothing."""
+        if result.connected or result.added:
+            self.post(
+                "prowlarr_setup",
+                connected=int(result.connected),
+                added=", ".join(result.added),
+            )
+
     def post_shows_changed(self) -> None:
         """Someone's followed shows changed: followed, unfollowed, the switch flipped
         (`LibraryService.on_follows_changed`). No values: never a title or an id; each device
         asks `/v1/shows` again for its own person's."""
         self.post("shows_changed")
+
+    def post_missing_run(self) -> None:
+        """A device's Download missing run started, got an episode further, ended or went
+        (app/services/phone/missing_runs.py). No values: each device reads
+        `/v1/shows/missing-runs` again for its own person's."""
+        self.post("missing_run")
+
+    def post_setup_changed(self) -> None:
+        """The first-start conversation's place moved (app/services/phone/setup.py). No values:
+        a manager's device asks `/v1/setup` again."""
+        self.post("setup_changed")
+
+    def post_away_changed(self) -> None:
+        """"Use it away from home" moved: switched, fetching, signed in, running, expired
+        (app/services/away). No values: a manager's device asks `/v1/away` again."""
+        self.post("away_changed")
 
     def post_plex_changed(self) -> None:
         """What a device started on the Plex page is done: signed in, a code expired, a server
@@ -157,10 +223,20 @@ class Notices:
         values: each device reads `/v1/forge/activity?after=` again."""
         self.post("forge_activity")
 
+    def post_video_tools(self) -> None:
+        """A download of the video tools started, moved or ended (app/services/media_tools.py's
+        `when_changed`, throttled). No values: each device reads `/v1/video-tools` again."""
+        self.post("video_tools")
+
     def post_library_setup(self) -> None:
         """Set up my library's steps changed (app/services/phone/pc_library.py). No values: the
         desktop app reads `/v1/library-setup` again."""
         self.post("library_setup")
+
+    def post_library_changed(self, source: str) -> None:
+        """What `source` ("plex" or "folders") has changed, or the folder lists or counting did:
+        each device reads what shows ✓ marks again. Only the source, never a path or title."""
+        self.post("library_changed", source=source)
 
     def post_library_page(self) -> None:
         """The Library page's Plex cards changed by themselves: films Plex got wrong got TMDB's

@@ -288,6 +288,62 @@ class ListTests(LibraryCase):
         self.assertEqual(video["title"], "Who Is Alive?")
 
 
+class OneListTests(LibraryCase):
+    """In the one list a device merges its own Plex list with these: which Plex has too, and the
+    genres of the others (docs/folder-library/2026-12-10-one-list-contract.md)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.pairs: dict[str, tuple[str, ...]] | None = {"folder:movie:438631": ("3001", "3002")}
+
+        self.asked: list[bool | None] = []
+
+        async def pairs(one_list: bool | None) -> dict[str, tuple[str, ...]] | None:
+            self.asked.append(one_list)  # the device's own "Show my library as"
+            return self.pairs
+
+        self.library = PhoneLibrary(
+            self.settings, self.playing, self.db.library_files, self.db.watch_places,
+            cast(Any, self.discovery), cast(Any, self.tmdb), pairs=pairs,
+        )
+        self.addAsyncCleanup(self.library.aclose)
+        await self.store(
+            (DUNE, ARRIVAL),
+            [
+                film(r"\\nas\films\Dune.mkv", DUNE_ID, "4K", 5_000),
+                film(r"\\nas\films\Arrival.mp4", ARRIVAL_ID, "720p", 1_000),
+            ],
+        )
+
+    async def test_plex_keys_and_the_genres_of_the_others(self) -> None:
+        self.tmdb.english[("movie", ARRIVAL_ID)] = TitleInfo(
+            id=ARRIVAL_ID, genres=("Science Fiction", "Drama")
+        )
+        arrival, dune = (await self.ask(LIST, kind="movie")).body["items"]
+        self.assertEqual((dune["plex_key"], dune["plex_keys"]), ("3001", ["3001", "3002"]))
+        self.assertEqual(dune["genres"], [])  # Plex's own apply to a title it has
+        self.assertEqual((arrival["plex_key"], arrival["plex_keys"]), (None, []))
+        self.assertEqual(arrival["genres"], ["Science Fiction", "Drama"])
+        self.assertEqual(self.tmdb.languages, ["en-US"])
+        await self.ask(LIST, kind="movie")
+        self.assertEqual(len(self.tmdb.languages), 1)  # kept
+
+    async def test_tmdb_not_answering_is_asked_again(self) -> None:
+        arrival, _ = (await self.ask(LIST, kind="movie")).body["items"]
+        self.assertEqual(arrival["genres"], [])
+        self.tmdb.english[("movie", ARRIVAL_ID)] = TitleInfo(id=ARRIVAL_ID, genres=("Drama",))
+        arrival, _ = (await self.ask(LIST, kind="movie")).body["items"]
+        self.assertEqual(arrival["genres"], ["Drama"])
+
+    async def test_two_parts_say_nothing_of_it(self) -> None:
+        self.pairs = None
+        arrival, _ = (await self.ask(LIST, kind="movie")).body["items"]
+        self.assertEqual(self.asked, [None])  # no choice of its own: the PC's
+        self.assertNotIn("plex_key", arrival)
+        self.assertNotIn("genres", arrival)
+        self.assertEqual(self.tmdb.languages, [])
+
+
 class PhoneVideoTests(LibraryCase):
     async def test_a_video_key_gives_its_best_copy_at_the_persons_place(self) -> None:
         await self.store(

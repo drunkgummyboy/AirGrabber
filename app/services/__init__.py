@@ -16,7 +16,7 @@ from app.database import BackupRepository, Database
 from app.forge.runtime import ForgeRuntime
 from app.indexers import default_indexers
 from app.i18n import t
-from app.models import Movie, SearchRequest, Settings, Show
+from app.models import LibraryViewChoice, Movie, SearchRequest, Settings, Show
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
@@ -33,9 +33,14 @@ from app.services.images import LIBRARY_FOLDER, ImageCache
 from app.services.library import LibraryService
 from app.services.library_setup import LibrarySetup
 from app.services.report_drop import ReportDrop
+from app.services.builtin_prowlarr import BuiltInProwlarr
 from app.services.media_tools import MediaTools, tools_folder
-from app.services.notices import Notices
+from app.services.notices import Notices, folder_notices
+from app.services.away.service import AwayService
 from app.services.phone.accounts import PhoneAccounts
+from app.services.phone.away import PhoneAway
+from app.services.phone.setup import PhoneSetup
+from app.services.phone.setup_shows import PhoneSetupShows
 from app.services.phone.backup_page import PhoneBackup
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.now_playing import NowPlaying
@@ -53,7 +58,7 @@ from app.services.phone.pc_settings import (
     on_windows,
 )
 from app.services.phone.copies import FOLDER as COPIES_FOLDER
-from app.services.phone.copies import PhoneCopies
+from app.services.phone.copies import PhoneCopies, poster_finder
 from app.services.phone.download_program import PhoneDownloadProgram
 from app.services.phone.downloads_page import PhoneDownloadsPage, count_notices
 from app.services.phone.downloads import PhoneDownloads
@@ -69,6 +74,7 @@ from app.services.phone.report_send import PhoneReportSend
 from app.services.phone.play_keys import PlayKeys
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.forge_activity import PhoneForgeActivity
+from app.services.phone.forge_extras import PhoneForgeExtras
 from app.services.phone.forge_rows import PhoneForgeRows
 from app.services.phone.forge_sorting import PhoneForgeSorting
 from app.services.phone.forge_run import NoticeThrottle, PhoneForgeRun
@@ -95,6 +101,7 @@ from app.services.phone.shortlist import Shortlist
 from app.services.phone.shows import PhoneShows
 from app.services.phone.shows_tools import PhoneShowsTools
 from app.services.phone.suggestions import Suggestions
+from app.services.phone.way_back import WayBack
 from app.services.local_files import PLACES_FILE, LocalPlaces
 from app.services.problem_report import ProblemReports
 from app.services.server_move import ServerMoveService
@@ -148,6 +155,7 @@ class Services:
 
     __slots__ = (
         "_forge_activity",
+        "_phone_library",
         "playback",
         "local_places",
         "problem_reports",
@@ -177,12 +185,17 @@ class Services:
         "library",
         "media_tools",
         "_stop_blocked_notice",
+        "_tools_notices",
+        "_stop_tools_notice",
         "phone",
         "phone_forge",
         "phone_plex",
         "phone_shows_tools",
+        "away",
+        "builtin_prowlarr",
         "server_control",
         "desktop_app",
+        "way_back",
         "phone_sends",
         "plex",
         "profiles",
@@ -274,6 +287,8 @@ class Services:
         library.on_follows_changed(self.notices.post_shows_changed)
         # The look and page choices changed (the window's or a device's): `looks_changed`.
         settings.subscribe(looks_notices(self.notices.post_looks_changed, settings.current))
+        # Open pages read their ✓ marks again (`library_changed`).
+        settings.subscribe(folder_notices(self.notices.post_library_changed, settings.current))
         # Previews the shows followed on airdates.tv (import goes through library.import_shows).
         self.airdates = AirdatesImportService(AirdatesClient(http), library)
         self.updates = updates
@@ -306,12 +321,17 @@ class Services:
         # start after the main window shows, or MediaForge's page opened earlier).
         self.forge = forge
         # What is in the user's Plex libraries counts as had (Settings → Plex; `run_periodic`
-        # from the UI). A check that changes it reloads the pages, as a library change does.
+        # from the UI). A check that changes it reloads the pages, as a library change does,
+        # and tells the devices.
+        def plex_changed() -> None:
+            library.notify_changed()
+            self.notices.post_library_changed("plex")
+
         self.plex = PlexService(
             PlexClient(http, client_id=lambda: settings.current.plex_client_id),
             db.plex,
             settings,
-            on_change=library.notify_changed,
+            on_change=plex_changed,
         )
         # The folder library's side of ▶ Play (beside Plex or without it): its titles (its own
         # tables, `db.folders`) and files, and where each person left a video (`watch_places`).
@@ -326,7 +346,9 @@ class Services:
             folders=self.folder_playing,
             person=lambda: self.profiles.current_id,
             fixes=FilmFixes(discovery),
+            one_list=lambda: settings.current.library_view is LibraryViewChoice.ONE,
         )
+        settings.subscribe(self.plex_library.settings_changed)
         self.plex_library.on_continue_change(self.notices.post_continue_changed)
         self.plex_library.on_page_change(self.notices.post_library_page)
         self.plex_posters = ImageCache(
@@ -373,6 +395,9 @@ class Services:
         self.folder_library = FolderLibraryService(
             settings, db.library_files, db.folders, tmdb, library, plex=self.plex
         )
+        self.folder_library.on_had_changed = functools.partial(
+            self.notices.post_library_changed, "folders"
+        )
         forge.when_ready(self._forge_ready_for_folders)
         # Set up my library (app/services/library_setup.py): one folder with Downloads, Series and
         # Movies, and the folder lists, MediaForge's sorting and the torrent program's folder set.
@@ -408,11 +433,23 @@ class Services:
         # and a copy without them fetches them in the background after its start (`run` from
         # the UI; app/services/media_tools.py). MediaForge's trailers fetch through it too.
         self.media_tools = MediaTools(tools_folder(paths), http)
+        # AirGrabber's own Prowlarr (app/services/builtin_prowlarr.py): fetched and started in the
+        # background while this PC has none of its own; once it answers, the automatic setup
+        # connects AirGrabber to it and adds the curated sites.
+        self.builtin_prowlarr = BuiltInProwlarr(
+            paths, settings, http, ready=self._builtin_prowlarr_ready
+        )
+        prowlarr_setup.attach_builtin(self.builtin_prowlarr)
+        search.prowlarr_starting(self._builtin_prowlarr_starting)
         # Windows' Smart App Control refusing them: one `video_tools_blocked` notice (the window
         # says it in its status bar too); the features that need them say it themselves.
         self._stop_blocked_notice = self.media_tools.when_blocked(
             functools.partial(self.notices.post, "video_tools_blocked")
         )
+        # A download of them started, moved or ended, whoever asked: `video_tools`, at most one a
+        # second (forge_extras.py).
+        self._tools_notices = NoticeThrottle(self.notices.post_video_tools)
+        self._stop_tools_notice = self.media_tools.when_changed(self._tools_notices.changed)
         # Phone-sized copies of 4K films, made on this PC's graphics card (NVIDIA, Intel, AMD),
         # else its processor, with the video tools' ffmpeg (app/services/phone/copies.py); the
         # phone asks, or Send to phone does. A folder library film's (Downloaded's, beside Plex
@@ -423,6 +460,7 @@ class Services:
             self.media_tools.ffmpeg_bin,
             local_source=functools.partial(_own_file, self.folder_playing),
             missing_text=self.media_tools.missing_text,
+            poster=poster_finder(discovery.movie, self._plex_film),
         )
         # Send to phone (the Library page) and each phone's menu of what it holds.
         self.phone_sends = PhoneSends(settings, copies=copies)
@@ -460,17 +498,25 @@ class Services:
             play_links=play_links,
             probe=cast.quick_probe,  # a play link's codecs, by the video tools' ffprobe
             addresses=this_pcs_addresses,  # a caller on this PC gets the PC's home address
+            pairs=self.plex_library.pairs,  # the one list's: which titles Plex has too
         )
+        self._phone_library = phone_library  # closed in aclose()
         self.phone_forge = PhoneForge(forge, self.profiles)  # closed in aclose()
         # The hidden server's stop / restart for the desktop app on this PC (app/server_mode.py
         # attaches it on a Windows PC's server only).
         self.server_control = ServerControl()
+        # The desktop app's way back to the old window (app/services/phone/way_back.py).
+        self.way_back = WayBack(INSTALL_DIR, self.server_control)
         # The desktop app (stage 5): fetched for the version this release names, put in place
         # while it is closed (app/services/desktop_app.py); an update fetches its own first.
         self.desktop_app = DesktopAppService(http, INSTALL_DIR, paths.root, server_start=start_command)
         self.updates.before_staging = self.desktop_app.fetch_for_update
         # Settings in the app, page 1: Plex's sign-in, server and libraries (closed in aclose()).
-        self.phone_plex = PhonePlex(self.plex, changed=self.notices.post_plex_changed)
+        self.phone_plex = PhonePlex(
+            self.plex,
+            changed=self.notices.post_plex_changed,
+            known_folders=lambda: [*settings.current.series_folders, *settings.current.film_folders],
+        )
         # My shows' tools: check now, the gaps, importing (closed in aclose()).
         self.phone_shows_tools = PhoneShowsTools(
             library,
@@ -485,11 +531,17 @@ class Services:
         # answer without a library too; "Download missing" needs one (`_needs_library`).
         # What the tracking pages hand out is remembered by find, so /v1/follow can follow it again.
         shows = PhoneShows(
-            library, self.download_queue, self.profiles, find.remembering(discovery.show_tmdb_id)
+            library,
+            self.download_queue,
+            self.profiles,
+            find.remembering(discovery.show_tmdb_id),
+            runs_changed=self.notices.post_missing_run,
         )
         # MediaForge's History › Activity for the desktop app; counts its lines once Forge runs.
         self._forge_activity = PhoneForgeActivity(forge)
-        phone_routes: dict[tuple[str, str], Route] = {
+        # Browsing and downloading answer without a library too (2026-12-11), as the window's
+        # calendar, search and title pages do; what is about what's had stays below.
+        browse_routes: dict[tuple[str, str], Route] = {
             **ComingUp(
                 library,
                 self.watchlist,
@@ -518,10 +570,6 @@ class Services:
                 # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
                 given_up=self.given_up.listing,
             ).routes(),
-            **suggestions.routes(),
-            **find.routes(),
-            # The window's Library page and Continue watching (library_page.py), for the desktop app.
-            **PhoneLibraryPage(self.plex_library, self.profiles).routes(),
             # The actor page: a person's films and series, listed (and found) as find's results.
             **PhonePerson(find, discovery, self.profiles).routes(),
             # The title page: any TMDB film's or series' details, as find's result (and found).
@@ -534,26 +582,17 @@ class Services:
                 # A film TMDB deleted that is on the person's list: its saved copy (title.py).
                 stored_film=on_list(self.watchlist),
             ).routes(),
+            **FilmSeries(discovery.film_series).routes(),
+        }
+        phone_routes: dict[tuple[str, str], Route] = {
+            **suggestions.routes(),
+            # The window's Library page and Continue watching (library_page.py), for the desktop app.
+            **PhoneLibraryPage(self.plex_library, self.profiles).routes(),
             **shortlist.routes(),
             **self.phone_sends.routes(),
             # Send to phone for another phone, and what's on it (a manager's device).
             **PhoneSendTo(settings, self.phone_sends, self.plex, self.folder_playing).routes(),
-            **self.phone_forge.routes(),
-            # MediaForge's pages: move what waits, add files, the rules, History and Undo.
-            **PhoneForgePages(forge).routes(),
-            # CC ▾, Leave it alone ▾ and the preset card (forge_more.py), for the desktop app.
-            **PhoneForgeMore(forge).routes(),
-            # MediaForge's progress dock on every page (forge_run.py), for the desktop app.
-            **PhoneForgeRun(forge).routes(),
-            # MediaForge's queue as the window's bands (forge_rows.py), for the desktop app.
-            **PhoneForgeRows(forge).routes(),
-            # MediaForge's History › Activity lines (forge_activity.py), for the desktop app.
-            **self._forge_activity.routes(),
-            # Settings › Sorting's Ignored and AirGrabber's downloads boxes (forge_sorting.py).
-            **PhoneForgeSorting(forge).routes(),
-            **FilmSeries(discovery.film_series).routes(),
             **phone_library.routes(),
-            **self.notices.routes(),
             **shows.missing_routes(),
         }
         phone_routes = {**phone_routes, **copies.routes(), **cast.routes(), **playing.routes()}
@@ -598,6 +637,39 @@ class Services:
             # A row's show's TMDB id (what opens its window), remembered for find's routes.
             tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
         )
+        phone_away = PhoneAway(lambda: self.away)
+        # The first-start conversation's place, what is found on this PC, sorting as one answer.
+        phone_setup = PhoneSetup(
+            settings,
+            changed=self.notices.post_setup_changed,
+            forge=forge,
+            plex_signed_in=lambda: self.plex.connected,
+            has_library=lambda: self.phone.has_library,
+            phone_on=lambda: self.phone.on,
+            torrent=torrent_app_routes.state,
+        )
+        # The first start's "First shows", from TVMaze alone (setup_shows.py).
+        setup_shows = PhoneSetupShows(library, self.profiles)
+        # MediaForge needs no library, as in the window: its pages answer without one too.
+        forge_routes: dict[tuple[str, str], Route] = {
+            **self.phone_forge.routes(),
+            # MediaForge's pages: move what waits, add files, the rules, History and Undo.
+            **PhoneForgePages(forge).routes(),
+            # CC ▾, Leave it alone ▾ and the preset card (forge_more.py), for the desktop app.
+            **PhoneForgeMore(forge).routes(),
+            # MediaForge's progress dock on every page (forge_run.py), for the desktop app.
+            **PhoneForgeRun(forge).routes(),
+            # MediaForge's queue as the window's bands (forge_rows.py), for the desktop app.
+            **PhoneForgeRows(forge).routes(),
+            # MediaForge's History › Activity lines (forge_activity.py), for the desktop app.
+            **self._forge_activity.routes(),
+            # Settings › Sorting's Ignored and AirGrabber's downloads boxes (forge_sorting.py).
+            **PhoneForgeSorting(forge).routes(),
+            # Look for new downloads now, the rule editor's preview, the video tools' question.
+            **PhoneForgeExtras(forge).routes(),
+        }
+        # `/v1/settings`, filled once the service is there (below): read at a start.
+        settings_routes: dict[tuple[str, str], Route] = {}
         self.phone = PhoneService(
             settings,
             paths,
@@ -605,15 +677,21 @@ class Services:
             plex_servers=lambda: self.plex.known_servers,
             routes_factory=lambda: phone_routes,
             # My shows and Settings' pages answer without a library too: the Plex page is how
-            # a fresh server gets one.
+            # a fresh server gets one. So do the first start's: Settings, following a show and
+            # what AirGrabber says it did (`/v1/events`).
             library_free_routes=lambda: {
                 **shows.library_free_routes(),
+                **find.routes(),
+                **browse_routes,
+                **settings_routes,
+                **self.notices.routes(),
                 **self.phone_plex.routes(),
                 **search_sites.routes(),
                 **phone_folders.routes(),
                 **download_program.routes(),
                 **downloads_page.routes(),
                 **self.server_control.routes(),
+                **self.way_back.routes(),
                 **PhonePeople(self.profiles).routes(),
                 **PhoneWatchlist(
                     self.watchlist,
@@ -638,6 +716,10 @@ class Services:
                     self.updates, settings, self.server_control, lambda: self.phone.run_mode
                 ).routes(),
                 **PhoneAccounts(settings, discovery, forge).routes(),
+                **phone_away.routes(),
+                **phone_setup.routes(),
+                **setup_shows.routes(),
+                **forge_routes,
                 **PhoneBackup(self.backup).routes(),
                 **self.phone_shows_tools.routes(),
                 **PhoneReport(paths.logs, paths.root, __version__).routes(),
@@ -687,8 +769,21 @@ class Services:
         # at once (127.0.0.1, this-pc.json), no restart needed.
         self.desktop_app.on_marked = self.phone.desktop_app_marked
         self.phone.desktop_update = self.desktop_app.hello
+        self.phone.way_back = self.way_back.hello
         phone_settings = PhoneSettings(settings, self.profiles, self.phone.change_phone)
-        phone_routes.update(phone_settings.routes())
+        settings_routes.update(phone_settings.routes())
+        # "Use it away from home" (app/services/away): the helper on the person's own Tailscale
+        # network; it reaches the phone server through the server's ingress door.
+        self.away = AwayService(
+            settings,
+            paths,
+            http,
+            ingress=self.phone.open_ingress,
+            changed=self.notices.post_away_changed,
+        )
+        self.phone.away_hello = phone_away.hello
+        self.phone.setup_hello = phone_setup.hello
+        self.phone.away_hosts = self.away.hosts
 
     @classmethod
     async def create(cls, paths: AppPaths) -> Services:
@@ -804,19 +899,37 @@ class Services:
 
     async def aclose(self) -> None:
         self._stop_blocked_notice()
+        self._stop_tools_notice()
+        self._tools_notices.close()
         try:
             # What still waits (or runs) is written down for the next start.
             await self.download_queue.aclose()
+            await self.away.aclose()  # its helper stops before the door it comes in by
+            await self.builtin_prowlarr.aclose()  # its Prowlarr ends with AirGrabber
             await self.phone.aclose()  # no phone is answered from here on
         finally:
             try:
                 await self.phone_forge.aclose()  # its background reads stop waiting, whatever failed
             finally:
                 try:
+                    await self._phone_library.aclose()  # the one list's genre lookups
                     await self.phone_plex.aclose()  # a code waited for, a check it started
                     await self.phone_shows_tools.aclose()  # a check now, an import
                 finally:
                     await self._close_the_rest()
+
+    def _builtin_prowlarr_starting(self) -> bool:
+        """The connected Prowlarr is AirGrabber's own and it isn't answering yet (after a start):
+        searches leave it out meanwhile, so no search waits for it."""
+        if self.builtin_prowlarr.status().state not in ("getting", "starting"):
+            return False
+        local = self.builtin_prowlarr.local()
+        return local is not None and self.settings.current.prowlarr_url.strip().rstrip("/") == local.base_url
+
+    async def _builtin_prowlarr_ready(self) -> None:
+        """AirGrabber's own Prowlarr answers: connect to it and add the sites (the start's setup
+        found no config yet)."""
+        self.notices.post_prowlarr_setup(await self.prowlarr_setup.run())
 
     async def _close_the_rest(self) -> None:
         try:

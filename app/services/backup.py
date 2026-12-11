@@ -101,12 +101,14 @@ MACHINE_SECRETS: frozenset[str] = frozenset({"plex_token", "plex_server_token"})
 MACHINE_FIELDS: frozenset[str] = frozenset(
     {
         "setup_done",  # the welcome ran on this PC
+        "setup_state",  # where the first-start conversation is (`/v1/setup`)
         "get_started_shown",  # "Let's get started" opened by itself on this PC
         "last_run_version",  # the "Updated to v…" notice
         "store_python_told",  # the Microsoft Store's Python, said once on this PC
         "tray_notice_shown",
         "start_with_windows",  # mirrors the Startup-folder shortcut on this PC
         "prowlarr_seeded_url",  # the Prowlarr on this PC that got AirGrabber's sites
+        "prowlarr_builtin",  # whether this PC runs AirGrabber's own Prowlarr
         "current_profile",  # who is selected on this PC (the people themselves are in it)
         "recent_searches",  # what was searched on this PC
         "auto_paused_until",  # the tray menu's pause, on this PC
@@ -134,6 +136,11 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "phone_contents",
         # This PC's background work moved to a server ("Move to a server…").
         "client_only",
+        # This PC's own node on the person's Tailscale network (app/services/away).
+        "away_on",
+        "away_signed_in",
+        "away_connected",
+        "away_firewall",
     }
 )
 # Where downloads go: kept as on this PC when either PC uses its own qBittorrent that AirGrabber

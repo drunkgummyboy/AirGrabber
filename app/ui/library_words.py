@@ -20,12 +20,21 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Literal
 
 from app.i18n import N_, t
+from app.models import LibraryViewChoice
 from app.services.library_source import IN_LIBRARY_TEXT, folders_on, folders_only
 from app.ui.missing_control import DOWNLOADED_TIP, PLEX_TIP
 
 if TYPE_CHECKING:
     from app.models.folder_library import FolderLibraryStatus
     from app.services.settings import SettingsService
+
+# "Show my library as" (the Library page's header and Settings → Pages, only with both Plex and
+# the folders; docs/folder-library/2026-12-10-one-list-contract.md).
+LIBRARY_VIEW_TITLE = N_("Show my library as")
+LIBRARY_VIEW_NAMES: dict[LibraryViewChoice, str] = {
+    LibraryViewChoice.TWO: N_("Two parts"),
+    LibraryViewChoice.ONE: N_("One list"),
+}
 
 CANT_REACH_TEXT = N_("Can't reach {folder}: what was found there last time still counts.")
 SLOW_TEXT = N_(

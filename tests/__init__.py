@@ -107,3 +107,5 @@ def _refuse_desktop(*_args: Any, **_kwargs: Any) -> None:
 desktop_install.start_detached = _refuse_desktop
 desktop_app._write_registry = _refuse_desktop
 desktop_app._read_registry = lambda name: None
+desktop_install._read_value = lambda name: None
+desktop_install._delete_value = _refuse_desktop

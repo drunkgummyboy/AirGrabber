@@ -7,12 +7,23 @@
 <install>\\.skipped-desktop       a version that never got going (never swapped in again)
 <data>\\desktop-restart           the app's Restart for an update: {"window": true|false}
 <data>\\desktop-starts            the app's own start count: {"version", "count"}
+<install>\\.use-window            there: the old window was chosen (the way back,
+                                 docs/companion/2026-12-11-way-back-contract.md)
 ```
 
 The desktop app holds the mutex `Local\\AirGrabberDesktop-<id>` while it runs, `<id>` as the standalone
 player's (app/player_host/running.py): the first 16 hex digits of the SHA-256 of the install folder
 (`ntpath.normcase(ntpath.abspath(…))`, UTF-8). Its files are only ever swapped while that mutex is free.
 A development copy (a folder with tests/) is never touched.
+
+The app is opened only where it can work, and never leaves a PC with nothing:
+
+- not on the Microsoft Store's Python (`present` is False there: no this-pc.json, so it couldn't connect);
+- after a go-back to a version that names no app, `set_aside` renames its exe, which is all that version
+  looks for; the next update puts a new app in place as usual;
+- an app that can't be started, ends with an error before reaching AirGrabber, or failed two starts with no
+  earlier app to put back: `fall_back_to_window` writes `.use-window` with "failed <version>"; the next
+  app put in place takes that note away (the user's own choice, an empty file, stays).
 
 Standard library only: main.py swaps a waiting version in before the package check, so the very
 first start after an update already opens the new app. Nothing here raises (OSError is logged as
@@ -28,9 +39,11 @@ import logging
 import ntpath
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from app.config import store_python
 from app.update_guard import is_development_copy, remove_tree, rename
 
 log = logging.getLogger(__name__)
@@ -45,6 +58,9 @@ READY_FILE = "ready"
 NEW_DIR = "new"
 RESTART_FILE = "desktop-restart"  # in the data folder
 STARTS_FILE = "desktop-starts"  # in the data folder
+WINDOW_FILE = ".use-window"  # in the install folder
+REGISTRY_KEY = r"Software\AirGrabber"  # under HKEY_CURRENT_USER
+DESKTOP_APP_VALUE = "DesktopApp"
 MUTEX_PREFIX = "Local\\AirGrabberDesktop-"
 MAX_FAILED_STARTS = 2  # the app's starts that never reached the server's hello
 _SYNCHRONIZE = 0x00100000
@@ -52,6 +68,10 @@ _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _DETACHED: int = getattr(subprocess, "DETACHED_PROCESS", 0)
 _DUTCH = 0x13  # LANG_DUTCH, the primary language of a Windows LANGID
 _LEFT = "left"  # in STAGING_DIR while two folders change places
+ASIDE_NAME = "AirGrabber.exe.set-aside"  # the exe after a go-back to a version without the app
+RELEASE_FILE = Path("app") / "desktop_release.json"  # there: this version names a desktop app
+START_WATCH_S = 30.0  # a start that ends with an error within this, without reaching AirGrabber, failed
+_FAILED = "failed"  # `.use-window` written because the app didn't work, not chosen by the user
 
 
 def folder_id(install_dir: Path) -> str:
@@ -84,8 +104,9 @@ def exe(install_dir: Path) -> Path:
 
 
 def present(install_dir: Path) -> bool:
-    """The desktop app is in this install (main.py then opens it instead of the window)."""
-    return not is_development_copy(install_dir) and exe(install_dir).is_file()
+    """The desktop app is in this install and can work here (main.py then opens it instead of the
+    window)."""
+    return not is_development_copy(install_dir) and not store_python() and exe(install_dir).is_file()
 
 
 def installed_version(install_dir: Path) -> str | None:
@@ -122,6 +143,169 @@ def _read(path: Path) -> str | None:
         return None
 
 
+# -- the old window or the app (the way back) ---------------------------------------------------
+
+
+def window_chosen(install_dir: Path) -> bool:
+    return (install_dir / WINDOW_FILE).is_file()
+
+
+def opens_app(install_dir: Path) -> bool:
+    """The desktop app is here and the old window wasn't chosen."""
+    return present(install_dir) and not window_chosen(install_dir)
+
+
+def choose_window(install_dir: Path, window: bool) -> bool:
+    """The old window (`window`) or the app from the next start on. Updates and reinstalls keep
+    it. False when it couldn't be saved (nothing changed then)."""
+    try:
+        if window:
+            (install_dir / WINDOW_FILE).write_text("", encoding="utf-8")
+        else:
+            (install_dir / WINDOW_FILE).unlink(missing_ok=True)
+    except OSError as exc:
+        log.warning("The choice of the window or the app wasn't saved (%s)", type(exc).__name__)
+        return False
+    log.info("Chosen from now on: %s", "the old window" if window else "the app")
+    return True
+
+
+def forget_app_mark(
+    install_dir: Path,
+    *,
+    read: Callable[[str], str | None] | None = None,
+    delete: Callable[[str], None] | None = None,
+) -> bool:
+    """Remove the registry's `DesktopApp` when it names this install's app (another install's
+    stays). True when removed. Never raises."""
+    try:
+        value = (read or _read_value)(DESKTOP_APP_VALUE)
+        mine = ntpath.normcase(ntpath.normpath(str(exe(install_dir))))
+        if not value or ntpath.normcase(ntpath.normpath(value)) != mine:
+            return False
+        (delete or _delete_value)(DESKTOP_APP_VALUE)
+    except OSError as exc:
+        log.warning("The registry's %s couldn't be removed (%s)", DESKTOP_APP_VALUE, type(exc).__name__)
+        return False
+    log.info("The registry's %s was removed for the old window", DESKTOP_APP_VALUE)
+    return True
+
+
+# -- an app that doesn't work here, or that the version gone back to doesn't know -------------------
+
+
+def set_aside(install_dir: Path, *, forget: Callable[[Path], object] | None = None) -> bool:
+    """After a go-back: when the version now in place names no desktop app, it must open its window
+    again, but it opens the app whenever the exe is there. So the exe is renamed (Windows allows that
+    while it runs) and no new one is left waiting. True when that was done. Never raises."""
+    try:
+        if is_development_copy(install_dir) or (install_dir / RELEASE_FILE).is_file():
+            return False
+        remove_tree(install_dir / STAGING_DIR)  # that version's start would put it in place
+        target = exe(install_dir)
+        if not target.is_file():
+            return False
+        aside = target.with_name(ASIDE_NAME)
+        with contextlib.suppress(OSError):
+            aside.unlink(missing_ok=True)
+        rename(target, aside)
+        (forget or forget_app_mark)(install_dir)
+    except OSError as exc:
+        log.warning("The desktop app couldn't be set aside (%s)", type(exc).__name__)
+        return False
+    log.info("The desktop app is set aside: this version has its own window")
+    return True
+
+
+def failed_before(install_dir: Path, data_dir: Path, *, running: bool | None = None) -> str | None:
+    """The app's version when its last two starts never got going and there is no earlier app to
+    put back (the server does that where there is one). None otherwise."""
+    version = installed_version(install_dir)
+    if version is None or previous_version(install_dir) is not None:
+        return None
+    if failed_starts(data_dir, version) < MAX_FAILED_STARTS:
+        return None
+    if is_running(install_dir) if running is None else running:
+        return None
+    return version
+
+
+def fall_back_to_window(install_dir: Path, data_dir: Path, version: str | None) -> bool:
+    """The app doesn't work here: the old window until a newer app is put in place, or until the
+    user asks for the app again. False when that couldn't be saved."""
+    try:
+        (install_dir / WINDOW_FILE).write_text(f"{_FAILED} {version or ''}", encoding="utf-8")
+    except OSError as exc:
+        log.warning("The old window couldn't be chosen (%s)", type(exc).__name__)
+        return False
+    forget_starts(data_dir)  # asking for the app again is a fresh try
+    forget_app_mark(install_dir)
+    log.info("The old window from now on: the desktop app didn't get going")
+    return True
+
+
+def gives_up(
+    process: object,
+    install_dir: Path,
+    data_dir: Path,
+    version: str | None,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+    running: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Watch the app just started (what `start_detached` returned), START_WATCH_S at most: True when
+    it ended with an error without having reached AirGrabber, and no other copy of it runs."""
+    poll = getattr(process, "poll", None)
+    if poll is None:
+        return False
+    since = time.time()
+    deadline = clock() + START_WATCH_S
+    while (code := poll()) is None:
+        if clock() >= deadline:
+            return False
+        sleep(0.5)
+    if not isinstance(code, int) or code == 0:
+        return False
+    if (running or is_running)(install_dir):
+        return False
+    return not _reached_since(data_dir, version, since)
+
+
+def _reached_since(data_dir: Path, version: str | None, since: float) -> bool:
+    """The app wrote that a start of `version` reached AirGrabber, after `since`."""
+    try:
+        if (data_dir / STARTS_FILE).stat().st_mtime < since - 2:  # the file system's own clock
+            return False
+        data = json.loads((data_dir / STARTS_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("version") == version and data.get("count") == 0
+
+
+def _read_value(name: str) -> str | None:
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as handle:
+            value, _kind = winreg.QueryValueEx(handle, name)
+    except FileNotFoundError:
+        return None
+    return value if isinstance(value, str) else None
+
+
+def _delete_value(name: str) -> None:
+    if sys.platform != "win32":
+        return
+    import winreg
+
+    key = winreg.HKEY_CURRENT_USER
+    with winreg.OpenKey(key, REGISTRY_KEY, 0, winreg.KEY_SET_VALUE) as handle:
+        winreg.DeleteValue(handle, name)
+
+
 # -- changing places (only while the app is closed) ---------------------------------------------
 
 
@@ -139,6 +323,8 @@ def swap_in(install_dir: Path, *, running: bool | None = None) -> str | None:
         if not _change(install_dir, staging / NEW_DIR, keep_previous=True):
             return None
         remove_tree(staging)
+        if (_read(install_dir / WINDOW_FILE) or "").startswith(_FAILED):
+            (install_dir / WINDOW_FILE).unlink(missing_ok=True)  # the new app gets its turn
         log.info("The desktop app %s is in place", staged)
         return staged
     except Exception:
@@ -209,9 +395,10 @@ def skip(install_dir: Path, version: str) -> None:
 # -- starting things ------------------------------------------------------------------------------
 
 
-def start_detached(command: Sequence[str], folder: Path) -> None:
-    """Start `command` on its own (no console, nothing inherited), in `folder`. Raises OSError."""
-    subprocess.Popen(  # our own programs, fixed arguments
+def start_detached(command: Sequence[str], folder: Path) -> object:
+    """Start `command` on its own (no console, nothing inherited), in `folder`. Returns the process
+    (for `gives_up`). Raises OSError."""
+    return subprocess.Popen(  # our own programs, fixed arguments
         list(command),
         cwd=folder,
         creationflags=_DETACHED | _NO_WINDOW,

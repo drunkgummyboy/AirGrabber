@@ -210,14 +210,20 @@ class Play:
         """A film's video (or a show's episodes, `next_up`) is still being read."""
         return self._task is not None and not self._task.done()
 
-    def film(self, title: PlexTitle) -> None:
-        """Play a film at once (a second click while Plex is asked does nothing)."""
+    def film(self, title: PlexTitle, *, both: bool = False) -> None:
+        """Play a film at once (a second click while Plex is asked does nothing). `both`: the
+        one list's card of a film in Plex and in the folders: the folders' copy plays, Plex's
+        when that file isn't there."""
         if self.busy:
             return
         self._report(t(FINDING_TEXT, name=title.title), None)
-        self._task = spawn(self._film(title), name="play")
+        self._task = spawn(self._film(title, both=both), name="play")
 
-    async def _film(self, title: PlexTitle, *, ask_resume: bool = True) -> None:
+    async def _film(
+        self, title: PlexTitle, *, ask_resume: bool = True, both: bool = False
+    ) -> None:
+        if both:
+            title = await self._playback.film(title.tmdb_id, title.imdb_id) or title
         found = await self._playback.film_video(title)
         if isinstance(found, PlayOutcome):
             self._report(found.text, STATUS_MS)

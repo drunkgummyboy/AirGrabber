@@ -22,14 +22,19 @@ from app.models import (
     Episode,
     GrabTarget,
     MediaType,
+    GrabOutcome,
+    GrabResult,
     PairedPhone,
     ProfileColour,
     QueueKey,
+    QuickDownloadResult,
+    SearchRequest,
     Show,
 )
 from app.models.plex import PlexScan
 from app.services import Services
 from app.services.download_queue import DownloadQueue, QueuedDownload
+from app.services.downloads import GrabError
 from app.services.library import LibraryService
 from app.services.missing import MAX_PER_RUN
 from app.services.notices import Notices
@@ -307,6 +312,36 @@ class SwitchTests(ShowsCase):
         self.assertFalse(entry.auto_download)
 
 
+class ViewerTests(ShowsCase):
+    """A viewer's phone (not a library manager's) may look and download, not change what is followed."""
+
+    def viewer(self) -> PairedPhone:
+        return self.phone_of(self.person).model_copy(update={"manager": False})
+
+    async def test_changing_what_is_followed_is_for_managers(self) -> None:
+        await self.follow_severance()
+        for method, path, body in (
+            ("PATCH", f"/v1/shows/{TMDB_SEVERANCE}", {"auto_download": True}),
+            ("DELETE", f"/v1/shows/{TMDB_SEVERANCE}", None),
+            ("POST", f"/v1/shows/{TMDB_SEVERANCE}/undo", None),
+        ):
+            with self.subTest(method=method, path=path):
+                reply = await self.ask(method, path, body, self.viewer())
+                self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        [entry] = await self.library.tracked(profile_id=self.person)
+        self.assertFalse(entry.auto_download)
+        self.assertEqual(len(await self.listed()), 1)
+
+    async def test_a_viewer_still_sees_the_list_and_may_download_missing(self) -> None:
+        await self.follow_severance()
+        await self.plex_connected()
+        self.assertEqual(len(await self.listed(self.viewer())), 1)
+        reply = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/missing", None, self.viewer())
+        self.assertEqual((reply.status, reply.body), (200, {"queued": 2, "left": 0}))
+        stop = await self.ask("DELETE", f"/v1/shows/{TMDB_SEVERANCE}/missing", None, self.viewer())
+        self.assertEqual(stop.status, 204)
+
+
 class UnfollowTests(ShowsCase):
     async def test_unfollowed_then_gone(self) -> None:
         await self.follow_severance()
@@ -402,11 +437,222 @@ class DownloadMissingTests(ShowsCase):
         self.fake_queue.add_batch.assert_not_called()
 
 
+class HeldDownloads:
+    """The queue's quick downloads, each waiting until a test says how it went."""
+
+    def __init__(self) -> None:
+        self.asked: dict[int, asyncio.Future[QuickDownloadResult]] = {}  # by episode number
+
+    async def download(
+        self, request: SearchRequest, target: GrabTarget, *, again: bool = False
+    ) -> QuickDownloadResult:
+        assert target.episode is not None
+        answer: asyncio.Future[QuickDownloadResult] = asyncio.get_running_loop().create_future()
+        self.asked[target.episode] = answer
+        return await answer
+
+
+GRABBED = QuickDownloadResult(
+    found=True, grab=GrabResult(outcome=GrabOutcome.SENT, message="Sent")
+)
+NOTHING_GOOD = QuickDownloadResult(found=False)
+ALREADY = QuickDownloadResult(found=False, already_downloaded=True)
+
+
+class MissingRunTests(ShowsCase):
+    """2026-12-07 (hello's `missing_runs`): how far "Download missing" is, and its Stop. A real
+    download queue, one download at a time."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.downloads = HeldDownloads()
+        self.queue = DownloadQueue(self.downloads, workers=1)  # type: ignore[arg-type]
+        self.addAsyncCleanup(self.queue.aclose)
+        self.told = 0
+        self.use_shows()
+        await self.follow_severance()
+        await self.plex_connected()
+
+    def use_shows(self, done_s: float = 30.0) -> None:
+        def told() -> None:
+            self.told += 1
+
+        self.shows = PhoneShows(
+            self.library,
+            self.queue,
+            self.profiles,
+            self.tmdb_id_of,
+            now=lambda: NOW,
+            clock=lambda: self.seconds,
+            runs_changed=told,
+            run_done_s=done_s,
+        )
+
+    async def start(self) -> Reply:
+        reply = await self.ask("POST", f"/v1/shows/{TMDB_SEVERANCE}/missing")
+        await self.settle()
+        return reply
+
+    async def stop(self) -> Reply:
+        reply = await self.ask("DELETE", f"/v1/shows/{TMDB_SEVERANCE}/missing")
+        await self.settle()
+        return reply
+
+    async def settle(self) -> None:
+        for _ in range(5):
+            await asyncio.sleep(0)
+
+    async def answer(self, number: int, result: QuickDownloadResult | Exception) -> None:
+        if isinstance(result, Exception):
+            self.downloads.asked[number].set_exception(result)
+        else:
+            self.downloads.asked[number].set_result(result)
+        await self.settle()
+
+    async def runs(self, phone: PairedPhone | None = None) -> list[dict[str, Any]]:
+        request = Request("GET", "/v1/shows/missing-runs", {}, {}, phone or self.phone)
+        reply = await self.shows.routes()[("GET", "/v1/shows/missing-runs")](request)
+        assert isinstance(reply, Reply)
+        self.assertEqual(reply.status, 200, reply.body)
+        json.dumps(reply.body)
+        found: list[dict[str, Any]] = reply.body["runs"]
+        return found
+
+    async def run_now(self) -> tuple[Any, ...]:
+        (run,) = await self.runs()
+        self.assertEqual(run["id"], TMDB_SEVERANCE)
+        return (
+            run["index"], run["total"], run["done"], run["downloaded"], run["not_found"],
+            run["left"], run["error"],
+        )
+
+    async def test_no_run_no_runs(self) -> None:
+        self.assertEqual(await self.runs(), [])
+
+    async def test_it_says_which_one_it_is_on_and_how_it_went(self) -> None:
+        self.assertEqual((await self.start()).body, {"queued": 2, "left": 0})
+        self.assertEqual(await self.run_now(), (1, 2, False, 0, 0, 0, None))
+        before = self.told
+        await self.answer(1, GRABBED)
+        self.assertEqual(await self.run_now(), (2, 2, False, 1, 0, 0, None))
+        self.assertGreater(self.told, before)
+        before = self.told
+        await self.answer(2, NOTHING_GOOD)
+        self.assertEqual(await self.run_now(), (2, 2, True, 1, 1, 0, None))
+        self.assertGreater(self.told, before)
+
+    async def test_downloaded_already_counts_as_downloaded(self) -> None:
+        await self.start()
+        await self.answer(1, ALREADY)
+        await self.answer(2, GRABBED)
+        self.assertEqual(await self.run_now(), (2, 2, True, 2, 0, 0, None))
+
+    async def test_a_failed_grab_ends_it_with_why(self) -> None:
+        await self.start()
+        await self.answer(1, GrabError("The folder is full."))
+        self.assertEqual(await self.run_now(), (2, 2, True, 0, 0, 0, "The folder is full."))
+
+    async def test_left_says_what_the_cap_left_for_next_time(self) -> None:
+        many = tuple(aired(100 + n, ANDOR, 1, n, -400 + n) for n in range(1, MAX_PER_RUN + 6))
+        await self.follow_show(show(ANDOR, "Andor"), many)
+        before = self.told
+        await self.ask("POST", f"/v1/shows/{TMDB_ANDOR}/missing")
+        (run,) = await self.runs()
+        self.assertEqual((run["total"], run["left"]), (MAX_PER_RUN, 5))
+        self.assertLessEqual(self.told - before, 3)  # not one notice per episode queued
+
+    async def test_while_it_looks_for_them_its_index_is_0(self) -> None:
+        gate = asyncio.Event()
+        real = self.library.missing_episodes
+
+        async def slow(*args: Any, **kwargs: Any) -> Any:
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        with mock.patch.object(self.library, "missing_episodes", slow):
+            asking = asyncio.create_task(self.start())
+            await asyncio.sleep(0.05)
+            self.assertEqual(await self.run_now(), (0, 0, False, 0, 0, 0, None))
+            gate.set()
+            await asking
+        self.assertEqual(await self.run_now(), (1, 2, False, 0, 0, 0, None))
+
+    async def test_nothing_missing_is_a_finished_run_of_none(self) -> None:
+        with mock.patch.object(self.library, "missing_episodes", mock.AsyncMock(return_value=[])):
+            await self.start()
+        self.assertEqual(await self.run_now(), (0, 0, True, 0, 0, 0, None))
+
+    async def test_a_run_that_couldnt_look_is_gone(self) -> None:
+        broken = mock.AsyncMock(side_effect=RuntimeError("no database"))
+        with mock.patch.object(self.library, "missing_episodes", broken):
+            with self.assertRaises(RuntimeError):
+                await self.start()
+        self.assertEqual(await self.runs(), [])
+
+    async def test_a_second_tap_leaves_the_run_going(self) -> None:
+        await self.start()
+        await self.answer(1, NOTHING_GOOD)
+        self.assertEqual(await self.run_now(), (2, 2, False, 0, 1, 0, None))
+        await self.start()  # the one not found is asked for again: part of the same run
+        self.assertEqual(await self.run_now(), (1, 2, False, 0, 0, 0, None))
+        await self.answer(2, GRABBED)
+        await self.answer(1, GRABBED)
+        self.assertEqual(await self.run_now(), (2, 2, True, 2, 0, 0, None))
+
+    async def test_stop_drops_what_still_waits(self) -> None:
+        await self.start()
+        reply = await self.stop()
+        self.assertEqual((reply.status, reply.body), (204, {}))
+        self.assertEqual(self.queue.waiting, ())
+        self.assertEqual(await self.run_now(), (2, 2, False, 0, 0, 0, None))  # one still runs
+        await self.answer(1, GRABBED)
+        self.assertEqual(await self.run_now(), (2, 2, True, 1, 0, 0, None))
+        self.assertNotIn(2, self.downloads.asked)
+
+    async def test_stop_while_it_still_looks_queues_nothing(self) -> None:
+        gate = asyncio.Event()
+        real = self.library.missing_episodes
+
+        async def slow(*args: Any, **kwargs: Any) -> Any:
+            await gate.wait()
+            return await real(*args, **kwargs)
+
+        with mock.patch.object(self.library, "missing_episodes", slow):
+            asking = asyncio.create_task(self.start())
+            await asyncio.sleep(0.05)
+            await self.stop()
+            gate.set()
+            reply = await asking
+        self.assertEqual(reply.body, {"queued": 0, "left": 2})
+        self.assertEqual(self.downloads.asked, {})
+        self.assertEqual(await self.runs(), [])
+
+    async def test_stop_without_a_run_is_fine(self) -> None:
+        self.assertEqual((await self.stop()).status, 204)
+
+    async def test_each_person_sees_their_own(self) -> None:
+        other = self.phone_of((await self.profiles.add("Sam", ProfileColour.BLUE)).id)
+        await self.start()
+        self.assertEqual(await self.runs(other), [])
+
+    async def test_a_finished_run_goes_after_a_while_and_says_so(self) -> None:
+        self.use_shows(done_s=0.05)
+        await self.start()
+        await self.answer(1, GRABBED)
+        await self.answer(2, GRABBED)
+        self.assertEqual(len(await self.runs()), 1)
+        before = self.told
+        await asyncio.sleep(0.2)
+        self.assertEqual(await self.runs(), [])
+        self.assertEqual(self.told, before + 1)
+
+
 class EveryRouteTests(ShowsCase):
     ROUTES = (
         ("PATCH", "/v1/shows/{}", {"auto_download": True}),
         ("DELETE", "/v1/shows/{}", None),
         ("POST", "/v1/shows/{}/missing", None),
+        ("DELETE", "/v1/shows/{}/missing", None),
     )
 
     async def test_an_id_that_is_no_tmdb_number_is_a_bad_request(self) -> None:
@@ -494,6 +740,15 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             try:
                 guarded = set(services.phone._routes_factory())
                 free = set(services.phone._library_free_routes())
+                follow = services.phone._library_free_routes().get(("POST", "/v1/follow"))
+                viewer = PairedPhone(
+                    id="v", name="Viewer", token_hash="0" * 64, profile_id=1,
+                    paired_at=datetime.now(UTC), manager=False,
+                )
+                if follow is not None:  # still a library manager's only
+                    refused = await follow(Request("POST", "/v1/follow", {}, {"id": 1}, viewer))
+                    assert isinstance(refused, Reply)
+                    self.assertEqual(refused.status, 403)
                 services.library.notify_changed()  # not a follow change
                 await services.library.set_auto_download(1, True, profile_id=1)
                 kinds = [notice.kind for notice in services.notices.after(0)]
@@ -505,9 +760,32 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
                 ("PATCH", "/v1/shows/{id}"),
                 ("DELETE", "/v1/shows/{id}"),
                 ("POST", "/v1/shows/{id}/undo"),
+                ("GET", "/v1/shows/missing-runs"),
+                ("DELETE", "/v1/shows/{id}/missing"),
             },
             free,
         )
         self.assertIn(("POST", "/v1/shows/{id}/missing"), guarded)  # needs a library
+        # The first start on a PC without a library (2026-12-10): Settings, following a show, and
+        # what AirGrabber says it did.
+        self.assertLessEqual(
+            {
+                ("GET", "/v1/settings"),
+                ("PATCH", "/v1/settings"),
+                ("POST", "/v1/follow"),
+                ("GET", "/v1/events"),
+                ("GET", "/v1/setup/shows"),
+                ("POST", "/v1/setup/follow"),
+                ("POST", "/v1/desktop/way-back"),  # the old window needs no library either
+            },
+            free,
+        )
         self.assertFalse(free & guarded)
+        # MediaForge needs no library, as in the window: all of its pages (2026-12-11).
+        forge = {
+            key for key in free | guarded
+            if key[1].startswith("/v1/forge") or key[1] == "/v1/video-tools"
+        }
+        self.assertIn(("GET", "/v1/forge/rules"), forge)
+        self.assertEqual(forge - free, set())
         self.assertEqual(kinds, ["shows_changed"])

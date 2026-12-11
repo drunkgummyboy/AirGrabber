@@ -219,6 +219,8 @@ class PairingTests(ServiceCase):
                 },
                 "library": "plex",
                 "folders": False,  # the folders aren't on: no Downloaded shelf
+                "library_view": None,  # one source: no "two parts or one list" choice
+                "library_view_device": "pc",  # no choice of its own yet
                 "phone_copies": False,  # no copy maker here
                 "find": True,  # this PC can search (`/v1/find`)
                 "person": True,  # and has the actor page (`/v1/person`) and `progress`
@@ -243,8 +245,12 @@ class PairingTests(ServiceCase):
                 "report_note": True,  # …with the sender's own words (the optional `note`)
                 "phone_copy_list": False,  # no copy maker here
                 "report_health": True,  # …and the app's own numbers (the optional `app_health`)
+                "releases_hidden": True,  # /v1/releases' `hidden` and sites' `web_url` (downloads.py)
+                "missing_runs": True,  # how far Download missing is, and Stop (shows.py)
+                "fix_show_match": True,  # a show matched to the wrong one (find.py)
                 "now_playing": True,  # what plays on a TV (`/v1/now-playing`, now_playing.py)
                 "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
+                "browse_without_library": True,  # the calendar, search and Download without one
                 "plex_setup": True,  # Settings in the app: Plex (`/v1/plex…`, plex_setup.py)
                 "search_sites": True,  # page 2: the search sites (search_sites.py)
                 "folder_setup": True,  # page 3: the folders (folder_setup.py)
@@ -269,10 +275,15 @@ class PairingTests(ServiceCase):
                 "forge_rows": True,  # MediaForge's queue as the window's bands (forge_rows.py)
                 "sorting_page": True,  # the rules' rows and the watch status (forge_pages.py)
                 "sorting_boxes": True,  # Sorting's Ignored and AirGrabber's downloads (forge_sorting.py)
+                "forge_scan": True,  # Look for new downloads now (forge_extras.py)
+                "forge_rule_preview": True,  # the rule editor's preview
+                "forge_top": True,  # "Use top results"
+                "video_tools": True,  # `/v1/video-tools…`
                 "title_more": True,  # the info windows' keys, dates, sites and ★ (title, releases)
                 "forge_page_choices": True,  # MediaForge's page choices (forge_rows.py)
                 "forge_activity": True,  # MediaForge's History › Activity (forge_activity.py)
                 "library_setup": True,  # Set up my library on this PC (pc_library.py)
+                "setup_shows": True,  # the first start's shows without a TMDB key (setup_shows.py)
                 "use_instead": True,  # Use qBittorrent instead / Use <program> again (pc_settings.py)
                 "people": True,  # the people sharing AirGrabber (people.py)
                 "watchlist": True,  # the person's film watchlist (watchlist.py)
@@ -568,6 +579,7 @@ class LibraryGateTests(ServiceCase):
         await self.settings.update(folder_library_on=True, film_folders=(str(self.root),))
         _, hello = await self.ask("GET", "/v1/hello", token=self.token, headers=CAN_FOLDERS)
         self.assertEqual((hello["library"], hello["folders"]), ("plex", True))
+        self.assertEqual(hello["library_view"], "two")  # both: the owner's choice
         self.assertEqual(hello["plex"]["token"], PLEX_TOKEN)
         # An old Companion gets the same answer (an extra key it doesn't read).
         _, old = await self.ask("GET", "/v1/hello", token=self.token)

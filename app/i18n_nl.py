@@ -63,6 +63,13 @@ NL: dict[str, str] = {
     ),
     "⚠ Could not go back to the older version.": "⚠ Teruggaan naar de oudere versie is niet gelukt.",
     "Going back to the older version. Restarting…": "Terug naar de oudere versie. Opnieuw starten…",
+    "The new app": "De nieuwe app",
+    "You chose the old window. The new app is still on this PC, and switching to it restarts "
+    "AirGrabber.": "Je koos het oude venster. De nieuwe app staat nog op deze pc, en "
+    "overschakelen start AirGrabber opnieuw.",
+    "Use the new app again": "De nieuwe app weer gebruiken",
+    "⚠ Couldn't switch: the choice wasn't saved, so nothing changed.": "⚠ Overschakelen "
+    "lukte niet: de keuze is niet opgeslagen, dus er is niets veranderd.",
     "Not happy with this version?": "Niet tevreden met deze versie?",
     "Something not working?": "Werkt er iets niet?",
     "This puts AirGrabber's logs in one file on your desktop, so you can send it to whoever helps you with AirGrabber. It holds no passwords, keys or file names, and nothing is sent by itself.":
@@ -653,7 +660,6 @@ NL: dict[str, str] = {
         "Uitgezonden, maar nog niet in je bibliotheek en nog niet gedownload.",
     "Nothing good enough was found. Choose a download yourself.":
         "Er is niets goed genoeg gevonden. Kies zelf een download.",
-    "Not Aired": "Niet uitgezonden",
     "Suggested: {name}": "Suggestie: {name}",
     "Back to today": "Terug naar vandaag",
     "All services": "Alle diensten",
@@ -1111,6 +1117,19 @@ NL: dict[str, str] = {
     "Year": "Jaar",
     "4K": "4K",
     "From Plex · checked {time}": "Uit Plex · gecontroleerd om {time}",
+    # "Show my library as: Two parts / One list" (the Library page and Settings → Pages)
+    "Show my library as": "Toon mijn bibliotheek als",
+    "Two parts": "Twee delen",
+    "One list": "Eén lijst",
+    "Two parts keeps Plex and your downloaded folders apart. One list shows them together, each title once.":
+        "Twee delen houdt Plex en je gedownloade mappen apart. Eén lijst toont ze samen, elke titel één keer.",
+    "In both": "In beide",
+    "In Plex and in your folders": "In Plex en in je mappen",
+    "From Plex and your folders": "Uit Plex en je mappen",
+    "From Plex and your folders · checked {time}": "Uit Plex en je mappen · gecontroleerd om {time}",
+    "Nothing from Plex or your folders yet": "Nog niets uit Plex of je mappen",
+    "AirGrabber reads Plex every half hour and your folders every 6 hours; the ↻ above reads them at once.":
+        "AirGrabber leest Plex elk half uur en je mappen elke 6 uur; ↻ hierboven leest ze meteen.",
     "From Sonarr": "Uit Sonarr",
     "AirGrabber follows every show your Sonarr has. Its API key is used once and never stored.":
         "AirGrabber volgt elke serie die je Sonarr heeft. De API-sleutel wordt één keer gebruikt en "
@@ -1429,6 +1448,13 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.0.0 (app/whats_new.py)
+    "AirGrabber has a new Windows app: quicker, with help setting it up and a short tour.":
+        'AirGrabber heeft een nieuwe Windows-app: sneller, met hulp bij het instellen en een korte rondleiding.',
+    "Your shows, films, library and MediaForge are all in it, and you can cast to your TV.":
+        'Je series, films, bibliotheek en MediaForge zitten er allemaal in, en je kunt naar je tv casten.',
+    "Prefer the old window? Settings › Updates & backup takes you back, and back again.":
+        'Liever het oude venster? Instellingen › Updates en back-up brengt je terug, en weer heen.',
     # What's new in 3.34.0 (app/whats_new.py)
     "On battery AirGrabber saves power: big jobs wait for the charger, and checks run less often.":
         'Op de batterij spaart AirGrabber stroom: grote klussen wachten op de lader, en controles lopen minder vaak.',
@@ -2314,6 +2340,7 @@ NL: dict[str, str] = {
     "Windows' Smart App Control blocks AirGrabber's video tools (ffmpeg), so video details, trailers, phone-sized copies and cast sound are off.":
         "Slim app-beheer van Windows blokkeert de videohulpmiddelen (ffmpeg) van AirGrabber, dus videogegevens, trailers, kopieën op telefoonformaat en castgeluid staan uit.",
     "ffmpeg: the download doesn't hold ffmpeg and ffprobe.": "ffmpeg: de download bevat geen ffmpeg en ffprobe.",
+    "The download failed.": "Het downloaden is mislukt.",
     "ffmpeg: the older copy is in use, so it's replaced later.":
         "ffmpeg: de oudere kopie is in gebruik, dus die wordt later vervangen.",
     "AirGrabber can't reach this video's file from this PC right now, so try again in a moment.":
@@ -2325,6 +2352,15 @@ NL: dict[str, str] = {
     "What's on your phone": "Wat er op je telefoon staat",
     "What's on it…": "Wat staat erop…",
     "Send to phone": "Naar telefoon sturen",
+    "The phone copies it from Plex, and what only your folders have from this PC, the next time "
+    "the AirGrabber app is open at home.": "De telefoon kopieert het van Plex, en wat alleen in "
+    "je mappen staat van deze pc, de volgende keer dat de AirGrabber-app thuis open is.",
+    "Reading the episodes from Plex and your folders…": "Afleveringen uit Plex en je mappen "
+    "lezen…",
+    "Plex didn't answer, so only the episodes in your folders are listed.": "Plex antwoordde "
+    "niet, dus alleen de afleveringen in je mappen staan in de lijst.",
+    "Plex and your folders have no episodes of this show.": "Plex en je mappen hebben geen "
+    "afleveringen van deze serie.",
     "No phone is connected": "Er is geen telefoon verbonden",
     "To": "Naar",
     "To {phone} ({person})": "Naar {phone} ({person})",
@@ -2443,6 +2479,8 @@ NL: dict[str, str] = {
     # app/services/phone/discover.py
     "AirGrabber couldn't reach TMDB just now, so try again in a moment.":
         "AirGrabber kon TMDB nu niet bereiken, dus probeer het zo nog eens.",
+    "AirGrabber couldn't reach TVMaze just now, so try again in a moment.":
+        "AirGrabber kon TVMaze nu niet bereiken, dus probeer het zo nog eens.",
     "You already follow {title}.": "Je volgt {title} al.",
     "You follow {title} now.": "Je volgt {title} nu.",
     # app/services/phone/shows.py
@@ -2774,6 +2812,12 @@ NL: dict[str, str] = {
         "Alleen de AirGrabber-app op deze pc kan de server stoppen of herstarten.",
     "This AirGrabber can't be stopped or restarted from the app.":
         "Deze AirGrabber kan niet vanuit de app worden gestopt of herstart.",
+    "Only the AirGrabber app on this PC can go back to the old window.":
+        "Alleen de AirGrabber-app op deze pc kan terug naar het oude venster.",
+    "This AirGrabber can't go back to the old window.":
+        "Deze AirGrabber kan niet terug naar het oude venster.",
+    "The choice couldn't be saved, so nothing changed.":
+        "De keuze kon niet worden bewaard, dus er is niets veranderd.",
     "This AirGrabber can't update itself, so update it another way (a new image, or the PC).":
         "Deze AirGrabber kan zichzelf niet bijwerken, dus werk hem op een andere manier bij (een nieuwe image, of de pc).",
     "There's no newer AirGrabber to install.":
@@ -2814,4 +2858,100 @@ NL: dict[str, str] = {
         "Die regel bestaat niet meer, dus open de pagina opnieuw.",
     "Add that folder to the list first, then sort into it.":
         "Voeg die map eerst aan de lijst toe en sorteer er dan in.",
+    "AirGrabber couldn't get the connection helper. It tries again by itself.":
+        "AirGrabber kon de verbindingshulp niet ophalen. Het probeert het vanzelf opnieuw.",
+    "Away from home isn't ready in this version yet.":
+        "Buitenshuis gebruiken is in deze versie nog niet klaar.",
+    "The connection helper stopped. AirGrabber starts it again by itself.":
+        "De verbindingshulp is gestopt. AirGrabber start hem vanzelf opnieuw.",
+    "Turn on the phone connection first: away from home works through it.":
+        "Zet eerst de telefoonverbinding aan: buitenshuis werkt daarmee.",
+    "Windows' Smart App Control blocks AirGrabber's connection helper, so away from home is off.":
+        "Slimme app-beheer van Windows blokkeert de verbindingshulp van AirGrabber, dus buitenshuis gebruiken staat uit.",
+    "Use it away from home":
+        "Buitenshuis gebruiken",
+    "Reach your library when you are not at home, through your own free Tailscale account. Only a small helper program is added; your phone stays as it is.":
+        "Kom aan je bibliotheek als je niet thuis bent, via je eigen gratis Tailscale-account. Er komt alleen een klein hulpprogramma bij; je telefoon blijft zoals hij is.",
+    "Get the connection helper (about {size} MB).":
+        "Haal de verbindingshulp op (ongeveer {size} MB).",
+    "Sign in in your browser. Pick Google, Microsoft or Apple: the same one you will use on your phone.":
+        "Log in via je browser. Kies Google, Microsoft of Apple: dezelfde als je op je telefoon gebruikt.",
+    "On your phone: open AirGrabber, go to Use it away from home and sign in with the same account.":
+        "Op je telefoon: open AirGrabber, ga naar Buitenshuis gebruiken en log in met hetzelfde account.",
+    "Turn Wi-Fi off on your phone and open AirGrabber: if your library shows, it works.":
+        "Zet wifi uit op je telefoon en open AirGrabber: als je bibliotheek verschijnt, werkt het.",
+    "Getting the connection helper… {percent}%":
+        "De verbindingshulp wordt opgehaald… {percent}%",
+    "Sign in…":
+        "Inloggen…",
+    "Sign in again…":
+        "Opnieuw inloggen…",
+    "Your sign-in has expired. Sign in again to keep using it away from home.":
+        "Je inlog is verlopen. Log opnieuw in om het buitenshuis te blijven gebruiken.",
+    "Sign out":
+        "Uitloggen",
+    "Signed in as {name}.":
+        "Ingelogd als {name}.",
+    "Windows' app installer (winget) isn't available here. Install Tailscale from tailscale.com/download instead, then come back.":
+        "Het installatieprogramma van Windows (winget) is hier niet beschikbaar. Installeer Tailscale via tailscale.com/download en kom dan terug.",
+    "The download didn't work. Check your internet connection and try again.":
+        "Het downloaden is niet gelukt. Controleer je internetverbinding en probeer het opnieuw.",
+    "You answered No to Windows' question, so nothing was installed.":
+        "Je antwoordde Nee op de vraag van Windows, dus er is niets geïnstalleerd.",
+    "Windows is busy installing something else. Try again in a minute.":
+        "Windows is bezig met een andere installatie. Probeer het over een minuut opnieuw.",
+    "There isn't enough free space on this PC to install Tailscale.":
+        "Er is niet genoeg vrije ruimte op deze pc om Tailscale te installeren.",
+    "This PC's rules don't allow installing Tailscale from here.":
+        "De regels van deze pc staan niet toe dat Tailscale hier wordt geïnstalleerd.",
+    "Windows needs a restart before Tailscale can be installed.":
+        "Windows moet eerst opnieuw opstarten voordat Tailscale kan worden geïnstalleerd.",
+    "Tailscale couldn't be installed. Try again, or install it from tailscale.com/download.":
+        "Tailscale kon niet worden geïnstalleerd. Probeer het opnieuw, of installeer het via tailscale.com/download.",
+    "The firewall rule wasn't made. Windows asks for permission first, so choose Yes.":
+        "De firewallregel is niet gemaakt. Windows vraagt eerst toestemming, kies dan Ja.",
+    "That didn't work. Try again in a moment.":
+        "Dat is niet gelukt. Probeer het zo meteen opnieuw.",
+    "As a last resort AirGrabber can use Tailscale's own app instead, which Windows trusts. It is only installed when you click, Windows asks for permission first, and no Windows protection is changed.":
+        "Als laatste redmiddel kan AirGrabber de eigen app van Tailscale gebruiken, die Windows wel vertrouwt. Die wordt alleen geïnstalleerd als je klikt, Windows vraagt eerst toestemming en er wordt geen beveiliging van Windows aangepast.",
+    "Install Tailscale's app…":
+        "Tailscale-app installeren…",
+    "Installing Tailscale's app… Windows may ask for permission first.":
+        "De Tailscale-app wordt geïnstalleerd… Windows kan eerst om toestemming vragen.",
+    "Open the Tailscale app (near the clock) and sign in with the same account as on your phone.":
+        "Open de Tailscale-app (bij de klok) en log in met hetzelfde account als op je telefoon.",
+    "Away from home works through Tailscale's app.":
+        "Buitenshuis gebruiken werkt via de Tailscale-app.",
+    "Allow phones through the firewall…":
+        "Telefoons door de firewall laten…",
+    "Adds one Windows Firewall rule that lets only your Tailscale network reach AirGrabber's phone connection. Windows asks first.":
+        "Voegt één regel aan de Windows-firewall toe waardoor alleen jouw Tailscale-netwerk bij de telefoonverbinding van AirGrabber kan. Windows vraagt eerst toestemming.",
+    "The firewall rule is in place.":
+        "De firewallregel staat klaar.",
+    "Windows is asking for permission…":
+        "Windows vraagt om toestemming…",
+    "The firewall rule is still there. You can remove it in Windows Firewall: it is called “AirGrabber phone connection (Tailscale only)”.":
+        "De firewallregel staat er nog. Je kunt hem verwijderen in Windows Firewall: hij heet “AirGrabber phone connection (Tailscale only)”.",
+    "Casting to a TV only works at home.":
+        "Casten naar een tv werkt alleen thuis.",
+    "Installing qBittorrent":
+        "qBittorrent installeren",
+    "Setting qBittorrent up":
+        "qBittorrent instellen",
+    "Waiting for you to close qBittorrent":
+        "Wachten tot je qBittorrent sluit",
+    "Sorting needs a Series or a Films folder first, so choose one in Folders.":
+        "Sorteren heeft eerst een Series- of Filmsmap nodig, dus kies er een bij Mappen.",
+    "starting": "wordt gestart",
+    "Getting Prowlarr ready…": "Prowlarr wordt klaargemaakt…",
+    "Prowlarr is starting…": "Prowlarr wordt gestart…",
+    "✓ Prowlarr is built in": "✓ Prowlarr zit in AirGrabber",
+    "Prowlarr is fetched once the laptop is plugged in.":
+        "Prowlarr wordt opgehaald zodra de laptop aan de lader ligt.",
+    "AirGrabber couldn't get Prowlarr. It tries again by itself.":
+        "AirGrabber kon Prowlarr niet ophalen. Het probeert het zelf opnieuw.",
+    "Windows' Smart App Control blocks Prowlarr, so it can't start.":
+        "Slimme app-beheer van Windows blokkeert Prowlarr, dus het kan niet starten.",
+    "Prowlarr stopped. AirGrabber starts it again by itself.":
+        "Prowlarr is gestopt. AirGrabber start het zelf opnieuw.",
 }

@@ -414,7 +414,7 @@ class IconLookTests(unittest.TestCase):
         self.assertEqual((search.text, search.tip, search.action), ("⋯", MORE_TIP, "choose"))
 
     def test_not_aired_has_no_button(self) -> None:
-        self.assertEqual(icon_look(Base("unavailable", "Not Aired"), None).text, "")
+        self.assertEqual(icon_look(Base("unavailable", "Not aired"), None).text, "")
 
 
 class FakeImages:

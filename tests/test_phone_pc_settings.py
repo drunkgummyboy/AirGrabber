@@ -14,6 +14,7 @@ from unittest import mock
 
 from app.forge import context_menu
 from app.forge.models.subtitles import SubtitleQuota
+from app.i18n import t
 from app.models import (
     PairedPhone,
     QBittorrentInstallResult,
@@ -29,6 +30,7 @@ from app.services.phone.pc_settings import (
 )
 from app.services.phone.server import Handler, Reply, Request
 from app.services.phone.service import PairingUnavailable
+from app.services import store_python
 from app.services.startup import StartupError
 from tests.forge.test_context_menu import FakeRegistry
 from tests.test_phone_service import ServiceCase
@@ -179,6 +181,46 @@ class TorrentAppTests(ServiceCase):
         self.assertEqual(
             reply.body["last"], {"action": "install", "result": "done", "installed": "installed"}
         )
+
+    async def test_one_word_for_the_state_and_steps_for_a_job(self) -> None:
+        """Contract part 39: `state`, `can_use_qbittorrent_instead`, `steps`."""
+        shown = (await call(self.routes, "GET", "/v1/torrent-app")).body
+        self.assertEqual((shown["state"], shown["steps"]), ("setup_needed", []))
+        self.app.quiet = True
+        self.assertEqual((await call(self.routes, "GET", "/v1/torrent-app")).body["state"], "ready")
+        self.app.app = TorrentApp(name="Transmission")
+        self.app.may_switch = True
+        other = (await call(self.routes, "GET", "/v1/torrent-app")).body
+        self.assertEqual((other["state"], other["can_use_qbittorrent_instead"]), ("other", True))
+        self.app.app = None
+        self.assertEqual((await call(self.routes, "GET", "/v1/torrent-app")).body["state"], "missing")
+        self.app.gate = asyncio.Event()
+        running = (await call(self.routes, "POST", "/v1/torrent-app/install")).body
+        self.assertEqual(running["state"], "running")
+        self.assertEqual(
+            [(s["id"], s["state"]) for s in running["steps"]], [("install", "waiting"), ("setup", "pending")]
+        )
+        self.assertTrue(all(s["text"] for s in running["steps"]))
+        self.app.app = QB
+        self.app.gate.set()
+        await self.route.jobs.wait()
+        done = (await call(self.routes, "GET", "/v1/torrent-app")).body
+        self.assertEqual(
+            [(s["id"], s["state"]) for s in done["steps"]], [("install", "done"), ("setup", "done")]
+        )
+
+    async def test_steps_say_which_one_failed(self) -> None:
+        self.app.install_result = QBittorrentInstallResult.DECLINED
+        await call(self.routes, "POST", "/v1/torrent-app/install")
+        await self.route.jobs.wait()
+        steps = (await call(self.routes, "GET", "/v1/torrent-app")).body["steps"]
+        self.assertEqual([(s["id"], s["state"]) for s in steps], [("install", "failed")])
+        self.app.install_result = QBittorrentInstallResult.INSTALLED
+        self.app.setups = [QBittorrentSetupResult.FAILED]
+        await call(self.routes, "POST", "/v1/torrent-app/setup")  # a plain set-up: no install step
+        await self.route.jobs.wait()
+        steps = (await call(self.routes, "GET", "/v1/torrent-app")).body["steps"]
+        self.assertEqual([(s["id"], s["state"]) for s in steps], [("setup", "failed")])
 
     async def test_a_failed_install_says_why(self) -> None:
         self.app.install_result = QBittorrentInstallResult.DECLINED
@@ -379,8 +421,13 @@ class WindowsTests(ServiceCase):
     async def test_start_with_windows_and_open_with(self) -> None:
         reply = await call(self.routes, "GET", "/v1/windows")
         self.assertEqual(
-            reply.body, {"start_with_windows": False, "open_with": {"on": True, "available": True}}
-        )  # Open with is on by default
+            reply.body,
+            {
+                "start_with_windows": False,
+                "open_with": {"on": True, "available": True},  # on by default
+                "store_python": None,
+            },
+        )
         reply = await call(
             self.routes, "PATCH", "/v1/windows", {"start_with_windows": True, "open_with": False}
         )
@@ -391,6 +438,20 @@ class WindowsTests(ServiceCase):
         self.assertFalse(self.settings.current.open_with_player)
         await call(self.routes, "PATCH", "/v1/windows", {"open_with": False})  # as it is
         self.assertEqual(self.applied, [False])
+
+    async def test_the_stores_python_gets_the_windows_warning_box(self) -> None:
+        """2026-12-07: Settings' box "Install AirGrabber again" with the line to run."""
+        with mock.patch.object(store_python, "blocked", lambda: True):
+            reply = await call(self.routes, "GET", "/v1/windows")
+        self.assertEqual(
+            reply.body["store_python"],
+            {
+                "title": t(store_python.STORE_PYTHON_TITLE),
+                "text": t(store_python.STORE_PYTHON_TEXT),
+                "how": t(store_python.INSTALL_HOW),
+                "line": store_python.INSTALL_LINE,
+            },
+        )
 
     async def test_a_shortcut_that_cant_be_changed(self) -> None:
         self.startup.fails = True

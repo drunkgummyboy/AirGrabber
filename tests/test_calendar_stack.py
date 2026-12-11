@@ -266,7 +266,7 @@ class LookTests(LanguageTestCase):
     def test_nothing_aired(self) -> None:
         entries = (ep(1, 1, 7, aired=False), ep(1, 1, 8, aired=False))
         look = stack_look(entries, no_states, None, ())
-        self.assertEqual((look.text, look.action), ("Not Aired", None))
+        self.assertEqual((look.text, look.action), ("Not aired", None))
 
     def test_the_compact_cards_icon(self) -> None:
         entries = (ep(1, 1, 7), ep(1, 1, 8))

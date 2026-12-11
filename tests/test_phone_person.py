@@ -246,6 +246,7 @@ class ComingUpProgressTests(PhoneCase):
         self.assertEqual((item["state"], item["progress"]), ("downloading", 5))
 
     async def test_only_downloading_items_carry_progress(self) -> None:
+        await self.settings.update(plex_token="token")  # a finished grab is marked with a library
         await self.follow(episode(1, date(2026, 11, 1), number=1))
         await self.want(film(ARRIVAL), digital=OUT_LAST_YEAR)
         self.status.latest = page(row(grab(MediaType.MOVIE, ARRIVAL), DownloadState.READY))

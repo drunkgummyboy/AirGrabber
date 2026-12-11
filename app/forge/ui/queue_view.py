@@ -98,7 +98,16 @@ from typing import TYPE_CHECKING, Any, Concatenate
 
 import customtkinter as ctk
 
-from app.forge.clients.trailers import BLOCKED_TEXT, ToolInstallError
+from app.forge.clients.trailers import (
+    ASK_DOWNLOAD,
+    ASK_SKIP,
+    ASK_TEXT,
+    ASK_TITLE,
+    BLOCKED_TEXT,
+    DOWNLOADING_TEXT,
+    INSTALL_FAILED,
+    ToolInstallError,
+)
 from app.forge.core import fsops
 from app.forge.core.auto import (
     TOOLS_NOT_THERE,
@@ -2145,19 +2154,12 @@ class QueueView(ctk.CTkFrame):
             self._say(t(TOOLS_NOT_THERE), level=logging.INFO)
             return without
         if not trailers.tools_present():
-            download = t("Download")
-            answer = await self.ask(
-                t("Download trailer tools?"),
-                t(
-                    "Trailers need two free tools, yt-dlp and ffmpeg (about 140 MB, downloaded "
-                    "once from their official GitHub pages and checked before use)."
-                ),
-                [download, t("Skip trailers")],
-            )
+            download = t(ASK_DOWNLOAD)
+            answer = await self.ask(t(ASK_TITLE), t(ASK_TEXT), [download, t(ASK_SKIP)])
             if answer != download:
                 return without
             self._show_actions(running=False, installing=True)
-            label = t("Downloading the trailer tools…")
+            label = t(DOWNLOADING_TEXT)
             self.progress.show(0, label)
             try:
                 await trailers.install_tools(
@@ -2166,7 +2168,7 @@ class QueueView(ctk.CTkFrame):
             except ToolInstallError as exc:  # its text is translated and names no address
                 log.error("Couldn't install the trailer tools")
                 self._say(
-                    t("Couldn't install the trailer tools: {reason}", reason=exc),
+                    t(INSTALL_FAILED, reason=exc),
                     level=logging.ERROR,
                 )
                 return without

@@ -32,7 +32,7 @@ PUBLISHED_FILES = (
     "mypy.ini",
     "requirements.txt",
 )
-PUBLISHED_DIRS = (".github", "app", "docker", "screenshots", "tests", "tools")
+PUBLISHED_DIRS = (".github", "app", "docker", "helpers", "screenshots", "tests", "tools")
 _IGNORED = shutil.ignore_patterns("__pycache__", "*.pyc", ".mypy_cache")
 
 

@@ -915,6 +915,24 @@ class SearchServiceTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(all(s.web_url is None for s in movie_updates[0].statuses))  # no queries
 
+    async def test_its_own_prowlarr_still_starting_is_left_out_without_a_rest(self) -> None:
+        http = httpx.AsyncClient(transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=[])))
+        self.addAsyncCleanup(http.aclose)
+        prowlarr = ProwlarrIndexer(http, url=lambda: "http://127.0.0.1:51234", api_key=lambda: "k" * 32)
+        other = fake("other", kinds={SearchKind.EPISODE})
+        service = TorrentSearchService([other, prowlarr], settings_service())
+        starting = [True]
+        service.prowlarr_starting(lambda: starting[0])
+        [first, _last] = [update async for update in service.search(EPISODE)]
+        self.assertEqual(
+            [(s.name, s.state, s.message) for s in first.statuses],
+            [("other", IndexerState.SEARCHING, None), ("prowlarr", IndexerState.SKIPPED, "starting")],
+        )
+        self.assertFalse(first.statuses[1].resting)
+        starting[0] = False  # it answers now: no rest from the earlier search
+        [again, *_rest] = [update async for update in service.search(EPISODE)]
+        self.assertEqual(again.statuses[1].state, IndexerState.SEARCHING)
+
     async def test_disabled_wins_over_unsupported(self) -> None:
         service = TorrentSearchService(
             [fake("yts", kinds={SearchKind.MOVIE})], settings_service(disabled_indexers="yts")

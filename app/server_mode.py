@@ -120,6 +120,12 @@ class ServerMode:
         """Start everything, then wait until `stop`. Returns why it ended."""
         services = self._services
         services.phone.run_mode = "server"
+        # Once, as the window's status bar says it at its start.
+        went_back = services.updates.take_went_back()
+        if went_back is not None:
+            services.notices.post_went_back(went_back)
+        # Windows' "Installed apps" shows this version, as after the window's start.
+        self._spawn(services.updates.register_install(), name="installed-apps-entry")
         start_background(services, self._spawn)
         unsubscribe_caught = services.program_guard.subscribe(self._program_caught)
         # Downloads that stopped moving: swapped for the next best release, as the window does.
@@ -167,16 +173,15 @@ class ServerMode:
         """A magnet's download held a program and was removed (app/services/program_guard.py,
         which logs it): a notice says so, and it is downloaded again without that release (as
         the window does)."""
-        self._services.notices.post(
-            "program_caught", title=caught.title, file_may_remain=caught.file_may_remain
-        )
+        self._services.notices.post_program_caught(caught)
         if caught.entry is not None:
             self._services.download_again.entry(caught.entry, avoid=caught.avoid)
 
     async def _set_up_prowlarr(self) -> None:
         """As the window's start: a Prowlarr on this PC connected when none is set (its own
-        log lines; its message was only for the status bar)."""
-        await self._services.prowlarr_setup.run()
+        log lines), and what it did told as the status bar does."""
+        result = await self._services.prowlarr_setup.run()
+        self._services.notices.post_prowlarr_setup(result)
 
     async def _watch_requests(self) -> None:
         while not self._stopped.is_set():

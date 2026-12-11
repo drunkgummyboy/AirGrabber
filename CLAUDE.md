@@ -193,6 +193,23 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   never over a NAS / folder the user chose — and starts qBittorrent when that one isn't running.
   The generated password is `remote_password`: never logged. Tests use temporary files, a fake
   process check, fake starters and ports; never start qBittorrent.
+- AirGrabber's own Prowlarr (`app/services/builtin_prowlarr.py`, owner's OK 2026-12-09; a new person never installs
+  Prowlarr): the portable release (GPL-3, unmodified, `PROWLARR_VERSION` + sha256 per `ASSETS`: Windows x64 / x86,
+  Linux x64 / arm64) is fetched from GitHub into `<data>\prowlarr` (`bin`, `data`), never under `app/`, checksum-verified,
+  one lock, retried hourly, started from `app/services/background.py` (`prowlarr` task, same shape as `media_tools.py`).
+  `BuiltInProwlarr.run()` writes its config.xml first (127.0.0.1 only, a free port, a generated ApiKey, no sign-in for
+  local addresses, its own updater and analytics off) and starts it as a child of the loop (no threads; hidden window,
+  `-nobrowser`, `-data`), ends it on quit or server stop, and a Windows job object (`process_job.py`) ends it with a
+  crashed AirGrabber (POSIX: a leftover is reaped by pid file). Not when `client_only`, `prowlarr_builtin` is False
+  (`install.ps1 -NoProwlarr` stores it through `main.py --builtin-prowlarr off`; Settings' Install brings it back), or
+  this PC already has a Prowlarr: an installed one (`%ProgramData%\Prowlarr\config.xml`) or a URL / key in Settings that
+  isn't ours always wins (`foreign()`). Once Settings points at ours it stays ours. `ProwlarrSetupService` connects and
+  seeds CURATED sites as for any Prowlarr (`attach_builtin`), through the built-in's `ready` hook. A search skips a
+  still-starting built-in ("starting"), never waits. The API key is a secret: `X-Api-Key` header only, never logged, nor
+  any URL, port, path or exception text. install.ps1 asks nothing and installs nothing (`-Prowlarr` is accepted, does
+  nothing); uninstall.ps1 always removes `<data>\prowlarr`. In the image the pinned Linux build is fetched into
+  `/data/prowlarr` at runtime (`libsqlite3-0` is in the image). Tests fake the fetch, the process and HTTP: never a real
+  download or Prowlarr.
 - The TMDB v3 key travels as a URL parameter and Prowlarr's `TorrentRelease.download_url` embeds its
   API key: never log request URLs or release objects, never put `str(httpx_exc)` in messages, and keep
   the `httpx`/`httpcore` loggers at WARNING (`app/config.py`). DSM passwords go in POST bodies only.
@@ -243,7 +260,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   limit (`scan.py`), so a NAS asleep never holds the window and keeps its last result; logs give
   counts and kinds only, never a path, file name, title or TMDB id. Its rows: `library_files` and the
   `folder_*` tables (`db.folders`, FolderRepository, v13), never `plex_*`. The Library page's
-  two shelves, Plex and Downloaded (`Shelf`), are never merged; a show's or film's window has both
+  two shelves, Plex and Downloaded (`Shelf`), are merged only in "One list" (`Settings.library_view`, owner's
+  choice 2026-12-10; docs/folder-library/2026-12-10-one-list-contract.md), by TMDB id; a show's or film's window has both
   together, each video played from where it is (`is_folder_video`): the folder copy where both have
   one, Plex's copy when the folder's isn't there. Tests: temporary folders and fakes, never a real
   NAS, Plex or TMDB.

@@ -171,8 +171,8 @@ class FakeHandQueue:
         self.calls.append(("preset", list(ids), preset))
         return self.preset_problem
 
-    async def forge(self, ids: Sequence[int] | None = None) -> ForgeOutcome:
-        self.calls.append(("forge", ids))
+    async def forge(self, ids: Sequence[int] | None = None, *, top: bool = False) -> ForgeOutcome:
+        self.calls.append(("forge top" if top else "forge", ids))
         return ForgeOutcome(renamed=1, message="1 renamed")
 
     async def undo(self, ids: Sequence[int]) -> UndoneOutcome:
@@ -294,6 +294,10 @@ class QueueTests(PagesCase):
             self.hand.calls,
             [("forge", None), ("forge", [4]), ("undo", [4]), ("clear", "all")],
         )
+        await self.ask("POST", "/v1/forge/queue/forge", {"ids": [4], "top": True})
+        self.assertEqual(self.services.hand_queue.calls[-1], ("forge top", [4]))
+        reply = await self.ask("POST", "/v1/forge/queue/forge", {"top": 1})
+        self.assertEqual(reply.status, 400)
         for path, body in (("/v1/forge/queue/forge", {"ids": ["4"]}),
                            ("/v1/forge/queue/undo", {}),
                            ("/v1/forge/queue/clear", {"what": "some"})):
@@ -343,7 +347,10 @@ class RulesTests(PagesCase):
         self.assertEqual(body["rules"][1]["notes"], [{"level": "warn", "text": "Check the folder"}])
         self.assertEqual(body["rules"][1]["shows"]["preset"], "Series (Folder)")
         self.assertEqual(body["automatic"], "trial")
-        self.assertEqual(body["presets"], [{"name": "Series (Folder)", "type": TypeHint.TV.value}])
+        self.assertEqual(
+            body["presets"],
+            [{"name": "Series (Folder)", "type": TypeHint.TV.value, "fits": [], "extras": {}}],
+        )
         # The window's own row and the switch's status (2026-11-30, hello's `sorting_page`).
         self.assertEqual(body["status"], {"state": "trial", "text": "Manual: watching 1 folder"})
         row = body["rules"][1]["row"]

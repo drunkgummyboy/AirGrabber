@@ -275,6 +275,34 @@ class PanelTests(SitesCase):
         body = (await self.ask("GET", "/v1/search-sites/prowlarr-status")).body
         self.assertEqual((body["text"], body["install_failed"]), ("Couldn't install it automatically.", True))
 
+    async def test_its_own_prowlarr_while_it_is_fetched_and_once_it_runs(self) -> None:
+        self.prowlarr.state = ProwlarrStatus(
+            state=ProwlarrState.GETTING, built_in=True, fraction=0.4
+        )
+        body = (await self.ask("GET", "/v1/search-sites/prowlarr-status")).body
+        self.assertEqual(
+            (body["state"], body["text"], body["tone"], body["progress"], body["built_in"]),
+            ("getting", "Getting Prowlarr ready… 40%", "muted", 0.4, True),
+        )
+        self.assertFalse(body["install_button"])
+        self.prowlarr.state = ProwlarrStatus(
+            state=ProwlarrState.CONNECTED_LOCAL, sites=5, address="http://127.0.0.1:51234", built_in=True
+        )
+        body = (await self.ask("GET", "/v1/search-sites/prowlarr-status")).body
+        self.assertEqual(body["text"], "✓ Prowlarr is built in · 5 sites")
+        self.assertEqual((body["built_in"], body["progress"]), (True, None))
+
+    async def test_the_install_button_without_windows_only_for_its_own_prowlarr(self) -> None:
+        service = PhoneSearchSites(self.settings, self.search, self.prowlarr, windows=lambda: False)
+        handler = service.routes()[("GET", "/v1/search-sites/prowlarr-status")]
+        for possible in (False, True):
+            with self.subTest(possible=possible):
+                self.prowlarr.state = ProwlarrStatus(
+                    state=ProwlarrState.NOT_INSTALLED, built_in_possible=possible
+                )
+                reply = await handler(Request("GET", "/v1/search-sites/prowlarr-status", {}, {}, phone(True)))
+                self.assertIs(reply.body["install_button"], possible)
+
     async def test_install_only_on_this_pc_by_a_manager(self) -> None:
         far = await self.install(peer="192.168.1.20")
         self.assertEqual((far.status, far.body["error"]), (403, "not_local"))

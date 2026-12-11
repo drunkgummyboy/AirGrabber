@@ -168,6 +168,25 @@ class MediaToolsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(WEB, joined)
         self.assertNotIn(str(self.tools), joined)
 
+    async def test_a_fetch_is_told_as_it_moves_and_why_it_failed(self) -> None:
+        media, other = self.media(), self.media()  # one folder: one fetch, whoever asks
+        told: list[tuple[float | None, bool]] = []
+        stop = other.when_changed(lambda: told.append((other.fraction, other.busy)))
+        self.addCleanup(stop)
+        self.web.routes["/y/SHA2-256SUMS"] = (500, b"")
+        with self.assertLogs("app.services.media_tools", logging.INFO), self.assertRaises(ToolInstallError):
+            await media.ensure()
+        await asyncio.sleep(0)
+        self.assertEqual(told, [(None, True), (None, False)])
+        self.assertIn("500", other.problem or "")
+        self.web.add_good()
+        told.clear()
+        await media.ensure()
+        await asyncio.sleep(0)
+        self.assertTrue(any(fraction is not None for fraction, _busy in told))
+        self.assertEqual(told[-1], (None, False))
+        self.assertIsNone(other.problem)
+
     async def test_the_background_fetch_tries_again_after_a_while(self) -> None:
         self.web.routes["/y/SHA2-256SUMS"] = (500, b"")
         media = self.media(retry_after_s=1800)

@@ -35,6 +35,7 @@ import os
 import shutil
 import string
 import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -258,17 +259,33 @@ class LibrarySetup:
         except (OSError, TimeoutError):
             return None
 
-    async def run(self, base: Path) -> list[StepResult]:
+    async def run(
+        self, base: Path, on_step: Callable[[StepResult], object] = lambda _result: None
+    ) -> list[StepResult]:
         """Every step for `base`, in order; the folders first (when they can't be made, nothing
-        else is changed). Never raises for a step: each says how it went."""
+        else is changed). Never raises for a step: each says how it went, to `on_step` as soon
+        as it is done, and to the log with the time it took."""
         plan = plan_for(base)
-        results = [await self._folders(plan)]
-        if results[0].state is StepState.FAILED:
-            return results
-        results.append(await self._finished(plan))
-        results.append(await self._library(plan))
-        results.append(await self._sorting(plan))
-        results.append(await self.program_step(plan))
+        results: list[StepResult] = []
+        for step in (
+            self._folders,
+            self._finished,
+            self._library,
+            self._sorting,
+            self.program_step,
+        ):
+            began = time.monotonic()
+            result = await step(plan)
+            log.info(
+                "Set up my library: %s %s in %.1f s",
+                result.step.value,
+                result.state.value,
+                time.monotonic() - began,
+            )
+            results.append(result)
+            on_step(result)
+            if result.step is Step.FOLDERS and result.state is StepState.FAILED:
+                return results
         done = sum(result.state is StepState.DONE for result in results)
         log.info("Set up my library: %d of %d steps done", done, len(results))
         return results

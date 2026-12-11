@@ -464,15 +464,9 @@ class ForgePage(ctk.CTkFrame):
                 button.configure(text=SCAN_ICON, state="normal")
         if not tell or result is None or not self.winfo_exists():
             return
-        from app.forge.core.auto import settling_message
+        from app.forge.core.auto import scan_message
 
-        if result.unreachable:
-            self.on_message(t("Can't reach {folder}", folder=result.unreachable[0]))
-        elif result.added:
-            self.on_message(tn("Found {n} new file", "Found {n} new files", result.added))
-        else:  # downloads on their way: when the first one is ready
-            settling = settling_message(result.settling, time.time())
-            self.on_message(settling or t("No new files found"))
+        self.on_message(scan_message(result, time.time()))
 
     def _place_scan(self, state: str) -> None:
         """The ↻ shows while folders are being watched."""

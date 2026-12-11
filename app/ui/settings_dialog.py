@@ -51,6 +51,7 @@ from app.models import (
     DownloadMode,
     CalendarLayout,
     InfoLayout,
+    LibraryViewChoice,
     QualityProfile,
     Settings,
     ThemeMode,
@@ -77,11 +78,13 @@ from app.models.settings import AUTO_WAIT_CHOICES, STUCK_CHOICES, TextSize
 from app.models.settings import QUALITY_NAMES as QUALITY_NAMES  # the menu's names, in order
 from app.services.backup import BackupService
 from app.services.folder_library.service import FolderLibraryService
+from app.services.away.service import AwayService
 from app.services.phone.service import PhoneService
 from app.services.plex import PlexService
 from app.services.problem_report import ProblemReports
 from app.services import store_python
 from app.services.library_setup import LibrarySetup
+from app.services.library_source import library_shown
 from app.services.report_drop import ReportDrop
 from app.services.server_move import ServerMoveService
 from app.services.tmdb import TMDBError
@@ -98,6 +101,7 @@ from app.ui.server_move_dialog import ServerMoveDialog
 from app.ui.calendar_layout_picture import CalendarLayoutPicture
 from app.ui.card_preview import CardSizePreview
 from app.ui.card_scale import CARD_SIZE_LABEL, CARD_SIZE_LABELS, CARD_SIZE_TIP, size_from_label
+from app.ui.library_words import LIBRARY_VIEW_NAMES, LIBRARY_VIEW_TITLE
 from app.ui.confirm_dialog import ConfirmDialog
 from app.ui.dialog_kit import (
     BUTTON_HEIGHT,
@@ -112,6 +116,7 @@ from app.ui.dialog_kit import (
     text_label,
 )
 from app.ui.phone_app import PhoneAppDialog
+from app.ui.away_settings import AwayBox
 from app.ui.phone_settings import PhoneBox
 from app.ui.plex_compare import PlexCompareBox
 from app.ui.folder_library_settings import FolderLibraryBox, FoldersBusy
@@ -249,6 +254,10 @@ SOURCES_TEXT = N_(
     "TMDB API but is not endorsed or certified by TMDB."
 )
 
+LIBRARY_VIEW_TEXT = N_(
+    "Two parts keeps Plex and your downloaded folders apart. One list shows them together, "
+    "each title once."
+)
 CALENDAR_TITLE = N_("Calendar")
 CALENDAR_LAYOUT_TITLE = N_("Calendar view")  # in a problem's text
 CALENDAR_LAYOUT_TEXT = N_(
@@ -310,6 +319,14 @@ REPORT_IN_FOLDER = N_(
     "The report file is in the folder that just opened: send it to whoever helps you."
 )
 REPORT_FAILED = N_("AirGrabber couldn't make the report file, so try again.")
+# Updates & backup's way forward again, for an install that went back to the old window
+# (docs/companion/2026-12-11-way-back-contract.md).
+NEW_APP_TITLE = N_("The new app")
+NEW_APP_TEXT = N_(
+    "You chose the old window. The new app is still on this PC, and switching to it restarts "
+    "AirGrabber."
+)
+NEW_APP_BUTTON = N_("Use the new app again")
 GO_BACK_TITLE = N_("Not happy with this version?")
 GO_BACK_TEXT = N_(
     "AirGrabber keeps the version from before its last update. "
@@ -597,6 +614,7 @@ _FIELD_LABELS = {
     "first_day": WEEK_TITLE,
     "calendar_layout": CALENDAR_LAYOUT_TITLE,
     "card_size": CARD_SIZE_LABEL,
+    "library_view": LIBRARY_VIEW_TITLE,
     "theme_mode": THEME_TITLE,
     "accent": ACCENT_TITLE,
     "text_size": TEXT_SIZE_TITLE,
@@ -720,6 +738,8 @@ class SettingsDialog(ctk.CTkToplevel):
         server_move: ServerMoveService | None = None,
         library_setup: LibrarySetup | None = None,
         report_drop: ReportDrop | None = None,
+        away: AwayService | None = None,
+        on_use_new_app: Callable[[], None] | None = None,
     ) -> None:
         """`on_restart`: restarts
         AirGrabber (the Language box's "Restart now"; without it only the note shows).
@@ -730,7 +750,8 @@ class SettingsDialog(ctk.CTkToplevel):
         (Overview when not given or not shown). `plex` / `folder_library`: Plex & library shows
         when either is given (Plex's boxes, Playing's too, with `plex`; the folders' on Folders).
         `problem_reports`: the "Something not working?" box shows when it is given.
-        `server_move`: the "Move to a server" box shows when it is given."""
+        `server_move`: the "Move to a server" box shows when it is given. `on_use_new_app`:
+        the "The new app" box shows when it is given."""
         super().__init__(master, fg_color=theme.BG)
         # The pages' width, decided once for the screen it opens on (logical units): as wide as
         # it fits, so that the whole window fits a 1366 x 768 screen at 150 % too. Every page,
@@ -773,6 +794,8 @@ class SettingsDialog(ctk.CTkToplevel):
         self.plex_account: PlexAccountBox | None = None
         self._phone = phone  # the Phone connection page shows when it is given and available
         self.phone_box: PhoneBox | None = None
+        self._away = away  # "Use it away from home" shows under the phone boxes when it is given
+        self.away_box: AwayBox | None = None
         self.phone_switch_dialog: PhoneAppDialog | None = None  # the hidden switch's (tests)
         self._backup_dialog: SaveBackupDialog | LoadBackupDialog | None = None
         self._images = images
@@ -790,6 +813,8 @@ class SettingsDialog(ctk.CTkToplevel):
         self._prowlarr = prowlarr
         self._on_update = on_update
         self._on_go_back = on_go_back
+        self._on_use_new_app = on_use_new_app
+        self.new_app_button: ctk.CTkButton | None = None
         self._on_restart = on_restart
         self._tests: dict[str, asyncio.Task[None]] = {}
         # Variable traces this dialog added, removed in destroy(): a trace's callback is held by
@@ -832,6 +857,12 @@ class SettingsDialog(ctk.CTkToplevel):
         self._spotlight_motion = ctk.BooleanVar(value=current.spotlight_motion)
         self._spotlight_shown = ctk.BooleanVar(value=current.spotlight_shown)
         self._spotlight_motion_switch: ctk.CTkSwitch | None = None  # greyed while it's hidden
+        self._library_choice = ctk.StringVar(
+            value=choice_name(LIBRARY_VIEW_NAMES, current.library_view)
+        )
+        # Pages' "Show my library as": its box shows only with both Plex and the folders.
+        self.library_choice: ctk.CTkSegmentedButton | None = None
+        self._library_box: _Box | None = None
         self._text_size = ctk.StringVar(value=t(TEXT_SIZE_NAMES[current.text_size]))
         self._language = ctk.StringVar(value=current.language.native_name)
         self._download_dir = ctk.StringVar(value=str(current.download_dir))
@@ -894,6 +925,7 @@ class SettingsDialog(ctk.CTkToplevel):
             "background": self._build_background,
             "version": self._build_version,
             "store-python": self._build_store_python,
+            "new-app": self._build_new_app,
             "go-back": self._build_go_back,
             "backup": self._build_backup,
             "server-move": self._build_server_move,
@@ -991,7 +1023,13 @@ class SettingsDialog(ctk.CTkToplevel):
     def _search_places(self) -> list[Place]:
         """What Settings' search looks through now: the pages' boxes, and the MediaForge parts
         not built yet by their words."""
-        built = {name: page.boxes for name, page in self._pages.items()}
+        hidden = self._library_box.frame if self._library_box is not None else None
+        if hidden is not None and hidden.winfo_manager():
+            hidden = None
+        built = {
+            name: [(title, frame) for title, frame in page.boxes if frame is not hidden]
+            for name, page in self._pages.items()
+        }
         unbuilt = {
             name: self._forge_parts[name].words for name in self._slots if name not in self.parts
         }
@@ -1873,6 +1911,7 @@ class SettingsDialog(ctk.CTkToplevel):
             [weekday_name(day) for day in Weekday],
             command=lambda name: self._commit(calendar, first_day=weekday_from_name(name)),
         )
+        self._build_library_choice(page)
         layout = page.box(t(INFO_LAYOUT_TITLE), t(INFO_LAYOUT_TEXT))
         layouts = [choice_name(INFO_LAYOUT_NAMES, value) for value in INFO_LAYOUT_NAMES]
         layout.add(
@@ -1906,6 +1945,30 @@ class SettingsDialog(ctk.CTkToplevel):
         self._show_spotlight_motion()
         self._trace(self._spotlight_shown, lambda *_args: self._show_spotlight_motion())
         return True
+
+    def _build_library_choice(self, page: _Page) -> None:
+        """The Library page's own menu, here too."""
+        box = self._library_box = page.box(t(LIBRARY_VIEW_TITLE), t(LIBRARY_VIEW_TEXT))
+        self.library_choice = self._segmented(
+            box.body,
+            [t(name) for name in LIBRARY_VIEW_NAMES.values()],
+            self._library_choice,
+            command=lambda name: self._commit(
+                box,
+                library_view=choice_from_name(LIBRARY_VIEW_NAMES, name, LibraryViewChoice.TWO),
+            ),
+        )
+        box.add(self.library_choice, sticky="w")
+        self._show_library_choice(self._settings.current)
+
+    def _show_library_choice(self, current: Settings) -> None:
+        box = self._library_box
+        if box is None:
+            return
+        if library_shown(current) is None:
+            box.frame.grid_remove()
+        else:
+            box.frame.grid()
 
     def _show_spotlight_motion(self) -> None:
         """Moving the spotlight on is greyed while it's hidden (there's nothing to move)."""
@@ -2122,6 +2185,17 @@ class SettingsDialog(ctk.CTkToplevel):
     def _copy_install_line(self) -> None:
         self.clipboard_clear()
         self.clipboard_append(store_python.INSTALL_LINE)
+
+    def _build_new_app(self, page: _Page) -> bool:
+        if self._on_use_new_app is None:
+            return False
+        box = page.box(t(NEW_APP_TITLE), t(NEW_APP_TEXT))
+        row = box.frame_row()
+        self.new_app_button = secondary_button(
+            row, t(NEW_APP_BUTTON), self._on_use_new_app, width=_GO_BACK_BUTTON_WIDTH
+        )
+        self.new_app_button.pack(side="left")
+        return True
 
     def _build_go_back(self, page: _Page) -> bool:
         if self._go_back_version is None:
@@ -2382,6 +2456,8 @@ class SettingsDialog(ctk.CTkToplevel):
         if phone is None or not phone.available:
             return False
         self.phone_box = PhoneBox(page, phone)
+        if self._away is not None and self._away.shown():  # a helper exists for this system
+            self.away_box = AwayBox(page, self._away)
         return True
 
     def _backup_dialog_open(self) -> bool:
@@ -2696,7 +2772,9 @@ class SettingsDialog(ctk.CTkToplevel):
         """Show what is stored now in every control (a change made here, elsewhere or undone);
         a text field being edited keeps what it holds."""
         self._show_download_choice(current)
+        self._show_library_choice(current)
         variables: list[tuple[Any, Any]] = [
+            (self._library_choice, choice_name(LIBRARY_VIEW_NAMES, current.library_view)),
             (self._quality_tv, quality_name(current.quality_tv)),
             (self._quality_movie, quality_name(current.quality_movie)),
             (self._first_day, weekday_name(current.first_day)),

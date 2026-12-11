@@ -48,7 +48,7 @@ class LooksTests(unittest.IsolatedAsyncioTestCase):
     async def test_read_every_look_as_stored_with_its_choices(self) -> None:
         body = (await self.ask("GET", manager=False)).body
         self.assertEqual(set(body["looks"]), set(LOOK_FIELDS))
-        self.assertEqual((body["looks"]["calendar_layout"], body["looks"]["weeks_to_show"]), ("weeks", 3))
+        self.assertEqual((body["looks"]["calendar_layout"], body["looks"]["weeks_to_show"]), ("rolling", 3))
         self.assertIn("rolling", body["choices"]["calendar_layout"])
 
     async def test_a_change_is_stored_and_told(self) -> None:

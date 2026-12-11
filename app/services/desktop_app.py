@@ -19,6 +19,10 @@ that file (every release until the desktop app ships) nothing here does anything
   server, since hello never sends one), written when the exe is there and they differ;
 - **hello's `desktop_update`**: `{"version", "ready": true}` while a version waits for the app's Restart.
 
+While the old window is chosen (`files.window_chosen`, the way back) versions are still fetched and swapped
+in, but nothing opens the app: no `desktop_update`, no Restart, `DesktopApp` removed (`ServerStart` stays:
+the app's own icon uses it to open the window).
+
 Only on Windows, never in the Docker image or a development copy. Logs give versions only: never a URL, a path or
 an exception's text.
 """
@@ -46,7 +50,7 @@ import httpx
 from app import power
 from app.health import RECORD
 from app import desktop_install as files
-from app.config import in_image
+from app.config import in_image, store_python
 from app.i18n import t
 from app.update_guard import is_development_copy, remove_tree
 
@@ -127,8 +131,11 @@ def release_in_archive(data: bytes) -> DesktopRelease | None:
 
 
 def supported(install_dir: Path) -> bool:
-    """Windows, not the Docker image, not a development copy."""
-    return sys.platform == "win32" and not in_image() and not is_development_copy(install_dir)
+    """Windows, not the Docker image, not a development copy, not the Microsoft Store's Python (the
+    app can't connect there, so the old window stays)."""
+    if sys.platform != "win32" or in_image() or store_python():
+        return False
+    return not is_development_copy(install_dir)
 
 
 def start_line(command: dict[str, Any]) -> str:
@@ -148,6 +155,7 @@ class DesktopAppService:
         start: Callable[[list[str], Path], None] | None = None,
         write_registry: Callable[[str, str], None] | None = None,
         read_registry: Callable[[str], str | None] | None = None,
+        delete_registry: Callable[[str], None] | None = None,
         enabled: bool | None = None,
         marks: bool | None = None,
         clock: Callable[[], float] = time.monotonic,
@@ -164,6 +172,7 @@ class DesktopAppService:
         self._start = start or files.start_detached
         self._write_registry = write_registry or _write_registry
         self._read_registry = read_registry or _read_registry
+        self._delete_registry = delete_registry
         self._enabled = supported(install_dir) if enabled is None else enabled
         self._marks = (sys.platform == "win32" and not in_image()) if marks is None else marks
         # Told when `DesktopApp` was just set (the phone server then listens on 127.0.0.1 and
@@ -177,7 +186,7 @@ class DesktopAppService:
 
     def hello(self) -> dict[str, Any] | None:
         """Hello's `desktop_update`: the version waiting for the app's Restart; None otherwise."""
-        if not self._enabled:
+        if not self._enabled or files.window_chosen(self._dir):
             return None
         staged = files.staged_version(self._dir)
         if staged is None or staged == files.installed_version(self._dir):
@@ -258,6 +267,9 @@ class DesktopAppService:
         window = files.restart_asked(self._data)
         if window is None or self._running(self._dir):
             return False
+        if files.window_chosen(self._dir):
+            files.restart_done(self._data)
+            return False
         await asyncio.to_thread(files.swap_in, self._dir, running=False)
         files.restart_done(self._data)
         if not files.present(self._dir):
@@ -279,10 +291,14 @@ class DesktopAppService:
             return
         if files.failed_starts(self._data, version) < files.MAX_FAILED_STARTS:
             return
+        if files.previous_version(self._dir) is None:  # the first app here: the window again
+            log.warning("The desktop app %s never got going: no version before", version)
+            files.fall_back_to_window(self._dir, self._data, version)
+            return
         files.skip(self._dir, version)
         files.forget_starts(self._data)
         back = files.change_back(self._dir, running=False)
-        log.warning("The desktop app %s never got going: %s", version, back or "no version before")
+        log.warning("The desktop app %s never got going: %s", version, back or "not put back")
 
     def _put_in_place(self, release: DesktopRelease) -> None:
         if self._running(self._dir) or files.installed_version(self._dir) == release.version:
@@ -371,6 +387,11 @@ class DesktopAppService:
             DESKTOP_APP_VALUE: str(files.exe(self._dir)),
             SERVER_START_VALUE: start_line(self._server_start()),
         }
+        if files.window_chosen(self._dir):
+            del wanted[DESKTOP_APP_VALUE]
+            await asyncio.to_thread(
+                files.forget_app_mark, self._dir, read=self._read_registry, delete=self._delete_registry
+            )
         for name, value in wanted.items():
             try:
                 if await asyncio.to_thread(self._read_registry, name) != value:

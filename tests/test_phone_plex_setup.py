@@ -7,6 +7,7 @@ import asyncio
 import logging
 import tempfile
 import unittest
+from unittest import mock
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,7 +28,7 @@ from app.services.phone.plex_setup import LINK_URL, PhonePlex
 from app.services.phone.server import Reply, Request
 from app.services.phone.service import PhoneService
 from app.services import Services
-from app.services.plex import PlexUnreachable
+from app.services.plex import PlexError, PlexUnreachable
 from tests.test_phone_service import HOME, ServiceCase
 
 NOW = datetime(2026, 11, 29, 13, 0, tzinfo=UTC)
@@ -74,6 +75,10 @@ class FakePlex:
         self.gate = asyncio.Event()
         self.calls: list[tuple[str, Any]] = []
         self.listeners: list[Callable[[], None]] = []
+        self.places: list[tuple[str, str]] = []
+
+    async def locations(self) -> list[tuple[str, str]]:
+        return list(self.places)
 
     def _notify(self) -> None:
         for listener in list(self.listeners):
@@ -226,8 +231,8 @@ class ReadTests(PageCase):
         self.assertEqual(
             body["libraries"],
             [
-                {"key": "1", "title": "TV Shows", "kind": "show", "on": True},
-                {"key": "2", "title": "Films", "kind": "movie", "on": False},
+                {"key": "1", "title": "TV Shows", "kind": "show", "on": True, "locations": []},
+                {"key": "2", "title": "Films", "kind": "movie", "on": False, "locations": []},
             ],
         )
         self.assertEqual(body["counts"]["episodes"], 1234)
@@ -237,6 +242,71 @@ class ReadTests(PageCase):
         self.assertEqual(body["problem"], "unreachable")
         self.assertIs(body["checking"], False)
         self.assertNotIn(TOKEN, repr(body))
+
+
+class LocationsTests(PageCase):
+    """Each library's folders as this PC sees them (contract part 39, S4)."""
+
+    async def test_a_library_folder_that_is_here_and_one_that_is_not(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as here:
+            self.plex.places = [("1", here), ("2", "/volume1/not/here/at/all")]
+            await self.signed_in()
+            libraries = (await self.ask("GET", "/v1/plex")).body["libraries"]
+        self.assertEqual(libraries[0]["locations"], [{"path": here, "pc_path": here, "reachable": True}])
+        self.assertEqual(
+            libraries[1]["locations"],
+            [{"path": "/volume1/not/here/at/all", "pc_path": None, "reachable": False}],
+        )
+
+    async def test_a_server_folder_is_mapped_through_the_folders_this_pc_knows(self) -> None:
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as root:
+            films = Path(root) / "Multimedia" / "Films"
+            films.mkdir(parents=True)
+            self.page = PhonePlex(
+                self.plex, known_folders=lambda: [str(films)], now=lambda: NOW
+            )
+            self.addAsyncCleanup(self.page.aclose)
+            self.routes = self.page.routes()
+            self.plex.places = [("2", "/volume9/Multimedia/Films")]
+            await self.signed_in()
+            [where] = (await self.ask("GET", "/v1/plex")).body["libraries"][1]["locations"]
+        self.assertEqual(where["path"], "/volume9/Multimedia/Films")
+        self.assertEqual((where["pc_path"], where["reachable"]), (str(films), True))
+
+    async def test_a_network_path_a_server_names_is_never_probed(self) -> None:
+        """A Plex server could name a share on another machine: asking Windows if it exists would sign in there."""
+        self.plex.places = [
+            ("1", r"\\attacker\share\Films"),
+            ("2", "//attacker/share/Films"),
+            ("1", r"\\?\UNC\a\b"),
+            ("2", r"\/attacker/share"),  # Windows reads these as shares too
+            ("1", r"/\attacker\share"),
+            ("2", "relative/folder"),
+            ("1", r"\??\UNC\attacker\share"),  # NT and device prefixes
+            ("2", "/??/UNC/attacker/share"),
+            ("1", r"\.\UNC\attacker\share"),
+        ]
+        await self.signed_in()
+        with mock.patch("app.services.phone.setup_found.os.path.isdir") as probe:
+            body = (await self.ask("GET", "/v1/plex")).body
+        probe.assert_not_called()
+        places = [one for library in body["libraries"] for one in library["locations"]]
+        self.assertEqual(len(places), 9)
+        self.assertTrue(all(one["reachable"] is False and one["pc_path"] is None for one in places))
+
+    async def test_a_plex_that_does_not_answer_leaves_them_empty(self) -> None:
+        async def fails() -> list[tuple[str, str]]:
+            raise PlexError("down")
+
+        self.plex.locations = fails  # type: ignore[method-assign]
+        await self.signed_in()
+        body = (await self.ask("GET", "/v1/plex")).body
+        self.assertEqual([one["locations"] for one in body["libraries"]], [[], []])
 
 
 class SignInTests(PageCase):

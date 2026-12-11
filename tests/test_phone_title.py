@@ -46,7 +46,7 @@ from tests.test_title_extras import MOVIE, TV, V3_KEY, FakeTMDB
 NOT_FOUND = "AirGrabber couldn't find that title on TMDB."
 PAGE_KEYS = (
     "backdrop_url", "tagline", "genres", "rating", "runtime", "seasons", "network",
-    "certification", "trailer", "cast",
+    "certification", "trailer", "trailers", "cast",
 )
 # Added 2026-11-30 (hello's `title_more`): a film has all five, a series the first two.
 MORE_KEYS = ("imdb_id", "status", "digital_release", "play_key", "plex_key")
@@ -55,6 +55,15 @@ MORE_KEYS = ("imdb_id", "status", "digital_release", "play_key", "plex_key")
 def trailer(key: str = "yt-arrival", site: str = "YouTube") -> Video:
     return Video(key=key, site=site, type="Trailer", official=True, language="en",
                  name="Official Trailer")
+
+
+def video(key: str, type: str = "Trailer", *, official: bool = True, language: str = "en",
+          site: str = "YouTube") -> Video:
+    return Video(key=key, site=site, type=type, official=official, language=language, name=key)
+
+
+def keys(page: dict[str, Any]) -> list[str]:
+    return [entry["youtube_key"] for entry in page["trailers"]]
 
 
 def actor(n: int, *, id: int | None = None, photo: bool = True) -> CastMember:
@@ -184,6 +193,7 @@ class FilmPageTests(TitleCase):
                 "network": None,
                 "certification": "PG-13",
                 "trailer": {"youtube_key": "yt-arrival", "name": "Official Trailer"},
+                "trailers": [{"youtube_key": "yt-arrival", "name": "Official Trailer"}],
                 "cast": [
                     {"name": "Actor 1", "character": "Part 1",
                      "photo_url": "https://image.tmdb.org/t/p/w185/actor1.jpg", "tmdb_id": 501},
@@ -281,6 +291,40 @@ class TrailerTests(TitleCase):
         with mock.patch.object(self.discovery, "movie_extras", mock.AsyncMock(return_value=extras)):
             self.assertIsNone((await self.film_page_now())["trailer"])
 
+    async def test_the_others_to_try_trailers_before_teasers_at_most_four(self) -> None:
+        self.film_videos = (
+            video("teaser", "Teaser"),
+            video("unofficial", official=False),
+            video("clip", "Clip"),
+            video("vimeo", site="Vimeo"),
+            video("official"),
+            video("dubbed", language="fr"),
+            video("official"),  # TMDB's list may say one twice
+            video("late-teaser", "Teaser", official=False),
+        )
+        page = await self.film_page_now()
+        self.assertEqual(keys(page), ["official", "dubbed", "unofficial", "teaser"])
+        self.assertEqual(page["trailer"]["youtube_key"], "official")  # the first of them
+
+    async def test_only_teasers_are_still_there_to_try(self) -> None:
+        self.film_videos = (video("teaser", "Teaser"),)
+        page = await self.film_page_now()
+        self.assertEqual((page["trailer"], keys(page)), (None, ["teaser"]))
+
+    async def test_a_films_own_language_when_ours_have_no_trailer(self) -> None:
+        self.film_info = self.film_info.model_copy(update={"original_language": "ko"})
+        self.film_videos = (video("teaser", "Teaser"),)
+        self.tmdb.videos.return_value = [
+            video("teaser", "Teaser"), video("korean", language="ko")
+        ]
+        page = await self.film_page_now()
+        self.assertEqual(keys(page), ["korean", "teaser"])
+        self.assertEqual(page["trailer"]["youtube_key"], "korean")
+
+    async def test_a_series_has_them_too(self) -> None:
+        self.tmdb.videos.return_value = [video("teaser", "Teaser"), video("trailer")]
+        self.assertEqual(keys(await self.series_page_now()), ["trailer", "teaser"])
+
 
 class SeriesPageTests(TitleCase):
     async def test_a_series_is_finds_item_plus_its_page(self) -> None:
@@ -307,6 +351,7 @@ class SeriesPageTests(TitleCase):
                 "network": "Apple TV+",
                 "certification": None,
                 "trailer": None,
+                "trailers": [],
                 "cast": [
                     {"name": "Actor 7", "character": "Part 7",
                      "photo_url": "https://image.tmdb.org/t/p/w185/actor7.jpg", "tmdb_id": 707},
@@ -374,7 +419,7 @@ class OptionalPartsTests(TitleCase):
             {key: title[key] for key in PAGE_KEYS},
             {"backdrop_url": None, "tagline": None, "genres": [], "rating": None,
              "runtime": None, "seasons": None, "network": None, "certification": None,
-             "trailer": None, "cast": []},
+             "trailer": None, "trailers": [], "cast": []},
         )
         self.assertEqual(title["overview"], "Work.")
 

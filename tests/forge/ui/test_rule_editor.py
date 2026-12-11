@@ -18,7 +18,8 @@ from app.forge.models.media import MediaKind, ParsedMedia
 from app.forge.models.preset import DEFAULT_PRESETS
 from app.forge.models.rules import Rule, RuleTarget
 from app.forge.models.settings import ForgeSettings
-from app.forge.ui.rule_editor import LOOKING, NO_DOWNLOADS, UNREACHABLE, WIDTH, RuleEditor
+from app.forge.core.rule_preview import NO_DOWNLOADS, UNREACHABLE
+from app.forge.ui.rule_editor import LOOKING, WIDTH, RuleEditor
 from app.i18n import Language, t
 from tests.forge.base import ForgeAsyncTestCase
 from tests.forge.tk import pump, pump_until

@@ -23,6 +23,7 @@ from app.models import (
     AutoGaveUp,
     AutoMovieDownloaded,
     AutoMovieGaveUp,
+    ProwlarrSetupResult,
     UpdateInfo,
 )
 from app.server_mode import End, ServerMode, seconds_until
@@ -33,6 +34,7 @@ from app.services.phone.server import Reply, Request
 from app.services.phone.service import server_details
 from app.services.updates import UpdateError
 from app.ui import gc_guard
+from app.update_guard import WentBack
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -133,6 +135,10 @@ async def _forever() -> None:
     await asyncio.Event().wait()
 
 
+async def _registered() -> None:
+    """The "Installed apps" entry (`UpdateService.register_install`), a stand-in."""
+
+
 class FakeGuard:
     """The magnet guard's `run` and `subscribe` (app/services/program_guard.py)."""
 
@@ -170,6 +176,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         plex=SimpleNamespace(run_periodic=loop_for("plex")),
         folder_library=SimpleNamespace(run=loop_for("folder-library")),
         phone=SimpleNamespace(run=loop_for("phone"), run_mode="window"),
+        away=SimpleNamespace(run=loop_for("away")),
         download_status=SimpleNamespace(
             run_periodic=loop_for("download-status"), subscribe=lambda _listener: lambda: None
         ),
@@ -183,10 +190,11 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         report_drop=SimpleNamespace(run=loop_for("report-drop")),
         forge=SimpleNamespace(when_ready=forge_ready.append, start=forge_start),
         forge_services=forge_services,
-        prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr")),
+        prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr-setup")),
+        builtin_prowlarr=SimpleNamespace(run=loop_for("prowlarr")),
         notices=Notices(),
         settings=SimpleNamespace(current=SimpleNamespace(auto_update=True, stuck_swap_hours=6)),
-        updates=SimpleNamespace(),
+        updates=SimpleNamespace(take_went_back=lambda: None, register_install=_registered),
     )
 
 
@@ -304,9 +312,16 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         listener(CaughtProgram("Gladiator II (2024)", "setup.exe", True, None, ()))
         (notice,) = services.notices.after(0)
         self.assertEqual(notice.kind, "program_caught")
+        # The file's name too while it may still be there: "don't open it, delete it".
         self.assertEqual(
-            notice.values, {"title": "Gladiator II (2024)", "file_may_remain": True}
-        )  # the program's file name stays out
+            notice.values,
+            {
+                "title": "Gladiator II (2024)",
+                "file_may_remain": True,
+                "file_name": "setup.exe",
+                "again": 0,
+            },
+        )
         server.stop()
         await running
         self.assertEqual(services.program_guard.listeners, [])  # let go at the end
@@ -329,8 +344,62 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         film = film_entry()
         listener(CaughtProgram("Gladiator II (2024)", "setup.exe", False, film, ("bad.release",)))
         self.assertEqual(again, [(film, ("bad.release",))])
+        (notice,) = services.notices.after(0)
+        # Nothing left behind: no file name. Fetched again: the app says so.
+        self.assertEqual((notice.values["file_name"], notice.values["again"]), (None, 1))
         server.stop()
         await running
+
+    async def _notices_of_a_start(self, services: SimpleNamespace) -> list[tuple[str, Any]]:
+        server = self._server(services, Requests())
+        running = asyncio.create_task(server.run())
+        for _ in range(20):
+            await asyncio.sleep(0.001)
+        server.stop()
+        await running
+        return [(notice.kind, dict(notice.values)) for notice in services.notices.after(0)]
+
+    async def test_installed_apps_shows_the_version_that_runs(self) -> None:
+        services = _fake_services()
+        registered: list[bool] = []
+
+        async def register() -> None:
+            registered.append(True)
+
+        services.updates.register_install = register
+        await self._notices_of_a_start(services)
+        self.assertEqual(registered, [True])
+
+    async def test_going_back_to_an_older_version_is_told_once(self) -> None:
+        for asked in (False, True):
+            services = _fake_services()
+            left: list[WentBack | None] = [WentBack(left="3.36.0", back="3.35.0", asked=asked)]
+            services.updates = SimpleNamespace(
+                take_went_back=lambda: left.pop() if left else None, register_install=_registered
+            )
+            self.assertEqual(
+                await self._notices_of_a_start(services),
+                [("went_back", {"left": "3.36.0", "back": "3.35.0", "asked": int(asked)})],
+            )
+
+    async def test_what_the_prowlarr_setup_did_is_told(self) -> None:
+        for result, values in (
+            (
+                ProwlarrSetupResult(connected=True, added=("1337x", "YTS")),
+                {"connected": 1, "added": "1337x, YTS"},
+            ),
+            (ProwlarrSetupResult(connected=True), {"connected": 1, "added": ""}),
+            (ProwlarrSetupResult(added=("YTS",)), {"connected": 0, "added": "YTS"}),
+            (ProwlarrSetupResult(), None),  # it did nothing: nothing to say
+        ):
+            services = _fake_services()
+
+            async def run(found: ProwlarrSetupResult = result) -> ProwlarrSetupResult:
+                return found
+
+            services.prowlarr_setup = SimpleNamespace(run=run)
+            expected = [] if values is None else [("prowlarr_setup", values)]
+            self.assertEqual(await self._notices_of_a_start(services), expected)
 
     async def test_a_ready_update_restarts_at_the_hour(self) -> None:
         services = _fake_services()
@@ -343,7 +412,9 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
             staged.append(True)
             return "3.30.0"
 
-        services.updates = SimpleNamespace(check=check, stage=stage)
+        services.updates = SimpleNamespace(
+            check=check, stage=stage, take_went_back=lambda: None, register_install=_registered
+        )
         server = self._server(
             services,
             Requests(),
@@ -363,7 +434,9 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         async def stage() -> str:
             return "3.30.0"
 
-        services.updates = SimpleNamespace(check=check, stage=stage)
+        services.updates = SimpleNamespace(
+            check=check, stage=stage, take_went_back=lambda: None, register_install=_registered
+        )
         open_for = [3]  # someone watches a film: open for three looks
 
         def player_open() -> bool:
@@ -392,7 +465,9 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         async def stage() -> str:
             return "3.30.0"
 
-        services.updates = SimpleNamespace(check=check, stage=stage)
+        services.updates = SimpleNamespace(
+            check=check, stage=stage, take_went_back=lambda: None, register_install=_registered
+        )
         now = [datetime(2026, 11, 22, 3, 59, 59, 990_000)]
         looks: list[datetime] = []
 
@@ -424,7 +499,9 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
             checks.append(1)
             return UpdateInfo(current="3.28.0", latest="3.30.0", available=True, installable=True)
 
-        services.updates = SimpleNamespace(check=check)
+        services.updates = SimpleNamespace(
+            check=check, take_went_back=lambda: None, register_install=_registered
+        )
         server = self._server(services, Requests(), update_first_s=0.0, update_every_s=0.001)
         running = asyncio.create_task(server.run())
         while len(checks) < 3:
@@ -441,7 +518,9 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
             checks.append(1)
             raise UpdateError("GitHub didn't answer")
 
-        services.updates = SimpleNamespace(check=check)
+        services.updates = SimpleNamespace(
+            check=check, take_went_back=lambda: None, register_install=_registered
+        )
         server = self._server(services, Requests(), update_first_s=0.0, update_every_s=0.001)
         running = asyncio.create_task(server.run())
         while len(checks) < 2:

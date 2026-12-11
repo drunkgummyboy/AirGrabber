@@ -81,10 +81,10 @@ its own Start-menu entry and an entry in the right-click menu of files and folde
 Python yet (the program AirGrabber runs on), the installer adds it for you. If you have no torrent
 program yet, it also installs qBittorrent (the free program AirGrabber downloads with) and sets it up
 so downloads start with one click, without a pop-up for each one; a torrent program you already have
-is left alone. It also asks whether to add a free helper program (Prowlarr) that searches more
-websites; you can say no.
+is left alone. AirGrabber also brings its own copy of a free helper program (Prowlarr) that
+searches more websites, and runs it quietly in the background.
 
-To install without qBittorrent, use this line instead:
+To install without qBittorrent, use this line instead (`-NoProwlarr` leaves out Prowlarr the same way):
 
 ```
 & ([scriptblock]::Create((irm is.gd/airgrabber))) -NoQBittorrent
@@ -119,7 +119,8 @@ download history and settings):
 - Answer **Yes** only if you want them gone for good.
 
 MediaForge's Start-menu entry and right-click menu go with it. Python and helper programs (like
-qBittorrent and Prowlarr) stay installed; remove them the same way if you no longer need them.
+qBittorrent) stay installed; remove them the same way if you no longer need them. AirGrabber's own
+copy of Prowlarr goes with it.
 
 ## MediaForge
 
@@ -165,7 +166,9 @@ rebulk (LGPL), installed by Python's package installer, not copied into AirGrabb
 downloads [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense) and
 [ffmpeg](https://github.com/yt-dlp/FFmpeg-Builds) (GPL) from their GitHub releases the first time
 you ask for one, checks them against their published checksums, and keeps them in AirGrabber's data
-folder.
+folder. Prowlarr (GPL-3) is fetched the same way: the unmodified portable release from its
+[GitHub releases](https://github.com/Prowlarr/Prowlarr/releases), checked against a checksum
+AirGrabber carries, kept in AirGrabber's data folder and run as its own program, not part of AirGrabber.
 
 ## AirGrabber 1.x
 

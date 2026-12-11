@@ -51,14 +51,18 @@ from app.i18n import N_, t
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.folder_library.sidecars import VTT_TYPE, srt_to_vtt, subtitle_text
 from app.services.phone.copies import COPY_TYPE
+from app.services.phone.proxy_line import PROXY_ACK, is_tailnet_address, parse_proxy_line
 from app.services.phone.server import (
     _WARN_EVERY,
+    INGRESS_TIMEOUT,
+    LOOPBACK,
     MAX_CONNECTIONS,
     READ_TIMEOUT,
     FileReply,
     Refused,
     Reply,
     Request,
+    bound_port,
     close_writer,
     error_reply,
     file_head,
@@ -269,6 +273,8 @@ class PlayLinks:
         self._links: dict[str, _Link] = {}
         self._server: asyncio.Server | None = None
         self._port: int | None = None
+        self._ingress: asyncio.Server | None = None  # the away helper's door (start_ingress)
+        self.ingress_port: int | None = None
         self._connections: set[asyncio.Task[None]] = set()
         self._next_warning: dict[str, float] = {}
 
@@ -307,10 +313,54 @@ class PlayLinks:
             self._cast.serving(self._port)
         log.info("Play link server listening on port %d", self._port)
 
+    async def start_ingress(self) -> int:
+        """The away helper's door for the phone's player (app/services/away): a listener on
+        127.0.0.1, on a free port, whose connections each start with a PROXY line naming the
+        tailnet address the phone really has (as `PhoneServer.start_ingress`). What comes through
+        it is a tailnet peer: video and subtitles by a link's token, never a Cast sound stream.
+        Returns its port; asking again gives the same one."""
+        if self._ingress is not None and self.ingress_port is not None:
+            return self.ingress_port
+        self._ingress = await asyncio.start_server(
+            self._accept_ingress, host=LOOPBACK, port=0, limit=_MAX_HEAD
+        )
+        self.ingress_port = bound_port(self._ingress)
+        return self.ingress_port
+
+    async def _accept_ingress(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        """The helper's PROXY line first (a bad or late one drops the connection), then the ACK
+        that lets the player's bytes through."""
+        try:
+            async with asyncio.timeout(INGRESS_TIMEOUT):
+                line = await reader.readuntil(b"\r\n")
+        except (TimeoutError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            writer.close()
+            return
+        peer = parse_proxy_line(line)
+        if peer is None:
+            self._warn_now_and_then("Refused a tailnet play connection with a wrong header")
+            writer.close()
+            return
+        try:
+            writer.write(PROXY_ACK)
+            await writer.drain()
+        except OSError:
+            writer.close()
+            return
+        self._accept(reader, writer, peer=peer.source)
+
     async def stop(self) -> None:
         """Stop listening, drop every open connection and forget every link."""
         server, self._server = self._server, None
         self._port = None
+        ingress, self._ingress = self._ingress, None
+        self.ingress_port = None
+        if ingress is not None:
+            ingress.close()
+            ingress.abort_clients()
+            await ingress.wait_closed()
         self._links = {}
         if self._cast is not None:
             self._cast.forget()  # its ffmpegs end with the connections below
@@ -326,9 +376,18 @@ class PlayLinks:
         await server.wait_closed()
         log.info("Play link server stopped")
 
-    def _accept(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        peer = writer.get_extra_info("peername")
-        if peer is None or not is_home_address(str(peer[0])):
+    def _accept(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        *,
+        peer: str | None = None,
+    ) -> None:
+        """`peer`: the address the away helper's PROXY line named (else the connection's own)."""
+        if peer is None:
+            seen = writer.get_extra_info("peername")
+            peer = str(seen[0]) if seen else None
+        if peer is None or not is_home_address(peer):
             self._warn_now_and_then("Refused a play link connection from outside the home network")
             writer.close()
             return
@@ -336,7 +395,9 @@ class PlayLinks:
             self._warn_now_and_then("Refused a play link connection: too many are open")
             writer.close()
             return
-        connection = asyncio.create_task(self._serve(reader, writer), name="play-link")
+        connection = asyncio.create_task(
+            self._serve(reader, writer, tailnet=is_tailnet_address(peer)), name="play-link"
+        )
         self._connections.add(connection)
         connection.add_done_callback(self._connections.discard)
 
@@ -346,9 +407,11 @@ class PlayLinks:
             self._next_warning[message] = now + _WARN_EVERY
             log.warning(message)
 
-    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _serve(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, tailnet: bool
+    ) -> None:
         try:
-            answer = await self._answer(reader)
+            answer = await self._answer(reader, tailnet=tailnet)
             if answer is not None:
                 async with asyncio.timeout(READ_TIMEOUT):
                     writer.write(answer.head + answer.body)
@@ -364,8 +427,9 @@ class PlayLinks:
         finally:
             await close_writer(writer)
 
-    async def _answer(self, reader: asyncio.StreamReader) -> _Answer | None:
-        """What to send back, or None when the other side went away before finishing."""
+    async def _answer(self, reader: asyncio.StreamReader, *, tailnet: bool) -> _Answer | None:
+        """What to send back, or None when the other side went away before finishing. A `tailnet`
+        peer (away from home) gets video and subtitles only: Cast sound streams are home-only."""
         try:
             async with asyncio.timeout(READ_TIMEOUT):
                 raw_head = await reader.readuntil(b"\r\n\r\n")
@@ -381,7 +445,7 @@ class PlayLinks:
         with_body = method == "GET"
         path, _, query = target.partition("?")
         parts = path.split("/")
-        if len(parts) == 4 and parts[1] == "c" and self._cast is not None:
+        if len(parts) == 4 and parts[1] == "c" and self._cast is not None and not tailnet:
             head, stream = self._cast.answer(
                 parts[2], unquote(parts[3]), query, with_body=with_body
             )

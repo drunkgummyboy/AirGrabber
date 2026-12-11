@@ -192,6 +192,8 @@ class PhoneSearchSites:
                 "install_button": False,
                 "open_url": None,
                 "install_failed": False,
+                "built_in": False,
+                "progress": None,
             }
         status = await self._prowlarr.status()
         words = prowlarr_words(status)
@@ -204,10 +206,15 @@ class PhoneSearchSites:
             "text": text,
             "tone": tone,
             "open_button": words.open_button,
-            "install_button": install and self._windows(),
+            # AirGrabber's own Prowlarr installs anywhere it has a build; winget only on Windows.
+            "install_button": install and (self._windows() or status.built_in_possible),
             "open_url": _open_url(status.address) if words.open_button else None,
             # The window's "Get Prowlarr" link (prowlarr.com) after a failed install.
             "install_failed": self._install_failed and status.state is ProwlarrState.NOT_INSTALLED,
+            # Added 2026-12-09 (contract part 40): the Prowlarr is AirGrabber's own, and while it
+            # is fetched (state "getting") how far the download is (0 to 1; null when not known).
+            "built_in": status.built_in,
+            "progress": status.fraction,
         }
 
     async def _panel(self, request: Request) -> Reply:

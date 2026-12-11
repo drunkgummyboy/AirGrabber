@@ -312,6 +312,7 @@ class TitleExtras(DomainModel):
 
     info: TitleInfo
     trailer: Video | None = None
+    trailers: tuple[Video, ...] = ()  # the phone's to try in turn (`pick_trailers`)
     cast: tuple[CastMember, ...] = ()
 
 
@@ -769,6 +770,7 @@ class ProwlarrState(StrEnum):
     NOT_RUNNING = "not_running"  # installed on this PC (config.xml), but it doesn't answer
     NOT_INSTALLED = "not_installed"  # nothing configured and none on this PC
     NOT_CONNECTED = "not_connected"  # configured, but the URL or key doesn't work
+    GETTING = "getting"  # AirGrabber's own Prowlarr is being fetched or is starting
 
 
 class ProwlarrStatus(DomainModel):
@@ -777,3 +779,7 @@ class ProwlarrStatus(DomainModel):
     state: ProwlarrState
     sites: int | None = Field(default=None, ge=0)  # CONNECTED_LOCAL: its enabled sites, if read
     address: str = ""  # the web address "Open Prowlarr" opens; "" when there is none
+    built_in: bool = False  # the Prowlarr is AirGrabber's own (app/services/builtin_prowlarr.py)
+    fraction: float | None = Field(default=None, ge=0, le=1)  # GETTING: how far the download is
+    note: str = ""  # translated: why its own Prowlarr isn't running (blocked, couldn't be fetched)
+    built_in_possible: bool = False  # "Install Prowlarr" can bring AirGrabber's own

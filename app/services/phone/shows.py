@@ -14,14 +14,21 @@
   queued as one batch in the app's download queue. `queued`: how many went into the queue now
   (one waiting or running already isn't counted again); `left`: how many are still missing
   after the cap (a second tap takes the next ones).
+- Added 2026-12-07 (hello's `missing_runs`, missing_runs.py): `GET /v1/shows/missing-runs` →
+  `{"runs": [{"id", "index", "total", "done", "downloaded", "not_found", "left", "error"}]}`, the
+  device's person's (index 0 while the episodes are being found; `downloaded` counts those
+  downloaded already; a finished run stays 30 s), with a `missing_run` notice on each change.
+  `DELETE /v1/shows/{id}/missing` (204) is its Stop: what still waits is taken out of the queue.
 
 Every `{id}` is a **TMDB id**, as `/v1/find/series/{id}`'s: the library keys its shows by
 TVMaze's id, so each followed show is translated by `tmdb_id_of` (DiscoveryService.show_tmdb_id:
 the id it was found by, else TMDB's show with its IMDb id, cached). A followed show without a TMDB
 id (no TMDB key, no IMDb id, TMDB can't say now) isn't listed, and can't be named by a route.
 
-Who may: any paired device, for its own person, as `/v1/follow`. The list, the switch and
-unfollowing answer with a library or without one (then `missing` is null: without a library the
+Who may: any paired device, for its own person; changing what is followed (the switch,
+unfollowing, Undo) a library manager's device only since 2026-12-09, as `/v1/follow` (a viewer's
+gets 403 `not_manager`); the lists, `…/missing` and its Stop stay open to every device. The list,
+the switch, unfollowing and the runs answer with a library or without one (then `missing` is null: without a library the
 PC shows no have / missing cues, nor does the tablet); only `…/missing` needs one (409
 `no_library`). That rule is the wiring's: app/services/__init__.py hands `library_free_routes`
 to PhoneService beside the routes `_needs_library` guards, and `missing_routes` among those.
@@ -56,7 +63,15 @@ from app.services.download_queue import DownloadQueue, QueuedDownload
 from app.services.library import LibraryService, next_episode
 from app.services.missing import MAX_PER_RUN
 from app.services.phone.coming_up import person_gone, safe_poster
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
+from app.services.phone.missing_runs import DONE_S, MissingRuns
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    manager_only,
+)
 from app.services.phone.service import NO_LIBRARY_TEXT
 from app.services.profiles import ProfileService
 from app.services.search import episode_request
@@ -172,12 +187,16 @@ class PhoneShows:
         *,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         clock: Callable[[], float] = time.monotonic,
+        runs_changed: Callable[[], None] = lambda: None,
+        run_done_s: float = DONE_S,
     ) -> None:
         """`tmdb_id_of`: a followed (TVMaze) show's TMDB id (DiscoveryService.show_tmdb_id).
         `now`: an aware instant, whose time zone decides which day "today" is; `clock`:
-        seconds; both for tests."""
+        seconds; both for tests. `runs_changed`: told when a Download missing run changes
+        (the `missing_run` notice); `run_done_s`: how long a finished one stays (tests)."""
         self._library = library
         self._queue = queue
+        self._runs = MissingRuns(queue, runs_changed, done_s=run_done_s)
         self._profiles = profiles
         self._tmdb_id_of = tmdb_id_of
         self._now = now
@@ -189,9 +208,11 @@ class PhoneShows:
         """The routes that answer with a library or without one."""
         return {
             ("GET", "/v1/shows"): self._list,
-            ("PATCH", "/v1/shows/{id}"): self._switch,
-            ("DELETE", "/v1/shows/{id}"): self._unfollow,
-            ("POST", "/v1/shows/{id}/undo"): self._undo,
+            ("PATCH", "/v1/shows/{id}"): manager_only(self._switch),
+            ("DELETE", "/v1/shows/{id}"): manager_only(self._unfollow),
+            ("POST", "/v1/shows/{id}/undo"): manager_only(self._undo),
+            ("GET", "/v1/shows/missing-runs"): self._missing_run_list,
+            ("DELETE", "/v1/shows/{id}/missing"): self._stop_missing,
         }
 
     def missing_routes(self) -> dict[tuple[str, str], Handler]:
@@ -326,20 +347,47 @@ class PhoneShows:
         found = await self._one(request)
         if isinstance(found, Reply):
             return found
-        person, _, entry = found
+        person, tmdb_id, entry = found
         if not self._library.has_library:  # nothing counts as missing without one
             return error_reply(409, "no_library", t(NO_LIBRARY_TEXT))
         if entry is None:
             return _not_following()
-        missing = await self._library.missing_episodes(
-            entry.show.id, profile_id=person, now=self._now()
-        )
+        run = self._runs.finding(person, tmdb_id, entry.show.id)
+        try:
+            missing = await self._library.missing_episodes(
+                entry.show.id, profile_id=person, now=self._now()
+            )
+        except BaseException:
+            self._runs.abandon(person, tmdb_id, run)
+            raise
+        if not self._runs.is_current(person, tmdb_id, run):  # stopped while it looked
+            return Reply(200, {"queued": 0, "left": len(missing)})
         todo = missing[:MAX_PER_RUN]
         items = [item for one in todo if (item := _queued(one)) is not None]
         queued = self._queue.add_batch(items)
         left = len(missing) - len(todo)
+        keys = [item.key for item in items if self._queue.is_active(item.key)]
+        self._runs.queued(person, tmdb_id, run, keys, left)
         log.info("Phone shows: %d missing episodes queued, %d left", len(queued), left)
         return Reply(200, {"queued": len(queued), "left": left})
+
+    async def _missing_run_list(self, request: Request) -> Reply:
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        return Reply(200, {"runs": self._runs.of(request.phone.profile_id)})
+
+    async def _stop_missing(self, request: Request) -> Reply:
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        tmdb_id = tmdb_id_in(request.query.get("id", ""))
+        if tmdb_id is None:
+            return bad_request()
+        self._runs.stop(request.phone.profile_id, tmdb_id)
+        return Reply(204, {})
 
 
 def _queued(entry: CalendarEntry) -> QueuedDownload | None:

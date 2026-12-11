@@ -14,7 +14,14 @@
   (TMDB's, else TVMaze's), `network`, `poster_url`, `status` (as `/v1/shows`: shows.py's
   `show_status`) and `auto_download` (its switch while followed, else null); old phones read
   none of these (docs/companion/2026-11-23-tracking-contract.md).
-- `POST /v1/follow {"id"}`: follow a found (or suggested) series for the phone's own person.
+- `POST /v1/follow {"id"}`: follow a found (or suggested) series for the phone's own person. Library
+  managers' phones only since 2026-12-09 (a viewer's gets 403 `not_manager`; so does fix-match).
+  Answers without a library too since 2026-12-10 (the others here need one).
+- `POST /v1/shows/{id}/fix-match {"tvmaze_id"}` (added 2026-12-07, hello's `fix_show_match`): the
+  window's "Fix match" for a show matched to the wrong TVMaze one, for the device's person: the
+  given TVMaze show is followed, and the one followed under this TMDB `{id}` (if any) is not any
+  more. `{id}`: followed, found or handed out, as `/v1/follow`. → `{"message", "id"}` (the new
+  show's TMDB id, or null); 404 `no_such_show`; 502 `failed` (no address in the message).
 
 Every `id` is a **TMDB id**. Only what was found can be fetched: what `/v1/find` answered is
 remembered for this run (per kind, by TMDB id, the newest FOUND_KEEP each), and an episode list, a
@@ -49,6 +56,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -75,8 +83,15 @@ from app.services.library import LibraryService
 from app.services.library_source import folders_on
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.progress import progress_now
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
-from app.services.phone.shows import show_status, tmdb_id_in
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    manager_only,
+)
+from app.services.phone.shows import ID_DIGITS, show_status, tmdb_id_in
 from app.services.phone.suggestions import (
     Suggestions,
     as_entry,
@@ -88,7 +103,7 @@ from app.services.plex import PlexError, PlexService, plex_connected
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
 from app.services.tmdb import TMDBAuthError, TMDBError, TMDBNotConfigured
-from app.services.tvmaze import TVMazeError
+from app.services.tvmaze import TVMazeError, TVMazeNotFound
 from app.services.watchlist import WatchlistService, is_out
 
 if TYPE_CHECKING:
@@ -207,6 +222,15 @@ def _file_episodes(files: list[LibraryFile]) -> set[tuple[int, int]]:
     return had
 
 
+# An address in an error's text: never handed to a device (the fix-match's 502).
+_ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
+
+
+def _now_tracking(show: Show, tmdb_id: int | None) -> Reply:
+    message = t("Now tracking {name} (TVMaze {id})", name=show.name, id=show.id)
+    return Reply(200, {"message": message, "id": tmdb_id})
+
+
 def _cant_follow(title: str) -> Reply:
     message = t("AirGrabber can't find {title} to follow, so choose something else.", title=title)
     return error_reply(502, "failed", message)
@@ -295,10 +319,12 @@ class PhoneFind:
         return tmdb_id_of
 
     def routes(self) -> dict[tuple[str, str], Handler]:
+        """All answer without a library too (2026-12-11)."""
         return {
             ("GET", "/v1/find"): self._find,
             ("GET", "/v1/find/series/{id}"): self._episodes,
-            ("POST", "/v1/follow"): self._follow,
+            ("POST", "/v1/shows/{id}/fix-match"): manager_only(self._fix_match),
+            ("POST", "/v1/follow"): manager_only(self._follow),
         }
 
     # -- searching -------------------------------------------------------------------------------
@@ -680,6 +706,42 @@ class PhoneFind:
         log.info("Phone find: a series followed")
         message = t("You follow {title} now.", title=show.name)
         return Reply(200, {"outcome": "following", "message": message})
+
+    async def _fix_match(self, request: Request) -> Reply:
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        person = request.phone.profile_id
+        tmdb_id = tmdb_id_in(request.query.get("id", ""))
+        new_id = request.body.get("tvmaze_id")
+        if tmdb_id is None or not _whole_number(new_id) or not 0 < new_id < 10**ID_DIGITS:
+            return bad_request()
+        old = await self._followed_show(tmdb_id, person)
+        if old is None and self._handed.get(tmdb_id) is None:
+            known = await self._show(tmdb_id, person)
+            if isinstance(known, Reply):
+                return known
+        if old is not None and old.id == new_id:  # that is the one followed already
+            return _now_tracking(old, tmdb_id)
+        try:
+            show = await self._library.track(new_id, profile_id=person)
+        except TVMazeNotFound:
+            return error_reply(
+                404, "no_such_show", t("TVMaze has no show with ID {id}.", id=new_id)
+            )
+        except TVMazeError as exc:
+            log.info("Phone find: a show's match not fixed: %s", type(exc).__name__)
+            why = _ADDRESS.sub("…", str(exc))
+            message = t("Couldn't fetch TVMaze show {id}: {error}", id=new_id, error=why)
+            return error_reply(502, "failed", message)
+        if old is not None:
+            await self._library.untrack(old.id, profile_id=person)
+        log.info("Phone find: a show's match fixed")
+        new_tmdb_id = await self._discovery.show_tmdb_id(show)
+        if new_tmdb_id is not None:
+            self._handed.keep(new_tmdb_id, show.id)
+        return _now_tracking(show, new_tmdb_id)
 
     async def _follow_handed(self, show_id: int, person: int) -> Reply:
         """Follow a series the tracking pages handed out this run, by its TVMaze id (the same

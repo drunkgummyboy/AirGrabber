@@ -34,7 +34,7 @@ from typing import Any, Protocol
 from pydantic import ValidationError
 
 from app.i18n import N_, Language, current_language, t
-from app.models import PairedPhone, PlayIn, QualityProfile, Settings
+from app.models import LibraryViewChoice, PairedPhone, PlayIn, QualityProfile, Settings
 from app.models.settings import (
     AUTO_WAIT_CHOICES,
     QUALITY_NAMES,
@@ -43,6 +43,7 @@ from app.models.settings import (
 )
 from app.media_player_logic import language_key
 from app.services.auto_pause import longest_pause
+from app.services.library_source import library_shown
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -81,6 +82,8 @@ SHARED_FIELDS = (
     "size_movie_min_gb",
     "size_movie_max_gb",
     "play_in",
+    # Added 2026-12-10: the Library as "two" parts or "one" list.
+    "library_view",
 )
 _SWITCHES = frozenset({"auto_download_new_shows", "auto_download_new_films"})
 _QUALITIES = frozenset({"quality_tv", "quality_movie"})
@@ -94,6 +97,8 @@ _SHARED_SHOWN = frozenset(
         "language_choices",
         "language_running",
         "play_in_choices",
+        "library_view_choices",
+        "library_view_offered",
     }
 )
 _HOURS: dict[str, tuple[int, ...]] = {
@@ -105,9 +110,12 @@ _LANGUAGES = frozenset(language.value for language in Language)  # in the answer
 _ALWAYS = frozenset({"always_audio", "always_subtitles"})
 _SIZES = frozenset({"size_tv_min_gb", "size_tv_max_gb", "size_movie_min_gb", "size_movie_max_gb"})
 _PLAY_IN = frozenset(choice.value for choice in PlayIn)
+_LIBRARY_VIEWS = frozenset(choice.value for choice in LibraryViewChoice)
 _CODE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz-_")
-_PHONE_FIELDS = frozenset({"name", "profile_id"})
-_PHONE_SHOWN = frozenset({"profiles", "manager"})
+_PHONE_FIELDS = frozenset({"name", "profile_id", "library_view"})
+_PHONE_SHOWN = frozenset({"profiles", "manager", "library_view_choices"})
+# A device's own "Show my library as": "pc" is the same as the PC.
+_OWN_VIEWS = ("pc", *(choice.value for choice in LibraryViewChoice))
 
 QUALITY_TEXT = N_("AirGrabber doesn't offer that quality, so choose another one.")
 LANGUAGES_TEXT = N_("Choose at least one subtitle language that AirGrabber offers.")
@@ -123,10 +131,15 @@ ME_TEXT = N_("Me")  # the first person while they have no name (as the PC shows 
 
 
 class ChangePhone(Protocol):
-    """`PhoneService.change_phone`: a phone's new name (cleaned up) or person."""
+    """`PhoneService.change_phone`: a phone's new name (cleaned up), person or library view."""
 
     def __call__(
-        self, id: str, *, name: str | None = None, profile_id: int | None = None
+        self,
+        id: str,
+        *,
+        name: str | None = None,
+        profile_id: int | None = None,
+        library_view: str | None = None,
     ) -> Awaitable[None]: ...
 
 
@@ -239,6 +252,11 @@ class PhoneSettings:
             "size_movie_max_gb": current.size_movie_max_gb,
             "play_in": current.play_in.value,
             "play_in_choices": [choice.value for choice in PlayIn],
+            # Added 2026-12-10: show the choice only while `library_view_offered` (both Plex
+            # and the folders).
+            "library_view": current.library_view.value,
+            "library_view_choices": [choice.value for choice in LibraryViewChoice],
+            "library_view_offered": library_shown(current) is not None,
         }
 
     def _phone(self, phone: PairedPhone) -> dict[str, Any]:
@@ -250,6 +268,9 @@ class PhoneSettings:
                 for person in self._profiles.people
             ],
             "manager": phone.manager,
+            # Any phone sets its own (offered only while `shared.library_view_offered`).
+            "library_view": phone.library_view.value if phone.library_view else "pc",
+            "library_view_choices": list(_OWN_VIEWS),
         }
 
     def _as_stored(self, phone: PairedPhone) -> PairedPhone:
@@ -277,7 +298,7 @@ class PhoneSettings:
             if (wanted or "profile_id" in own) and not phone.manager:
                 raise _Refused(not_manager(), "not a manager's phone")
             changes = self._checked(shared, wanted)
-            name, profile_id = self._own_changes(own)
+            name, profile_id, view = self._own_changes(own)
         except _Refused as refused:
             log.info("A phone's settings change was refused (%s): phone %s", refused.kind, phone.id)
             return refused.reply
@@ -291,9 +312,9 @@ class PhoneSettings:
                     exc.error_count(),
                 )
                 return error_reply(400, "bad_request", t(UNUSABLE_TEXT))
-        if name is not None or profile_id is not None:
-            await self._change_phone(phone.id, name=name, profile_id=profile_id)
-        mine = (("name", name), ("profile_id", profile_id))
+        if name is not None or profile_id is not None or view is not None:
+            await self._change_phone(phone.id, name=name, profile_id=profile_id, library_view=view)
+        mine = (("name", name), ("profile_id", profile_id), ("library_view", view))
         fields = sorted([*changes, *(key for key, value in mine if value is not None)])
         if fields:
             log.info("Phone %s changed settings: %s", phone.id, ", ".join(fields))
@@ -341,6 +362,10 @@ class PhoneSettings:
                 if not isinstance(value, str) or value not in _PLAY_IN:
                     raise _bad(f"{name} unknown", UNUSABLE_TEXT)
                 changes[name] = PlayIn(value)
+            elif name == "library_view":
+                if not isinstance(value, str) or value not in _LIBRARY_VIEWS:
+                    raise _bad(f"{name} unknown", UNUSABLE_TEXT)
+                changes[name] = LibraryViewChoice(value)
             elif name == "subtitle_languages":
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise _bad(f"{name} not a list of codes", LANGUAGES_TEXT)
@@ -378,8 +403,8 @@ class PhoneSettings:
             return None
         return min(until, longest_pause(now)).astimezone(UTC)
 
-    def _own_changes(self, own: dict[str, Any]) -> tuple[str | None, int | None]:
-        """The phone's new name and person (None: as it is)."""
+    def _own_changes(self, own: dict[str, Any]) -> tuple[str | None, int | None, str | None]:
+        """The phone's new name, person and library view (None: as it is)."""
         name = own.get("name")
         if name is not None and not isinstance(name, str):
             raise _bad("name not a text")
@@ -389,4 +414,7 @@ class PhoneSettings:
                 raise _bad("profile_id not a number")
             if self._profiles.get(profile_id) is None:
                 raise _bad("profile_id unknown", PERSON_TEXT)
-        return name, profile_id
+        view = own.get("library_view")
+        if view is not None and (not isinstance(view, str) or view not in _OWN_VIEWS):
+            raise _bad("library_view unknown", UNUSABLE_TEXT)
+        return name, profile_id, view

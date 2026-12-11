@@ -255,6 +255,26 @@ class ProwlarrPanelDialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(panel._install_row.winfo_manager())
         self.assertFalse(panel.expanded)  # a Prowlarr on this PC: the fields stay folded
 
+    async def test_while_its_own_prowlarr_is_fetched_the_status_is_read_again(self) -> None:
+        prowlarr = FakeProwlarr(
+            ProwlarrStatus(state=ProwlarrState.GETTING, built_in=True, fraction=0.5)
+        )
+        with mock.patch("app.ui.prowlarr_panel._GETTING_POLL_MS", 50):
+            dialog, _settings = await self.dialog(prowlarr)
+            panel = dialog._prowlarr_panel
+            self.assertEqual(panel._label.cget("text"), "Getting Prowlarr ready… 50%")
+            self.assertFalse(panel._install_row.winfo_manager())
+            prowlarr.answer = ProwlarrStatus(
+                state=ProwlarrState.CONNECTED_LOCAL, sites=4, address=BASE, built_in=True
+            )
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                self.root.update()
+                if "built in" in str(panel._label.cget("text")):
+                    break
+        self.assertEqual(panel._label.cget("text"), "✓ Prowlarr is built in · 4 sites")
+        self.assertGreater(prowlarr.reads, 1)
+
     async def test_fields_start_open_for_another_computer(self) -> None:
         answer = status(ProwlarrState.CONNECTED_REMOTE, address="http://nas.local:9696")
         dialog, _settings = await self.dialog(

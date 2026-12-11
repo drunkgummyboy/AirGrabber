@@ -71,6 +71,8 @@ class FakeService:
     ) -> None:
         self.on: dict[Shelf, LibraryContents] = shelves or {"downloaded": contents}
         self.asked: list[Shelf | None] = []
+        self.one_list = False  # "Show my library as: One list"
+        self.all = LibraryContents()  # then: both as one
 
     @property
     def available(self) -> bool:
@@ -79,8 +81,18 @@ class FakeService:
     def shelves(self) -> tuple[Shelf, ...]:
         return tuple(self.on)
 
+    @property
+    def can_merge(self) -> bool:
+        return len(self.on) == 2
+
+    @property
+    def merged(self) -> bool:
+        return self.one_list and self.can_merge
+
     async def contents(self, *, profile_id: int, shelf: Shelf | None = None) -> LibraryContents:
         self.asked.append(shelf)
+        if shelf == "all":
+            return self.all
         chosen = shelf if shelf is not None else next(iter(self.on), None)
         return self.on.get(chosen, LibraryContents()) if chosen is not None else LibraryContents()
 
@@ -259,8 +271,12 @@ class FolderPageTests(PageCase):
                 phone_sends=FakeSends(),
                 plex=SimpleNamespace(episodes=plex_episodes),
                 folder_playing=SimpleNamespace(show_videos=show_videos),
+                plex_library=SimpleNamespace(merged=False),  # two parts
             ),
             set_status=lambda text, clear_after_ms=None: None,
+        )
+        window._open_send_dialog = lambda title, both, over: MainWindow._open_send_dialog(
+            window, title, both, over
         )
         with mock.patch("app.ui.main_window.SendToPhoneDialog") as made:
             MainWindow._send_to_phone(window, show)

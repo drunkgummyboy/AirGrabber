@@ -36,6 +36,7 @@ class FakeUpdates:
         self.current = "3.30.0"
         self.installable = True
         self.previous_version: str | None = "3.29.0"
+        self.returns_to_window = False
         self.latest = "3.31.0"
         self.error: UpdateError | None = None
         self.staged: list[str] = []
@@ -70,7 +71,14 @@ class PcCase(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(server_control, "STOP_DELAY_S", 0.01)
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.routes = PhonePc(self.updates, self.settings, self.control, lambda: "server").routes()
+        self.trayed: list[bool] = []
+
+        async def keep_tray() -> None:
+            self.trayed.append(True)
+
+        self.routes = PhonePc(
+            self.updates, self.settings, self.control, lambda: "server", keep_tray=keep_tray
+        ).routes()
 
     def on_a_windows_server(self) -> None:
         with (
@@ -145,8 +153,16 @@ class InstallTests(PcCase):
         reply = await self.ask("POST", "/v1/pc/go-back")
         self.assertEqual((reply.status, reply.body["going_back_to"]), (200, "3.29.0"))
         self.assertEqual(self.updates.went_back, 1)
+        self.assertNotIn("opens_window", reply.body)
+        self.assertEqual(self.trayed, [])
         self.updates.previous_version = None
         self.assertEqual((await self.ask("POST", "/v1/pc/go-back")).status, 409)
+
+    async def test_going_back_to_a_version_with_only_the_window(self) -> None:
+        self.updates.returns_to_window = True
+        reply = await self.ask("POST", "/v1/pc/go-back")
+        self.assertIs(reply.body["opens_window"], True)
+        self.assertEqual(self.trayed, [True])  # Start with Windows opens the window again
 
     async def test_auto_update(self) -> None:
         body = (await self.ask("PUT", "/v1/pc/auto-update", {"on": False})).body

@@ -39,11 +39,13 @@ from app.services.phone.server import (
     error_reply,
     manager_only,
 )
+from app.services.phone.setup_found import places_of
 from app.services.plex import PlexError
 
 log = logging.getLogger(__name__)
 
 LINK_URL = "https://plex.tv/link"
+LOCATIONS_TIMEOUT_S = 6.0  # the libraries' folders and their look: the page never waits longer
 STARTED_WAIT_S = 5.0  # the longest a change waits for its work to have begun before answering
 
 UNREACHABLE_TEXT = N_("Plex didn't answer, so try again in a moment.")
@@ -74,6 +76,8 @@ class PlexSetup(Protocol):
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]: ...
 
+    async def locations(self) -> list[tuple[str, str]]: ...
+
 
 def _local(moment: datetime | None) -> str | None:
     return None if moment is None else moment.astimezone().isoformat(timespec="seconds")
@@ -86,9 +90,12 @@ class PhonePlex:
         *,
         changed: Callable[[], None] = lambda: None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
+        known_folders: Callable[[], list[str]] = list,
     ) -> None:
         """`changed`: what this page started is done (`Notices.post_plex_changed`). `now`: for
-        tests."""
+        tests. `known_folders`: this PC's own folders, which teach how the server's paths map
+        (a library's `locations`)."""
+        self._known_folders = known_folders
         self._plex = plex
         self._changed = changed
         self._now = now
@@ -131,6 +138,14 @@ class PhonePlex:
         connected = status.connected
         pin = self.signing_in
         counts = status.counts
+        places: dict[str, list[dict[str, object]]] = {}
+        if connected and status.libraries:
+            try:
+                places = await asyncio.wait_for(
+                    self._places(), LOCATIONS_TIMEOUT_S
+                )
+            except (PlexError, TimeoutError, OSError):
+                places = {}
         return Reply(
             200,
             {
@@ -145,7 +160,15 @@ class PhonePlex:
                     for server in (status.servers if connected else ())
                 ],
                 "libraries": [
-                    {"key": one.key, "title": one.title, "kind": one.kind, "on": one.on}
+                    {
+                        "key": one.key,
+                        "title": one.title,
+                        "kind": one.kind,
+                        "on": one.on,
+                        # The library's folders: Plex's own path, as this PC sees it, and whether
+                        # it is there now (empty until Plex has answered).
+                        "locations": places.get(one.key, []),
+                    }
                     for one in (status.libraries if connected else ())
                 ],
                 "counts": {
@@ -160,6 +183,9 @@ class PhonePlex:
                 "signing_in": self._pin_body(pin) if pin is not None else None,
             },
         )
+
+    async def _places(self) -> dict[str, list[dict[str, object]]]:
+        return await places_of(await self._plex.locations(), self._known_folders())
 
     def _pin_body(self, pin: PlexPin) -> dict[str, Any]:
         # Whole seconds left as well: the app's countdown needn't trust its own clock.

@@ -12,6 +12,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import httpx
 
@@ -275,6 +276,15 @@ class LoopTests(DesktopCase):
         self.assertEqual(self.asked, [])  # a skipped version isn't fetched again
         await self.service.check()
         self.assertEqual(files.installed_version(self.dir), "0.21.0")  # nor swapped back in
+
+    async def test_the_first_app_that_never_got_going_leaves_the_window(self) -> None:
+        put_app(self.dir / files.DESKTOP_DIR, "0.22.0")
+        write_release(self.dir, self.offer())
+        (self.data / files.STARTS_FILE).write_text(json.dumps({"version": "0.22.0", "count": 2}), encoding="utf-8")
+        with mock.patch.object(files, "forget_app_mark"), self.assertLogs(desktop_app.log, "WARNING"):
+            await self.service.check()
+        self.assertTrue(files.window_chosen(self.dir))
+        self.assertEqual(self.asked, [])
 
     async def test_after_the_server_went_back_its_version_comes_back(self) -> None:
         older = self.offer("0.21.0")

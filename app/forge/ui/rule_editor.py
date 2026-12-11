@@ -37,23 +37,27 @@ from typing import Any, Literal
 
 import customtkinter as ctk
 
-from app.forge.core.formatter import name_file
 from app.forge.core.rule_check import explain
+from app.forge.core.rule_preview import (
+    NAME_HINT,
+    NAMES_LIKE,
+    NO_DOWNLOADS,
+    RIGHT_NOW,
+    TICKS_NOTE,
+    UNREACHABLE,
+    example as named_like,
+    sort_note,
+)
 from app.forge.core.rules import PRESET_GONE, rule_notes
-from app.forge.models.media import MediaKind, ParsedMedia, ResolvedMedia
-from app.forge.models.preset import Preset, PresetOptions, with_options
-from app.forge.models.rules import Rule, RuleQuality, RuleTake, RuleTarget
+from app.forge.models.media import MediaKind, ParsedMedia
+from app.forge.models.preset import Preset, PresetOptions
+from app.forge.models.rules import KIND_EXTRAS, Rule, RuleQuality, RuleTake, RuleTarget
 from app.forge.models.settings import ForgeSettings
 from app.forge.ui.look import app_look
 from app.forge.ui.queue_parts import OPTION_LABELS, fits
 from app.forge.core.queue_rows import Kind
 from app.forge.core.rule_rows import check_lines, last_name, made_name, name_of
-from app.forge.ui.settings_naming import (
-    SAMPLE_EPISODE,
-    SAMPLE_EXTENSION,
-    SAMPLE_MOVIE,
-    quiet_line,
-)
+from app.forge.ui.settings_naming import quiet_line
 from app.i18n import N_, t
 from app.ui import theme
 from app.ui.borderless import clearance, make_borderless
@@ -94,9 +98,6 @@ REFLOW_WAIT_MS = 60  # after the last size change, the texts follow
 EDIT_TITLE = N_("Edit rule")
 NEW_TITLE = N_("New rule")
 NAME_CAPTION = N_("Name")
-NAME_HINT = N_(
-    "Shown in the queue as “Rule: {name}”. Leave it empty to have one made from your choices."
-)
 FOLDER_CAPTION = N_("Watch this folder")
 BROWSE = N_("Browse…")
 CHOOSE_WATCHED = N_("Choose the folder this rule watches")
@@ -118,8 +119,6 @@ QUALITIES: dict[RuleQuality, str] = {
 }
 FORGE_CAPTION = N_("Forge them with")
 KIND_CAPTIONS: dict[MediaKind, str] = {MediaKind.EPISODE: N_("Shows"), MediaKind.MOVIE: N_("Films")}
-NAMES_LIKE = N_("This preset names them like: {example}")
-TICKS_NOTE = N_("Ticked as in the preset. A change here is for this rule only.")
 THEN_CAPTION = N_("Then")
 MOVE_TO = N_("Move them to")
 LIBRARY_LABELS: dict[MediaKind, str] = {
@@ -128,7 +127,6 @@ LIBRARY_LABELS: dict[MediaKind, str] = {
 }
 CHOOSE_DESTINATION = N_("Choose the folder to move them to")
 SORT_HERE = N_("Sort them inside this folder")
-SORT_NOTE = N_("(the preset's folders are made here, e.g. {example})")
 HOW_CAPTION = N_("How")
 AUTOMATIC = N_("Automatic")
 AUTOMATIC_NOTE = N_("Done by itself when MediaForge is sure. If it isn't, the file waits for you.")
@@ -136,30 +134,13 @@ MANUAL = N_("Manual")
 MANUAL_NOTE = N_(
     "Put in the queue with this rule filled in. Nothing happens until you press Forge."
 )
-RIGHT_NOW = N_("Right now in {folder}")
 LOOKING = N_("Looking…")
-UNREACHABLE = N_("Can't reach this folder right now")
-NO_DOWNLOADS = N_("No downloads in this folder right now.")
 DELETE = N_("Delete rule")
 CANCEL = N_("Cancel")
 SAVE = N_("Save")
 
-# The extras a rule may change, per kind, in the order shown (OPTION_LABELS' words).
-KIND_EXTRAS: dict[MediaKind, tuple[str, ...]] = {
-    MediaKind.MOVIE: (
-        "subtitles", "movie_poster", "backdrop", "trailer", "quality_in_name", "nfo"
-    ),
-    MediaKind.EPISODE: (
-        "subtitles", "series_poster", "season_poster", "backdrop", "trailer",
-        "quality_in_name", "nfo",
-    ),
-}
 _KINDS: tuple[MediaKind, ...] = (MediaKind.EPISODE, MediaKind.MOVIE)
 _QUEUE_KINDS: dict[MediaKind, Kind] = {MediaKind.EPISODE: "series", MediaKind.MOVIE: "movies"}
-_SAMPLES: dict[MediaKind, ResolvedMedia] = {
-    MediaKind.EPISODE: SAMPLE_EPISODE,
-    MediaKind.MOVIE: SAMPLE_MOVIE,
-}
 _NOTE_COLOURS: dict[str, theme.Color] = {
     "refuse": theme.DANGER,
     "warn": theme.WARNING,
@@ -748,16 +729,12 @@ class RuleEditor(ctk.CTkToplevel):
             self._show(self._destination_parts[kind][0], both and not draft.stays and shown)
             preset = self._preset(draft.target(kind).preset)
             self._show(self._gone[kind], preset is None)
-            example = self._example(kind, draft)
+            example = named_like(kind, draft, self._presets)
             self._show(self._examples[kind], example is not None)
             if example is not None:
                 self._examples[kind].configure(text=t(NAMES_LIKE, example=example))
         self._show(self._destinations, not draft.stays)
-        first = self._example(kinds[0], draft)
-        parts = [self._folder_name(), first or "…"]
-        self.sort_note.configure(
-            text=t(SORT_NOTE, example="\\".join(part for part in parts if part))
-        )
+        self.sort_note.configure(text=sort_note(draft, self._presets, self._airgrabber_folders))
         self._show_notes(draft)
         if check is not None:
             self._check_soon(check)
@@ -767,22 +744,6 @@ class RuleEditor(ctk.CTkToplevel):
             widget.grid()
         elif not shown and widget.winfo_manager():
             widget.grid_remove()
-
-    def _folder_name(self) -> str:
-        if self._rule.airgrabber:
-            return last_name(self._airgrabber_folders[0]) if self._airgrabber_folders else ""
-        return last_name(self._folder) if self._folder else ""
-
-    def _example(self, kind: MediaKind, draft: Rule) -> str | None:
-        """How `kind`'s preset (with the ticks) names a made-up film or episode; None when the
-        preset is gone."""
-        target = draft.target(kind)
-        preset = self._preset(target.preset)
-        if preset is None:
-            return None
-        options = preset.options.model_copy(update=target.extras)
-        rendered = name_file(with_options(preset.format, options), _SAMPLES[kind], SAMPLE_EXTENSION)
-        return "\\".join(rendered.parts)
 
     def _show_notes(self, draft: Rule) -> None:
         names = [preset.name for preset in self._presets]

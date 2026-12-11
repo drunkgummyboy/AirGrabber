@@ -21,6 +21,7 @@ import httpx
 from PIL import ImageTk
 
 from app.models.plex import PlexContinue, PlexScan, PlexTitle, PlexVideo
+from app.services.playback import ShowTitles
 from app.services.plex import CONTINUE_SIZE, PlexClient, PlexError, PlexService, PlexUnreachable
 from app.services.plex_library import (
     LibraryContents,
@@ -153,11 +154,11 @@ class FakePlay:
     def resume(self, chosen: PlexContinue) -> None:
         self.resumed.append(chosen.video.key)
 
-    def film(self, title: PlexTitle) -> None:
+    def film(self, title: PlexTitle, *, both: bool = False) -> None:
         self.films.append(title.key)
 
-    def pick(self, master: Any, title: PlexTitle) -> Any:
-        self.picked.append(title.key)
+    def pick(self, master: Any, titles: ShowTitles | PlexTitle) -> Any:
+        self.picked.append(titles.key)
         return None
 
     def close(self) -> None:
@@ -165,6 +166,8 @@ class FakePlay:
 
 
 class FakeService:
+    can_merge = merged = False  # one source: no "Two parts / One list"
+
     def __init__(self, contents: LibraryContents) -> None:
         self._contents = contents
         self.available = True

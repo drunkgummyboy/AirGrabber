@@ -235,6 +235,8 @@ class NoPlexTests(PlexTestCase):
 class FakeService:
     """PlexLibraryService with Plex as its one shelf."""
 
+    can_merge = merged = False  # one source: no "Show my library as"
+
     def __init__(self, contents: LibraryContents) -> None:
         self._contents = contents
         self.followed: list[str] = []

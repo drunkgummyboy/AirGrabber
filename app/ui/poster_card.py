@@ -660,9 +660,15 @@ class PosterCard(ctk.CTkFrame):
         top-left corner; None takes the pills away."""
         self._set_badges([Badge(text, color)] if text else [])
 
+    def _badge_corner(self) -> int:
+        """The width (CTk units) the first row of pills leaves free at the right: for a card
+        with something of its own in the cover's top-right corner."""
+        return 0
+
     def _set_badges(self, badges: Sequence[Badge]) -> None:
-        """Pills side by side in the cover's top-left corner, the first in the corner; none
-        takes them away. Unchanged pills aren't drawn again."""
+        """Pills side by side in the cover's top-left corner, the first in the corner; one that
+        doesn't fit goes on a row below. None takes them away. Unchanged pills aren't drawn
+        again."""
         shown = tuple(badge for badge in badges if badge.text)
         if shown != self._badges:
             self._badges = shown
@@ -687,13 +693,17 @@ class PosterCard(ctk.CTkFrame):
         scale = self.scale
         font = self._badge_font
         height = scale.text_height(BADGE_HEIGHT, int(font.cget("size")))
-        x = y = round(scale.px(BADGE_INSET) * scaling)
+        inset = x = y = round(scale.px(BADGE_INSET) * scaling)
         gap = round(scale.px(BADGE_GAP) * scaling)
+        right = round(self._units[0] * scaling) - inset
+        corner = round(self._badge_corner() * scaling)  # beside the first row only
         border, bg = max(1, round(scaling)), rgb(self, theme.BG)
         photos: list[ImageTk.PhotoImage] = []
         for badge, (image_item, text_item) in zip(badges, self._badge_items, strict=True):
             width = font.measure(badge.text) + 2 * scale.px(BADGE_PAD)
             size = (round(width * scaling), round(height * scaling))
+            if x > inset and x + size[0] > right - corner:
+                x, y, corner = inset, y + size[1] + gap, 0
             pill = pill_image(size, border, bg, rgb(self, badge.color))
             photo = ImageTk.PhotoImage(pill, master=canvas)
             photos.append(photo)

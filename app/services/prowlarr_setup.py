@@ -9,8 +9,11 @@ site before saving it, so sites that are blocked on this network are simply not 
 indexers, app profiles, proxies and tags are never changed or deleted. A run that could not finish
 (Prowlarr gone, key rejected, site definitions not downloaded yet) is tried again next launch.
 
-For Settings: `status` tells where AirGrabber stands with Prowlarr, and `install` installs it
-with winget (no console window; Windows asks for permission once), then connects as above.
+For Settings: `status` tells where AirGrabber stands with Prowlarr, and `install` brings one: its
+own (app/services/builtin_prowlarr.py: switched on and waited for) when this system has a build,
+else winget's (no console window; Windows asks for permission once); then it connects as above.
+The Prowlarr an installer put on this PC is read first; AirGrabber's own is the one found when
+there is none (`attach_builtin`).
 
 Secret hygiene: the API key travels only in the `X-Api-Key` header. Logs name API paths, status
 codes and site names: never a URL, the key, a request or response body, or an httpx error text.
@@ -33,7 +36,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -42,6 +45,9 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 from app.i18n import N_, t, tn
 from app.models import ProwlarrSetupResult, ProwlarrState, ProwlarrStatus
 from app.services.settings import SettingsService
+
+if TYPE_CHECKING:
+    from app.services.builtin_prowlarr import BuiltInStatus
 
 log = logging.getLogger(__name__)
 
@@ -80,6 +86,8 @@ _SCHEMA_TIMEOUT = httpx.Timeout(60.0, connect=5.0)  # ~660 definitions, ~6 MB
 _ADD_TIMEOUT = httpx.Timeout(90.0, connect=5.0)  # Prowlarr tests the site before saving it
 
 _INSTALL_BUDGET_S = 90.0  # after winget: Prowlarr's service writes config.xml, then starts
+_BUILTIN_BUDGET_S = 900.0  # AirGrabber's own Prowlarr: a ~100 MB download, then its first start
+_SETTLE_S = 3.0  # after switching it on, a stale "failed" from before is not the answer yet
 
 # `winget install` for Prowlarr's official installer (a Windows service, data in ProgramData).
 # `--source winget`: only winget's own catalogue (a failing Microsoft Store source would make
@@ -99,6 +107,8 @@ WINGET_COMMAND = (
 INSTALLING_TEXT = N_("Installing… Windows may ask for permission")
 SETTING_UP_TEXT = N_("Setting up Prowlarr…")
 INSTALL_FAILED_TEXT = N_("Couldn't install it automatically.")
+GETTING_TEXT = N_("Getting Prowlarr ready…")
+STARTING_TEXT = N_("Prowlarr is starting…")
 
 # -- Settings' words (the window's Prowlarr panel, app/ui/prowlarr_panel.py, and the desktop app's
 # Quality & sources, app/services/phone/search_sites.py) -------------------------------------------
@@ -133,8 +143,13 @@ def prowlarr_words(status: ProwlarrStatus) -> ProwlarrWords:
     """The status line for `status` (ProwlarrSetupService.status)."""
     can_open = bool(status.address)
     state = status.state
+    if state is ProwlarrState.GETTING:
+        text = t(GETTING_TEXT)
+        if status.fraction is not None:
+            text += f" {round(status.fraction * 100)}%"
+        return ProwlarrWords(text, "muted")
     if state is ProwlarrState.CONNECTED_LOCAL:
-        text = t("✓ Connected to Prowlarr on this PC")
+        text = t("✓ Prowlarr is built in") if status.built_in else t("✓ Connected to Prowlarr on this PC")
         if status.sites is not None:
             text += f" · {site_count(status.sites)}"
         return ProwlarrWords(text, "ok", open_button=can_open)
@@ -144,6 +159,10 @@ def prowlarr_words(status: ProwlarrStatus) -> ProwlarrWords:
             "ok",
             open_button=can_open,
         )
+    if state is ProwlarrState.NOT_RUNNING and status.built_in:
+        if status.note:
+            return ProwlarrWords(status.note, "warn")
+        return ProwlarrWords(t(STARTING_TEXT), "muted")
     if state is ProwlarrState.NOT_RUNNING:
         return ProwlarrWords(
             t(
@@ -166,6 +185,22 @@ _NEW_APP_PROFILE: dict[str, JsonValue] = {
     "minimumSeeders": 1,
 }
 _IDENTIFIER = re.compile(r"[\w.\[\]]{1,80}")
+
+class BuiltInSide(Protocol):
+    """AirGrabber's own Prowlarr (BuiltInProwlarr) as the setup uses it."""
+
+    @property
+    def config_path(self) -> Path: ...
+
+    @property
+    def available(self) -> bool: ...
+
+    def wanted(self) -> bool: ...
+
+    def status(self) -> BuiltInStatus: ...
+
+    async def enable(self) -> None: ...
+
 
 Sleep = Callable[[float], Awaitable[None]]
 # Runs winget with these arguments: True when it exited with 0 (tests pass a fake).
@@ -421,6 +456,20 @@ class ProwlarrSetupService:
         self._clock = clock
         self._winget = winget
         self._lock = asyncio.Lock()
+        self._builtin: BuiltInSide | None = None
+
+    def attach_builtin(self, builtin: BuiltInSide) -> None:
+        """AirGrabber's own Prowlarr: its config.xml is read when no installed Prowlarr has one."""
+        self._builtin = builtin
+
+    async def _read_local(self) -> tuple[LocalProwlarr | None, LocalProwlarr | None]:
+        """(the Prowlarr this PC found: an installed one first, else AirGrabber's own; AirGrabber's
+        own, when it has a config)."""
+        installed = await asyncio.to_thread(read_local_config, self._config_path)
+        ours = None
+        if self._builtin is not None:
+            ours = await asyncio.to_thread(read_local_config, self._builtin.config_path)
+        return (installed or ours), ours
 
     async def run(self) -> ProwlarrSetupResult:
         """Connect to the Prowlarr on this PC when none is configured, then add the curated
@@ -436,7 +485,7 @@ class ProwlarrSetupService:
         configured = bool(url or key)
         if configured and (not (url and key) or current.prowlarr_seeded_url == url):
             return ProwlarrSetupResult()
-        local = await asyncio.to_thread(read_local_config, self._config_path)
+        local, _ours = await self._read_local()
         if local is None:
             return ProwlarrSetupResult()
         connected = False
@@ -465,13 +514,13 @@ class ProwlarrSetupService:
         """Where AirGrabber stands with Prowlarr. When nothing is configured and the Prowlarr on
         this PC answers (installed or started since launch), this first connects to it and adds
         the sites, as `run` does at launch. Problems are logged, never raised."""
-        local = await asyncio.to_thread(read_local_config, self._config_path)
+        local, ours = await self._read_local()
         url, key = self._connection()
         if not (url or key):
             if local is None:
-                return ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)
+                return self._without_config()
             if not await self._ping(local.base_url):
-                return ProwlarrStatus(state=ProwlarrState.NOT_RUNNING, address=local.base_url)
+                return self._not_running(local, ours)
             await self.run()
             url, key = self._connection()
         installed = local.base_url if local is not None else ""
@@ -480,11 +529,52 @@ class ProwlarrSetupService:
         if await self._is_prowlarr(url, key):
             if on_this_pc(url, local):
                 sites = await self._enabled_sites(url, key)
-                return ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=sites, address=url)
+                return ProwlarrStatus(
+                    state=ProwlarrState.CONNECTED_LOCAL,
+                    sites=sites,
+                    address=url,
+                    built_in=ours is not None and url.strip().rstrip("/") == ours.base_url,
+                )
             return ProwlarrStatus(state=ProwlarrState.CONNECTED_REMOTE, address=url)
         if local is not None and on_this_pc(url, local) and not await self._ping(local.base_url):
-            return ProwlarrStatus(state=ProwlarrState.NOT_RUNNING, address=local.base_url)
+            return self._not_running(local, ours)
         return ProwlarrStatus(state=ProwlarrState.NOT_CONNECTED, address=installed)
+
+    def _without_config(self) -> ProwlarrStatus:
+        """No Prowlarr has a config.xml yet: AirGrabber's own is on its way, or there is none."""
+        builtin = self._builtin
+        if builtin is None or not builtin.available:
+            return ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)
+        if not builtin.wanted():
+            return ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED, built_in_possible=True)
+        status = builtin.status()
+        if status.state in ("failed", "blocked"):
+            return ProwlarrStatus(
+                state=ProwlarrState.NOT_RUNNING, built_in=True, note=status.problem
+            )
+        return ProwlarrStatus(
+            state=ProwlarrState.GETTING, built_in=True, fraction=status.fraction
+        )
+
+    def _not_running(self, local: LocalProwlarr, ours: LocalProwlarr | None) -> ProwlarrStatus:
+        """The Prowlarr on this PC (`local`) doesn't answer."""
+        builtin = self._builtin
+        if builtin is None or ours is None or local.base_url != ours.base_url:
+            return ProwlarrStatus(state=ProwlarrState.NOT_RUNNING, address=local.base_url)
+        status = builtin.status()
+        if status.state in ("failed", "blocked"):
+            return ProwlarrStatus(
+                state=ProwlarrState.NOT_RUNNING,
+                address=local.base_url,
+                built_in=True,
+                note=status.problem,
+            )
+        return ProwlarrStatus(
+            state=ProwlarrState.GETTING,
+            address=local.base_url,
+            built_in=True,
+            fraction=status.fraction,
+        )
 
     async def install(self, progress: Callable[[str], None] | None = None) -> bool:
         """Install Prowlarr with winget (Windows asks for permission once), wait up to 90 s for it
@@ -496,6 +586,8 @@ class ProwlarrSetupService:
             if progress is not None:
                 progress(text)
 
+        if self._builtin is not None and self._builtin.available:
+            return await self._install_builtin(report)
         report(t(INSTALLING_TEXT))
         if not await self._winget(WINGET_COMMAND):
             return False
@@ -509,6 +601,37 @@ class ProwlarrSetupService:
             return True
         log.info("Prowlarr setup: installed Prowlarr")
         await self.run()
+        return True
+
+    async def _install_builtin(self, report: Callable[[str], None]) -> bool:
+        """Switch AirGrabber's own Prowlarr on and wait (up to 15 minutes: it is a download) until
+        it answers, then connect to it and add the sites. False when it couldn't be fetched or
+        started."""
+        assert self._builtin is not None
+        await self._builtin.enable()
+        began = self._clock()
+        while True:
+            status = self._builtin.status()
+            if status.state == "running":
+                break
+            waited = self._clock() - began
+            if status.state in ("failed", "blocked", "unavailable") and waited > _SETTLE_S:
+                log.info("Prowlarr setup: its own Prowlarr is %s", status.state)
+                return False
+            if waited + _PING_INTERVAL_S > _BUILTIN_BUDGET_S:
+                log.info("Prowlarr setup: its own Prowlarr did not come up within 15 minutes")
+                return False
+            if status.state == "getting":
+                text = t(GETTING_TEXT)
+                if status.fraction is not None:
+                    text += f" {round(status.fraction * 100)}%"
+            else:
+                text = t(SETTING_UP_TEXT)
+            report(text)
+            await self._sleep(_PING_INTERVAL_S)
+        report(t(SETTING_UP_TEXT))
+        await self.run()
+        log.info("Prowlarr setup: its own Prowlarr is ready")
         return True
 
     def _connection(self) -> tuple[str, str]:

@@ -15,7 +15,7 @@ this file only checks what a device sends and shapes the answers.
   /v1/forge/history/{run}/undo` {op_ids?}: History and its Undo.
 - The queue of files added by hand (`hand_queue`, app/forge/core/hand_queue.py): `GET
   /v1/forge/queue`, `PUT /v1/forge/queue/preset` {ids, preset}, `POST /v1/forge/queue/forge`
-  {ids?}, `POST /v1/forge/queue/undo` {ids}, `POST /v1/forge/queue/clear` {what}, and a file's
+  {ids?, top?} (`top`: TMDB's top result for the unsure ones first), `POST /v1/forge/queue/undo` {ids}, `POST /v1/forge/queue/clear` {what}, and a file's
   match: `GET /v1/forge/queue/{id}/search?path_key=&q=`, `POST /v1/forge/queue/{id}/choose`
   {path_key, tmdb_id}.
 - Naming (`naming_page`, app/forge/core/naming_page.py): `GET /v1/forge/naming`, `POST
@@ -88,6 +88,11 @@ def rules_page_json(page: RulesPage, services: ForgeServices | None = None) -> d
     """The rules page; with `services` also each rule's `row` (its row in the window's list,
     app/forge/core/rule_rows.py's `row_look`, in words) and the page's `status` (the Watch folders
     switch's dot and line: the renamer's last status; added 2026-11-30, hello's `sorting_page`)."""
+    from app.forge.core.card_options import OPTION_LABELS
+    from app.forge.core.rule_preview import TICKS_NOTE
+    from app.forge.models.media import MediaKind
+    from app.forge.models.rules import KIND_EXTRAS
+
     rows: list[dict[str, Any] | None] = [None] * len(page.rules)
     status: dict[str, str] | None = None
     if services is not None:
@@ -112,6 +117,15 @@ def rules_page_json(page: RulesPage, services: ForgeServices | None = None) -> d
         ],
         **({"status": status} if status is not None else {}),
         "presets": [choice.model_dump(mode="json") for choice in page.presets],
+        # The rule editor: the extras per kind in its order and words (a rule's own changes are
+        # `shows.extras` / `films.extras`, over its preset's `extras`), its line under them, and
+        # the folders AirGrabber's rule watches.
+        "extra_choices": {
+            name: [{"key": key, "label": t(OPTION_LABELS[key])} for key in KIND_EXTRAS[kind]]
+            for name, kind in (("shows", MediaKind.EPISODE), ("films", MediaKind.MOVIE))
+        },
+        "ticks_note": t(TICKS_NOTE),
+        "download_folders": list(page.download_folders),
         "series_folder": page.series_folder,
         "movies_folder": page.movies_folder,
         "automatic": page.automatic,
@@ -400,9 +414,10 @@ class PhoneForgePages:
             return _starting()
         raw = request.body.get("ids")
         ids = None if raw is None else _ids(raw)
-        if raw is not None and ids is None:
+        top = request.body.get("top", False)  # "Use top results" for the unsure ones
+        if (raw is not None and ids is None) or not isinstance(top, bool):
             return bad_request()
-        outcome = await services.hand_queue.forge(ids)
+        outcome = await services.hand_queue.forge(ids, top=top)
         log.info(
             "Device %s renamed %d file(s) (%d failed, %d without a library folder)",
             _device(request), outcome.renamed, outcome.failed, outcome.no_library,

@@ -26,6 +26,9 @@ run, they count as blocked (`blocked()`): nothing starts them again, so Windows 
 saying so, and the features that need them say BLOCKED_TEXT (the window's status bar and the
 `video_tools_blocked` notice say it once, `when_blocked`). A new build put in place tries again.
 
+While a fetch runs, its progress and, after a failure, why are kept per tools folder
+(`fraction`, `problem`, `when_changed`), whoever started it.
+
 Logs never give a URL, a path or an exception's text.
 """
 
@@ -103,6 +106,8 @@ TOOLS_NOT_YET_TEXT = N_(
     "AirGrabber couldn't get its video tools (ffmpeg) for this PC yet and tries again by itself, "
     "so try again later."
 )
+
+FETCH_FAILED_TEXT = N_("The download failed.")
 
 BLOCKED_TEXT = N_(
     "Windows' Smart App Control blocks AirGrabber's video tools (ffmpeg), so video details, "
@@ -286,6 +291,17 @@ def _lock_for(folder: Path) -> asyncio.Lock:
     return held[1]
 
 
+# Per tools folder: how far the file being fetched is, why the last fetch failed, who wants to hear.
+_FRACTIONS: dict[str, float] = {}
+_PROBLEMS: dict[str, str] = {}
+_CHANGE_LISTENERS: dict[str, list[Callable[[], object]]] = {}
+
+
+def _changed(folder: Path) -> None:
+    for listener in list(_CHANGE_LISTENERS.get(_key(folder), ())):
+        _call(listener)
+
+
 def _quiet(_step: str, _fraction: float) -> None:
     pass
 
@@ -349,6 +365,28 @@ class MediaTools:
         held = _LOCKS.get(_key(self._tools))
         return held is not None and held[1].locked()
 
+    @property
+    def fraction(self) -> float | None:
+        """How far the file being fetched now is (each file counts from 0); None: not fetching,
+        or not known yet."""
+        return _FRACTIONS.get(_key(self._tools))
+
+    @property
+    def problem(self) -> str | None:
+        """Why the last fetch failed (translated); None once one succeeds or starts."""
+        return _PROBLEMS.get(_key(self._tools))
+
+    def when_changed(self, listener: Callable[[], object]) -> Callable[[], None]:
+        """`listener()` when a fetch of this folder starts, moves or ends; the result stops it."""
+        listeners = _CHANGE_LISTENERS.setdefault(_key(self._tools), [])
+        listeners.append(listener)
+
+        def stop() -> None:
+            if listener in listeners:
+                listeners.remove(listener)
+
+        return stop
+
     def missing_text(self) -> str:
         """What a feature that needs them says while they aren't there, or Windows blocks them
         (translated)."""
@@ -377,7 +415,27 @@ class MediaTools:
             if await asyncio.to_thread(self.complete):
                 on_progress("done", 1.0)
                 return False
-            await self._install(on_progress)
+            key = _key(self._tools)
+            _PROBLEMS.pop(key, None)
+            _changed(self._tools)
+
+            def moved(step: str, fraction: float) -> None:
+                _FRACTIONS[key] = fraction
+                _changed(self._tools)
+                on_progress(step, fraction)
+
+            try:
+                await self._install(moved)
+            except ToolInstallError as exc:
+                _PROBLEMS[key] = str(exc)
+                raise
+            except Exception:  # a full disk and the like
+                _PROBLEMS[key] = t(FETCH_FAILED_TEXT)
+                raise
+            finally:
+                _FRACTIONS.pop(key, None)
+                # Told once the lock is free again, so `busy` is already False.
+                asyncio.get_running_loop().call_soon(_changed, self._tools)
             on_progress("done", 1.0)
             return True
 

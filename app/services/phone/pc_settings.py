@@ -9,7 +9,9 @@ may do, now that the window is going.
 - `/v1/phone-connection`: Phone connection's switch, its problem and firewall lines, and a new
   pairing code (the QR's text, for the desktop app to draw).
 - `/v1/windows`: Start with Windows (app/services/startup.py's shortcut) and Explorer's "Open with"
-  AirGrabber player (app/services/open_with.py); `/v1/windows/menu`: MediaForge's right-click
+  AirGrabber player (app/services/open_with.py), and `store_python` (added 2026-12-07): the window's
+  warning box `{title, text, how, line}` on the Microsoft Store's Python, else null
+  (app/services/store_python.py); `/v1/windows/menu`: MediaForge's right-click
   menu (app/forge/context_menu.py) and its presets.
 - `/v1/subtitles/quota`: OpenSubtitles' downloads left today, as last heard.
 
@@ -115,9 +117,17 @@ def _switch(body: dict[str, Any], name: str) -> bool | None:
     return value
 
 
+STEP_INSTALL_TEXT = N_("Installing qBittorrent")
+STEP_SETUP_TEXT = N_("Setting qBittorrent up")
+STEP_CLOSE_TEXT = N_("Waiting for you to close qBittorrent")
+
 NOT_OFFERED_TEXT = N_(
     "AirGrabber can't use qBittorrent instead here, so change the torrent program in Settings."
 )
+
+def _step(step_id: str, state: str, text: str) -> dict[str, str]:
+    return {"id": step_id, "state": state, "text": t(text)}
+
 
 class _Jobs:
     """Background jobs a route starts and doesn't wait for: kept until they end, a failure logged
@@ -162,6 +172,7 @@ class PhoneTorrentApp:
         self._retry_for_s = retry_for_s
         self._busy: Busy | None = None
         self._last: dict[str, str] | None = None
+        self._installs = False  # the job in flight (or the last one) installed first
         self.jobs = _Jobs()
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -195,6 +206,11 @@ class PhoneTorrentApp:
             found = "setup_needed"
         look = await self._app.qbittorrent_look() if found == "ready" else None
         return {
+            # One word for the first-start conversation (contract part 39): running (a job is going),
+            # missing, other (another program opens torrents), setup_needed, ready.
+            "state": "running" if self._busy else {"found": "other"}.get(found, found),
+            "can_use_qbittorrent_instead": instead is None and self._app.may_use_qbittorrent_instead(app),
+            "steps": self._steps(),
             "status": self._busy or found,
             "program": QBITTORRENT if instead is not None else (app.name if app is not None else None),
             # Windows still opens links with this one ("Use <program> again"); null: none.
@@ -209,6 +225,34 @@ class PhoneTorrentApp:
             "last": self._last,
         }
 
+    def _steps(self) -> list[dict[str, str]]:
+        """The job in flight (or the last one) as steps: install (when it installs), then set up.
+        Each `{"id", "state": pending | waiting | done | failed, "text"}`; none without a job."""
+        busy, last = self._busy, self._last
+        if busy is None and last is None:
+            return []
+        steps: list[dict[str, str]] = []
+        if busy is not None:
+            install = busy in ("installing", "reinstalling")
+            if self._installs:
+                steps.append(_step("install", "waiting" if install else "done", STEP_INSTALL_TEXT))
+            if busy == "setup_waiting":
+                steps.append(_step("setup", "waiting", STEP_CLOSE_TEXT))
+            else:
+                steps.append(_step("setup", "pending" if install else "waiting", STEP_SETUP_TEXT))
+            return steps
+        assert last is not None
+        installed = "installed" in last
+        if self._installs:
+            steps.append(_step("install", "done" if installed else "failed", STEP_INSTALL_TEXT))
+        if not self._installs or installed:
+            good = last.get("result") in (
+                QBittorrentSetupResult.DONE.value,
+                QBittorrentSetupResult.ALREADY.value,
+            )
+            steps.append(_step("setup", "done" if good else "failed", STEP_SETUP_TEXT))
+        return steps
+
     async def _read(self, request: Request) -> Reply:
         return Reply(200, await self._state())
 
@@ -222,6 +266,7 @@ class PhoneTorrentApp:
             return Reply(202, await self._state())
         self._busy = busy
         self._last = None
+        self._installs = busy in ("installing", "reinstalling")
         self.jobs.start(self._ending(job), f"torrent-app {busy}")
         log.info("Torrent program: %s started from a device", busy)
         return Reply(202, await self._state())
@@ -414,6 +459,20 @@ class RealStartup:
         await startup.set_enabled(on)
 
 
+def _store_python_box() -> dict[str, str] | None:
+    """The window's box on the Microsoft Store's Python, in the PC's words; None on any other."""
+    from app.services import store_python
+
+    if not store_python.blocked():
+        return None
+    return {
+        "title": t(store_python.STORE_PYTHON_TITLE),
+        "text": t(store_python.STORE_PYTHON_TEXT),
+        "how": t(store_python.INSTALL_HOW),
+        "line": store_python.INSTALL_LINE,
+    }
+
+
 class PhoneWindows:
     """`/v1/windows`: Start with Windows and "Open with"; `/v1/windows/menu`: MediaForge's
     right-click menu."""
@@ -458,6 +517,7 @@ class PhoneWindows:
                 "on": self._settings.current.open_with_player,
                 "available": self._open_with_available(),
             },
+            "store_python": _store_python_box(),
         }
 
     async def _read(self, request: Request) -> Reply:

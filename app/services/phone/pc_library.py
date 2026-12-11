@@ -11,7 +11,9 @@ elsewhere). The desktop app, on this PC, has its own folder picker ("Choose…")
 - `POST /v1/library-setup/run {"base"}`: every step, in the background (202). The steps are `{"step", "state",
   "text"}` in the window's words (state done / waiting / failed / note). A qBittorrent step that waits (qBittorrent
   is open) is tried again every RETRY_S for RETRY_FOR_S, as the window's dialog does.
-- The notice `library_setup` (no values) when the steps change: read `GET /v1/library-setup` then.
+- The notice `library_setup` (no values) when the steps change: read `GET /v1/library-setup` then. While
+  `running`, `steps` holds those done so far, in the order they run (folders, finished, library, forge,
+  program; since 2026-12-10).
 
 Logs: steps and counts only (the service's), never a path.
 """
@@ -126,10 +128,14 @@ class PhoneLibrarySetup:
             {"running": True, "base": str(base), "folders": _folders(base), "steps": self._steps_json()},
         )
 
+    def _step_done(self, result: StepResult) -> None:
+        """The list grows while the run goes on: the first start shows it (2026-12-10)."""
+        self._steps.append(result)
+        self._changed()
+
     async def _go(self, base: Path) -> None:
         try:
-            self._steps = await self._setup.run(base)
-            self._changed()
+            self._steps = list(await self._setup.run(base, self._step_done))
             waiting = [
                 index
                 for index, result in enumerate(self._steps)

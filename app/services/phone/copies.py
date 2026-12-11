@@ -9,8 +9,10 @@ AirGrabber fetches the film's tallest version from Plex over the home network an
 ready by the time the phone comes home; cancelling that order drops it (`drop`). One job at a time; the files live in AirGrabber's local data folder (`phone-copies`),
 never on a synced drive. A copy nobody touched for STALE_DAYS goes.
 
-The desktop app lists them (`GET /v1/phone-copies`, managers: key, title, the phones that asked or
-were sent it, state, progress, size, message, seconds left while converting) and a manager cancels
+The desktop app lists them (`GET /v1/phone-copies`, managers: key, title, `poster_url` (TMDB's,
+public; null when not known: `poster_finder`, looked up once, never holding the list for more than
+POSTER_WAIT_S), the phones that asked or were sent it, state, progress, size, message, seconds left
+while converting) and a manager cancels
 one (`DELETE /v1/phone-copies/<key>?cancel=1`): stopped, its files gone, its Send to phone orders
 withdrawn (`use_sends`). The phone's worker keeps asking, so the cancel stays as a failed job
 ("Cancelled on the PC."), kept over a restart by an empty `<key>.cancelled` file and not listed.
@@ -70,6 +72,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from app import power
 from app.i18n import N_, t
+from app.models import Movie
 from app.models.plex import PlexFilmFile
 from app.services.folder_library.playing import canonical_item, parse_item
 from app.services.media_tools import (
@@ -116,6 +119,9 @@ DISK_MARGIN = 2 * 1024**3
 PROBE_TIMEOUT_S = 30.0
 LEFT_AFTER_S, LEFT_AFTER_SHARE = 5.0, 0.01  # converting this long and far: seconds left are said
 MAX_TITLE = 200  # characters of a title kept for the list
+POSTER_SIZE = "w185"
+POSTER_WAIT_S = 2.0  # the list waits this long for posters still being looked up
+POSTER_AGAIN_S = 600.0  # a poster not found is asked for again after this
 COPY_TYPE = "video/x-matroska"
 # Send to phone's key rule: a Plex ratingKey or a folder video's key (the copies narrow it to
 # a film's, `_film_key`).
@@ -424,6 +430,8 @@ class _Job:
     cancelled: bool = False  # a manager's Cancel: failed, and not listed
     told: set[str] = field(default_factory=set)  # the phones that heard of the cancel
     converting_since: float | None = None
+    poster_url: str | None = None  # TMDB's (`poster_finder`)
+    poster_asked: float | None = None
 
     def answer(self) -> dict[str, Any]:
         answer: dict[str, Any] = {"key": self.key, "state": self.state, "progress": self.progress}
@@ -440,6 +448,7 @@ class _Job:
 Run = Callable[[Sequence[str], float], Awaitable[tuple[int, bytes]]]
 Convert = Callable[[Sequence[str], float, Callable[[float], None]], Awaitable[int]]
 LocalSource = Callable[[str], Awaitable[Path | None]]
+Poster = Callable[[str], Awaitable[str | None]]
 
 
 class Sends(Protocol):
@@ -455,6 +464,22 @@ class Sends(Protocol):
 def _stem(key: str) -> str:
     """A copy's file name without its extension: the key, `:` as `-` (Windows has no `:`)."""
     return key.replace(":", "-")
+
+
+def poster_finder(
+    movie: Callable[[int], Awaitable[Movie]], plex_film: Callable[[str], Awaitable[int | None]]
+) -> Poster:
+    """A copy's poster by its key: TMDB's for the film's id, which a folder film's key holds and
+    Plex's last check stored for a ratingKey (`plex_film`); None when there is none."""
+
+    async def poster(key: str) -> str | None:
+        item = parse_item(key)
+        tmdb_id = item[1] if item is not None else await plex_film(key)
+        if tmdb_id is None:
+            return None
+        return (await movie(tmdb_id)).poster_url(POSTER_SIZE)
+
+    return poster
 
 
 def _film_key(key: str) -> str | None:
@@ -491,12 +516,13 @@ class PhoneCopies:
         free_space: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free,
         local_source: LocalSource | None = None,
         missing_text: Callable[[], str] | None = None,
+        poster: Poster | None = None,
     ) -> None:
         """`folder`: where the copies go (local data). `tools`: ffmpeg's bin folder.
         `local_source(key)`: the PC's own file of a folder library film (a video key) that is
         there now, None when there is none (None: no folder library). `missing_text()`: what
-        the phone hears while the video tools aren't there (`MediaTools.missing_text`). The
-        rest: for tests."""
+        the phone hears while the video tools aren't there (`MediaTools.missing_text`).
+        `poster(key)`: the picture the list shows (`poster_finder`). The rest: for tests."""
         self._plex = plex
         self._folder = folder
         self._ffmpeg = tools / FFMPEG
@@ -515,6 +541,8 @@ class PhoneCopies:
         self._missing_text = missing_text
         self._started = False
         self._sends: Sends | None = None
+        self._poster = poster
+        self._looking: set[asyncio.Task[None]] = set()  # posters being looked up
 
     def use_sends(self, sends: Sends) -> None:
         """Send to phone, for the list's phones and titles and what Cancel withdraws."""
@@ -567,6 +595,7 @@ class PhoneCopies:
         tasks = [task for task in (self._worker,) if task is not None]
         if self._current is not None:
             tasks.append(self._current[1])
+        tasks.extend(self._looking)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -742,6 +771,7 @@ class PhoneCopies:
         """The copies for the desktop app, the first asked first (a cancelled one isn't)."""
         names = self._sends.phone_names() if self._sends is not None else {}
         jobs = [job for job in self._jobs.values() if not job.cancelled]
+        await self._find_posters(jobs)
         return Reply(200, {"copies": [self._row(job, names) for job in jobs]})
 
     def _row(self, job: _Job, names: dict[str, str]) -> dict[str, Any]:
@@ -751,6 +781,7 @@ class PhoneCopies:
         row: dict[str, Any] = {
             "key": job.key,
             "title": job.title or next((title for _, title in orders if title), None),
+            "poster_url": job.poster_url,
             "phones": [names[phone] for phone in wanted if phone in names],
             "state": job.state,
             "progress": job.progress,
@@ -761,6 +792,31 @@ class PhoneCopies:
         if answer.get("waits_for_charger"):
             row["waits_for_charger"] = True
         return row
+
+    async def _find_posters(self, jobs: Sequence[_Job]) -> None:
+        """The posters not known yet looked up, waited for at most POSTER_WAIT_S: a slow
+        answer comes with a later list."""
+        poster = self._poster
+        if poster is None:
+            return
+        now = self._clock()
+        for job in jobs:
+            due = job.poster_asked is None or now - job.poster_asked >= POSTER_AGAIN_S
+            if job.poster_url is None and due:
+                job.poster_asked = now
+                task = asyncio.create_task(
+                    self._look_up_poster(poster, job), name="phone-copy-poster"
+                )
+                self._looking.add(task)
+                task.add_done_callback(self._looking.discard)
+        if self._looking:
+            await asyncio.wait(self._looking, timeout=POSTER_WAIT_S)
+
+    async def _look_up_poster(self, poster: Poster, job: _Job) -> None:
+        try:
+            job.poster_url = await poster(job.key)
+        except Exception as exc:  # TMDB's words can name the film: its kind only
+            log.info("Phone-sized copy %s: no poster (%s)", _logged(job.key), type(exc).__name__)
 
     def _seconds_left(self, job: _Job) -> int | None:
         """How long the converting still takes, going by how it went so far."""

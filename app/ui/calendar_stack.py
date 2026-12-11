@@ -322,7 +322,7 @@ def stack_look(
 ) -> Look:
     """A stack's bottom row: "Downloading 2 of 3…" while its "Download all" runs, the working
     label while one of its episodes is fetched on its own, with Plex (`marks`) "⬇ Download all
-    (2)" while episodes are still needed, disabled "Not Aired" when none has aired, the
+    (2)" while episodes are still needed, disabled "Not aired" when none has aired, the
     outcome once every aired one was grabbed by a run (a click unfolds the rows: "choose"),
     else an empty label (nothing to say: without Plex it never tells what you have or miss).
     "Queued" while they wait in the download queue (the batch, or an episode on its own)."""
@@ -344,7 +344,7 @@ def stack_look(
         return Look("button", text, action="download", short=tuple(short))
     aired = [state for entry, state in zip(entries, states) if entry.episode.has_aired()]
     if not aired:
-        return Look("button", t("Not Aired"), theme.NOT_AIRED, theme.NOT_AIRED)
+        return Look("button", t("Not aired"), theme.NOT_AIRED, theme.NOT_AIRED)
     outcomes = {
         state.outcome if state is not None and state.phase is Phase.DONE else None
         for state in aired

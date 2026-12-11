@@ -38,6 +38,18 @@ RULE_EXTRAS: frozenset[str] = frozenset(
 )
 
 
+# The extras a rule may change, per kind, in the order the editor shows them.
+KIND_EXTRAS: dict[MediaKind, tuple[str, ...]] = {
+    MediaKind.MOVIE: (
+        "subtitles", "movie_poster", "backdrop", "trailer", "quality_in_name", "nfo"
+    ),
+    MediaKind.EPISODE: (
+        "subtitles", "series_poster", "season_poster", "backdrop", "trailer",
+        "quality_in_name", "nfo",
+    ),
+}
+
+
 class RuleTarget(BaseModel, frozen=True):
     """What a rule does with one kind: the preset, the extras it changed, and where it goes."""
 

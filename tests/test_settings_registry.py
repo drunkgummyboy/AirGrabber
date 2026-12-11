@@ -193,6 +193,7 @@ class RegistryCase(ForgeAsyncTestCase):
         folders: bool = True,
         phone: bool = True,
         section: str | None = None,
+        **extra: Any,
     ) -> tuple[SettingsDialog, FakeForge]:
         settings = SettingsService(FakeRepository(), Settings())  # type: ignore[arg-type]
         fake_forge = FakeForge(FakeSettings(READY))
@@ -213,6 +214,7 @@ class RegistryCase(ForgeAsyncTestCase):
             phone=SimpleNamespace(available=True, can_switch=False) if phone else None,  # type: ignore[arg-type]
             forge=fake_forge if forge else None,  # type: ignore[arg-type]
             section=section,
+            **extra,
         )
         dialog.attributes("-alpha", 0.0)
         self.addCleanup(lambda: dialog.destroy() if dialog.winfo_exists() else None)

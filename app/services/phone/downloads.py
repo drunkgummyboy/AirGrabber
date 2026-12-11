@@ -12,6 +12,12 @@ key or a passkey and never leave the PC. They come best first (`rank_releases`, 
 chooses from); what a tap wouldn't take follows, so "Choose one yourself" also leads somewhere when
 nothing was good enough. Likely fakes are never offered.
 
+Added 2026-12-07 (hello's `releases_hidden`): `hidden` is what the window's "Show hidden" lists (the
+search update's `hidden`: another title or episode by its name, or filtered out by Settings), best
+seeded first, at most HIDDEN_LIMIT, the same items with refs of their own and never ★. And each of
+`sites` has `web_url`, the site's own search page as the window's chip opens it, or null (`_web_url`:
+never one that could hold a secret, and this PC's own address only to a program on this PC).
+
 A `movie` without `"found": true` is what it was before the search came (the person's list, a
 grabbed film, a suggestion; never put on a list), whatever a search found: an older Companion sends
 no `found`. A found film goes on the phone's person's watchlist (Settings' switch, as every add):
@@ -40,6 +46,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, TypeGuard
+from urllib.parse import parse_qsl, urlsplit
 
 from app.i18n import t
 from app.models import (
@@ -58,7 +65,14 @@ from app.services.downloads import DownloadService, GrabError
 from app.services.library import LibraryService
 from app.services.phone.coming_up import GrabbedFilms, person_gone
 from app.services.phone.find import PhoneFind, search_again
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    is_loopback,
+)
 from app.services.phone.suggestions import Suggestions
 from app.services.picking import is_likely_fake, rank_releases, recommend
 from app.services.profiles import ProfileService
@@ -80,6 +94,9 @@ log = logging.getLogger(__name__)
 
 RELEASE_TTL_S = 10 * 60.0
 _REF_BYTES = 6  # 8 characters
+HIDDEN_LIMIT = 200  # hidden releases listed at most, the best seeded first
+# A query field named like one of these may hold a secret (`_web_url`).
+_SECRET_FIELDS = ("key", "token", "pass", "auth", "secret", "sid")
 
 
 @dataclass(frozen=True, slots=True)
@@ -200,11 +217,13 @@ class PhoneDownloads:
         if isinstance(title, Reply):
             return title
         if not title.out:
-            return Reply(200, {"releases": [], "message": _not_out(title.label)})
-        collected, statuses = await self._collect(title.request)
+            return Reply(200, {"releases": [], "hidden": [], "message": _not_out(title.label)})
+        collected, left_out, statuses = await self._collect(title.request)
         found = self._in_order(collected, title.request)
+        hidden = [one for one in left_out if not is_likely_fake(one, title.request)]
         if title.upgrade:
             found = [release for release in found if matches_quality(release, UPGRADE_KEY)]
+            hidden = [release for release in hidden if matches_quality(release, UPGRADE_KEY)]
         # The window's ★ Recommended: what a tap takes (`recommend`: `pick_best` and why, the
         # person's size range among it), and its reason in the window's words.
         chosen = recommend(found, title.request, self._settings.current)
@@ -213,34 +232,48 @@ class PhoneDownloads:
         until = self._clock() + RELEASE_TTL_S
         items = []
         for release in found:
-            ref = secrets.token_urlsafe(_REF_BYTES)
-            self._kept[ref] = _Kept(release, title.target, title.label, until, title.found_film)
-            item = {
-                "ref": ref,
-                "title": release.title,
-                "source": release.source,
-                "size_bytes": release.size_bytes,
-                "seeders": release.seeders,
-                # Added 2026-11-30 (hello's `title_more`): the window's columns and its ★.
-                "leechers": release.leechers,
-                "published_at": (
-                    release.published_at.isoformat(timespec="seconds")
-                    if release.published_at is not None
-                    else None
-                ),
-                "recommended": release is best,
-            }
+            item = self._item(release, title, until)
             if chosen is not None and release is best:
+                item["recommended"] = True
                 item["reason"] = recommendation_reason(chosen)  # "4K, lots of seeders, right size"
-            if title.upgrade:
-                item["quality"] = "4K" if release.resolution is Resolution.UHD else "1080p"
             items.append(item)
-        log.info("Phone: %d downloads to choose from for %s", len(items), title.label)
-        sites = [_site(status) for status in statuses]
+        also = [self._item(release, title, until) for release in hidden[:HIDDEN_LIMIT]]
+        log.info(
+            "Phone: %d downloads to choose from for %s (%d hidden)",
+            len(items), title.label, len(also),
+        )
+        here = is_loopback(request.peer_address)
+        held = (self._settings.current.prowlarr_api_key.get_secret_value(),)
+        sites = [_site(status, _web_url(status.web_url, held, here)) for status in statuses]
+        body: dict[str, Any] = {"releases": items, "hidden": also, "sites": sites}
         if not items:
-            message = t("No downloads found for {label}, so try again later.", label=title.label)
-            return Reply(200, {"releases": [], "message": message, "sites": sites})
-        return Reply(200, {"releases": items, "sites": sites})
+            body["message"] = t(
+                "No downloads found for {label}, so try again later.", label=title.label
+            )
+        return Reply(200, body)
+
+    def _item(self, release: TorrentRelease, title: _Title, until: float) -> dict[str, Any]:
+        """A release as the phone lists it, kept under a new `ref` until `until`."""
+        ref = secrets.token_urlsafe(_REF_BYTES)
+        self._kept[ref] = _Kept(release, title.target, title.label, until, title.found_film)
+        item: dict[str, Any] = {
+            "ref": ref,
+            "title": release.title,
+            "source": release.source,
+            "size_bytes": release.size_bytes,
+            "seeders": release.seeders,
+            # Added 2026-11-30 (hello's `title_more`): the window's columns and its ★.
+            "leechers": release.leechers,
+            "published_at": (
+                release.published_at.isoformat(timespec="seconds")
+                if release.published_at is not None
+                else None
+            ),
+            "recommended": False,
+        }
+        if title.upgrade:
+            item["quality"] = "4K" if release.resolution is Resolution.UHD else "1080p"
+        return item
 
     async def _grab(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
@@ -284,21 +317,25 @@ class PhoneDownloads:
 
     async def _collect(
         self, request: SearchRequest
-    ) -> tuple[tuple[TorrentRelease, ...], tuple[IndexerStatus, ...]]:
-        """What has arrived when the sources are done, or at the time limit, and where each
-        source stood then (the window's site chips)."""
+    ) -> tuple[
+        tuple[TorrentRelease, ...], tuple[TorrentRelease, ...], tuple[IndexerStatus, ...]
+    ]:
+        """What has arrived when the sources are done, or at the time limit (shown, hidden), and
+        where each source stood then (the window's site chips)."""
         releases: tuple[TorrentRelease, ...] = ()
+        hidden: tuple[TorrentRelease, ...] = ()
         statuses: tuple[IndexerStatus, ...] = ()
         deadline = asyncio.timeout(self._timeout)
         try:
             async with deadline:
                 async with contextlib.aclosing(self._search.search(request)) as updates:
                     async for update in updates:
-                        releases, statuses = update.releases, update.statuses
+                        releases, hidden = update.releases, update.hidden
+                        statuses = update.statuses
         except TimeoutError:
             if not deadline.expired():
                 raise
-        return releases, statuses
+        return releases, hidden, statuses
 
     def _let_go_of_old_ones(self) -> None:
         now = self._clock()
@@ -521,10 +558,33 @@ def given_key(item: GivenUp) -> str:
     return f"{'movie' if kind is MediaType.MOVIE else 'episode'}:{item_id}"
 
 
-def _site(status: IndexerStatus) -> dict[str, Any]:
+def _web_url(url: str | None, held: Sequence[str], here: bool) -> str | None:
+    """A source's search page when it is safe to hand out: http(s) with a host, no user:password,
+    no fragment, no query field named like a secret and none of the secrets `held` anywhere in it.
+    `here`: asked by a program on this PC, the only one for which localhost means this PC."""
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname
+        fields = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host or "@" in parts.netloc or parts.fragment:
+        return None
+    if any(word in name.casefold() for name, _ in fields for word in _SECRET_FIELDS):
+        return None
+    if any(secret and secret.casefold() in url.casefold() for secret in held):
+        return None
+    if not here and (host == "localhost" or is_loopback(host)):
+        return None
+    return url
+
+
+def _site(status: IndexerStatus, web_url: str | None) -> dict[str, Any]:
     """A source as the window's chips show it: its name, how its search went (waiting, searching,
-    found, empty, failed, skipped), its hits and why it failed or was skipped. Never its search page's
-    address (a key may be in it)."""
+    found, empty, failed, skipped), its hits, why it failed or was skipped, and its search page
+    (`_web_url`)."""
     return {
         "name": status.name,
         "label": status.label,
@@ -532,6 +592,7 @@ def _site(status: IndexerStatus) -> dict[str, Any]:
         "count": status.count,
         "message": status.message,
         "resting": status.resting,
+        "web_url": web_url,
     }
 
 

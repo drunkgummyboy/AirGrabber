@@ -35,7 +35,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 import customtkinter as ctk
 from async_tkinter_loop.mixins import AsyncCTk
 
-from app import APP_NAME, __version__
+from app import APP_NAME, __version__, desktop_install
 from app.i18n import N_, month_short, number, t, tn
 from app.models import (
     DownloadsOverview,
@@ -66,6 +66,7 @@ from app.models import (
 from app.models.plex import PlexTitle
 from app.services import Services, UpdateError, open_with, server_move
 from app.services.search import UPGRADE_KEY
+from app.services.updates import INSTALL_DIR
 from app.services.library_source import folders_on, library_source
 from app.services.plex import plex_connected
 from app.services.download_queue import QueuedDownload
@@ -75,7 +76,7 @@ from app.services.program_guard import CaughtProgram, caught_notice
 from app.services.media_tools import BLOCKED_TEXT
 from app.services import store_python
 from app.services.stuck_downloads import StuckWatch
-from app.services.missing import MAX_PER_RUN
+from app.services.missing import MAX_PER_RUN, queued_run_report
 from app.services.auto_download import GIVE_UP_AFTER
 from app.services.watchlist import GIVE_UP_AFTER as MOVIE_GIVE_UP_AFTER
 from app.services.tmdb import TMDBError
@@ -96,7 +97,6 @@ from app.ui.missing_control import (
     MissingRunState,
     outcome_status_text,
     popup_menu,
-    queued_run_report,
 )
 from app.ui.movie_details import MovieWindows, movie_title
 from app.ui.people import person_initial, person_name, switched_text
@@ -114,7 +114,13 @@ from app.ui.settings_dialog import SettingsDialog
 from app.ui.settings_pages_registry import PAGE_UPDATES
 from app.ui.show_details import ShowWindows
 from app.ui.phone_contents import PhoneContentsWindow
-from app.ui.send_to_phone import NO_PHONE_TEXT, SendToPhoneDialog, episodes_reader
+from app.ui.send_to_phone import (
+    NO_PHONE_TEXT,
+    InBoth,
+    SendToPhoneDialog,
+    episodes_reader,
+    in_both,
+)
 from app.ui.spotlight import SwitchPart
 from app.ui.spotlight_band import SpotlightBand
 from app.ui.sync_loader import PLEX_SYNC_TEXT, SyncLoader
@@ -161,19 +167,26 @@ _FORGE_START_DELAY_S = 15  # MediaForge starts this long after the window: not o
 # The update badges' hover tips.
 UPDATE_TIP = N_("Open Settings to update")
 RESTART_TIP = N_("Installs the downloaded update and restarts AirGrabber")
+NEW_APP_FAILED = N_("⚠ Couldn't switch: the choice wasn't saved, so nothing changed.")
 # Settings no page shows (connections, how downloads are handed over, the first-run marker,
 # updates): changing only these (as the automatic Prowlarr setup, the welcome and every start
 # do) leaves the pages as they are.
 _OFF_PAGE_SETTINGS = frozenset(
     {
+        "library_view",  # the Library page's own: PlexLibraryService.on_page_change reloads it
         "phone_shortlist",  # changed by the phones, shown only on them
         "phone_shortlist_version",
         "phone_orders",  # what was sent to a phone and what it holds: its own window shows them
         "phone_contents",
         "client_only",  # read at the start only
+        "away_on",  # "Use it away from home": its own box follows the service
+        "away_signed_in",
+        "away_connected",
+        "away_firewall",
         "prowlarr_url",
         "prowlarr_api_key",
         "prowlarr_seeded_url",
+        "prowlarr_builtin",
         "remote_kind",
         "remote_url",
         "remote_username",
@@ -185,6 +198,7 @@ _OFF_PAGE_SETTINGS = frozenset(
         "auto_download_new_shows",
         "auto_download_new_films",
         "setup_done",
+        "setup_state",
         "get_started_shown",
         "auto_update",
         "last_run_version",
@@ -283,6 +297,11 @@ MIN_WINDOW_SIZE = (1220, 640)
 # Windows' frame around the window's content (logical): its borders, and the title bar on top.
 FRAME_WIDTH, FRAME_HEIGHT = 16, 40
 ScreenArea = tuple[int, int, int, int]  # left, top, right, bottom (physical pixels)
+
+
+def new_app_waiting() -> bool:
+    """This install has the new desktop app and the old window was chosen over it."""
+    return desktop_install.present(INSTALL_DIR) and desktop_install.window_chosen(INSTALL_DIR)
 
 
 def window_minimum(area: ScreenArea, scaling: float) -> tuple[int, int]:
@@ -1213,9 +1232,32 @@ class MainWindow(AsyncCTk, ctk.CTk):
     def _send_to_phone(self, title: PlexTitle, *, over: tk.Misc | None = None) -> None:
         """A Library title's window's "Send to phone": the Send to phone window
         (app/ui/send_to_phone.py) over `over` (that window; None: this one). The phone gone
-        meanwhile (disconnected, switched off): the status bar says so."""
+        meanwhile (disconnected, switched off): the status bar says so. In the one list a
+        title in both is looked up in both first."""
         phone = self._services.phone
         if not phone.available or not phone.phones():
+            self.set_status(t(NO_PHONE_TEXT), clear_after_ms=6000)
+            return
+        if self._services.plex_library.merged:
+            spawn(self._send_from_both(title, over), name="send-to-phone-both")
+            return
+        self._open_send_dialog(title, None, over)
+
+    async def _send_from_both(self, title: PlexTitle, over: tk.Misc | None) -> None:
+        both = in_both(
+            title,
+            await self._services.plex_library.pairs(),
+            await self._services.plex.titles(),
+            await self._services.folder_playing.titles(),
+        )
+        if self.winfo_exists() and (over is None or over.winfo_exists()):
+            self._open_send_dialog(title, both, over)
+
+    def _open_send_dialog(
+        self, title: PlexTitle, both: InBoth | None, over: tk.Misc | None
+    ) -> None:
+        phone = self._services.phone
+        if not phone.available or not phone.phones():  # gone while both were looked up
             self.set_status(t(NO_PHONE_TEXT), clear_after_ms=6000)
             return
         SendToPhoneDialog(
@@ -1231,6 +1273,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
                 lambda: self._services.profiles.current_id,
             ),
             on_sent=lambda text: self.set_status(text, clear_after_ms=6000),
+            both=both,
         )
 
     def _upgrade_plex_film(self, title: PlexTitle) -> None:
@@ -2041,12 +2084,14 @@ class MainWindow(AsyncCTk, ctk.CTk):
             update_info=self._update_info,
             on_update=self._start_update,
             on_go_back=self._start_going_back,
+            on_use_new_app=self._use_new_app if new_app_waiting() else None,
             on_restart=self.restart,
             images=self._services.images,
             library=self._services.library,
             backup=self._services.backup,
             plex=self._services.plex,
             phone=self._services.phone,
+            away=self._services.away,
             forge=self._services.forge,
             folder_library=self._services.folder_library,
             problem_reports=self._services.problem_reports,
@@ -2289,6 +2334,20 @@ class MainWindow(AsyncCTk, ctk.CTk):
             return
         self.set_status(t("Going back to the older version. Restarting…"))
         self.after(1200, self.restart)
+
+    def _use_new_app(self) -> None:
+        """Settings' "Use the new app again" (docs/companion/2026-12-11-way-back-contract.md):
+        once nothing keeps AirGrabber from quitting, the choice is saved and the window
+        restarts; that plain start opens the new app."""
+        if self._update_task is not None and not self._update_task.done():
+            return
+        self._close_settings()
+        if not self._forge.may_close(self._use_new_app):
+            return  # MediaForge finishes its file first, then asks again
+        if not desktop_install.choose_window(INSTALL_DIR, False):
+            self.set_status(t(NEW_APP_FAILED), clear_after_ms=15_000)
+            return
+        self.restart()
 
     def restart(self) -> None:
         """Close, and have main.py start a fresh copy once everything is shut down (after a

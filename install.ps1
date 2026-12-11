@@ -28,9 +28,10 @@ AirGrabber, so downloads start without a pop-up for each one: -NoQBittorrent ski
 program that is already there is left alone, and a failed qBittorrent install doesn't stop the
 AirGrabber install (AirGrabber offers qBittorrent again when it starts).
 
-It also offers to install Prowlarr (more torrent sites; needs administrator permission) in a small
-window unless it is already there: -Prowlarr installs it without asking, -NoProwlarr skips it (and
-wins over -Prowlarr). When the install fails, a window says so as well as the console.
+Prowlarr (more torrent sites) comes with AirGrabber now: it fetches its own copy after it starts
+and runs it quietly in the background, so nothing is asked or installed here. A Prowlarr that is
+already installed is used instead. -NoProwlarr keeps AirGrabber from bringing one (-Prowlarr does
+nothing any more). When the install fails, a window says so as well as the console.
 
 Written for Windows PowerShell 5.1 (what a new PC has): no &&, ternaries or ?? operators. ASCII only,
 so a copy run with -File (no BOM) reads the same.
@@ -131,10 +132,10 @@ function Install-WingetFromGitHub {
 }
 
 function Initialize-Winget {
-    # Makes sure winget is there (it installs Python, qBittorrent and Prowlarr): registers the App
+    # Makes sure winget is there (it installs Python and qBittorrent): registers the App
     # Installer that comes with Windows but may not be set up yet (common on a new Windows 11), else
     # downloads it from Microsoft. Never fails the install: without winget, Python comes from
-    # python.org, AirGrabber offers qBittorrent again and Prowlarr shows where to get it. Returns
+    # python.org and AirGrabber offers qBittorrent again. Returns
     # 'found', 'registered', 'downloaded' or 'failed'.
     $ErrorActionPreference = 'Stop'  # every failure below lands in a catch
     try {
@@ -606,46 +607,6 @@ function New-SetupDialog {
     return $form
 }
 
-function New-ProwlarrDialog {
-    return New-SetupDialog -Heading 'Find more downloads?' -Paragraphs @(
-        'AirGrabber can add Prowlarr, a free helper program that searches more websites for you. It runs quietly in the background.',
-        'Windows will ask for permission once.'
-    ) -Buttons @(
-        @{ Text = 'No thanks'; Result = 'No' },
-        @{ Text = 'Yes, add it'; Result = 'Yes'; Primary = $true }
-    ) -AcceptResult 'Yes' -CancelResult 'No'
-}
-
-function Show-ProwlarrDialog {
-    # The Prowlarr question: 'Yes', 'No' or 'Cancel' (the window's X), or $null when no window
-    # could be shown.
-    if (-not (Initialize-SetupWindow)) { return $null }
-    $form = $null
-    try {
-        $form = New-ProwlarrDialog
-        return [string]$form.ShowDialog()
-    } catch {
-        Write-Verbose ('No Prowlarr window: ' + $_.Exception.Message)
-        return $null
-    } finally {
-        if ($form) { $form.Dispose() }
-    }
-}
-
-function Get-ProwlarrPlan([bool]$Installed, [bool]$Wanted, [bool]$Declined) {
-    # What to do about Prowlarr: 'installed' (already there), 'skip' (-NoProwlarr, which wins over
-    # -Prowlarr), 'install' (-Prowlarr) or 'ask'.
-    if ($Installed) { return 'installed' }
-    if ($Declined) { return 'skip' }
-    if ($Wanted) { return 'install' }
-    return 'ask'
-}
-
-function Test-ProwlarrAnswer([string]$Answer) {
-    # Only "Yes, add it" installs; No, Escape, the X and no window at all ($null) mean no.
-    return ($Answer -eq 'Yes')
-}
-
 function Get-FailureText([Exception]$Exception) {
     # The failure window's explanation: a download or network error (anywhere in the exception's
     # chain), or anything else.
@@ -683,53 +644,22 @@ function Show-FailureDialog([Exception]$Exception) {
     }
 }
 
-function Install-ProwlarrIfWanted {
-    # Optional extra: a Prowlarr failure must never fail the AirGrabber install.
+function Set-ProwlarrChoice([string]$Python) {
+    # AirGrabber brings its own Prowlarr (more torrent sites; app/services/builtin_prowlarr.py): it
+    # fetches it by itself after it starts, so nothing is asked or installed here. -NoProwlarr is
+    # kept: it is stored (main.py --builtin-prowlarr off) so the app doesn't bring one. -Prowlarr
+    # does nothing now (it only keeps older one-line commands working). Never fails the install.
     $ErrorActionPreference = 'Continue'  # see Test-Python
-    $installed = (Test-Path -LiteralPath 'C:\ProgramData\Prowlarr\config.xml') -or
-        [bool](Get-Service -Name Prowlarr -ErrorAction SilentlyContinue)
-    $plan = Get-ProwlarrPlan $installed $Prowlarr.IsPresent $NoProwlarr.IsPresent
-    if ($plan -eq 'installed') {
-        Write-Host '    The search helper (Prowlarr) is already installed; AirGrabber uses it automatically.'
-        return
+    if (-not $NoProwlarr) { return }
+    $code = 1
+    try {
+        & $Python (Join-Path $InstallDir 'main.py') --builtin-prowlarr off 2>$null | Out-Host
+        $code = $LASTEXITCODE
+    } catch {
+        $code = 1
     }
-    if ($plan -eq 'skip') { return }
-    if ($plan -eq 'ask') {
-        if (-not (Test-ProwlarrAnswer (Show-ProwlarrDialog))) { return }
-    }
-
-    Write-Step 'Installing the search helper (Prowlarr)'
-    $ok = $false
-    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
-    if ($winget) {
-        try {
-            # Machine scope: Windows shows a UAC prompt for the Prowlarr service.
-            & $winget.Source install --id TeamProwlarr.Prowlarr --exact --source winget --silent `
-                --accept-package-agreements --accept-source-agreements | Out-Host
-            $ok = ($LASTEXITCODE -eq 0)
-        } catch {
-            $ok = $false
-        }
-    }
-    if (-not $ok) {
-        Write-Host 'The search helper could not be installed automatically. You can get it later from https://prowlarr.com/#downloads-v3-windows; AirGrabber finds it by itself.' -ForegroundColor Yellow
-        return
-    }
-
-    $deadline = (Get-Date).AddSeconds(90)
-    $running = $false
-    while (-not $running -and (Get-Date) -lt $deadline) {
-        try {
-            $null = Invoke-WebRequest -Uri 'http://localhost:9696/ping' -UseBasicParsing -TimeoutSec 3
-            $running = $true
-        } catch {
-            Start-Sleep -Seconds 2
-        }
-    }
-    if ($running) {
-        Write-Host '    The search helper is running. AirGrabber sets it up the next time it starts.'
-    } else {
-        Write-Host '    The search helper was installed. AirGrabber uses it once it is running.'
+    if ($code -ne 0) {
+        Write-Host '    AirGrabber could not note that it should not bring Prowlarr, so it may fetch it after it starts.' -ForegroundColor Yellow
     }
 }
 
@@ -948,7 +878,7 @@ function Install-AirGrabber {
     $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest crawls with a progress bar in 5.1
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    # winget installs Python, qBittorrent and Prowlarr below; each has a fallback without it.
+    # winget installs Python and qBittorrent below; each has a fallback without it.
     $null = Initialize-Winget
 
     Write-Step 'Checking for Python'
@@ -969,7 +899,7 @@ function Install-AirGrabber {
     Install-Requirements $python (Join-Path $InstallDir 'requirements.txt')
 
     Install-QBittorrentIfNeeded $python
-    Install-ProwlarrIfWanted
+    Set-ProwlarrChoice $python
     Install-VideoTools $python
     Install-DesktopApp $python
 

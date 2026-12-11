@@ -81,6 +81,7 @@ SCHEDULE_TTL = timedelta(hours=12)
 # A day TVMaze didn't deliver (or delivered without its streaming schedule) is asked again only
 # after this long: every calendar load would otherwise wait on it again.
 FAILED_DAY_S = 1800.0
+AIRING_AROUND = timedelta(days=3)  # `airing_now`: the week around today
 # Shows synced longer ago than this may have changed before TVMaze's "month" updates feed starts.
 UPDATES_WINDOW = timedelta(days=28)
 SYNC_CONCURRENCY = 3
@@ -443,6 +444,10 @@ class LibraryService:
         now = now if now is not None else datetime.now().astimezone()
         return await self._library.gaps(profile_id=profile_id, now=now, today=now.date())
 
+    async def had_counts(self) -> dict[int, tuple[int, int]]:
+        """Per TVMaze show id, the (seasons, episodes) Plex and the folders have together."""
+        return await self._library.had_counts()
+
     async def missing_counts(
         self, *, profile_id: int, now: datetime | None = None
     ) -> dict[int, int]:
@@ -796,6 +801,25 @@ class LibraryService:
         return await self._library.suggestions(
             start, end, profile_id=profile_id, per_day=per_day
         )
+
+    async def airing_now(self, *, limit: int) -> list[Show]:
+        """Well-known shows with an episode this week, followed or not, series first and the
+        best known first (the first start's picks: TVMaze alone, no TMDB key). TVMazeError
+        when there are none because TVMaze couldn't be asked."""
+        today = date.today()
+        start, end = today - AIRING_AROUND, today + AIRING_AROUND
+        # Profile 0 is nobody's, so no follow leaves a show out.
+        entries = await self.suggestions(start, end, profile_id=0, per_day=limit)
+        if not entries and any(day in self._failed_days for day in _days(start, end)):
+            for day in _days(start, end):  # asked again at the next try, not in half an hour
+                self._failed_days.pop(day, None)
+            raise TVMazeError("TVMaze delivered no schedule")
+        shows = {entry.show.id: entry.show for entry in entries}
+        best = sorted(
+            shows.values(),
+            key=lambda show: (show.type not in ("Scripted", "Animation"), -show.weight, show.id),
+        )
+        return best[:limit]
 
     async def _ensure_schedule(self, start: date, end: date) -> None:
         """Fetch every day in [start, end] whose cached schedule is missing or may be outdated.

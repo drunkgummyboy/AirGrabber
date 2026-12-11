@@ -32,7 +32,7 @@ from app.models import (
 from app.services import Services
 from app.i18n import t
 from app.services.downloads import PROGRAM_IN_TORRENT, GrabError, ProgramInTorrent
-from app.services.phone.downloads import RELEASE_TTL_S, PhoneDownloads
+from app.services.phone.downloads import HIDDEN_LIMIT, RELEASE_TTL_S, PhoneDownloads
 from app.services.phone.find import PhoneFind, search_again
 from app.services.phone.server import Reply, Request
 from app.services.phone.suggestions import Suggestions
@@ -357,8 +357,10 @@ class ChoosingTests(DownloadsCase):
         reply = await self.post("/v1/releases", EPISODE_BODY)
         self.assertEqual(len(reply.body["releases"]), 2)
         text = json.dumps(reply.body)
-        for secret in ("SECRET", "magnet", "http", "btih", "a" * 40):
+        for secret in ("SECRET", "magnet", "btih", "a" * 40):
             self.assertNotIn(secret, text)
+        # A site's own search page is the only address (`web_url`): never a release's.
+        self.assertNotIn("http", json.dumps([reply.body["releases"], reply.body["hidden"]]))
         for item in reply.body["releases"]:
             self.assertEqual(
                 set(item) - {"reason"},  # the ★ one also says why (2026-12-01)
@@ -404,6 +406,85 @@ class ChoosingTests(DownloadsCase):
         (site,) = reply.body["sites"]
         self.assertEqual((site["name"], site["state"], site["count"]), ("one", "found", 2))
 
+    async def test_what_the_window_hides_comes_beside_the_rest_and_can_be_grabbed(self) -> None:
+        """2026-12-07 (hello's `releases_hidden`): the window's "Show hidden": another title or
+        episode by its name, or filtered out by Settings; never a likely fake."""
+        other = self.good("Silo.S01E01.1080p.WEB.x264-GROUP", h=2, seeders=90)
+        cam = self.good("Severance.S02E01.HDCAM.x264-GROUP", h=3, seeders=400, magnet_uri=MAGNET)
+        fake_one = self.good("Silo.S01E01.1080p.exe", h=4, seeders=999)
+        self.use_sources(self.good(h=1, seeders=5), other, cam, fake_one)
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        self.assertEqual([item["title"] for item in reply.body["releases"]], [GOOD])
+        hidden = reply.body["hidden"]
+        self.assertEqual([item["title"] for item in hidden], [cam.title, other.title])
+        self.assertEqual([item["recommended"] for item in hidden], [False, False])
+        self.assertEqual(set(hidden[0]), set(reply.body["releases"][0]) - {"reason"})
+        self.assertNotIn("SECRET", json.dumps(reply.body))
+        grabbed = await self.post("/v1/grab", {"ref": hidden[1]["ref"]})
+        self.assertEqual(grabbed.body["outcome"], "grabbed", grabbed.body)
+        self.assertEqual(self.grabs.grab.await_args.args[0].title, other.title)
+
+    async def test_only_hidden_ones_still_say_nothing_was_found(self) -> None:
+        self.use_sources(self.good("Silo.S01E01.1080p.WEB.x264-GROUP", h=2))
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        self.assertEqual(reply.body["releases"], [])
+        self.assertIn("No downloads found", reply.body["message"])
+        self.assertEqual(len(reply.body["hidden"]), 1)
+
+    async def test_nothing_hidden_is_an_empty_list(self) -> None:
+        self.assertEqual((await self.post("/v1/releases", EPISODE_BODY)).body["hidden"], [])
+
+    async def test_at_most_so_many_hidden_ones_the_best_seeded_first(self) -> None:
+        self.use_sources(
+            *(
+                self.good(f"Silo.S01E01.1080p.WEB.x264-G{number}", h=number, seeders=number)
+                for number in range(1, HIDDEN_LIMIT + 4)
+            )
+        )
+        hidden = (await self.post("/v1/releases", EPISODE_BODY)).body["hidden"]
+        self.assertEqual(len(hidden), HIDDEN_LIMIT)
+        self.assertEqual(hidden[0]["seeders"], HIDDEN_LIMIT + 3)
+
+    async def sites_with(self, url: str | None, peer: str = "192.168.1.20") -> str | None:
+        source = fake("one", result=[self.good()])
+        source.web_search_url = lambda query: url  # type: ignore[method-assign]
+        self.use_indexers(source)
+        request = Request("POST", "/v1/releases", {}, EPISODE_BODY, self.phone, peer_address=peer)
+        reply = await self.service.routes()[("POST", "/v1/releases")](request)
+        assert isinstance(reply, Reply)
+        (site,) = reply.body["sites"]
+        return cast("str | None", site["web_url"])
+
+    async def test_each_site_says_where_its_own_search_page_is(self) -> None:
+        url = "https://thepiratebay.example/search.php?q=Severance+S02E01"
+        self.assertEqual(await self.sites_with(url), url)
+        self.assertEqual(await self.sites_with("http://192.168.1.5:9696/search"),
+                         "http://192.168.1.5:9696/search")
+        self.assertIsNone(await self.sites_with(None))
+
+    async def test_a_search_page_that_could_hold_a_secret_isnt_given(self) -> None:
+        await self.settings.update(prowlarr_api_key="0123456789abcdef")
+        for url in (
+            "http://user:password@192.168.1.5:9696/search",
+            "http://user@192.168.1.5:9696/search",
+            "http://192.168.1.5:9696/search?apikey=abc",
+            "http://192.168.1.5:9696/search?passkey=abc&q=x",
+            "http://192.168.1.5:9696/0123456789ABCDEF/search",
+            "http://192.168.1.5:9696/search#token",
+            "magnet:?xt=urn:btih:aaaa",
+            "file:///C:/secret",
+            "http://",
+            "http://[broken",
+        ):
+            with self.subTest(url=url):
+                self.assertIsNone(await self.sites_with(url))
+
+    async def test_this_pcs_own_address_only_helps_a_program_on_this_pc(self) -> None:
+        for url in ("http://localhost:9696/search", "http://127.0.0.1:9696/search"):
+            with self.subTest(url=url):
+                self.assertIsNone(await self.sites_with(url, peer="192.168.1.20"))
+                self.assertEqual(await self.sites_with(url, peer="127.0.0.1"), url)
+
     async def test_nothing_found_says_so(self) -> None:
         self.use_sources()
         reply = await self.post("/v1/releases", EPISODE_BODY)
@@ -426,6 +507,7 @@ class ChoosingTests(DownloadsCase):
         await self.follow(episode(1, TODAY), episode(2, date(2099, 1, 1), number=2))
         reply = await self.post("/v1/releases", {**EPISODE_BODY, "episode": 2})
         self.assertEqual(reply.body["releases"], [])
+        self.assertEqual(reply.body["hidden"], [])
         self.assertIn("isn't out yet", reply.body["message"])
 
     async def test_what_isnt_on_the_list_is_no_longer_there(self) -> None:
@@ -562,18 +644,24 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             services = await Services.create(AppPaths(Path(folder)))
             try:
                 routes = services.phone._routes_factory()
+                free = services.phone._library_free_routes()
             finally:
                 await services.aclose()
-        self.assertLessEqual(
+        self.assertLessEqual(  # without a library too (2026-12-11)
             {
                 ("GET", "/v1/coming-up"),
                 ("POST", "/v1/download"),
                 ("POST", "/v1/releases"),
                 ("POST", "/v1/grab"),
-                ("GET", "/v1/suggestions"),
                 ("GET", "/v1/find"),
                 ("GET", "/v1/find/series/{id}"),
-                ("POST", "/v1/follow"),
+                ("POST", "/v1/shows/{id}/fix-match"),
+            },
+            set(free),
+        )
+        self.assertLessEqual(
+            {
+                ("GET", "/v1/suggestions"),
                 ("GET", "/v1/shortlist"),
                 ("PUT", "/v1/shortlist/{key}"),
                 ("DELETE", "/v1/shortlist/{key}"),
@@ -581,3 +669,4 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             },
             set(routes),
         )
+        self.assertIn(("POST", "/v1/follow"), free)  # the first start follows without a library

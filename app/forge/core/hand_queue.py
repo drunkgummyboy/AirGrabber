@@ -8,7 +8,8 @@ the one last chosen for that kind, the one last chosen, the library's, the first
 `files()` lists them with their new names (folder names only, never a full path), `set_preset`
 chooses one for some, `forge` renames the ready ones as the queue page's Forge does (each file
 with its preset's options; one with Move to library folder goes to its library folder, and waits
-with its reason while that folder isn't chosen), `undo` puts done ones back as a done band's Undo,
+with its reason while that folder isn't chosen; `top`: the PC's "Use top results" for the unsure
+ones first), `undo` puts done ones back as a done band's Undo,
 `clear` takes finished ones (or all) off the list. A file MediaForge isn't sure of (it needs a
 match) isn't renamed until one is chosen: `search` (its own candidates, or TMDB's for a typed
 title) and `choose_match`, as the PC's match picker, which "Wrong film?" opens on any file not
@@ -176,6 +177,7 @@ class HandFile(BaseModel, frozen=True):
     rule: str = ""  # what names it: the preset's format or the Custom rule, with the extras
     extras_changed: bool = False  # extras or rule differ from its preset's ("Save to preset")
     cc: CcState | None = None  # a done file's CC ▾ (None: none shows)
+    wants_trailers: bool = False  # not done and its extras ask for a trailer (the tools' question)
 
 
 class CardButton(BaseModel, frozen=True):
@@ -483,6 +485,7 @@ class HandQueue:
             rule=choice.rule,
             extras_changed=choice.changed,
             cc=cc if item.status is ItemStatus.DONE else None,
+            wants_trailers=choice.options.trailer and item.status not in _FINISHED,
         )
 
     def naming(self, item: QueueItem, presets: Sequence[Preset]) -> HandNaming:
@@ -769,10 +772,25 @@ class HandQueue:
         log.info("The app chose a match (%d held download(s) kept as they were)", len(held))
         return ChooseOutcome(chosen=True)
 
-    async def forge(self, ids: Sequence[int] | None = None) -> ForgeOutcome:
-        """Rename these (None: all) files added by hand that are ready."""
+    async def forge(self, ids: Sequence[int] | None = None, *, top: bool = False) -> ForgeOutcome:
+        """Rename these (None: all) files added by hand that are ready; `top`: the ones TMDB
+        wasn't sure of too, with its top result."""
         async with self._run_lock:
+            if top:
+                self._use_top_results(ids)
             return await self._forge(ids)
+
+    def _use_top_results(self, ids: Sequence[int] | None) -> None:
+        """The PC's "Use top results" (queue_view's `_settle_uncertain`): the files that wait for
+        a match are ready as TMDB's top result names them; nothing is remembered."""
+        wanted = None if ids is None else set(ids)
+        taken = 0
+        for item in self._hand_added():
+            if item.status is ItemStatus.NEEDS_CHOICE and (wanted is None or item.id in wanted):
+                item.status, item.message = ItemStatus.READY, ""
+                taken += 1
+        if taken:
+            log.info("The app took TMDB's top result for %d file(s)", taken)
 
     def _ready(self, ids: Sequence[int] | None) -> list[QueueItem]:
         wanted = None if ids is None else set(ids)

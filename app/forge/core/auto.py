@@ -783,6 +783,18 @@ def needs_message(new: int) -> tuple[str, str]:
     return title, t("Open MediaForge to pick or confirm them.")
 
 
+def scan_message(result: LookResult | None, now: float) -> str:
+    """What "Look for new downloads now" says after its looks ("" when nothing is watched)."""
+    if result is None:
+        return ""
+    if result.unreachable:
+        return t("Can't reach {folder}", folder=result.unreachable[0])
+    if result.added:
+        return tn("Found {n} new file", "Found {n} new files", result.added)
+    # downloads on their way: when the first one is ready
+    return settling_message(result.settling, now) or t("No new files found")
+
+
 def settling_message(settling: Settling, now: float) -> str | None:
     """"1 download finishing, ready in about 8 min" (the minutes rounded up; "in under a minute"
     below 60 s), or None when nothing is on its way. `now`: `time.time()`."""

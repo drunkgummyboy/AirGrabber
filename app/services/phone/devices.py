@@ -14,7 +14,7 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from app.models import PairedPhone
+from app.models import LibraryViewChoice, PairedPhone
 from app.services.settings import SettingsService
 
 log = logging.getLogger(__name__)
@@ -101,9 +101,11 @@ class DeviceStore:
         name: str | None = None,
         manager: bool | None = None,
         profile_id: int | None = None,
+        library_view: str | None = None,
         keep_a_manager: bool = False,
     ) -> PairedPhone | None:
-        """A phone's new name, role or person (None: as it was); None for an unknown phone.
+        """A phone's new name, role, person or library view ("pc": the PC's again). None: as it
+        was; returns None for an unknown phone.
         The server reads the phone at every request, so a new role counts at once.
         `keep_a_manager`: raise LastManager instead of taking the last manager's tick away."""
         changes: dict[str, object] = {}
@@ -113,6 +115,8 @@ class DeviceStore:
             changes["manager"] = manager
         if profile_id is not None:
             changes["profile_id"] = profile_id
+        if library_view is not None:
+            changes["library_view"] = None if library_view == "pc" else LibraryViewChoice(library_view)
         async with self._lock:
             phones = self._settings.current.phone_devices
             found = next((phone for phone in phones if phone.id == id), None)

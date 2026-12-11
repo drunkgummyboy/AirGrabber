@@ -244,6 +244,28 @@ class ComingUpTests(PhoneCase):
         self.assertEqual(reply.status, 200, reply.body)
         return cast(list[dict[str, Any]], reply.body["items"])
 
+    async def with_plex(self) -> None:
+        await self.settings.update(plex_token="token")
+
+    async def test_without_a_library_nothing_is_marked_had(self) -> None:
+        """The calendar answers without a library (2026-12-11), saying nothing of what is had: no
+        note, and not even a finished grab is "downloaded" (the owner's 3.1.0 rule). What is on
+        its way is still said."""
+        await self.follow(episode(1, date(2026, 11, 1), number=1))
+        grab = await self.grab_film()
+        aired = record(MediaType.TV, SEVERANCE, 2, 1)
+        await self.db.history.add(aired)
+        for state, wanted in (
+            (DownloadState.READY, "can_download"), (DownloadState.DOWNLOADING, "downloading")
+        ):
+            with self.subTest(state):
+                self.downloads_page((aired, state), (grab, state))
+                items = await self.items(**{"from": "2026-11-01"})
+                self.assertEqual(
+                    [(one["kind"], one["state"], one.get("note")) for one in items],
+                    [("episode", wanted, None), ("movie", wanted, None)],
+                )
+
     async def ask(self, phone: PairedPhone | None = None, /, **query: str) -> Reply:
         request = Request("GET", "/v1/coming-up", query, {}, phone or self.phone)
         reply = await self.service.routes()[("GET", "/v1/coming-up")](request)
@@ -412,6 +434,7 @@ class ComingUpTests(PhoneCase):
         return grab
 
     async def test_downloaded_item_says_so(self) -> None:
+        await self.with_plex()
         await self.follow(episode(1, date(2026, 11, 1), number=1))
         grab = await self.grab_film()
         self.downloads_page(
@@ -429,6 +452,7 @@ class ComingUpTests(PhoneCase):
         self.assertEqual(items[1]["poster_url"], f"https://image.tmdb.org/t/p/w342/{DUNE}.jpg")
 
     async def test_a_grabbed_film_follows_the_same_state_rules(self) -> None:
+        await self.with_plex()
         grab = await self.grab_film()
         for state, wanted in (
             (DownloadState.DOWNLOADING, "downloading"),
@@ -441,6 +465,7 @@ class ComingUpTests(PhoneCase):
                 self.assertEqual([item["state"] for item in await self.items()], [wanted])
 
     async def test_a_grabbed_film_shows_at_once_and_leaves_with_the_downloads_page(self) -> None:
+        await self.with_plex()
         grab = await self.grab_film()
         listener = self.grabs.subscribe_grabs.call_args.args[0]
         listener(GrabTarget(media_type=MediaType.MOVIE, media_id=DUNE))
@@ -453,6 +478,7 @@ class ComingUpTests(PhoneCase):
         self.assertEqual(await self.items(), [])
 
     async def test_a_film_taken_off_the_list_after_its_grab_leaves_with_the_page(self) -> None:
+        await self.with_plex()
         grab = await self.grab_film()
         await self.db.watchlist.remove(DUNE, profile_id=self.person)
         self.downloads_page((grab, DownloadState.READY))
@@ -488,6 +514,7 @@ class ComingUpTests(PhoneCase):
         self.assertEqual([item["title"] for item in reply.body["items"]], ["Sams film"])
 
     async def test_what_the_downloads_page_says_is_the_state(self) -> None:
+        await self.with_plex()
         await self.follow(episode(1, date(2026, 11, 1), number=1))
         expected = {
             DownloadState.DOWNLOADING: "downloading",
@@ -689,6 +716,7 @@ class ComingUpTests(PhoneCase):
         self.assertEqual(items[0]["state"], "can_download")
 
     async def test_just_grabbed_is_downloading_until_the_downloads_page_catches_up(self) -> None:
+        await self.with_plex()
         await self.follow(episode(1, date(2026, 11, 1), number=1))
         target = GrabTarget(media_type=MediaType.TV, media_id=SEVERANCE, season=2, episode=1)
         listener = self.grabs.subscribe_grabs.call_args.args[0]

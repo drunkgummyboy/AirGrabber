@@ -12,7 +12,8 @@ last check, "Update automatically", "Go back to version …") and its What's new
   nor in a development copy;
 - `POST /v1/pc/go-back` (managers): "Go back to version …" (`UpdateService.go_back`, the update
   guard's own way back; that version is then skipped), at the next start, or at once on a
-  Windows PC's hidden server;
+  Windows PC's hidden server. When that version is from before the desktop app, the answer says
+  `"opens_window": true` (its window comes back: the app closes), and Start with Windows is the tray again;
 - `PUT /v1/pc/auto-update` {on} (managers): "Update automatically".
 
 Installing and going back only ever happen on a manager's tap. Logs: versions and the device's id.
@@ -21,7 +22,7 @@ Installing and going back only ever happen on a manager's tap. Logs: versions an
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
 from app import __version__
@@ -38,6 +39,7 @@ from app.services.phone.server import (
     manager_only,
 )
 from app.services.phone.server_control import ServerControl
+from app.services.phone.way_back import keep_tray
 from app.services.settings import SettingsService
 from app.services.updates import UpdateError
 from app.whats_new import FEATURES, NOTES, Feature
@@ -61,6 +63,9 @@ class Updates(Protocol):
 
     @property
     def previous_version(self) -> str | None: ...
+
+    @property
+    def returns_to_window(self) -> bool: ...
 
     async def check(self) -> UpdateInfo: ...
 
@@ -98,6 +103,8 @@ class PhonePc:
         settings: SettingsService,
         control: ServerControl,
         run_mode: Callable[[], str],
+        *,
+        keep_tray: Callable[[], Awaitable[None]] = keep_tray,
     ) -> None:
         """`control`: the hidden server's restart (offered on a Windows PC's server only);
         `run_mode`: "window" or "server" (PhoneService's)."""
@@ -105,6 +112,7 @@ class PhonePc:
         self._settings = settings
         self._control = control
         self._run_mode = run_mode
+        self._keep_tray = keep_tray
         self._last: UpdateInfo | None = None
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -168,10 +176,18 @@ class PhonePc:
         earlier = self._updates.previous_version
         if earlier is None or not self._updates.installable:
             return error_reply(409, "failed", t(NO_WAY_BACK_TEXT))
+        window = self._updates.returns_to_window
         if not await self._updates.go_back():
             return error_reply(409, "failed", t(GO_BACK_FAILED_TEXT))
         log.info("Device %s asked to go back to version %s", _device(request), earlier)
-        return self._then_restart({"going_back_to": earlier})
+        body: dict[str, Any] = {"going_back_to": earlier}
+        if window:
+            body["opens_window"] = True
+            try:
+                await self._keep_tray()
+            except Exception as exc:  # the window comes back all the same
+                log.warning("Start with Windows couldn't be set to the tray (%s)", type(exc).__name__)
+        return self._then_restart(body)
 
     def _then_restart(self, body: dict[str, Any]) -> Reply:
         """On a Windows PC's hidden server it restarts now (the answer leaves first); else at

@@ -254,6 +254,14 @@ class MatchTest(HandQueueCase):
         self.assertEqual(entry.new_name, "Dune (2021).mkv")
         self.assertEqual((await self.hand.forge()).renamed, 1)
 
+    async def test_use_top_results(self) -> None:
+        item_id, _key = await self.waiting()
+        self.assertEqual((await self.hand.forge()).renamed, 0)  # without it, it waits
+        self.assertEqual((await self.hand.forge([999], top=True)).renamed, 0)  # another file's
+        item = self.queue.get(item_id)
+        assert item is not None and item.status is ItemStatus.NEEDS_CHOICE
+        self.assertEqual((await self.hand.forge([item_id], top=True)).renamed, 1)
+
     async def test_a_title_tmdb_doesnt_know(self) -> None:
         item_id, key = await self.waiting()
         chosen = await self.hand.choose_match(item_id, key, 12345)

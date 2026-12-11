@@ -42,7 +42,8 @@ from app.ui.download_control import (
 from app.services.search import TorrentSearchService
 from app.ui.cards import run_line
 from app.ui.main_window import MainWindow
-from app.ui.missing_control import MissingRuns, MissingRunState, queued_run_report
+from app.services.missing import queued_run_report
+from app.ui.missing_control import MissingRuns, MissingRunState
 from app.ui.queue_link import NO_PACK_TEXT, QueueLink
 from app.ui.row_actions import RowActions, row_look
 from app.ui.views.downloads_view import DownloadsView

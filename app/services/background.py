@@ -4,7 +4,7 @@
 The main window's start (`MainWindow._start`) and the server mode (`app/server_mode.py`) both
 call `start_background`, so they run the same loops: the calendar's sync, the download queue's
 restore, the automatic downloads, Plex's and the folders' checks, the phone connection, the
-downloads' status, the magnet guard, the posters' pruning, the video tools' fetch and the health numbers.
+downloads' status, the magnet guard, the posters' pruning, the video tools' fetch, its own Prowlarr and the health numbers.
 On a laptop's battery the heavy ones wait and the checks slow down (app/power.py). What only a window has (the
 tray's lines, the welcome, the version notice, Explorer's "Open with", the drops) stays there.
 
@@ -33,10 +33,12 @@ TASK_NAMES = (
     "plex",
     "folder-library",
     "phone",
+    "away",
     "download-status",
     "program-guard",
     "poster-prune",
     "media-tools",
+    "prowlarr",
     "desktop-app",
     "report-drop",
     "health",
@@ -60,6 +62,8 @@ def background_work(
         # The folder library (once switched on): read now, then every 6 hours; nothing while off.
         ("folder-library", services.folder_library.run()),
         ("phone", services.phone.run()),  # does nothing while off
+        # "Use it away from home": its Tailscale helper, started and watched while it is on.
+        ("away", services.away.run()),
         # The Downloads page's progress, the header badge, the phone's `progress`.
         ("download-status", services.download_status.run_periodic()),
         # Magnets sent to the torrent program, watched until their files are known (those of
@@ -70,6 +74,9 @@ def background_work(
         # The video tools (ffmpeg, yt-dlp) when this copy lacks them: fetched in the background,
         # tried again later on a failure; nothing when they are there.
         ("media-tools", services.media_tools.run()),
+        # AirGrabber's own Prowlarr (more torrent sites): fetched, started and watched while this
+        # PC has none of its own; nothing while switched off, for a client or with another one.
+        ("prowlarr", services.builtin_prowlarr.run()),
         # The desktop app (stage 5): the version this release names, fetched and put in place
         # while it is closed; its Restart; nothing until a release names one, nothing off Windows.
         ("desktop-app", services.desktop_app.run()),

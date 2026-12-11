@@ -23,6 +23,11 @@ part 2; hello's `"library_page": true`), from the window's own service (app/serv
   that isn't a Plex film any more, `not_found` for a TMDB id TMDB doesn't know; 502 `failed` when Plex or TMDB
   didn't answer. Plex is checked again a little later, then notice `library_page`.
 
+The one list (owner, 2026-12-10; docs/folder-library/2026-12-10-one-list-contract.md): while hello's
+`library_view` is "one", `shelf=all` is both as one list (the page, Continue watching and the actions); a
+request without `shelf`, or for a part, answers as before. Every card says where it is (`sources`, `plex_key`,
+`folder_key`, a film's `play_key`), a Continue watching card its own part (`shelf`).
+
 Any paired device; they need a library (the wiring's `_needs_library`). `thumb` is the Plex server's picture path
 (no token in it: the device fetches it with its own Plex token, as the Companion does); `poster_url` a folder
 title's TMDB poster. The log gets counts only, never a title or a key.
@@ -31,13 +36,14 @@ title's TMDB poster. The log gets counts only, never a title or a key.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
 from app.i18n import N_, t
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
+from app.services.folder_library.playing import film_item, is_folder_video
 from app.services.phone.coming_up import person_gone
 from app.services.phone.server import (
     Handler,
@@ -58,6 +64,7 @@ from app.services.plex_library import (
     PlexLibraryService,
     Shelf,
     can_upgrade,
+    card_sources,
     continue_line,
     film_line,
     gaps_text,
@@ -71,7 +78,7 @@ from app.services.tmdb import TMDBError, TMDBNotFound
 
 log = logging.getLogger(__name__)
 
-SHELVES: tuple[Shelf, ...] = ("plex", "downloaded")
+SHELVES: tuple[Shelf, ...] = ("plex", "downloaded", "all")
 QUERY_LONGEST = 200
 GONE_TEXT = N_("That show isn't in your library any more, so refresh the Library.")
 CONTINUE_GONE_TEXT = N_("That isn't in Continue watching any more, so refresh the Library.")
@@ -106,10 +113,30 @@ def _title(title: PlexTitle) -> dict[str, Any]:
     }
 
 
-def show_card(card: LibraryShow) -> dict[str, Any]:
+def _where(title: PlexTitle, twins: Mapping[str, PlexTitle]) -> dict[str, Any]:
+    """Where a card's title is, and its key there."""
+    sources = card_sources(twins, title)
+    folder = twins.get(title.key) or (title if sources == ("downloaded",) else None)
+    return {
+        "sources": list(sources),
+        "plex_key": title.key if "plex" in sources else None,
+        "folder_key": folder.key if folder is not None else None,
+    }
+
+
+def _play_key(title: PlexTitle, twins: Mapping[str, PlexTitle]) -> str:
+    """A film card's `/v1/play/{key}`: the folder copy where there is one, else Plex's."""
+    folder = twins.get(title.key) or (title if card_sources(twins, title) == ("downloaded",) else None)
+    if folder is not None and folder.tmdb_id is not None:
+        return film_item(folder.tmdb_id)
+    return f"plex:{title.key}"
+
+
+def show_card(card: LibraryShow, twins: Mapping[str, PlexTitle]) -> dict[str, Any]:
     title = card.title
     return {
         **_title(title),
+        **_where(title, twins),
         "line": show_line(title),  # "3 seasons · 34 episodes"
         "seasons": title.seasons,
         "episodes": title.episodes,
@@ -121,9 +148,11 @@ def show_card(card: LibraryShow) -> dict[str, Any]:
     }
 
 
-def film_card(title: PlexTitle) -> dict[str, Any]:
+def film_card(title: PlexTitle, twins: Mapping[str, PlexTitle]) -> dict[str, Any]:
     return {
         **_title(title),
+        **_where(title, twins),
+        "play_key": _play_key(title, twins),
         "line": film_line(title),  # the year
         "resolution": title.resolution,
         "can_upgrade": can_upgrade(title),  # "⬆ Upgrade" (Library's Upgrade: /v1/releases kind upgrade)
@@ -138,6 +167,8 @@ def continue_card(item: PlexContinue) -> dict[str, Any]:
     duration = video.duration_ms
     return {
         "kind": item.title.kind,
+        # The card's own part: what Mark as watched and Remove send back (or "all").
+        "shelf": "downloaded" if is_folder_video(video) else "plex",
         **_title(item.title),
         "line": continue_line(item),  # "S02E03 · Title", a film's year
         "video": {
@@ -199,17 +230,28 @@ class PhoneLibraryPage:
         if not readable or chosen not in allowed or len(text) > QUERY_LONGEST:
             return bad_request()
         shelves = self._library.shelves()
-        contents = await self._library.contents(profile_id=request.phone.profile_id, shelf=shelf)
+        own = request.phone.one_list  # this device's "Show my library as" (None: the PC's)
+        contents = await self._library.contents(
+            profile_id=request.phone.profile_id, shelf=shelf, one_list=own
+        )
         shows, films = library_counts(contents)
+        twins = contents.twins
+        merged = self._library.merged_for(own)
+        if shelf == "all" and not merged:
+            shelf = None  # it is two parts now: the main one was answered
+        view = None
+        if self._library.can_merge:
+            view = "one" if merged else "two"
         if kind is LibraryKindTab.SHOWS:
-            items = [show_card(card) for card in shown_shows(contents.shows, chosen, sort, text)]
+            items = [show_card(card, twins) for card in shown_shows(contents.shows, chosen, sort, text)]
         else:
-            items = [film_card(title) for title in shown_films(contents.films, chosen, sort, text)]
+            items = [film_card(one, twins) for one in shown_films(contents.films, chosen, sort, text)]
         log.info("Library page: %d cards", len(items))
         return Reply(
             200,
             {
                 "shelves": list(shelves),
+                "view": view,
                 "shelf": shelf if shelf is not None else (shelves[0] if shelves else None),
                 "checked_at": _when(contents.checked_at),
                 "counts": {"shows": shows, "films": films},
@@ -227,7 +269,7 @@ class PhoneLibraryPage:
             return bad_request()
         try:
             items: Sequence[PlexContinue] = await self._library.continue_watching(
-                shelf, profile_id=request.phone.profile_id
+                shelf, profile_id=request.phone.profile_id, one_list=request.phone.one_list
             )
         except PlexError as exc:  # the window hides the row then (one quiet line)
             log.info("Library page: Continue watching didn't read (%s)", type(exc).__name__)
@@ -283,16 +325,16 @@ class PhoneLibraryPage:
         (readable, shelf), key = self._shelf(body.get("shelf")), body.get("key")
         if not readable or not isinstance(key, str) or not key:
             return bad_request()
-        person = request.phone.profile_id
+        person, own = request.phone.profile_id, request.phone.one_list
         try:
-            items = await self._library.continue_watching(shelf, profile_id=person)
+            items = await self._library.continue_watching(shelf, profile_id=person, one_list=own)
             item = next((one for one in items if one.video.key == key), None)
             if item is None:
                 return error_reply(404, "no_longer_there", t(CONTINUE_GONE_TEXT))
             if watched:
-                await self._library.continue_watched(item, profile_id=person)
+                await self._library.continue_watched(item, profile_id=person, one_list=own)
             else:
-                await self._library.continue_removed(item, profile_id=person)
+                await self._library.continue_removed(item, profile_id=person, one_list=own)
         except PlexError as exc:
             log.info("Library page: Continue watching's change didn't go (%s)", type(exc).__name__)
             return error_reply(502, "failed", t(PLEX_SILENT_TEXT))
@@ -308,7 +350,9 @@ class PhoneLibraryPage:
         if not readable or not isinstance(key, str) or not key:
             return bad_request()
         person = request.phone.profile_id
-        contents = await self._library.contents(profile_id=person, shelf=shelf)
+        contents = await self._library.contents(
+            profile_id=person, shelf=shelf, one_list=request.phone.one_list
+        )
         card = next((one for one in contents.shows if one.title.key == key), None)
         if card is None:
             return error_reply(404, "no_longer_there", t(GONE_TEXT))

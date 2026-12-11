@@ -15,7 +15,7 @@ from typing import Any
 import customtkinter as ctk
 
 from app.i18n import N_, t
-from app.models import ProwlarrStatus
+from app.models import ProwlarrState, ProwlarrStatus
 from app.services import ProwlarrSetupService
 # The status words, shared with the desktop app's Quality & sources (app/services/prowlarr_setup.py).
 from app.services.prowlarr_setup import (
@@ -50,6 +50,7 @@ _REMOTE_GAP = 14  # above the "another computer" fields, and between them
 _CONTROL_GAP = 16  # between the controls of one line
 _INSTALL_BUTTON_WIDTH = 170
 _OPEN_BUTTON_WIDTH = 150
+_GETTING_POLL_MS = 3000  # how often the status is read while AirGrabber's own Prowlarr is fetched
 _GET_LINK_ROOM = 120  # left of the status text for the "Get Prowlarr" link
 
 # Shown through t(), as the looks' texts (`show_look`).
@@ -228,6 +229,15 @@ class ProwlarrPanel(ctk.CTkFrame):
         self.show_look(prowlarr_look(status))
         if self._on_status is not None:
             self._on_status(status)
+        if status.state is ProwlarrState.GETTING:  # its own Prowlarr is on its way: look again
+            self.after(_GETTING_POLL_MS, self._poll)
+
+    def _poll(self) -> None:
+        """Read the status again without the "Checking…" flicker (a download shows its progress)."""
+        if not _alive(self) or self._installing:
+            return
+        if self._status_task is None or self._status_task.done():
+            self._status_task = spawn(self._read_status(), name="prowlarr-status")
 
     def show_look(self, look: ProwlarrLook) -> None:
         # CHECKING and INSTALL_FAILED hold their English text; the others are translated already.

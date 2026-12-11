@@ -7,7 +7,12 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.i18n import Language, set_language
-from app.models import QualityProfile, Settings
+from app.models import (
+    LibraryViewChoice,
+    PairedPhone,
+    QualityProfile,
+    Settings,
+)
 from app.models.settings import QUALITY_NAMES
 from app.services.auto_pause import longest_pause
 from app.services.phone.server import Handler
@@ -85,6 +90,9 @@ class ReadTests(SettingsCase):
                 "size_movie_max_gb": None,
                 "play_in": "airgrabber",
                 "play_in_choices": ["airgrabber", "vlc"],
+                "library_view": "two",
+                "library_view_choices": ["two", "one"],
+                "library_view_offered": False,  # not both Plex and the folders here
             },
         )
         self.assertEqual(
@@ -94,6 +102,8 @@ class ReadTests(SettingsCase):
                 "profile_id": self.profiles.current_id,
                 "profiles": [{"id": self.profiles.current_id, "name": "Me"}],
                 "manager": True,
+                "library_view": "pc",
+                "library_view_choices": ["pc", "two", "one"],
             },
         )
 
@@ -360,6 +370,33 @@ class PhoneTests(SettingsCase):
         self.assertEqual(self.stored_phone(self.viewer_id).name, "Kim's phone")
 
 
+class LibraryViewTests(SettingsCase):
+    async def test_each_device_chooses_its_own(self) -> None:
+        _, body = await self.read(self.viewer)
+        self.assertEqual(
+            (body["phone"]["library_view"], body["phone"]["library_view_choices"]),
+            ("pc", ["pc", "two", "one"]),
+        )
+        status, body = await self.change(self.viewer, {"phone": {"library_view": "one"}})  # any phone
+        self.assertEqual((status, body["phone"]["library_view"]), (200, "one"))
+        self.assertEqual(body["shared"]["library_view"], "two")  # the PC's own stays
+        self.assertIs(self.stored_phone(self.viewer_id).library_view, LibraryViewChoice.ONE)
+        self.assertIsNone(self.stored_phone(self.manager_id).library_view)
+        _, hello = await self.ask("GET", "/v1/hello", token=self.viewer)
+        self.assertEqual(hello["library_view_device"], "one")
+        status, body = await self.change(self.viewer, {"phone": {"library_view": "pc"}})
+        self.assertEqual((status, body["phone"]["library_view"]), (200, "pc"))
+        self.assertIsNone(self.stored_phone(self.viewer_id).library_view)
+        for wrong in ("both", 1, None, True):
+            with self.subTest(wrong=wrong):
+                status, _ = await self.change(self.viewer, {"phone": {"library_view": wrong}})
+                self.assertEqual(status, 400 if wrong is not None else 200)
+
+    async def test_a_value_from_a_newer_version_keeps_the_phone(self) -> None:
+        stored = self.stored_phone(self.viewer_id).model_dump(mode="json") | {"library_view": "three"}
+        self.assertIsNone(PairedPhone.model_validate(stored).library_view)
+
+
 class LogTests(SettingsCase):
     async def test_nothing_private_in_the_log(self) -> None:
         kim = await self.profiles.add("Grandma Kim", self.profiles.current.colour)
@@ -471,6 +508,14 @@ class SizesAndPlayInTests(SettingsCase):
         self.assertEqual((status, body["shared"]["play_in"]), (200, "vlc"))
         status, _ = await self.change(self.manager, {"shared": {"play_in": "mpv"}})
         self.assertEqual(status, 400)
+
+    async def test_the_library_as_one_list(self) -> None:
+        status, body = await self.change(self.manager, {"shared": {"library_view": "one"}})
+        self.assertEqual((status, body["shared"]["library_view"]), (200, "one"))
+        status, _ = await self.change(self.manager, {"shared": {"library_view": "grid"}})
+        self.assertEqual(status, 400)
+        status, _ = await self.change(self.viewer, {"shared": {"library_view": "two"}})
+        self.assertEqual(status, 403)
 
     async def test_a_viewer_cant(self) -> None:
         status, _ = await self.change(self.viewer, {"shared": {"play_in": "vlc"}})

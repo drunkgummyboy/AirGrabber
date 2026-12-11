@@ -448,6 +448,19 @@ class PlexLinkTests(PlexTestCase):
         assert isinstance(reply, Reply)
         self.assertEqual(reply.status, 400)
 
+    async def test_away_from_home_casting_is_refused_plainly(self) -> None:
+        """A device that came through the tailnet can't cast to a TV at home (contract part 38)."""
+        for route in (ROUTE, LINK_ROUTE):
+            with self.subTest(route=route):
+                asked = Request(
+                    "POST", route[1], {}, {"video": "3001"}, None, {}, local_address="100.64.0.9",
+                    peer_address="100.101.102.103",
+                )
+                reply = await self.cast.routes()[route](asked)
+                assert isinstance(reply, Reply)
+                self.assertEqual((reply.status, reply.body["error"]), (409, "failed"))
+        self.assertEqual(self.cast.streams, 0)
+
     async def test_no_ffmpeg(self) -> None:
         for missing in ("ffmpeg.exe", "ffprobe.exe"):
             with self.subTest(missing=missing):

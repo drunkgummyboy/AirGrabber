@@ -25,6 +25,10 @@ seen them. A film not seen on any list shows on every phone.
 - `can_download`: the rest. A grab known only from the download history gets no mark here either
   (the owner's decision for 3.1.0): a tap says it was downloaded already.
 
+It answers without a library too (2026-12-11), as the window's calendar lists the episodes then:
+nothing says what is had, so no `note`, and nothing is `downloaded`, not even a grab the Downloads
+page finished.
+
 A `downloading` item also says how far it is (`progress`, app/services/phone/progress.py: 0 to
 100, null when the Downloads page doesn't know); the others carry no `progress`.
 
@@ -685,8 +689,10 @@ class ComingUp:
             or any(self._queue.is_active(key) for key in keys)
         ):
             return "downloading"
-        if said:
-            return "downloaded"
+        if said:  # finished there; without a library not even that is marked (3.1.0)
+            if self._library.has_library:
+                return "downloaded"
+            return "can_download" if out else "not_out"
         if any(self._just_grabbed(key) for key in keys):
             return "downloading"
         if have:

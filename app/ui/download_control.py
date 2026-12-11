@@ -1,7 +1,7 @@
 """The one-click Download control of episode and movie cards, and the run states behind it.
 
 A card shows one 36-unit row: "⬇ Download" with a narrow "⋯" beside it that opens the search
-window, or a single button (a run's outcome "✓ Sent", a disabled "Not Aired"...), or while a run
+window, or a single button (a run's outcome "✓ Sent", a disabled "Not aired"...), or while a run
 works the label "Finding the best one…". Whether a title was downloaded before is never shown
 (owner's decision for 3.1.0: only Plex says what you have): a title found in the download
 history by a one-click run goes back to its own look, the status bar saying so. Texts never get cut off: where a text doesn't fit, a shorter
@@ -140,7 +140,7 @@ def grabbed_state(result: QuickDownloadResult) -> RunState:
 
 
 # What a card shows without a run: the Download split control, a "Search" button (it opens the
-# search window), a disabled button such as "Not Aired", or "Download again…" (a watchlist film
+# search window), a disabled button such as "Not aired", or "Download again…" (a watchlist film
 # downloaded already: `again_look`).
 BaseKind = Literal["download", "search", "unavailable", "again"]
 # A drawn icon before a disabled base's date (the watchlist): in cinemas, or out to download.
@@ -152,7 +152,7 @@ DATE_ICON_GAP = 6  # between the icon and the date (CTk units)
 @dataclass(frozen=True, slots=True)
 class Base:
     kind: BaseKind
-    text: str = ""  # "unavailable": "Not Aired", "Digital 15 Oct"...; "again": its text
+    text: str = ""  # "unavailable": "Not aired", "Digital 15 Oct"...; "again": its text
     # "unavailable" / "again": shorter texts, for when `text` won't fit
     short: tuple[str, ...] = ()
     icon: DateIcon | None = None  # "unavailable" only: a drawn icon before the text
@@ -545,7 +545,7 @@ class DownloadControl(ctk.CTkFrame, Generic[T]):
             corner_radius=self._corner,
             font=self._font,
             border_width=0,
-            text_color_disabled=theme.NOT_AIRED_TEXT,  # "Not Aired", "Digital 15 Oct"
+            text_color_disabled=theme.NOT_AIRED_TEXT,  # "Not aired", "Digital 15 Oct"
             command=self._click,
         )
         add_tooltip(self._more, t(MORE_TIP))
@@ -602,7 +602,7 @@ class DownloadControl(ctk.CTkFrame, Generic[T]):
                 text_color=look.text_color or self._default_text_color,
                 border_width=1 if look.border else 0,
                 border_color=look.border or theme.EDGE,
-                # "Not Aired", "Digital 15 Oct": NOT_AIRED_TEXT, or the look's own (`later_look`)
+                # "Not aired", "Digital 15 Oct": NOT_AIRED_TEXT, or the look's own (`later_look`)
                 text_color_disabled=look.text_color or theme.NOT_AIRED_TEXT,
                 state="normal" if look.action else "disabled",
             )

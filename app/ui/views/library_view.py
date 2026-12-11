@@ -2,7 +2,8 @@
 only while there is one: Plex, or your own folders once switched on in Settings → Library,
 docs/folder-library/; app/services/plex_library.py gives it its contents).
 
-Two shelves, never mixed (docs/folder-library/2026-11-16-alongside-plex-design.md): "Plex", what
+Two shelves (docs/folder-library/2026-11-16-alongside-plex-design.md), mixed only when the owner
+chose "One list" (docs/folder-library/2026-12-10-one-list-contract.md): "Plex", what
 Plex has, and "Downloaded", what your own folders hold. With both on, a two-way switch with
 each shelf's count (`ShelfSwitch`) sits right beside the title; the Shows / Films tabs under it
 are the chosen shelf's; with one source on there is no switch and the page is that shelf's. The
@@ -10,6 +11,12 @@ chosen shelf is kept while the app runs (a shelf gone for a while gives way to t
 comes back when it is back). Opening the Downloaded shelf (a click on it, or the page shown on
 it) has the folders read again soon (`read_downloaded`: cheap, unchanged files aren't read
 again), so a file moved by hand leaves it quickly.
+
+With both on, "Show my library as" (a menu left of the search box: Two parts / One list, also in
+Settings → Pages) can make the two one list: no switch, a title in both shows once (the service
+matches by TMDB id) with a quiet "In both" pill after any amber one, its ▶ Play takes the folder
+copy first, Continue watching is one row, the folders' lines show, and the footer says "From
+Plex and your folders · checked …".
 
 The top in two rows (the owner's choice A + 2, mockups/library-calmer.html; it was four rows,
 mockups/library-filters.html). Row 1: "Library", the shelf switch beside it, then at the right
@@ -66,9 +73,10 @@ import customtkinter as ctk
 from PIL import ImageTk
 
 from app.i18n import N_, t, tn
-from app.models import Movie
+from app.models import LibraryViewChoice, Movie
 from app.models.plex import PlexContinue, PlexTitle
 from app.services import ImageCache, SettingsService
+from app.services.playback import ShowTitles
 from app.services.plex import PlexError, poster_url
 from app.services.plex_library import (
     can_upgrade,
@@ -104,6 +112,7 @@ from app.ui.hover_play import (  # noqa: F401  (PLAY_TAG and the rest: tests rea
     PLAY_TAG,
     HoverPlayCard,
 )
+from app.ui.library_words import LIBRARY_VIEW_NAMES, LIBRARY_VIEW_TITLE
 from app.ui.poster_card import (
     BADGE_HEIGHT,
     BADGE_INSET,
@@ -140,6 +149,8 @@ FOLLOWING_TIP = N_("Following")
 ADDING_TEXT = N_("Adding…")
 UPGRADE_TEXT = N_("⬆ Upgrade")
 UPGRADE_TIP = N_("Find a better copy: 1080p or 4K")
+IN_BOTH_TEXT = N_("In both")  # the one list's mark
+IN_BOTH_TIP = N_("In Plex and in your folders")
 FOLLOW_FAILED = N_("Couldn't follow {name}: TVmaze doesn't know it")
 CONTINUE_FAILED = N_("That didn't work, so try again in a moment.")  # a PlexError without words
 OPEN_FAILED = N_("Couldn't find {name} on TVmaze")
@@ -153,6 +164,11 @@ EMPTY_FOLDERS_TITLE = N_("Nothing from your folders yet")
 EMPTY_FOLDERS_TEXT = N_(
     "AirGrabber reads your folders every 6 hours; Settings → Folders → Check now reads them "
     "at once."
+)
+EMPTY_BOTH_TITLE = N_("Nothing from Plex or your folders yet")
+EMPTY_BOTH_TEXT = N_(
+    "AirGrabber reads Plex every half hour and your folders every 6 hours; the ↻ above reads "
+    "them at once."
 )
 UNRECOGNISED_TITLE = N_("Couldn't recognise ({n})")
 # The header's round ↻: Plex or the folders read again now, then the page (its tip says so).
@@ -220,9 +236,9 @@ class LibraryPlay(Protocol):
 
     def resume(self, item: PlexContinue) -> None: ...
 
-    def film(self, title: PlexTitle) -> None: ...
+    def film(self, title: PlexTitle, *, both: bool = False) -> None: ...
 
-    def pick(self, master: Any, title: PlexTitle) -> object: ...
+    def pick(self, master: Any, titles: ShowTitles | PlexTitle) -> object: ...
 
     def close(self) -> None: ...
 
@@ -425,6 +441,7 @@ class LibraryCard(HoverPlayCard):
     show, `on_follow`), "…" while it is added, a green "✓" once followed (a click on it does
     nothing, as the disabled ✓ Following button it replaced). For a film its year and quality,
     and below 1080p an amber "⬆ Upgrade" pill in the top-left corner (a click: `on_upgrade`).
+    In the one list a title in both Plex and the folders has a quiet "In both" pill (`both`).
     Both are drawn on the cover's canvas, as ▶ Play on hover; a click on them never opens the
     title."""
 
@@ -443,12 +460,14 @@ class LibraryCard(HoverPlayCard):
         on_upgrade: Callable[[], object] | None = None,
         on_play: Callable[[], object] | None = None,
         on_fix: Callable[[], object] | None = None,
+        both: bool = False,
     ) -> None:
         """`following`: a show's follow mark (None: no mark, a film). `on_follow`: a click on
         its "+". `on_upgrade`: a film below 1080p's "⬆ Upgrade" pill. `on_play`: "▶ Play" over
         the cover while the pointer is on the card. `on_fix`: a film Plex got wrong
         (`needs_fix`): its "Fix match" pill (app/ui/fix_match_dialog.py)."""
         url = poster_url(title)
+        self._has_mark = following is not None  # the pills leave the follow mark its corner
         super().__init__(
             master,
             title=title.title,
@@ -472,6 +491,8 @@ class LibraryCard(HoverPlayCard):
         if on_fix is not None:
             self._fix_index = len(badges)
             badges.append(Badge(t(FIX_PILL), MISSING_COLOR, t(FIX_TIP)))
+        if both:
+            badges.append(Badge(t(IN_BOTH_TEXT), theme.TEXT_MUTED, t(IN_BOTH_TIP)))
         self._set_badges(badges)
         if self._upgrade_index is not None:
             for item in self._badge_items[self._upgrade_index]:
@@ -490,6 +511,13 @@ class LibraryCard(HoverPlayCard):
         self._mark_tip: Tooltip | None = None
         if following is not None:
             self._follow_mark("tracked" if following else "idle")
+
+    def _badge_corner(self) -> int:
+        """The follow mark's width and the gap to it."""
+        if not self._has_mark:
+            return 0
+        side = self.scale.text_height(BADGE_HEIGHT, int(self._badge_font.cget("size")))
+        return round(side + self.scale.px(BADGE_INSET))
 
     # -- the follow mark -----------------------------------------------------------------------
 
@@ -717,6 +745,7 @@ class LibraryView(BaseView):
         self._shelves: tuple[Shelf, ...] = ()
         self._by_shelf: dict[Shelf, LibraryContents] = {}
         self._chosen: Shelf | None = None
+        self._can_merge = False  # both on at the last load: the choice shows
         self.shelf_switch: ShelfSwitch | None = None  # made once both shelves are on
         self._contents = LibraryContents()  # the shown shelf's
         self._kind = LibraryKindTab.SHOWS
@@ -746,6 +775,24 @@ class LibraryView(BaseView):
         )
         self.search.grid(row=0, column=3, sticky="e")
         self.search.bind("<KeyRelease>", self._search_typed, add="+")
+        # "Show my library as": left of the search box, only with both on (`_show_view_choice`).
+        self.view_choice = ctk.CTkFrame(header, fg_color="transparent")
+        self.view_choice.grid(row=0, column=2, sticky="e", padx=(12, 14))
+        ctk.CTkLabel(
+            self.view_choice, text=t(LIBRARY_VIEW_TITLE), font=theme.font(CHIP_FONT_SIZE),
+            text_color=theme.TEXT_MUTED,
+        ).pack(side="left", padx=(0, 8))
+        view_font = theme.font(CHIP_FONT_SIZE)
+        view_fill, view_hover = chip_color(False)
+        self.view_menu = ctk.CTkOptionMenu(
+            self.view_choice, values=[t(name) for name in LIBRARY_VIEW_NAMES.values()],
+            width=0, height=CHIP_HEIGHT, corner_radius=8, font=view_font,
+            dropdown_font=view_font, fg_color=view_fill, button_color=view_fill,
+            button_hover_color=view_hover, text_color=theme.BUTTON_TEXT,
+            command=self._choose_view,
+        )
+        self.view_menu.pack(side="left")
+        self.view_choice.grid_remove()
         self._resync_tip: Tooltip | None = None
         if resync is not None:
             self.resync_button = RoundButton(
@@ -881,9 +928,25 @@ class LibraryView(BaseView):
         switch = self.shelf_switch
         return switch is not None and bool(switch.winfo_manager())
 
+    def _shelves_now(self) -> tuple[Shelf, ...]:
+        """What the page offers now: "all" alone in the one list, else the shelves on."""
+        return ("all",) if self._service.merged else self._service.shelves()
+
+    @property
+    def view_choice_shown(self) -> bool:
+        return bool(self.view_choice.winfo_manager())
+
+    def _show_view_choice(self) -> None:
+        if not self._can_merge:
+            self.view_choice.grid_remove()
+            return
+        choice = LibraryViewChoice.ONE if self.shelf == "all" else LibraryViewChoice.TWO
+        self.view_menu.set(t(LIBRARY_VIEW_NAMES[choice]))
+        self.view_choice.grid()
+
     def _show_shelves(self) -> None:
         """The switch with both shelves on, each with its count (made at the first time),
-        else none."""
+        else none (one source, or the one list)."""
         if len(self._shelves) < 2:
             if self.shelf_switch is not None:
                 self.shelf_switch.grid_remove()
@@ -911,8 +974,22 @@ class LibraryView(BaseView):
         self.refresh_continue()
         self._opened(shelf)
 
+    def _choose_view(self, label: str) -> None:
+        """Two parts or One list, picked in the header: stored, then the page loads again."""
+        choice = next(
+            value for value, name in LIBRARY_VIEW_NAMES.items() if t(name) == label
+        )
+
+        async def run() -> None:
+            await self._settings.update(library_view=choice)
+            if self.winfo_exists():
+                self._shown = PAGE_SIZE
+                self.refresh_quietly()
+
+        self._start(run(), "LibraryView.view")
+
     def _opened(self, shelf: Shelf | None) -> None:
-        if shelf == "downloaded" and self._read_downloaded is not None:
+        if shelf in ("downloaded", "all") and self._read_downloaded is not None:
             self._read_downloaded()
 
     def set_kind(self, kind: LibraryKindTab) -> None:
@@ -952,15 +1029,18 @@ class LibraryView(BaseView):
     # -- loading and showing -------------------------------------------------------------------
 
     async def load(self) -> None:
-        """Every shelf on, each its own contents (the switch's counts), then the chosen one."""
+        """Every shelf on, each its own contents (the switch's counts), then the chosen one;
+        in the one list its contents alone."""
         profile_id = self._settings.current.current_profile
-        shelves = self._service.shelves()
+        can_merge = self._service.can_merge
+        shelves = self._shelves_now()
         found = await asyncio.gather(
             *(self._service.contents(profile_id=profile_id, shelf=shelf) for shelf in shelves)
         )
         if not self.winfo_exists():
             return
         self._shelves = shelves
+        self._can_merge = can_merge
         self._by_shelf = dict(zip(shelves, found, strict=True))
         self._show_shelf()
         self.refresh_continue()
@@ -971,9 +1051,10 @@ class LibraryView(BaseView):
         shelf = self.shelf
         self._contents = self._by_shelf.get(shelf, LibraryContents()) if shelf else LibraryContents()
         self._show_shelves()
+        self._show_view_choice()
         self._show_kinds()
         self.checked_text = checked_text(
-            self._contents.checked_at, folders=shelf == "downloaded"
+            self._contents.checked_at, folders=shelf == "downloaded", both=shelf == "all"
         )
         self._on_checked(self.checked_text)
         self._render()
@@ -986,7 +1067,7 @@ class LibraryView(BaseView):
             super().refresh_if_stale()
         else:
             self.refresh_continue()
-        self._opened(self._shelf_of(self._service.shelves()))
+        self._opened(self._shelf_of(self._shelves_now()))
 
     def refresh_continue(self) -> None:
         """Read the shown shelf's Continue watching again (a read under way is dropped for
@@ -1068,13 +1149,11 @@ class LibraryView(BaseView):
         query = self.search.get()
         contents = self._contents
         if not contents.shows and not contents.films:
-            folders = self.shelf == "downloaded"
-            self._message = MessagePanel(
-                self._cards_area,
-                t(EMPTY_FOLDERS_TITLE if folders else EMPTY_TITLE),
-                t(EMPTY_FOLDERS_TEXT if folders else EMPTY_TEXT),
-                height=300,
-            )
+            title, text = {
+                "downloaded": (EMPTY_FOLDERS_TITLE, EMPTY_FOLDERS_TEXT),
+                "all": (EMPTY_BOTH_TITLE, EMPTY_BOTH_TEXT),
+            }.get(self.shelf or "plex", (EMPTY_TITLE, EMPTY_TEXT))
+            self._message = MessagePanel(self._cards_area, t(title), t(text), height=300)
             self._message.grid(row=0, column=0, sticky="nsew")
             return
         scale = self._card_scale()
@@ -1128,12 +1207,15 @@ class LibraryView(BaseView):
         play = self._play
         if isinstance(item, LibraryShow):
             title = item.title
+            twin = self._contents.twins.get(title.key)  # the one list: in both
+            titles = ShowTitles(plex=title, folders=twin) if twin is not None else title
             card = LibraryCard(
                 grid, title, posters=self._posters, scale=scale, line=show_line(title),
                 tag=gaps_text(item.gaps), following=item.following,
                 on_open=lambda: self._open_show(title),
                 on_follow=lambda: self._follow(card, item),
-                on_play=(lambda: play.pick(self.winfo_toplevel(), title)) if play else None,
+                on_play=(lambda: play.pick(self.winfo_toplevel(), titles)) if play else None,
+                both=twin is not None,
             )
             return card
         line = film_line(item)
@@ -1141,12 +1223,22 @@ class LibraryView(BaseView):
             line = f"{line} · {item.resolution}" if line else item.resolution
         upgrade = self._on_upgrade_film if can_upgrade(item) else None
         fixable = item.needs_fix and self._fix_match is not None and self._search_films is not None
+        both = item.key in self._contents.twins
+
+        def play_film() -> None:
+            if play is not None:
+                if both:
+                    play.film(item, both=True)
+                else:
+                    play.film(item)
+
         return LibraryCard(
             grid, item, posters=self._posters, scale=scale, line=line,
             on_open=lambda: self._on_open_film(item),
             on_upgrade=(lambda: upgrade(item)) if upgrade is not None else None,
-            on_play=(lambda: play.film(item)) if play is not None else None,
+            on_play=play_film if play is not None else None,
             on_fix=(lambda: self.fix_match(item)) if fixable else None,
+            both=both,
         )
 
     def fix_match(self, title: PlexTitle) -> None:
@@ -1163,7 +1255,7 @@ class LibraryView(BaseView):
         for label in self.reach_labels:
             label.destroy()
         self.reach_labels = []
-        downloaded = self.shelf == "downloaded"  # the folders' lines: on their shelf only
+        downloaded = self.shelf in ("downloaded", "all")  # the folders' lines
         lines = list(self._reach()) if self._reach is not None and downloaded else []
         if not lines or not self.winfo_exists():
             self._reach_row.grid_remove()
@@ -1180,12 +1272,12 @@ class LibraryView(BaseView):
     def refresh_unrecognised(self) -> None:
         """"Couldn't recognise (n)" under the cards, drawn again from `unrecognised()` (gone when
         nothing is in it), and the lines on folders the last check couldn't read (`reach()`);
-        both on the Downloaded shelf only."""
+        both on the Downloaded shelf and in the one list only."""
         self._refresh_reach()
         if self.unrecognised_section is not None:
             self.unrecognised_section.destroy()
             self.unrecognised_section = None
-        downloaded = self.shelf == "downloaded"
+        downloaded = self.shelf in ("downloaded", "all")
         paths = tuple(self._unrecognised()) if self._unrecognised is not None and downloaded else ()
         if not paths or self._on_tidy is None or not self.winfo_exists():
             return

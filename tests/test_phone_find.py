@@ -42,7 +42,7 @@ from app.services.tmdb import (
     TMDBNotConfigured,
     TMDBNotFound,
 )
-from app.services.tvmaze import TVMazeError
+from app.services.tvmaze import TVMazeError, TVMazeNotFound
 from app.services.watchlist import WatchlistService
 from tests.test_phone_coming_up import NOW, SEVERANCE, TODAY
 from tests.test_phone_suggestions import (
@@ -795,9 +795,19 @@ class FollowTests(FindCase):
 
     async def test_a_phone_follows_for_its_own_person(self) -> None:
         other = await self.profiles.add("Sam", self.profiles.current.colour)
-        viewer = self.phone_of(other.id).model_copy(update={"manager": False})
-        self.assertEqual((await self.follow_it({"id": TMDB_SEVERANCE}, viewer)).status, 200)
+        self.assertEqual(
+            (await self.follow_it({"id": TMDB_SEVERANCE}, self.phone_of(other.id))).status, 200
+        )
         self.assertIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=other.id))
+        self.assertNotIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=self.person))
+
+    async def test_a_viewers_phone_may_not_follow(self) -> None:
+        """A viewer's phone (an old or changed app) is turned away, as the Forge routes do (2026-12-09)."""
+        other = await self.profiles.add("Sam", self.profiles.current.colour)
+        viewer = self.phone_of(other.id).model_copy(update={"manager": False})
+        reply = await self.follow_it({"id": TMDB_SEVERANCE}, viewer)
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertNotIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=other.id))
         self.assertNotIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=self.person))
 
     async def test_a_suggested_series_may_be_followed(self) -> None:
@@ -856,6 +866,140 @@ class FollowAgainTests(FindCase):
 
     async def tmdb_id_of_severance(self, one: Show) -> int | None:
         return TMDB_SEVERANCE if one.id == TVMAZE_SEVERANCE else None
+
+class FixMatchTests(FindCase):
+    """2026-12-07 (hello's `fix_show_match`): the window's "Fix match" of a show: the right TVMaze
+    show is followed in place of the wrong one."""
+
+    NEW = 999
+    NEW_TMDB = 5555
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.shows_found(tmdb_show())
+        await self.found()
+        self.right = tvmaze_show().model_copy(
+            update={"id": self.NEW, "name": "Severance (UK)", "imdb_id": "tt0000999"}
+        )
+
+        async def fetch(show_id: int) -> tuple[Show, list[Episode]]:
+            if show_id == self.NEW:
+                return self.right, []
+            return tvmaze_show(), list(EPISODES)
+
+        self.tvmaze.get_show_with_episodes.side_effect = fetch
+        self.tmdb.find_tv = mock.AsyncMock(return_value=self.NEW_TMDB)
+        # The phone's person follows nothing yet (DownloadsCase follows TVMaze's by TVMaze's id).
+        await self.library.untrack(SEVERANCE, profile_id=self.person)
+
+    async def fix(
+        self, id: object, body: dict[str, Any] | None = None, phone: PairedPhone | None = None
+    ) -> Reply:
+        path = "/v1/shows/{id}/fix-match"
+        request = Request(
+            "POST", f"/v1/shows/{id}/fix-match", {"id": str(id)},
+            {"tvmaze_id": self.NEW} if body is None else body, phone or self.phone,
+        )
+        reply: Reply = await self.find.routes()[("POST", path)](request)
+        json.dumps(reply.body)
+        return reply
+
+    async def followed(self, person: int | None = None) -> set[int]:
+        return set(await self.library.tracked_ids(profile_id=person or self.person))
+
+    def done(self, name: str = "Severance (UK)", id: int = NEW) -> str:
+        return t("Now tracking {name} (TVMaze {id})", name=name, id=id)
+
+    async def test_the_right_show_takes_the_followed_ones_place(self) -> None:
+        await self.follow_it({"id": TMDB_SEVERANCE})
+        reply = await self.fix(TMDB_SEVERANCE)
+        self.assertEqual(
+            (reply.status, reply.body), (200, {"message": self.done(), "id": self.NEW_TMDB})
+        )
+        self.assertEqual(await self.followed(), {self.NEW})
+
+    async def test_a_viewers_phone_may_not_fix_a_match(self) -> None:
+        await self.follow_it({"id": TMDB_SEVERANCE})
+        viewer = self.phone.model_copy(update={"manager": False})
+        reply = await self.fix(TMDB_SEVERANCE, None, viewer)
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual(await self.followed(), {TVMAZE_SEVERANCE})
+
+    async def test_a_found_show_not_followed_just_follows_the_right_one(self) -> None:
+        reply = await self.fix(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(await self.followed(), {self.NEW})
+
+    async def test_the_new_one_can_be_followed_again_without_a_search(self) -> None:
+        await self.fix(TMDB_SEVERANCE)
+        await self.library.untrack(self.NEW, profile_id=self.person)
+        reply = await self.follow_it({"id": self.NEW_TMDB})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(await self.followed(), {self.NEW})
+
+    async def test_a_right_show_tmdb_doesnt_know_has_no_id(self) -> None:
+        self.tmdb.find_tv.return_value = None
+        reply = await self.fix(TMDB_SEVERANCE)
+        self.assertEqual((reply.status, reply.body["id"]), (200, None))
+
+    async def test_the_same_tvmaze_show_changes_nothing(self) -> None:
+        await self.follow_it({"id": TMDB_SEVERANCE})
+        reply = await self.fix(TMDB_SEVERANCE, {"tvmaze_id": TVMAZE_SEVERANCE})
+        self.assertEqual(
+            (reply.status, reply.body),
+            (200, {"message": self.done("Severance", TVMAZE_SEVERANCE), "id": TMDB_SEVERANCE}),
+        )
+        self.assertEqual(await self.followed(), {TVMAZE_SEVERANCE})
+
+    async def test_it_is_for_the_devices_own_person(self) -> None:
+        await self.follow_it({"id": TMDB_SEVERANCE})
+        other = await self.profiles.add("Sam", self.profiles.current.colour)
+        await self.fix(TMDB_SEVERANCE, phone=self.phone_of(other.id))
+        self.assertEqual(await self.followed(other.id), {self.NEW})
+        self.assertEqual(await self.followed(), {TVMAZE_SEVERANCE})
+
+    async def test_a_number_tvmaze_doesnt_have_is_404_and_nothing_changes(self) -> None:
+        await self.follow_it({"id": TMDB_SEVERANCE})
+        self.tvmaze.get_show_with_episodes.side_effect = TVMazeNotFound("TVMaze /shows/999")
+        reply = await self.fix(TMDB_SEVERANCE)
+        self.assertEqual(
+            (reply.status, reply.body),
+            (404, {"error": "no_such_show",
+                   "message": t("TVMaze has no show with ID {id}.", id=self.NEW)}),
+        )
+        self.assertEqual(await self.followed(), {TVMAZE_SEVERANCE})
+
+    async def test_tvmaze_being_down_says_so_without_an_address(self) -> None:
+        self.tvmaze.get_show_with_episodes.side_effect = TVMazeError(
+            "TVMaze /shows/999: failed for https://api.tvmaze.com/shows/999?embed=episodes today"
+        )
+        reply = await self.fix(TMDB_SEVERANCE)
+        self.assertEqual((reply.status, reply.body["error"]), (502, "failed"))
+        self.assertIn("999", reply.body["message"])
+        self.assertIn("today", reply.body["message"])
+        self.assertNotIn("http", reply.body["message"])
+        self.assertEqual(await self.followed(), set())
+
+    async def test_a_series_never_found_or_followed_is_no_longer_there(self) -> None:
+        reply = await self.fix(777)
+        self.assertEqual((reply.status, reply.body["error"]), (410, "no_longer_there"))
+        self.assertEqual(await self.followed(), set())
+
+    async def test_what_cant_be_read_is_a_bad_request(self) -> None:
+        for body in ({}, {"tvmaze_id": "1"}, {"tvmaze_id": True}, {"tvmaze_id": 0},
+                     {"tvmaze_id": -3}, {"tvmaze_id": 1.5}, {"tvmaze_id": 10**12}):
+            with self.subTest(body):
+                self.assertEqual((await self.fix(TMDB_SEVERANCE, body)).status, 400)
+        self.assertEqual((await self.fix("abc")).status, 400)
+        self.assertEqual(await self.followed(), set())
+
+    async def test_the_log_never_names_the_show_or_a_number(self) -> None:
+        with self.assertLogs("app.services.phone.find", "INFO") as logs:
+            await self.fix(TMDB_SEVERANCE)
+        said = "\n".join(logs.output)
+        for word in ("Severance", str(self.NEW), str(TMDB_SEVERANCE)):
+            self.assertNotIn(word, said)
+
 
 class FoundFilmTests(FindCase):
     async def asyncSetUp(self) -> None:

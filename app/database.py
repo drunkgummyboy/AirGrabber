@@ -798,6 +798,16 @@ _MISSING_CTE = f"""
 _MISSING_COUNTS_SQL = f"""{_MISSING_CTE}
     SELECT show_id, COUNT(*) AS missing FROM missing GROUP BY show_id
 """
+# Per show, the seasons and episodes Plex and the folders have together (the Library's one list).
+_HAD_COUNTS_SQL = """
+    SELECT show_id, COUNT(DISTINCT season), COUNT(*)
+    FROM (
+        SELECT show_id, season, episode FROM plex_episodes
+        UNION
+        SELECT show_id, season, episode FROM folder_episodes
+    )
+    GROUP BY show_id
+"""
 # The gaps (My shows ⋯ → Find gaps in Plex…): aired episodes of the shows a person follows
 # that aren't had (_IN_LIBRARY), in the seasons from the first to the last one Plex or the
 # folders have some of.
@@ -1581,6 +1591,11 @@ class LibraryRepository:
             _GAPS_SQL, {"profile": profile_id, "now": _utc(now), "today": today.isoformat()}
         )
         return [_calendar_entry(row, is_tracked=True) for row in rows]
+
+    async def had_counts(self) -> dict[int, tuple[int, int]]:
+        """Per TVMaze show id, the (seasons, episodes) Plex and the folders have together."""
+        rows = await self._db.fetch_all(_HAD_COUNTS_SQL)
+        return {int(row[0]): (int(row[1]), int(row[2])) for row in rows}
 
     async def coming_up(
         self, after: date, *, profile_id: int, limit: int

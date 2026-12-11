@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.0.0": (
+        N_("AirGrabber has a new Windows app: quicker, with help setting it up and a short tour."),
+        N_("Your shows, films, library and MediaForge are all in it, and you can cast to your TV."),
+        N_("Prefer the old window? Settings › Updates & backup takes you back, and back again."),
+    ),
     "3.35.0": (
         N_("On battery AirGrabber saves power: big jobs wait for the charger, and checks run less often."),
         N_("Send to the developer… also says how well AirGrabber has been running (memory and timings), never what you watch."),

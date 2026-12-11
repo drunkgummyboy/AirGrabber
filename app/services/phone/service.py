@@ -117,7 +117,7 @@ from app.services.phone.server import (
 )
 from app.services.phone.server_control import ServerControl
 from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
-from app.services.library_source import LibrarySource, folders_on, library_source
+from app.services.library_source import LibrarySource, folders_on, library_shown, library_source
 from app.services.plex import plex_connected, server_token
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
@@ -395,6 +395,15 @@ class PhoneService:
         # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
         # of the desktop app waiting for its Restart.
         self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
+        # Hello's `way_back` (app/services/phone/way_back.py; set by the wiring): {} where the
+        # desktop app can go back to the old window.
+        self.way_back: Callable[[], dict[str, Any] | None] | None = None
+        # Hello's `away` for a device and the tailnet addresses the pairing code adds
+        # (app/services/phone/away.py, app/services/away; set by the wiring).
+        self.away_hello: Callable[[PairedPhone], dict[str, Any]] | None = None
+        self.away_hosts: Callable[[], Sequence[str]] = tuple
+        # The first-start conversation's place (app/services/phone/setup.py): hello's `setup`.
+        self.setup_hello: Callable[[PairedPhone], dict[str, Any]] | None = None
         self._checking: asyncio.Task[None] | None = None
         # What was sent to each phone and what it holds (its menu in Settings).
         self.sends = sends if sends is not None else PhoneSends(settings)
@@ -788,6 +797,18 @@ class PhoneService:
         if server is not None:
             await server.stop()
 
+    async def open_ingress(self) -> dict[int, int] | None:
+        """The away helper's doors ({tailnet port: 127.0.0.1 port}) while the phone connection
+        runs for phones; None while it doesn't (it listens for this PC only, or is off)."""
+        server = self._server
+        if server is None or server.port is None or self._local_only:
+            return None
+        doors = {server.port: await server.start_ingress()}
+        links = self._play_links
+        if links is not None and links.port is not None:  # the phone's player, away from home
+            doors[links.port] = await links.start_ingress()
+        return doors
+
     # -- pairing ---------------------------------------------------------------------------------
 
     def new_pairing_payload(self) -> str:
@@ -797,7 +818,8 @@ class PhoneService:
             raise PairingUnavailable(t(NEEDS_LIBRARY_TEXT))
         if self._server is None or self._server.port is None or self._local_only:
             raise PairingUnavailable(t(OFF_TEXT))
-        hosts = self._addresses()
+        hosts = [*self._addresses()]
+        hosts += [one for one in self.away_hosts() if one not in hosts]  # away from home too
         if not hosts:
             raise PairingUnavailable(t(NO_NETWORK_TEXT))
         return json.dumps(
@@ -825,9 +847,11 @@ class PhoneService:
         name: str | None = None,
         manager: bool | None = None,
         profile_id: int | None = None,
+        library_view: str | None = None,
         keep_a_manager: bool = False,
     ) -> None:
-        """A phone's new name (cleaned up as a phone's own is), role or person; None leaves
+        """A phone's new name (cleaned up as a phone's own is), role, person or own library view
+        ("pc", "two", "one"); None leaves
         that as it is. A person who isn't there any more changes nothing. `keep_a_manager`:
         raise LastManager (devices.py) instead of taking the last manager's tick away."""
         if profile_id is not None and self._profiles.get(profile_id) is None:
@@ -837,6 +861,7 @@ class PhoneService:
             name=_clean_name(name) if name is not None else None,
             manager=manager,
             profile_id=profile_id,
+            library_view=library_view,
             keep_a_manager=keep_a_manager,
         )
         self._notify()
@@ -987,9 +1012,18 @@ class PhoneService:
             "plex": self._plex_details(),
             "library": self.library_source,
             "folders": folders_on(self._settings.current),
+            # How the Library shows with both: "two" parts or "one" list; null with one source.
+            "library_view": library_shown(self._settings.current, phone.library_view),
+            # This device's own choice ("pc": the same as the PC; PATCH /v1/settings sets it).
+            "library_view_device": phone.library_view or "pc",
             "phone_copies": self.copies is not None and self.copies.available,
             # `GET /v1/phone-copies` and `DELETE …?cancel=1` (copies.py): the copies list and Cancel
             "phone_copy_list": self.copies is not None,
+            # `/v1/releases`' `hidden` list and each site's `web_url` (downloads.py)
+            "releases_hidden": True,
+            # `GET /v1/shows/missing-runs`, `DELETE …/missing` and the `missing_run` notice (shows.py)
+            "missing_runs": True,
+            "fix_show_match": True,  # `POST /v1/shows/{id}/fix-match` (find.py)
             "find": True,  # `/v1/find` (find.py); an older PC has no such key
             "person": True,  # `/v1/person` (person.py), and `progress` on what's downloading
             "title": True,  # `/v1/title` (title.py): any TMDB title's page
@@ -1016,6 +1050,8 @@ class PhoneService:
             # `/v1/now-playing` (now_playing.py): what plays on a TV, to reopen its remote from any app
             "now_playing": True,
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
+            # The calendar, search, title pages and Download answer without a library too.
+            "browse_without_library": True,
             "plex_setup": True,  # `/v1/plex…` (plex_setup.py): Plex's sign-in, server, libraries
             "search_sites": True,  # `/v1/search-sites…` (search_sites.py): sites, Prowlarr, skips
             "folder_setup": True,  # `/v1/folders…` (folder_setup.py): the lists, counting, browse
@@ -1059,6 +1095,12 @@ class PhoneService:
             "sorting_page": True,
             # `/v1/forge/sorting/…`, notice `forge_sorting` (forge_sorting.py): Sorting's two boxes
             "sorting_boxes": True,
+            # `POST /v1/forge/scan`, `…/rules/preview`, `/v1/video-tools…`, notice `video_tools`
+            # (forge_extras.py)
+            "forge_scan": True,
+            "forge_rule_preview": True,
+            "forge_top": True,  # `POST /v1/forge/queue/forge`'s `top`: "Use top results"
+            "video_tools": True,
             # `/v1/title`'s keys and dates, `/v1/releases`' sites and ★, episodes' play keys
             "title_more": True,
             # `GET` / `PATCH /v1/forge/page-choices` (forge_rows.py): Presets Auto | Manual, Scan subfolders
@@ -1067,6 +1109,7 @@ class PhoneService:
             "forge_activity": True,
             # `/v1/library-setup…`, notice `library_setup` (pc_library.py): Set up my library
             "library_setup": True,
+            "setup_shows": True,  # `/v1/setup/shows`, `/v1/setup/follow` (setup_shows.py)
             # `/v1/torrent-app/use-instead` and `…/use-again` (pc_settings.py)
             "use_instead": True,
             "people": True,  # `/v1/people…` (people.py): add, rename / recolour, remove a person
@@ -1095,9 +1138,20 @@ class PhoneService:
         control = self.server_control.hello() if self.server_control is not None else None
         if control is not None:  # a Windows PC's hidden server only
             about["server_control"] = control
+        if self.away_hello is not None:  # "Use it away from home" (app/services/phone/away.py)
+            away = self.away_hello(phone)
+            links = self._play_links
+            if away.get("hosts") and links is not None and links.ingress_port is not None:
+                away["play_port"] = links.port  # the player's links, on the same hosts
+            about["away"] = away
+        if self.setup_hello is not None:
+            about["setup"] = self.setup_hello(phone)
         waiting = self.desktop_update() if self.desktop_update is not None else None
         if waiting is not None:  # stage 5: a desktop app version waits for the app's Restart
             about["desktop_update"] = waiting
+        back = self.way_back() if self.way_back is not None else None
+        if back is not None:
+            about["way_back"] = back
         # The port the play links and Cast streams are served on, while that server runs
         # (missing like on an older PC otherwise: 58762).
         play_port = self._play_links.port if self._play_links is not None else None

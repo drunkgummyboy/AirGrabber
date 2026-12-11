@@ -20,6 +20,10 @@ shelves, `"folders": true` in hello).
   through playing.py (its 90 % and 10 s rules). A title key there is 400; a key that names no
   video with a file, 404 `no_longer_there`.
 
+In the one list (owner, 2026-12-10; `pairs` answers) each title of `GET /v1/library?kind=` also says which
+Plex titles are the same one (`plex_key`, `plex_keys`), and a title Plex doesn't have gets TMDB's `genres`
+(English, as `…/<title key>` has them; looked up once, at most GENRE_WAIT_S per answer, the rest next time).
+
 Title keys are "folder:movie:<tmdb>" / "folder:show:<tmdb>" (`plex_titles`' keys); a video's is
 playing.py's item ("movie:<tmdb>", "episode:<tmdb>:<season>:<episode>"), so a place survives a
 file MediaForge renamed or moved. A double episode file is one video under its first episode,
@@ -40,6 +44,7 @@ of a failure only, never a title, a key, a path, a link or an address.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import re
@@ -100,6 +105,9 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
+# PlexLibraryService.pairs, asked with the device's own choice of view: a folder title's key → Plex's
+# keys of the same title; None in two parts.
+Pairs = Callable[[bool | None], Awaitable[Mapping[str, tuple[str, ...]] | None]]
 # A quick ffprobe of a file (CastStreams.quick_probe): None when it can't say.
 Probe = Callable[[Path], Awaitable["Probed | None"]]
 
@@ -114,6 +122,8 @@ _STREAMED_FORMATS = ("srt", "vtt")  # the subtitles a play link carries, as VTT
 _SUBTITLE_ID = re.compile(r"0|[1-9][0-9]{0,5}")
 _MOST_MS = 10**10  # a place's or length's milliseconds: over 115 days, more than any video
 _DONE = Reply(204, {})
+GENRE_WAIT_S = 8.0  # the one list's genre lookups, per answer
+_GENRE_LOOKUPS = 6  # at once
 
 NoCopy = Literal["gone", "timed_out"]  # why `find_copy` found none
 GONE: NoCopy = "gone"
@@ -240,6 +250,8 @@ class PhoneLibrary:
         play_links: PlayLinks | None = None,
         probe: Probe | None = None,
         addresses: Addresses = no_addresses,
+        pairs: Pairs | None = None,
+        genre_wait_s: float = GENRE_WAIT_S,
     ) -> None:
         """`play_links`: the link server's links (one, shared with the phone connection, which
         runs it). `probe`: a quick ffprobe for a play link's codecs (none: they are null).
@@ -253,6 +265,18 @@ class PhoneLibrary:
         self._play_links = play_links if play_links is not None else PlayLinks()
         self._probe = probe
         self._addresses = addresses
+        self._pairs = pairs
+        self._genre_wait_s = genre_wait_s
+        self._genres: dict[tuple[LibraryKind, int], list[str]] = {}
+        self._looking: dict[tuple[LibraryKind, int], asyncio.Task[None]] = {}
+        self._lookups = asyncio.Semaphore(_GENRE_LOOKUPS)
+
+    async def aclose(self) -> None:
+        """Stop the genre lookups still on their way."""
+        running = list(self._looking.values())
+        for task in running:
+            task.cancel()
+        await asyncio.gather(*running, return_exceptions=True)
 
     def routes(self) -> dict[tuple[str, str], Route]:
         return {
@@ -297,8 +321,54 @@ class PhoneLibrary:
             and (file_kind, title.tmdb_id) in groups
         ]
         items.sort(key=lambda item: (str(item["title"]).casefold(), str(item["key"])))
+        assert request.phone is not None  # the server lets only paired phones through
+        pairs = None
+        if self._pairs is not None:  # this device's "Show my library as" (None: the PC's)
+            pairs = await self._pairs(request.phone.one_list)
+        if pairs is not None:
+            await self._one_list(items, pairs)
         log.info("Phone library: %d title(s)", len(items))
         return Reply(200, {"items": items})
+
+    async def _one_list(
+        self, items: list[dict[str, Any]], pairs: Mapping[str, tuple[str, ...]]
+    ) -> None:
+        """What a device merging these with its own Plex list needs, added to each title."""
+        wanted: list[tuple[LibraryKind, int]] = [
+            (item["kind"], item["tmdb_id"]) for item in items if item["key"] not in pairs
+        ]
+        await self._look_up_genres(wanted)
+        for item in items:
+            keys = pairs.get(item["key"], ())
+            item["plex_key"] = keys[0] if keys else None
+            item["plex_keys"] = list(keys)
+            item["genres"] = [] if keys else self._genres.get((item["kind"], item["tmdb_id"]), [])
+
+    async def _look_up_genres(self, titles: list[tuple[LibraryKind, int]]) -> None:
+        """TMDB's genres of these, as far as they come within the wait; a late one is kept for
+        the next answer, a failed one asked again then."""
+        for title in titles:
+            if title not in self._genres and title not in self._looking:
+                task = asyncio.create_task(self._look_up_one(title))
+                self._looking[title] = task
+                task.add_done_callback(functools.partial(self._looked_up, title))
+        waiting = [self._looking[title] for title in titles if title in self._looking]
+        if waiting:
+            await asyncio.wait(waiting, timeout=self._genre_wait_s)
+
+    def _looked_up(self, title: tuple[LibraryKind, int], _task: asyncio.Task[None]) -> None:
+        self._looking.pop(title, None)
+
+    async def _look_up_one(self, title: tuple[LibraryKind, int]) -> None:
+        kind, tmdb_id = title
+        ask = self._tmdb.movie_info if kind == "movie" else self._tmdb.tv_info
+        async with self._lookups:
+            try:
+                info = await ask(tmdb_id, language=_ENGLISH)
+            except TMDBError as exc:
+                log.info("Phone library: no genres from TMDB: %s", type(exc).__name__)
+                return
+        self._genres[title] = split_genres(info.genres)
 
     async def _title_details(self, request: Request) -> Reply:
         found = await self._title(request.query.get("key", ""))

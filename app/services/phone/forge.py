@@ -1,6 +1,7 @@
 """The Forge on the phone: `GET /v1/forge`, `GET /v1/forge/{id}/search`,
 `POST /v1/forge/{id}/choose`, `POST /v1/forge/{id}/replace` and `POST /v1/forge/{id}/keep`, for a
-library manager's phone only (`manager_only`).
+library manager's phone only (`manager_only`). Needs no library (2026-12-11: MediaForge sorts
+without one, as in the window; the same for every `/v1/forge…` page and `/v1/video-tools`).
 
 Only watched downloads are shown: those the Forge found in the watched folders and that always go
 into the library. A file that needs a match, or was held because its match is missing or wrong

@@ -1,0 +1,892 @@
+"""AirGrabber brings its own Prowlarr (the owner, 2026-12-09), so a new person installs nothing.
+
+Prowlarr is the helper that searches more torrent sites. Until now install.ps1 asked about it and
+winget installed it machine-wide (an administrator prompt, a Windows service). Now AirGrabber carries
+it the way it carries ffmpeg and yt-dlp (app/services/media_tools.py): the official portable release
+of one pinned version (`PROWLARR_VERSION`, with the SHA-256 written here), fetched from Prowlarr's
+GitHub releases in the background, one lock, tried again every hour while AirGrabber runs, kept
+under `<data>/prowlarr` (`AppPaths.prowlarr`: `app` the release, `data` Prowlarr's own data), never
+under `app/` and never in a backup. We download their unmodified release (GPL-3; README's licences).
+
+It runs as a child process of the event loop (no thread), without a window (`Prowlarr.Console.exe`
+under CREATE_NO_WINDOW, `-nobrowser`, `-data=<its folder>`), started with AirGrabber (the window and
+`--server`) and stopped when AirGrabber stops. A Windows job object ends it even when AirGrabber is
+killed (process_job.py); away from Windows a pid file finds a leftover (`reap_leftover`). A start
+writes its config.xml first (`prepare_config`): 127.0.0.1 only, a free port, a generated API key, no
+sign-in for local addresses, its own updater off (the pin is the version), analytics off.
+
+Only while this PC has no Prowlarr of its own: an installed one (the installer's config.xml) or an
+address the person typed always wins; one already connected stays (`foreign`). Not started with
+`client_only` or when `Settings.prowlarr_builtin` is off (install.ps1 -NoProwlarr). Once it answers,
+`ready` runs (the automatic setup connects AirGrabber to it and adds the curated sites); searches
+simply have no Prowlarr results until then.
+
+States (`BuiltInStatus.state`): off, unavailable (no build for this system), getting, starting,
+running, blocked (Windows' application control refused it), failed (a start or the fetch failed;
+tried again with growing pauses).
+
+The API key is a secret: it lives in config.xml and Settings only and travels in a header. Logs give
+states and counts: never a URL, a port, a path, the key, or an exception's text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+import os
+import platform
+import secrets
+import shutil
+import signal
+import socket
+import sys
+import tarfile
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import IO, TYPE_CHECKING, Protocol
+
+import httpx
+
+from app import power
+from app.i18n import N_, t
+from app.services.media_tools import BLOCKED_EXIT_STATUSES, BLOCKED_WINERRORS
+from app.services.process_job import EndWithUs
+from app.services.prowlarr_setup import CONFIG_PATH, LocalProwlarr, read_local_config
+
+if TYPE_CHECKING:
+    from app.config import AppPaths
+    from app.services.settings import SettingsService
+
+log = logging.getLogger(__name__)
+
+# Prowlarr 3.1.0.5799 (master, released 2026-11-23). The SHA-256 of each file is the one GitHub
+# publishes for the release asset (checked 2026-12-09). Another version: change the version and
+# every hash; copies holding another version get the new one in its place (their data is kept).
+PROWLARR_VERSION = "3.1.0.5799"
+RELEASE_URL = f"https://github.com/Prowlarr/Prowlarr/releases/download/v{PROWLARR_VERSION}/"
+CHUNK = 1024 * 1024
+TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=60.0)
+MAX_UNPACKED = 2 * 1024**3  # what a release may unpack to (it is ~350 MB): a bomb is refused
+BUILD_FILE = "build.txt"  # in the release's folder: which version is there
+PID_FILE = "prowlarr.pid"
+
+FETCH_RETRY_S = 3600.0  # a failed fetch, again while AirGrabber runs
+POLL_S = 5.0  # how often what should run is compared with what runs
+RETRY_S = (5.0, 15.0, 60.0, 300.0)  # the pauses between starts of a Prowlarr that keeps stopping
+BLOCKED_RETRY_S = 3600.0  # Windows said no: not again for an hour
+STABLE_S = 120.0  # a run this long starts the pauses over
+READY_POLL_S = 1.0
+READY_SLOW_AFTER_S = 180.0  # then asked every SLOW_POLL_S (a first start builds its database)
+SLOW_POLL_S = 15.0
+STOP_WAIT_S = 8.0
+CREATE_NO_WINDOW = 0x08000000
+
+NEEDS_MAINS_TEXT = N_("Prowlarr is fetched once the laptop is plugged in.")
+FETCH_FAILED_TEXT = N_("AirGrabber couldn't get Prowlarr. It tries again by itself.")
+BLOCKED_TEXT = N_("Windows' Smart App Control blocks Prowlarr, so it can't start.")
+FAILED_TEXT = N_("Prowlarr stopped. AirGrabber starts it again by itself.")
+
+type Progress = Callable[[float], None]
+
+
+class ProwlarrError(Exception):
+    """Prowlarr couldn't be fetched or didn't match its checksum (its text is translated and
+    names no address)."""
+
+
+@dataclass(frozen=True, slots=True)
+class Asset:
+    name: str
+    sha256: str  # of the published file
+    megabytes: int  # about what the download is
+    executable: str  # inside the release's folder: the program without a window or tray icon
+
+
+ASSETS: dict[str, Asset] = {
+    "windows-x64": Asset(
+        f"Prowlarr.master.{PROWLARR_VERSION}.windows-core-x64.zip",
+        "576ae07fbd8858e3b7504dc0dc083f192dbe1b8f4fb69a1d98ff90d9db712904",
+        114,
+        "Prowlarr.Console.exe",
+    ),
+    "windows-x86": Asset(
+        f"Prowlarr.master.{PROWLARR_VERSION}.windows-core-x86.zip",
+        "79a6b895ac59227f68f94f5beb7f7c45e6348948caebeead1d2e7d5470913a21",
+        107,
+        "Prowlarr.Console.exe",
+    ),
+    "linux-x64": Asset(
+        f"Prowlarr.master.{PROWLARR_VERSION}.linux-core-x64.tar.gz",
+        "e9c66fd3d2c5e94ca51e2495eb9e99ee16004dc396cac4e74905d1408fe31767",
+        99,
+        "Prowlarr",
+    ),
+    "linux-arm64": Asset(
+        f"Prowlarr.master.{PROWLARR_VERSION}.linux-core-arm64.tar.gz",
+        "1e74262cf955ee60b8091d100a109d66402e5786ede5f3b68fa77347d562174a",
+        95,
+        "Prowlarr",
+    ),
+}
+
+
+def system_key(*, windows: bool | None = None, machine: str | None = None) -> str | None:
+    """`windows-x64` and so on for this system, None for one without a build. Windows on ARM runs
+    the x64 build (Windows emulates it)."""
+    on_windows = sys.platform == "win32" if windows is None else windows
+    arch = (machine if machine is not None else platform.machine()).lower()
+    if on_windows:
+        if arch in ("amd64", "x86_64", "x64", "arm64", "aarch64"):
+            return "windows-x64"
+        return "windows-x86" if arch in ("x86", "i386", "i686") else None
+    if arch in ("amd64", "x86_64", "x64"):
+        return "linux-x64"
+    return "linux-arm64" if arch in ("arm64", "aarch64") else None
+
+
+def prowlarr_folder(paths: AppPaths) -> Path:
+    """`<data>/prowlarr`, as its real path: a file handed to another program goes that way (the
+    Store's Python keeps AppData in a private copy; CLAUDE.md)."""
+    return Path(os.path.realpath(paths.prowlarr))
+
+
+# -- the release's files ----------------------------------------------------------------------
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _parts(name: str) -> tuple[str, ...] | None:
+    """The archive member's path below the release's own top folder; None when it has to be
+    skipped (nothing below the top, or a way out of the folder: absolute, `..`, a drive)."""
+    parts = PurePosixPath(name.replace("\\", "/")).parts
+    if not parts:
+        return None
+    if parts[0] == "/" or any(part in ("..", "") or ":" in part for part in parts):
+        raise ProwlarrError(t(FETCH_FAILED_TEXT))
+    below = parts[1:]
+    return below or None
+
+
+def _inside(target: Path, destination: Path) -> bool:
+    root = os.path.realpath(target)
+    return os.path.commonpath([root, os.path.realpath(destination)]) == root
+
+
+def _copy_member(source: IO[bytes], destination: Path, written: list[int]) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as out:
+        while chunk := source.read(CHUNK):
+            written[0] += len(chunk)
+            if written[0] > MAX_UNPACKED:
+                raise ProwlarrError(t(FETCH_FAILED_TEXT))
+            out.write(chunk)
+
+
+def extract(archive: Path, target: Path) -> None:
+    """The release's files into `target`, without the archive's top folder. Refuses a member that
+    would land outside `target` and an archive that unpacks to more than MAX_UNPACKED; links and
+    devices in a tar are left out. Raises ProwlarrError (the archive isn't what it should be)."""
+    target.mkdir(parents=True, exist_ok=True)
+    written = [0]
+    try:
+        if zipfile.is_zipfile(archive):  # by what it holds: the download's name says nothing
+            _extract_zip(archive, target, written)
+        else:
+            _extract_tar(archive, target, written)
+    except (zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
+        log.warning("The Prowlarr archive is not usable (%s)", type(exc).__name__)
+        raise ProwlarrError(t(FETCH_FAILED_TEXT)) from None
+
+
+def _extract_zip(archive: Path, target: Path, written: list[int]) -> None:
+    with zipfile.ZipFile(archive) as bundle:
+        if sum(info.file_size for info in bundle.infolist()) > MAX_UNPACKED:
+            raise ProwlarrError(t(FETCH_FAILED_TEXT))
+        for info in bundle.infolist():
+            parts = _parts(info.filename)
+            if parts is None:
+                continue
+            destination = target.joinpath(*parts)
+            if not _inside(target, destination):
+                raise ProwlarrError(t(FETCH_FAILED_TEXT))
+            if info.is_dir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            with bundle.open(info) as source:
+                _copy_member(source, destination, written)
+
+
+def _extract_tar(archive: Path, target: Path, written: list[int]) -> None:
+    with tarfile.open(archive, "r:gz") as bundle:
+        for member in bundle:
+            parts = _parts(member.name)
+            if parts is None or not (member.isreg() or member.isdir()):
+                continue  # a link or a device: nothing Prowlarr needs
+            destination = target.joinpath(*parts)
+            if not _inside(target, destination):
+                raise ProwlarrError(t(FETCH_FAILED_TEXT))
+            if member.isdir():
+                destination.mkdir(parents=True, exist_ok=True)
+                continue
+            source = bundle.extractfile(member)
+            if source is None:
+                continue
+            with source:
+                _copy_member(source, destination, written)
+            if sys.platform != "win32":
+                destination.chmod(0o755 if member.mode & 0o111 else 0o644)
+
+
+def _put_in_place(new: Path, folder: Path) -> None:
+    """The new release where the old one was; the old one only goes once the new one is there.
+    Raises OSError (the old one in use: it stays)."""
+    old = folder.with_name(folder.name + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if folder.exists():
+        os.replace(folder, old)
+    try:
+        os.replace(new, folder)
+    except OSError:
+        if old.exists() and not folder.exists():
+            os.replace(old, folder)
+        raise
+    shutil.rmtree(old, ignore_errors=True)
+
+
+class ProwlarrFiles:
+    """The release's files under `<data>/prowlarr`: which version is there, and getting it."""
+
+    def __init__(
+        self,
+        folder: Path,
+        http: httpx.AsyncClient,
+        *,
+        key: str | None = None,
+        assets: Mapping[str, Asset] = ASSETS,
+        base_url: str = RELEASE_URL,
+        version: str = PROWLARR_VERSION,
+    ) -> None:
+        """`key`, `assets`, `base_url`, `version`: for tests."""
+        self._folder = folder
+        self._http = http
+        self._key = key if key is not None else system_key()
+        self._assets = assets
+        self._base = base_url
+        self._version = version
+        self._lock = asyncio.Lock()
+
+    @property
+    def available(self) -> bool:
+        """This system has a build."""
+        return self._key is not None and self._key in self._assets
+
+    @property
+    def app_dir(self) -> Path:
+        return self._folder / "app"
+
+    @property
+    def data_dir(self) -> Path:
+        return self._folder / "data"
+
+    @property
+    def megabytes(self) -> int:
+        return self._assets[self._key].megabytes if self._key and self._key in self._assets else 0
+
+    def executable(self) -> Path | None:
+        if not self.available or self._key is None:
+            return None
+        return self.app_dir / self._assets[self._key].executable
+
+    def present(self) -> bool:
+        """The program is there and is this release's version."""
+        program = self.executable()
+        if program is None or not program.is_file():
+            return False
+        try:
+            return (self.app_dir / BUILD_FILE).read_text(encoding="utf-8").strip() == self._version
+        except OSError:
+            return False
+
+    @property
+    def busy(self) -> bool:
+        return self._lock.locked()
+
+    async def ensure(self, on_progress: Progress = lambda _fraction: None) -> bool:
+        """The release, fetched and checked when it isn't there (or is another version): True
+        when this call fetched it. Raises ProwlarrError; nothing half-fetched is left and an older
+        release stays until the new one is in its place."""
+        if not self.available or self._key is None:
+            raise ProwlarrError(t(FETCH_FAILED_TEXT))
+        async with self._lock:
+            if await asyncio.to_thread(self.present):
+                on_progress(1.0)
+                return False
+            asset = self._assets[self._key]
+            await asyncio.to_thread(self._folder.mkdir, parents=True, exist_ok=True)
+            archive = self._folder / "download.part"
+            new = self._folder / "app.new"
+            try:
+                await self._download(self._base + asset.name, archive, on_progress)
+                if await asyncio.to_thread(_sha256, archive) != asset.sha256:
+                    log.warning("Prowlarr didn't match its checksum")
+                    raise ProwlarrError(t(FETCH_FAILED_TEXT))
+                await asyncio.to_thread(shutil.rmtree, new, True)
+                await asyncio.to_thread(extract, archive, new)
+                if not (new / asset.executable).is_file():
+                    log.warning("The Prowlarr archive doesn't hold its program")
+                    raise ProwlarrError(t(FETCH_FAILED_TEXT))
+                await asyncio.to_thread((new / BUILD_FILE).write_text, self._version + "\n", "utf-8")
+                await asyncio.to_thread(_put_in_place, new, self.app_dir)
+            except ProwlarrError:
+                raise
+            except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
+                log.warning("Prowlarr couldn't be fetched (%s)", type(exc).__name__)
+                raise ProwlarrError(t(FETCH_FAILED_TEXT)) from None
+            finally:
+                await asyncio.to_thread(archive.unlink, missing_ok=True)
+                await asyncio.to_thread(shutil.rmtree, new, True)
+            on_progress(1.0)
+            log.info("Prowlarr fetched")
+            return True
+
+    async def _download(self, url: str, target: Path, on_progress: Progress) -> None:
+        async with self._http.stream("GET", url, timeout=TIMEOUT, follow_redirects=True) as reply:
+            if reply.status_code != 200:
+                log.warning("Prowlarr's download answered %d", reply.status_code)
+                raise ProwlarrError(t(FETCH_FAILED_TEXT))
+            try:
+                total = int(reply.headers.get("content-length") or 0)
+            except ValueError:
+                total = 0
+            done = 0
+            with target.open("wb") as out:
+                async for chunk in reply.aiter_bytes(CHUNK):
+                    await asyncio.to_thread(out.write, chunk)
+                    done += len(chunk)
+                    if total:
+                        on_progress(min(done / total, 0.99))
+
+
+# -- config.xml -------------------------------------------------------------------------------
+
+_API_KEY_LENGTH = 32  # hex characters; Prowlarr's own keys are 32 too
+_MAX_CONFIG_BYTES = 64 * 1024
+
+
+def port_is_free(port: int) -> bool:
+    """Nothing listens on 127.0.0.1:`port` and it can be bound now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def free_port() -> int:
+    """A port the system gives for 127.0.0.1 now."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port: int = probe.getsockname()[1]
+    return port
+
+
+def _read_root(path: Path) -> ET.Element:
+    """The `<Config>` element of an existing config.xml; a new one when there is none or it isn't
+    usable (a config we can't read is never kept: Prowlarr rebuilds what is missing)."""
+    try:
+        with path.open("rb") as source:
+            data = source.read(_MAX_CONFIG_BYTES + 1)
+        text = data.decode("utf-8-sig")
+        if len(data) <= _MAX_CONFIG_BYTES and "<!doctype" not in text.casefold():
+            root = ET.fromstring(text)
+            if root.tag == "Config":
+                return root
+    except (OSError, UnicodeDecodeError, ET.ParseError, ValueError):
+        pass
+    return ET.Element("Config")
+
+
+def prepare_config(
+    data_dir: Path,
+    *,
+    free: Callable[[int], bool] = port_is_free,
+    pick: Callable[[], int] = free_port,
+) -> LocalProwlarr:
+    """Write Prowlarr's config.xml in `data_dir` for a start: what it must be, with whatever else
+    Prowlarr keeps there left as it was. The key and the port stay the same from one start to the
+    next (the port only changes when something else holds it). Returns where it will answer."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    path = data_dir / "config.xml"
+    root = _read_root(path)
+
+    def text_of(tag: str) -> str:
+        return (root.findtext(tag) or "").strip()
+
+    key = text_of("ApiKey")
+    if not (len(key) == _API_KEY_LENGTH and all(c in "0123456789abcdefABCDEF" for c in key)):
+        key = secrets.token_hex(_API_KEY_LENGTH // 2)
+    port_text = text_of("Port")
+    port = int(port_text) if port_text.isascii() and port_text.isdigit() else 0
+    if not (1024 <= port <= 65535 and free(port)):
+        port = pick()
+    wanted = {
+        "BindAddress": "127.0.0.1",
+        "Port": str(port),
+        "ApiKey": key,
+        "UrlBase": "",
+        "EnableSsl": "False",
+        "LaunchBrowser": "False",
+        # Local addresses need no sign-in: nothing but this PC can reach 127.0.0.1.
+        "AuthenticationMethod": "None",
+        "AuthenticationRequired": "DisabledForLocalAddresses",
+        # The pinned version is the version: Prowlarr's own updater would replace our files.
+        "UpdateMechanism": "External",
+        "UpdateAutomatically": "False",
+        "AnalyticsEnabled": "False",
+        "LogLevel": "info",
+    }
+    for tag, value in wanted.items():
+        element = root.find(tag)
+        if element is None:
+            element = ET.SubElement(root, tag)
+        element.text = value
+    part = path.with_name("config.xml.part")
+    payload = ET.tostring(root, encoding="unicode").encode("utf-8")
+    descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "wb") as out:
+        out.write(payload)
+    os.replace(part, path)
+    return LocalProwlarr(f"http://127.0.0.1:{port}", key)
+
+
+# -- a leftover from a crash (away from Windows) ----------------------------------------------
+
+
+def _proc_cmdline(pid: int) -> str | None:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    return raw.replace(b"\0", b" ").decode("utf-8", "replace")
+
+
+def reap_leftover(
+    pidfile: Path,
+    data_dir: Path,
+    *,
+    cmdline: Callable[[int], str | None] = _proc_cmdline,
+    terminate: Callable[[int], None] | None = None,
+    wait: Callable[[float], None] = time.sleep,
+) -> bool:
+    """End a Prowlarr left running by a start that crashed (its pid is in `pidfile` and its
+    command line names `data_dir`). True when one was ended. On Windows the job object does this
+    already, so nothing happens there."""
+    if sys.platform == "win32":
+        return False
+    try:
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return False
+    pidfile.unlink(missing_ok=True)
+    line = cmdline(pid)
+    if pid <= 1 or line is None or str(data_dir) not in line:
+        return False  # gone, or the number now belongs to another program
+    send = terminate or _terminate
+    send(pid)
+    for _ in range(20):
+        wait(0.25)
+        if cmdline(pid) is None:
+            return True
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGKILL)
+    log.info("A leftover Prowlarr was ended")
+    return True
+
+
+def _terminate(pid: int) -> None:
+    with contextlib.suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+
+
+async def store_choice(paths: AppPaths, on: bool) -> int:
+    """`main.py --builtin-prowlarr on|off` (install.ps1 -NoProwlarr): store whether this PC brings
+    its own Prowlarr, without starting anything. 0 when stored."""
+    from app.database import Database  # only this install-time entry needs the database
+    from app.services.settings import SettingsService
+
+    database = await Database.open(paths.database)
+    try:
+        settings = await SettingsService.load(database.settings)
+        await settings.update(prowlarr_builtin=on)
+    finally:
+        await database.close()
+    return 0
+
+
+# -- running it -------------------------------------------------------------------------------
+
+
+class Process(Protocol):
+    """What the service needs of Prowlarr's process (`asyncio.subprocess.Process` is one)."""
+
+    pid: int
+
+    @property
+    def returncode(self) -> int | None: ...
+
+    async def wait(self) -> int: ...
+
+    def terminate(self) -> None: ...
+
+    def kill(self) -> None: ...
+
+
+type Spawn = Callable[[Sequence[str], Path, Mapping[str, str]], Awaitable[Process]]
+type Ready = Callable[[], Awaitable[None]]
+
+
+async def spawn_process(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> Process:
+    flags = CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    return await asyncio.create_subprocess_exec(
+        *args,
+        cwd=cwd,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        env=dict(env),
+        creationflags=flags,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltInStatus:
+    state: str  # see the module's text
+    fraction: float | None = None  # `getting`: how far the download is, when known
+    problem: str = ""  # translated: why `failed`, `blocked`, or what it waits for
+
+
+def _program_env(folder: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    if sys.platform != "win32":
+        # The image has no ICU, no home folder: its Prowlarr needs neither.
+        env.setdefault("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT", "1")
+        env.setdefault("HOME", str(folder / "data"))
+    return env
+
+
+class BuiltInProwlarr:
+    def __init__(
+        self,
+        paths: AppPaths,
+        settings: SettingsService,
+        http: httpx.AsyncClient,
+        *,
+        ready: Ready | None = None,
+        installed_config: Path | None = None,
+        files: ProwlarrFiles | None = None,
+        spawn: Spawn = spawn_process,
+        job: EndWithUs | None = None,
+        poll_s: float = POLL_S,
+        sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        free: Callable[[int], bool] = port_is_free,
+        pick: Callable[[], int] = free_port,
+        reap: Callable[[Path, Path], bool] = reap_leftover,
+    ) -> None:
+        """`ready` runs once Prowlarr answers (the automatic setup); `installed_config` is where
+        an installed Prowlarr keeps its config.xml (default: the installer's). The rest: for tests."""
+        self._settings = settings
+        self._http = http
+        self._ready = ready
+        self._installed = CONFIG_PATH if installed_config is None else installed_config
+        self._folder = prowlarr_folder(paths)
+        self._files = files or ProwlarrFiles(self._folder, http)
+        self._spawn = spawn
+        self._job = job or EndWithUs()
+        self._poll_s = poll_s
+        self._sleep = sleep
+        self._clock = clock
+        self._free = free
+        self._pick = pick
+        self._reap = reap
+        self._process: Process | None = None
+        self._watcher: asyncio.Task[None] | None = None
+        self._waiter: asyncio.Task[None] | None = None
+        self._started_at = 0.0
+        self._attempts = 0
+        self._retry_at = 0.0
+        self._state = "off"
+        self._fraction: float | None = None
+        self._problem = ""
+        self._closed = False
+        self._wake = asyncio.Event()
+        self._listeners: list[Callable[[], None]] = []
+        self._last: BuiltInStatus | None = None
+
+    # -- what it is -----------------------------------------------------------------------
+
+    @property
+    def config_path(self) -> Path:
+        return self._files.data_dir / "config.xml"
+
+    @property
+    def available(self) -> bool:
+        """This system has a build to run."""
+        return self._files.available
+
+    @property
+    def megabytes(self) -> int:
+        return self._files.megabytes
+
+    def local(self) -> LocalProwlarr | None:
+        """Where it answers and its key, from its config.xml (None before the first start)."""
+        return read_local_config(self.config_path)
+
+    def foreign(self) -> bool:
+        """This PC has a Prowlarr that isn't ours, which wins: an installed one the person isn't
+        yet connected to, or an address they typed."""
+        current = self._settings.current
+        mine = self.local()
+        url = current.prowlarr_url.strip().rstrip("/")
+        key = current.prowlarr_api_key.get_secret_value()
+        if url or key:
+            return mine is None or url != mine.base_url
+        return read_local_config(self._installed) is not None
+
+    def wanted(self) -> bool:
+        """It should run: switched on, this PC does the work, and no other Prowlarr wins."""
+        current = self._settings.current
+        return current.prowlarr_builtin and not current.client_only and not self.foreign()
+
+    def status(self) -> BuiltInStatus:
+        return BuiltInStatus(self._state, self._fraction, self._problem)
+
+    def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
+        self._listeners.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return unsubscribe
+
+    async def enable(self) -> None:
+        """Switch it on again (Settings' Install Prowlarr after -NoProwlarr)."""
+        await self._settings.update(prowlarr_builtin=True)
+        self._retry_at = 0.0  # the person asked: no waiting out an earlier failure
+        self._attempts = 0
+        self.kick()
+
+    def kick(self) -> None:
+        """Look at what should run now rather than at the next poll."""
+        self._wake.set()
+
+    # -- the loop -------------------------------------------------------------------------
+
+    async def run(self) -> None:
+        """Keep what runs as it should be; does nothing while it isn't wanted."""
+        while not self._closed:
+            try:
+                await self._reconcile()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Prowlarr: %s", type(exc).__name__)
+            self._publish()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), self._poll_s)
+            self._wake.clear()
+
+    async def aclose(self) -> None:
+        self._closed = True
+        await self._stop_process()
+        self._job.close()
+        self._wake.set()
+
+    async def _reconcile(self) -> None:
+        if not self._files.available:
+            await self._stop_process()
+            self._set("unavailable")
+            return
+        if not await asyncio.to_thread(self.wanted):
+            await self._stop_process()
+            self._set("off")
+            return
+        if not await asyncio.to_thread(self._files.present):
+            await self._stop_process()
+            if self._clock() < self._retry_at:
+                return
+            if power.on_battery():
+                self._set("getting", t(NEEDS_MAINS_TEXT))
+                return
+            await self._fetch()
+            if not await asyncio.to_thread(self._files.present):
+                return
+        if self._process is not None:
+            return  # running, or just ended: `_ended` says so
+        if self._clock() < self._retry_at:
+            return
+        await self._start()
+
+    async def _fetch(self) -> None:
+        self._set("getting")
+        self._fraction = None
+        self._publish()
+        try:
+            await self._files.ensure(self._on_progress)
+        except ProwlarrError as exc:
+            self._retry_at = self._clock() + FETCH_RETRY_S
+            self._set("failed", str(exc))
+        finally:
+            self._fraction = None
+
+    def _on_progress(self, fraction: float) -> None:
+        self._fraction = fraction
+        self._publish()
+
+    async def _start(self) -> None:
+        program = self._files.executable()
+        if program is None:
+            return
+        data = self._files.data_dir
+        try:
+            before = self.local()
+            local = await asyncio.to_thread(prepare_config, data, free=self._free, pick=self._pick)
+            await self._follow_port(before, local)
+            await asyncio.to_thread(self._reap, self._folder / PID_FILE, data)
+            args = (str(program), f"-data={data}", "-nobrowser")
+            process = await self._spawn(args, self._files.app_dir, _program_env(self._folder))
+        except OSError as exc:
+            if getattr(exc, "winerror", None) in BLOCKED_WINERRORS:
+                self._blocked()
+            else:
+                log.warning("Prowlarr couldn't start (%s)", type(exc).__name__)
+                self._pause_after_failure()
+            return
+        self._process = process
+        self._started_at = self._clock()
+        self._job.add(process.pid)
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread((self._folder / PID_FILE).write_text, str(process.pid), "utf-8")
+        self._set("starting")
+        self._watcher = asyncio.create_task(self._watch(process), name="prowlarr-watch")
+        self._waiter = asyncio.create_task(self._await_ready(process, local), name="prowlarr-ready")
+        log.info("Prowlarr started")
+
+    async def _follow_port(self, before: LocalProwlarr | None, now: LocalProwlarr) -> None:
+        """When something else took our port and it had to change, Settings (which points at us)
+        follows, or the next check would take our own address for another Prowlarr's."""
+        if before is None or before.base_url == now.base_url:
+            return
+        current = self._settings.current
+        changes: dict[str, str] = {}
+        if current.prowlarr_url.strip().rstrip("/") == before.base_url:
+            changes["prowlarr_url"] = now.base_url
+        if current.prowlarr_seeded_url.strip().rstrip("/") == before.base_url:
+            changes["prowlarr_seeded_url"] = now.base_url
+        if changes:
+            await self._settings.update(**changes)
+
+    async def _watch(self, process: Process) -> None:
+        code = await process.wait()
+        if self._process is not process:
+            return  # stopped on purpose
+        self._process = None
+        if self._waiter is not None:
+            self._waiter.cancel()
+        (self._folder / PID_FILE).unlink(missing_ok=True)
+        if code & 0xFFFFFFFF in BLOCKED_EXIT_STATUSES:
+            self._blocked()
+        else:
+            if self._clock() - self._started_at >= STABLE_S:
+                self._attempts = 0
+            log.warning("Prowlarr stopped (exit code %s)", code)
+            self._pause_after_failure()
+        self._publish()
+        self.kick()
+
+    def _pause_after_failure(self) -> None:
+        self._retry_at = self._clock() + RETRY_S[min(self._attempts, len(RETRY_S) - 1)]
+        self._attempts += 1
+        self._set("failed", t(FAILED_TEXT))
+
+    def _blocked(self) -> None:
+        log.warning("Windows' application control blocks Prowlarr; not tried again for an hour")
+        self._retry_at = self._clock() + BLOCKED_RETRY_S
+        self._set("blocked", t(BLOCKED_TEXT))
+
+    async def _await_ready(self, process: Process, local: LocalProwlarr) -> None:
+        """Ask /ping until it answers (a first start builds its database first)."""
+        began = self._clock()
+        while process.returncode is None and not self._closed:
+            if await self._answers(local.base_url):
+                if self._process is not process:
+                    return
+                self._set("running")
+                self._publish()
+                log.info("Prowlarr answers")
+                if self._ready is not None:
+                    try:
+                        await self._ready()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.warning("Prowlarr: the setup after its start failed (%s)", type(exc).__name__)
+                return
+            slow = self._clock() - began > READY_SLOW_AFTER_S
+            await self._sleep(SLOW_POLL_S if slow else READY_POLL_S)
+
+    async def _answers(self, base: str) -> bool:
+        try:  # /ping needs no key, so none is sent
+            reply = await self._http.get(
+                base + "/ping", timeout=httpx.Timeout(5.0, connect=3.0), follow_redirects=False
+            )
+            payload = reply.json() if reply.status_code == 200 else None
+        except (httpx.HTTPError, httpx.InvalidURL, ValueError):
+            return False
+        return isinstance(payload, dict) and str(payload.get("status", "")).casefold() == "ok"
+
+    async def _stop_process(self) -> None:
+        process, self._process = self._process, None
+        for task in (self._waiter, self._watcher):
+            if task is not None and task is not asyncio.current_task():
+                task.cancel()
+        self._waiter = self._watcher = None
+        if process is None:
+            return
+        with contextlib.suppress(ProcessLookupError, OSError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), STOP_WAIT_S)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                process.kill()
+            with contextlib.suppress(Exception):
+                await process.wait()
+        (self._folder / PID_FILE).unlink(missing_ok=True)
+        log.info("Prowlarr stopped")
+
+    def _set(self, state: str, problem: str = "") -> None:
+        self._state = state
+        self._problem = problem
+
+    def _publish(self) -> None:
+        now = self.status()
+        if now != self._last:
+            self._last = now
+            for listener in tuple(self._listeners):
+                with contextlib.suppress(Exception):
+                    listener()

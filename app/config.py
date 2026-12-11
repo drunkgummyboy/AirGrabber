@@ -58,6 +58,18 @@ class AppPaths:
         return self.root / "logs"
 
     @property
+    def prowlarr(self) -> Path:
+        """AirGrabber's own Prowlarr (app/services/builtin_prowlarr.py): its release (`app`) and
+        its own data (`data`: config.xml, databases, logs). A download, never in a backup."""
+        return self.root / "prowlarr"
+
+    @property
+    def away(self) -> Path:
+        """"Use it away from home" (app/services/away): its helper (`bin`) and the helper's own
+        state (`state`: the node's keys), never in a backup."""
+        return self.root / "tailscale"
+
+    @property
     def torrents(self) -> Path:
         """Cache of .torrent files handed to the torrent program ("open in my torrent program")."""
         return self.root / "torrents"

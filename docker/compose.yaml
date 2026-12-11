@@ -10,7 +10,7 @@ services:
     environment:
       TZ: Etc/UTC  # your time zone (e.g. Europe/Brussels): a ready update installs at 04:00
     volumes:
-      - ./airgrabber-data:/data            # the databases, settings, posters, yt-dlp
+      - ./airgrabber-data:/data            # the databases, settings, posters, yt-dlp, Prowlarr
       - /volume1/video/series:/media/series
       - /volume1/video/films:/media/films
       - /volume1/downloads:/downloads      # where the torrent program puts finished files

@@ -922,7 +922,8 @@ class SourceNameTest(ForgeOverPhoneCase):
         (self.tmp / "app").mkdir()
         services = await Services.create(AppPaths(self.tmp / "app"))
         try:
-            self.assertLessEqual(set(self.routes), set(services.phone._routes_factory()))
+            # Library-free, as all of MediaForge (2026-12-11).
+            self.assertLessEqual(set(self.routes), set(services.phone._library_free_routes()))
         finally:
             await services.aclose()
 

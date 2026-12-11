@@ -84,6 +84,7 @@ from app.services.phone.play_links import (
     not_serving,
     plain_head,
 )
+from app.services.phone.proxy_line import is_tailnet_address
 from app.services.phone.server import (
     READ_TIMEOUT,
     Reply,
@@ -129,6 +130,7 @@ _STREAM_HEADERS = (
 # Without the video tools (they come with AirGrabber, app/services/media_tools.py): what the
 # tools' fetcher says (being fetched, or couldn't be yet and tried again), this without one.
 NO_FFMPEG_TEXT = TOOLS_COMING_TEXT
+HOME_ONLY_TEXT = N_("Casting to a TV only works at home.")
 NOT_FOUND_TEXT = N_(
     "AirGrabber can't reach this video's file from this PC right now, so try again in a moment."
 )
@@ -386,6 +388,18 @@ class _Running:
     ended: str = ""  # why it was ended from outside ("" while it runs its course)
 
 
+def _at_home(route: Route) -> Route:
+    """A device that came through the tailnet (away from home, app/services/away) can't cast to a
+    TV on the home network: its Cast links aren't served there either (play_links.py)."""
+
+    async def guarded(request: Request) -> Any:
+        if is_tailnet_address(request.peer_address):
+            return error_reply(409, "failed", t(HOME_ONLY_TEXT))
+        return await route(request)
+
+    return guarded
+
+
 class _Refused(Exception):
     def __init__(self, reply: Reply) -> None:
         super().__init__()
@@ -455,7 +469,10 @@ class CastStreams:
         return len(self._running)
 
     def routes(self) -> dict[tuple[str, str], Route]:
-        return {("POST", "/v1/cast-stream"): self._make, ("POST", "/v1/cast-link"): self._original}
+        return {
+            ("POST", "/v1/cast-stream"): _at_home(self._make),
+            ("POST", "/v1/cast-link"): _at_home(self._original),
+        }
 
     def forget(self) -> None:
         """Every link stops working (the play link server stopped; its connections, and so the

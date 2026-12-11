@@ -1,5 +1,6 @@
-"""The Library page: what is in the library, as cards, on two shelves never mixed (only while
-there is one; docs/folder-library/2026-11-16-alongside-plex-design.md): "plex", what Plex has
+"""The Library page: what is in the library, as cards, on two shelves (only while there is
+one; docs/folder-library/2026-11-16-alongside-plex-design.md), never mixed unless the owner
+chose "One list" (below): "plex", what Plex has
 (with a token), and "downloaded", what the user's own folders hold (switched on, with or
 without Plex; `folders_on`). `PlexLibraryService.shelves` says which are on, Plex's first.
 
@@ -16,6 +17,13 @@ a shelf both answer for the main one (the first on). `library_posters` gets the 
 pictures: Plex's from the server, a folder title's TMDB poster through the regular TMDB image
 cache.
 
+One list (owner, 2026-12-10; docs/folder-library/2026-12-10-one-list-contract.md): while there
+are both and `Settings.library_view` is "one" (`merged`), the shelf "all" is both together
+(`merged_titles`): a title in both once, matched by its TMDB id, as Plex's card, with the
+folder's title beside it (`LibraryContents.twins`); any other title as it is. Its Continue
+watching is both rows, newest first, a video in both once; marking one watched or taking it
+off reaches both. "plex" and "downloaded" keep answering as before.
+
 The pure part (filters, sort, search, the cards' lines) is here too, tested without Tk. Nothing
 here logs a title.
 """
@@ -24,8 +32,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Literal
@@ -34,15 +42,22 @@ from app.i18n import N_, t, tn
 from app.models import FIRST_PROFILE_ID, Show
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
-from app.services.folder_library.playing import FolderPlaying, from_folders, is_folder_video
+from app.services.folder_library.playing import (
+    FolderPlaying,
+    from_folders,
+    is_folder_video,
+    parse_item,
+)
 from app.services.library import LibraryService
-from app.services.plex import PlexService
+from app.services.plex import CONTINUE_SIZE, PlexError, PlexService
 from app.services.plex_film_fixes import FilmFixes
 
 log = logging.getLogger(__name__)
 
-# The Library page's two lists, never mixed: what Plex has, what the user's own folders hold.
-Shelf = Literal["plex", "downloaded"]
+# The Library page's two lists: what Plex has, what the user's own folders hold; and "all", both
+# as one, only while the owner chose that (`PlexLibraryService.merged`).
+Shelf = Literal["plex", "downloaded", "all"]
+_RESOLUTION_RANK = {"SD": 0, "720p": 1, "1080p": 2, "4K": 3}
 
 CHECK_AFTER_MATCH_S = 20.0  # Plex's own refresh after a Fix match takes a moment
 RECENT_DAYS = 30  # Films' "Recently added": what came in this many days ago at most
@@ -100,6 +115,8 @@ class LibraryContents:
     shows: tuple[LibraryShow, ...] = ()
     films: tuple[PlexTitle, ...] = ()
     checked_at: datetime | None = None
+    # The one list only: a card that is in both, by its key (Plex's) → the folders' title.
+    twins: Mapping[str, PlexTitle] = field(default_factory=dict)
 
 
 # -- the pure part -----------------------------------------------------------------------------------
@@ -171,6 +188,101 @@ def shown_films(
     return sorted(kept, key=lambda film: _sort_key(film, sort))
 
 
+def _resolution_rank(resolution: str | None) -> int:
+    return _RESOLUTION_RANK.get(resolution or "", -1)
+
+
+def _one_card(main: PlexTitle, copies: Sequence[PlexTitle], folder: PlexTitle) -> PlexTitle:
+    """Plex's card of a title the folders have too, with what the folder copy adds."""
+    both = (*copies, folder)
+    changes: dict[str, object] = {
+        "added_at": max((one.added_at for one in both if one.added_at is not None), default=None),
+        "resolution": max((one.resolution for one in both), key=_resolution_rank),
+        "seasons": max(main.seasons or 0, folder.seasons or 0) or None,
+        "episodes": max(main.episodes or 0, folder.episodes or 0) or None,
+        "year": main.year or folder.year,
+        "show_id": main.show_id if main.show_id is not None else folder.show_id,
+        "tvdb_id": main.tvdb_id if main.tvdb_id is not None else folder.tvdb_id,
+        "imdb_id": main.imdb_id or folder.imdb_id,
+    }
+    if not main.thumb and not main.poster_path:
+        changes["poster_path"] = folder.thumb  # TMDB's, as the folder's card shows it
+    return main.model_copy(update=changes)
+
+
+def merged_titles(
+    plex: Sequence[PlexTitle], folders: Sequence[PlexTitle]
+) -> tuple[list[PlexTitle], dict[str, PlexTitle]]:
+    """Both as one list, and the folders' title of each card that is in both (by the card's key).
+
+    A title in both (the same kind and TMDB id) is one card: Plex's (of several Plex copies the
+    one with most episodes, then the best picture), the others of that title left out. A title
+    without a TMDB id, or in one place only, is as it is."""
+    copies: dict[tuple[str, int], list[PlexTitle]] = {}
+    for title in plex:
+        if title.tmdb_id is not None:
+            copies.setdefault((title.kind, title.tmdb_id), []).append(title)
+    twins: dict[str, PlexTitle] = {}
+    cards: dict[str, PlexTitle] = {}
+    left_out: set[str] = set()
+    folders_only: list[PlexTitle] = []
+    for folder in folders:
+        found = copies.get((folder.kind, folder.tmdb_id)) if folder.tmdb_id is not None else None
+        if not found:
+            folders_only.append(folder)
+            continue
+        main = max(found, key=lambda one: (one.episodes or 0, _resolution_rank(one.resolution)))
+        twins[main.key] = folder
+        cards[main.key] = _one_card(main, found, folder)
+        left_out.update(one.key for one in found if one.key != main.key)
+    shown = [cards.get(title.key, title) for title in plex if title.key not in left_out]
+    return shown + folders_only, twins
+
+
+def card_sources(
+    twins: Mapping[str, PlexTitle], title: PlexTitle
+) -> tuple[Literal["plex", "downloaded"], ...]:
+    """Where a card's title is: Plex, the folders ("downloaded") or both."""
+    if title.key in twins:
+        return ("plex", "downloaded")
+    return ("downloaded",) if from_folders(title) else ("plex",)
+
+
+def _spot(item: PlexContinue) -> tuple[str, int, int | None, int | None] | None:
+    """The film or episode a Continue watching card shows, whichever copy: (kind, TMDB id,
+    season, episode); None when it has no TMDB id."""
+    parsed = parse_item(item.video.key)  # a folder video's key says it all
+    if parsed is not None:
+        return parsed
+    tmdb_id = item.title.tmdb_id
+    if tmdb_id is None:
+        return None
+    if item.title.kind == "movie":
+        return "movie", tmdb_id, None, None
+    if item.video.season is None or item.video.episode is None:
+        return None
+    return "episode", tmdb_id, item.video.season, item.video.episode
+
+
+def one_row(plex: Sequence[PlexContinue], folders: Sequence[PlexContinue]) -> list[PlexContinue]:
+    """Both Continue watching rows as one, newest first, a video in both once: the copy watched
+    last, on a tie the folders'; at most CONTINUE_SIZE."""
+    kept: list[PlexContinue] = []
+    seen: set[tuple[str, int, int | None, int | None]] = set()
+    for item in last_watched_first([*folders, *plex]):  # a stable sort: the folders' win a tie
+        spot = _spot(item)
+        if spot is not None:
+            if spot in seen:
+                continue
+            seen.add(spot)
+        kept.append(item)
+    return kept[:CONTINUE_SIZE]
+
+
+def _older(first: datetime | None, second: datetime | None) -> datetime | None:
+    return min((one for one in (first, second) if one is not None), default=None)
+
+
 def show_line(title: PlexTitle) -> str:
     """"3 seasons · 34 episodes" (what Plex has)."""
     parts = []
@@ -213,9 +325,14 @@ def gaps_text(count: int) -> str:
     return tn("{n} gap", "{n} gaps", count) if count else ""
 
 
-def checked_text(when: datetime | None, *, folders: bool = False) -> str:
-    """"From Plex · checked 08:53", or with the folder library (`folders`) "From your folders ·
-    checked 08:53"."""
+def checked_text(when: datetime | None, *, folders: bool = False, both: bool = False) -> str:
+    """"From Plex · checked 08:53", with the folder library (`folders`) "From your folders ·
+    checked 08:53", and in the one list (`both`) "From Plex and your folders · checked 08:53"."""
+    if both:
+        if when is None:
+            return t("From Plex and your folders")
+        time = when.astimezone().strftime("%H:%M")
+        return t("From Plex and your folders · checked {time}", time=time)
     if when is None:
         return t("From your folders") if folders else t("From Plex")
     time = when.astimezone().strftime("%H:%M")
@@ -264,6 +381,7 @@ class PlexLibraryService:
         person: Callable[[], int] | None = None,
         fixes: FilmFixes | None = None,
         check_after_s: float = CHECK_AFTER_MATCH_S,
+        one_list: Callable[[], bool] = lambda: False,
     ) -> None:
         """`folders`: the folder library (the Downloaded shelf's titles and Continue watching
         while it is on), for `person` (the PC's selected person; the first without it)."""
@@ -279,6 +397,8 @@ class PlexLibraryService:
         self._checks: set[asyncio.Task[None]] = set()
         if fixes is not None:
             fixes.on_ready(self._page_changed)
+        self._one_list = one_list  # the owner chose "One list"
+        self._was_merged = self.merged
 
     def on_page_change(self, listener: Callable[[], None]) -> None:
         """`listener()` when Plex's cards changed without a check of their own being asked: late
@@ -320,19 +440,77 @@ class PlexLibraryService:
         on the switch."""
         return bool(self.shelves())
 
-    def _shelf(self, shelf: Shelf | None) -> Shelf | None:
-        """`shelf` while it is on (without one: the main one), else None."""
+    @property
+    def can_merge(self) -> bool:
+        """There are both Plex and the folders: only then is there a choice to make."""
+        return len(self.shelves()) == 2
+
+    @property
+    def merged(self) -> bool:
+        """The Library shows as one list: chosen, with both there."""
+        return self.merged_for(None)
+
+    def merged_for(self, one_list: bool | None) -> bool:
+        """`merged` for a device with its own choice (`one_list`; None: the PC's). The methods
+        below take the same `one_list`."""
+        return (self._one_list() if one_list is None else one_list) and self.can_merge
+
+    def settings_changed(self, _settings: object) -> None:
+        """A SettingsService listener: the pages are told when one list becomes two, or back."""
+        merged = self.merged
+        if merged != self._was_merged:
+            self._was_merged = merged
+            self._page_changed()
+
+    async def pairs(self, one_list: bool | None = None) -> dict[str, tuple[str, ...]] | None:
+        """In the one list: each folder title Plex has too (its key → Plex's keys, the card's
+        first), for a device that merges its own Plex list. None in two parts."""
+        folders = self._folder_library()
+        if not self.merged_for(one_list) or folders is None:
+            return None
+        plex = await self._plex.titles()
+        _, twins = merged_titles(plex, await folders.titles())
+        found: dict[str, tuple[str, ...]] = {}
+        for key, folder in twins.items():
+            others = (
+                one.key
+                for one in plex
+                if (one.kind, one.tmdb_id) == (folder.kind, folder.tmdb_id) and one.key != key
+            )
+            found[folder.key] = (key, *others)
+        return found
+
+    def _shelf(self, shelf: Shelf | None, one_list: bool | None) -> Shelf | None:
+        """`shelf` while it is on (without one: the main one), else None. "all" while merged,
+        else (an outdated ask) the main one."""
         on = self.shelves()
+        if shelf == "all":
+            if self.merged_for(one_list):
+                return "all"
+            shelf = None
         if shelf is None:
             return on[0] if on else None
         return shelf if shelf in on else None
 
-    async def contents(self, *, profile_id: int, shelf: Shelf | None = None) -> LibraryContents:
-        """Every show and film of the shelf's last check (Plex's or the folders', never both),
-        the shows with the person's follows and gaps; empty for a shelf that isn't on."""
-        chosen = self._shelf(shelf)
+    async def contents(
+        self, *, profile_id: int, shelf: Shelf | None = None, one_list: bool | None = None
+    ) -> LibraryContents:
+        """Every show and film of the shelf's last check (Plex's or the folders'; "all": both as
+        one list, `merged_titles`), the shows with the person's follows and gaps; empty for a
+        shelf that isn't on."""
+        chosen = self._shelf(shelf, one_list)
         folders = self._folder_library()
-        if chosen == "plex":
+        twins: dict[str, PlexTitle] = {}
+        if chosen == "all" and folders is not None:
+            in_plex = await self._plex.titles()
+            if self._fixes is not None:  # before merging, so a card is shown as Plex's is
+                films_in_plex = tuple(one for one in in_plex if one.kind == "movie")
+                in_plex = [one for one in in_plex if one.kind != "movie"]
+                in_plex.extend(await self._fixes.shown(films_in_plex))
+            titles, twins = merged_titles(in_plex, await folders.titles())
+            checked_at = _older(await self._plex.checked_at(), await folders.checked_at())
+            titles = await self._counted(titles, twins)
+        elif chosen == "plex":
             titles = await self._plex.titles()
             checked_at = await self._plex.checked_at()
         elif chosen == "downloaded" and folders is not None:
@@ -361,54 +539,114 @@ class PlexLibraryService:
         films = tuple(title for title in titles if title.kind == "movie")
         if chosen == "plex" and self._fixes is not None:
             films = await self._fixes.shown(films)
-        return LibraryContents(shows=shows, films=films, checked_at=checked_at)
+        return LibraryContents(shows=shows, films=films, checked_at=checked_at, twins=twins)
+
+    async def _counted(
+        self, titles: list[PlexTitle], twins: Mapping[str, PlexTitle]
+    ) -> list[PlexTitle]:
+        """A show in both counts the episodes of both places together (as far as they are
+        matched to TVMaze's)."""
+        if not any(one.kind == "show" and one.key in twins for one in titles):
+            return titles
+        had = await self._library.had_counts()
+        counted = []
+        for title in titles:
+            found = had.get(title.show_id) if title.show_id is not None else None
+            if found is not None and title.kind == "show" and title.key in twins:
+                seasons, episodes = found
+                title = title.model_copy(
+                    update={
+                        "seasons": max(title.seasons or 0, seasons),
+                        "episodes": max(title.episodes or 0, episodes),
+                    }
+                )
+            counted.append(title)
+        return counted
 
     async def continue_watching(
-        self, shelf: Shelf | None = None, *, profile_id: int | None = None
+        self,
+        shelf: Shelf | None = None,
+        *,
+        profile_id: int | None = None,
+        one_list: bool | None = None,
     ) -> list[PlexContinue]:
         """The shelf's Continue watching row: Plex's (PlexService.continue_watching), or on
         Downloaded the folder library's for `profile_id` (a device's person; without it the
-        selected person); none for a shelf that isn't on. Raises PlexError."""
-        chosen = self._shelf(shelf)
+        selected person); "all": both as one (`one_row`; Plex not answering leaves the folders');
+        none for a shelf that isn't on. Raises PlexError."""
+        chosen = self._shelf(shelf, one_list)
+        folders = self._folder_library()
+        person = profile_id if profile_id is not None else self._person()
+        if chosen == "all" and folders is not None:
+            try:
+                in_plex = await self._plex.continue_watching()
+            except PlexError as exc:
+                log.info("Library: Plex's Continue watching didn't read (%s)", type(exc).__name__)
+                in_plex = []
+            return one_row(in_plex, await folders.continue_watching(profile_id=person))
         if chosen == "plex":
             return last_watched_first(await self._plex.continue_watching())
-        folders = self._folder_library()
         if chosen != "downloaded" or folders is None:
             return []
-        person = profile_id if profile_id is not None else self._person()
         return last_watched_first(await folders.continue_watching(profile_id=person))
 
-    async def continue_watched(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+    async def continue_watched(
+        self, item: PlexContinue, *, profile_id: int | None = None, one_list: bool | None = None
+    ) -> None:
         """A Continue watching card's video marked watched (owner's request 2026-12-01): the
         episode or film the card shows, in Plex (a scrobble) or, a folder library video, for
-        `profile_id` (a device's person; without it the selected person). Raises PlexError."""
-        video = item.video
-        if is_folder_video(video):
-            folders = self._folder_library()
-            if folders is None:
-                return
-            person = profile_id if profile_id is not None else self._person()
-            await folders.mark_watched(video, profile_id=person)
-        else:
-            await self._plex.mark_watched(video.key)
+        `profile_id` (a device's person; without it the selected person). In the one list the
+        other copy on its row too. Raises PlexError."""
+        person = profile_id if profile_id is not None else self._person()
+        for one in await self._copies(item, person, one_list):
+            if is_folder_video(one.video):
+                folders = self._folder_library()
+                if folders is None:
+                    return
+                await folders.mark_watched(one.video, profile_id=person)
+            else:
+                await self._plex.mark_watched(one.video.key)
         log.info("Library: a Continue watching video marked watched")
         self._continue_changed()
 
-    async def continue_removed(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+    async def continue_removed(
+        self, item: PlexContinue, *, profile_id: int | None = None, one_list: bool | None = None
+    ) -> None:
         """A Continue watching card taken off without marking it watched (owner's request
         2026-12-01): Plex's own "Remove from Continue Watching", or, a folder library video, the
-        person's place back to the start (`FolderPlaying.clear_place`). Raises PlexError."""
-        video = item.video
-        if is_folder_video(video):
-            folders = self._folder_library()
-            if folders is None:
-                return
-            person = profile_id if profile_id is not None else self._person()
-            await folders.clear_place(video.key, profile_id=person)
-        else:
-            await self._plex.remove_from_continue_watching(video.key)
+        person's place back to the start (`FolderPlaying.clear_place`). In the one list the
+        other copy on its row too. Raises PlexError."""
+        person = profile_id if profile_id is not None else self._person()
+        for one in await self._copies(item, person, one_list):
+            if is_folder_video(one.video):
+                folders = self._folder_library()
+                if folders is None:
+                    return
+                await folders.clear_place(one.video.key, profile_id=person)
+            else:
+                await self._plex.remove_from_continue_watching(one.video.key)
         log.info("Library: a Continue watching video taken off")
         self._continue_changed()
+
+    async def _copies(
+        self, item: PlexContinue, person: int, one_list: bool | None
+    ) -> list[PlexContinue]:
+        """The card, and in the one list the same video's card of the other row, read before
+        either is changed (a changed one leaves its row)."""
+        folders = self._folder_library()
+        spot = _spot(item)
+        if not self.merged_for(one_list) or folders is None or spot is None:
+            return [item]
+        if is_folder_video(item.video):
+            try:
+                others = await self._plex.continue_watching()
+            except PlexError as exc:
+                log.info("Library: Plex's Continue watching didn't read (%s)", type(exc).__name__)
+                return [item]
+        else:
+            others = await folders.continue_watching(profile_id=person)
+        twin = next((one for one in others if _spot(one) == spot), None)
+        return [item] if twin is None else [item, twin]
 
     async def fix_match(self, title: PlexTitle, tmdb_id: int) -> bool:
         """Plex's Fix match for a Plex film card, to the TMDB film `tmdb_id`, on the owner's

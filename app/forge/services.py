@@ -387,6 +387,7 @@ class ForgeServices:
         self._unsubscribe_rules = self.rules.subscribe(lambda _rules: self._rules_saved())
         self._closed = False
         self._tools_task: asyncio.Task[None] | None = None  # fetching the trailer tools
+        self._install_task: asyncio.Task[None] | None = None  # the app's "Download"
         self._warm_task: asyncio.Task[None] | None = None  # the idle warm-up, while it waits
 
     @classmethod
@@ -585,6 +586,28 @@ class ForgeServices:
         except Exception as exc:  # the type only: a message could hold a path or an address
             log.warning("Couldn't install the trailer tools at the start (%s)", type(exc).__name__)
 
+    def install_trailer_tools(self) -> None:
+        """The question's "Download", from the app: fetch them now, in the background. How far
+        and why it failed: `trailers.fraction` / `.problem`."""
+        if self._closed or self.trailers.blocked:
+            return
+        if self._install_task is None or self._install_task.done():
+            self._install_task = asyncio.get_running_loop().create_task(
+                self._install_trailer_tools(), name="forge-trailer-tools-asked"
+            )
+
+    async def _install_trailer_tools(self) -> None:
+        try:
+            await self.trailers.install_tools(lambda _step, _fraction: None)
+        except ToolInstallError as exc:  # its text is translated and names no address
+            log.warning("Couldn't install the trailer tools")
+            self.activity.say(
+                t("Couldn't install the trailer tools: {reason}", reason=exc),
+                level=logging.ERROR,
+            )
+        except Exception as exc:  # the type only: a message could hold a path or an address
+            log.warning("Couldn't install the trailer tools (%s)", type(exc).__name__)
+
     async def _remember_preset(self, band: str, name: str) -> None:
         """A kind's last preset, as the queue page remembers it (the app's queue too)."""
         current = self.settings.current
@@ -605,6 +628,9 @@ class ForgeServices:
         if self._tools_task is not None:
             self._tools_task.cancel()
             await asyncio.gather(self._tools_task, return_exceptions=True)
+        if self._install_task is not None:
+            self._install_task.cancel()
+            await asyncio.gather(self._install_task, return_exceptions=True)
         await self.queue_bands.aclose()
         await self.subtitle_requests.aclose()
         try:

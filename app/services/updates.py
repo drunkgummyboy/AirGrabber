@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from app import __version__
+from app import __version__, desktop_install
 from app.bootstrap import version_tuple
 from app.config import in_image
 from app.i18n import t
@@ -55,6 +55,7 @@ from app.update_guard import (
     is_development_copy as is_development_copy,
     keep_previous,
     parse_version as parse_version,
+    previous_has,
     previous_version,
     read_version,
     remove_tree,
@@ -126,6 +127,11 @@ class UpdateService:
     def previous_version(self) -> str | None:
         """The version this copy can go back to (app/update_guard.py)."""
         return previous_version(self._dir)
+
+    @property
+    def returns_to_window(self) -> bool:
+        """Going back lands on a version without the desktop app: its window comes back."""
+        return desktop_install.present(self._dir) and not previous_has(self._dir, desktop_install.RELEASE_FILE)
 
     def take_went_back(self) -> WentBack | None:
         """What this start's check did, once."""

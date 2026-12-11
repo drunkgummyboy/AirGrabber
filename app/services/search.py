@@ -507,6 +507,8 @@ def _skip_reason(indexer: BaseIndexer, request: SearchRequest, settings: Setting
     """Why `indexer` sits this search out, or None when it searches."""
     if indexer.name.casefold() in {name.casefold() for name in settings.disabled_indexers}:
         return t("disabled in Settings")
+    if isinstance(indexer, ProwlarrIndexer) and indexer.supports(request) and indexer.starting():
+        return t("starting")  # AirGrabber's own Prowlarr is on its way up
     if indexer.supports(request):
         return None
     if request.kind not in indexer.kinds:
@@ -604,6 +606,12 @@ class TorrentSearchService:
         # In memory only, by indexer name: failures in a row, and when a rest ends.
         self._failures: dict[str, int] = {}
         self._rest_until: dict[str, float] = {}
+
+    def prowlarr_starting(self, starting: Callable[[], bool]) -> None:
+        """Tell the Prowlarr indexer how to know AirGrabber's own Prowlarr is still starting."""
+        for indexer in self._indexers:
+            if isinstance(indexer, ProwlarrIndexer):
+                indexer.starting = starting
 
     def _rest_left(self, indexer: BaseIndexer) -> float:
         """Seconds `indexer` still rests; 0 when it searches."""

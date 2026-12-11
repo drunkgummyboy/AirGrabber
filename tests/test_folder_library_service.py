@@ -368,6 +368,22 @@ class FolderLibraryServiceTests(ServiceTestCase):
         await asyncio.sleep(0.05)
         self.assertEqual(await self.db.library_files.all(), {})  # nothing read: still off
 
+    async def test_it_says_when_what_the_folders_have_changed(self) -> None:
+        """The devices' `library_changed` (2026-12-11): switched on, off, and a check that found
+        something else; not one that found the same."""
+        service = self.make()
+        said: list[str] = []
+        service.on_had_changed = lambda: said.append("changed")
+        await service.switch_on([str(self.films)], [])
+        self.assertEqual(len(said), 1)
+        await service.check()  # the same files
+        self.assertEqual(len(said), 1)
+        self.dune.unlink()
+        await service.check()
+        self.assertEqual(len(said), 2)
+        await service.switch_off()
+        self.assertEqual(len(said), 3)
+
     async def test_stop_using_folders_clears_what_was_read(self) -> None:
         service = self.make()
         await service.switch_on([str(self.films)], [])

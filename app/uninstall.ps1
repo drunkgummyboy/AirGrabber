@@ -7,7 +7,8 @@ UninstallString that install.ps1 registers:
 It removes the install folder it lives in (this file's parent's parent), this install's Start menu
 (AirGrabber and MediaForge), desktop and Startup-folder (start with Windows) shortcuts, its Explorer right-click menu ("MediaForge",
 only when it starts this install), its place in Explorer's "Open with" (AirGrabber player, likewise) and its "Installed apps" entry, and, when the user agrees, the
-library and settings in %LOCALAPPDATA%\AirGrabber (or $env:AIRGRABBER_DATA_DIR).
+library and settings in %LOCALAPPDATA%\AirGrabber (or $env:AIRGRABBER_DATA_DIR). AirGrabber's own
+Prowlarr (the prowlarr folder in it, a program AirGrabber fetched, not your data) always goes.
 
 -Quiet: no dialogs, and the library and settings are kept (testing and QuietUninstallString).
 
@@ -110,6 +111,24 @@ function Get-FirstArgument([string]$Arguments) {
     return $text.Substring(1, $end - 1)
 }
 
+function Remove-OwnProwlarr([string]$DataDir) {
+    # AirGrabber's own Prowlarr (app\services\builtin_prowlarr.py): a program fetched into
+    # <data>\prowlarr, so it goes whatever is chosen about the library and settings. It ends with
+    # AirGrabber; one that is somehow still running is stopped first, or its files can't go.
+    $folder = Join-Path $DataDir 'prowlarr'
+    if (-not (Test-Path -LiteralPath $folder)) { return }
+    $prefix = $folder.TrimEnd('\') + '\'
+    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $process.Path } catch { $path = $null }
+        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Start-Sleep -Milliseconds 500
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 function Remove-Shortcut([string]$Path, [string]$MainPy) {
     # Only removes a shortcut that starts this install (never one for another copy), whatever
     # options follow main.py (the Startup shortcut adds --tray).
@@ -197,6 +216,18 @@ function Remove-DesktopApp([string]$InstallDir) {
         Remove-ItemProperty -LiteralPath $key -Name 'DesktopApp' -ErrorAction SilentlyContinue
         Remove-ItemProperty -LiteralPath $key -Name 'ServerStart' -ErrorAction SilentlyContinue
     }
+    # With the old window chosen DesktopApp is gone but ServerStart stays: removed when it starts
+    # this install's main.py.
+    $start = ''
+    try {
+        $start = [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).ServerStart
+    } catch {
+        $start = ''
+    }
+    $main = (Join-Path $InstallDir 'main.py').ToLowerInvariant()
+    if ($start -and $start.ToLowerInvariant().Contains($main)) {
+        Remove-ItemProperty -LiteralPath $key -Name 'ServerStart' -ErrorAction SilentlyContinue
+    }
 }
 
 function Uninstall-AirGrabber {
@@ -228,6 +259,8 @@ function Uninstall-AirGrabber {
         $answer = Show-Dialog "Also delete your library and settings? Your followed shows, download history and settings will be gone." 'YesNo' 'Question' 'Button2'
         $removeData = ($answer -eq 'Yes')
     }
+
+    Remove-OwnProwlarr $dataDir
 
     # Leave the folder before deleting it.
     Set-Location -LiteralPath ([IO.Path]::GetTempPath())

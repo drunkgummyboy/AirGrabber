@@ -23,21 +23,51 @@ its SQL twins (one query for every tracked show), handed `missing_cutoffs`.
 
 "Download missing" (My shows, the show window) queues a show's missing episodes, oldest first,
 at most MAX_PER_RUN, in the app's download queue (app/services/download_queue.py, through
-app/ui/queue_link.py).
+app/ui/queue_link.py; the desktop app's runs: app/services/phone/missing_runs.py), and
+`queued_run_report` says how a run went.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from datetime import date, datetime, timedelta
 
-from app.models import Episode
+from app.models import Episode, MissingRunReport, QueueEvent, QueueState
 
 MAX_PER_RUN = 25  # episodes one "Download missing" run fetches at most
 REGULAR = "regular"
 # An aired episode counts as missing this long after it aired (before that it is "new").
 MISSING_AFTER = timedelta(hours=24)
 _DAY = timedelta(days=1)
+
+def queued_run_report(
+    show_id: int, total: int, events: Sequence[QueueEvent], left_over: int = 0
+) -> MissingRunReport:
+    """What a "Download missing" run did, from its episodes' last events in the download
+    queue: grabbed, downloaded already, nothing good enough yet; a failed grab's reason ends
+    it (the queue dropped the rest of the batch). `left_over`: missing beyond the run's cap."""
+    downloaded: list[str] = []
+    already: list[str] = []
+    not_found: list[str] = []
+    error: str | None = None
+    for event in events:
+        if event.state is QueueState.DONE:
+            grabbed = event.result is not None and event.result.grab is not None
+            (downloaded if grabbed else already).append(event.label)
+        elif event.state is QueueState.NOTHING:
+            not_found.append(event.label)
+        elif event.state is QueueState.FAILED and error is None:
+            error = event.message
+    return MissingRunReport(
+        show_id=show_id,
+        total=total,
+        downloaded=tuple(downloaded),
+        already=tuple(already),
+        not_found=tuple(not_found),
+        left_over=left_over,
+        error=error,
+    )
+
 
 def counts_as_missing_candidate(episode: Episode) -> bool:
     """A regular, numbered episode of a real season (not a special)."""

@@ -121,8 +121,8 @@ class ControlLookTests(unittest.TestCase):
 
     def test_unavailable_is_disabled(self) -> None:
         for state in (None, NOTHING):
-            look = control_look(Base("unavailable", "Not Aired"), state)
-            self.assertEqual((look.layout, look.text, look.action), ("button", "Not Aired", None))
+            look = control_look(Base("unavailable", "Not aired"), state)
+            self.assertEqual((look.layout, look.text, look.action), ("button", "Not aired", None))
             self.assertEqual((look.color, look.hover), (theme.NOT_AIRED, theme.NOT_AIRED))
 
     def test_unavailable_in_the_grey_outline_for_the_poster_cards(self) -> None:
@@ -194,7 +194,7 @@ class BaseTests(unittest.TestCase):
 
     def test_episode_bases(self) -> None:
         self.assertEqual(episode_base(self.entry()), Base("download"))
-        self.assertEqual(episode_base(self.entry(aired=False)), Base("unavailable", "Not Aired"))
+        self.assertEqual(episode_base(self.entry(aired=False)), Base("unavailable", "Not aired"))
         self.assertEqual(episode_base(self.entry(downloaded=True)), Base("download"))
         self.assertEqual(episode_base(self.entry(number=None)), Base("search"))
 
@@ -373,7 +373,7 @@ class HoverTipTests(unittest.TestCase):
         for base, state in (
             (DOWNLOAD, NOTHING),
             (DOWNLOAD, WORKING),
-            (Base("unavailable", "Not Aired"), None),
+            (Base("unavailable", "Not aired"), None),
         ):
             with self.subTest(base=base, state=state):
                 look = control_look(base, state)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import tempfile
 import unittest
+from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -211,6 +212,26 @@ class LibrarySetupTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self.torrent_app.save_paths, [str(self.base / "Downloads")])
         self.assertNotIn(str(self.root), "\n".join(logs.output))  # steps and counts only
+
+    async def test_each_step_is_told_as_it_finishes_and_timed(self) -> None:
+        setup = self.make()
+        told: list[Step] = []
+        told_before_counting: list[Step] = []
+        switch_on = self.library.switch_on
+
+        async def watched(films: Sequence[str], series: Sequence[str]) -> str:
+            told_before_counting.extend(told)
+            return await switch_on(films=films, series=series)
+
+        self.library.switch_on = watched  # type: ignore[method-assign]
+        with self.assertLogs("app.services.library_setup", logging.INFO) as logs:
+            results = await setup.run(self.base, lambda result: told.append(result.step))
+        self.assertEqual(told_before_counting, [Step.FOLDERS, Step.FINISHED])
+        self.assertEqual(told, [result.step for result in results])
+        text = "\n".join(logs.output)
+        for step in Step:  # which step is slow: its name and its time, never a path
+            self.assertRegex(text, rf"Set up my library: {step.value} \w+ in \d+\.\d s")
+        self.assertNotIn(str(self.root), text)
 
     async def test_a_second_run_adds_nothing_twice(self) -> None:
         setup = self.make()

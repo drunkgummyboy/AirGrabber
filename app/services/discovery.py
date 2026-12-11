@@ -78,6 +78,7 @@ PAGINGS_KEPT = 4
 # TVMaze search hits checked for a name + year match when no external id resolves.
 TRACK_SEARCH_LIMIT = 5
 CAST_LIMIT = 15  # the info window's cast (side: 3, then "+N more") and the phone's title page
+TRAILERS = 4  # the videos the phone's title page may try (`pick_trailers`)
 ENGLISH = "en-US"  # TMDB's language for what the app's own language has no text for
 
 _IGNORED_WORDS = frozenset({"the", "and", "&"})
@@ -151,14 +152,13 @@ def trailer_languages() -> tuple[str, ...]:
     return ("nl", "en") if is_dutch() else ("en",)
 
 
-def pick_trailer(videos: Iterable[Video], languages: Sequence[str]) -> Video | None:
-    """The trailer the info window offers: a YouTube video of type Trailer; official ones
-    first, then by language (`languages` best first, then any other), then the newest. None
-    when there is no such video."""
+def _youtube_videos(videos: Iterable[Video], kind: str, languages: Sequence[str]) -> list[Video]:
+    """YouTube's videos of a type, best first: official ones, then by language (`languages`
+    best first, then any other), then the newest."""
     candidates = [
         video
         for video in videos
-        if video.site.casefold() == "youtube" and video.type.casefold() == "trailer"
+        if video.site.casefold() == "youtube" and video.type.casefold() == kind
     ]
 
     def rank(video: Video) -> tuple[bool, int, float]:
@@ -167,7 +167,24 @@ def pick_trailer(videos: Iterable[Video], languages: Sequence[str]) -> Video | N
         published = video.published_at.timestamp() if video.published_at is not None else 0.0
         return (not video.official, by_language, -published)
 
-    return min(candidates, key=rank, default=None)
+    return sorted(candidates, key=rank)
+
+
+def pick_trailer(videos: Iterable[Video], languages: Sequence[str]) -> Video | None:
+    """The trailer the info window offers: the best YouTube video of type Trailer
+    (`_youtube_videos`' order). None when there is no such video."""
+    return next(iter(_youtube_videos(videos, "trailer", languages)), None)
+
+
+def pick_trailers(videos: Iterable[Video], languages: Sequence[str]) -> tuple[Video, ...]:
+    """What the phone may try one after another when YouTube won't play one inside the app:
+    the trailers (`pick_trailer`'s first), then the teasers; each once, at most TRAILERS."""
+    listed = tuple(videos)
+    ranked = [
+        *_youtube_videos(listed, "trailer", languages),
+        *_youtube_videos(listed, "teaser", languages),
+    ]
+    return tuple({video.key: video for video in ranked}.values())[:TRAILERS]
 
 
 def _is_fresh(stored_at: datetime, now: datetime, ttl: timedelta) -> bool:
@@ -868,7 +885,8 @@ class DiscoveryService:
         if generation == self._generation:  # not cleared meanwhile
             self._movie_details.put(movie_id, page.details)
         info = await self._english_overview(MediaType.MOVIE, movie_id, page.info, language)
-        trailer = pick_trailer(page.videos, preferred)
+        found: Sequence[Video] = page.videos
+        trailer = pick_trailer(found, preferred)
         own = page.info.original_language
         if trailer is None and own and own not in preferred:
             # None in the preferred languages: one more call, the film's own language too.
@@ -876,8 +894,14 @@ class DiscoveryService:
                 self._tmdb.videos(MediaType.MOVIE, movie_id, languages=(*preferred, own)),
                 MediaType.MOVIE, "videos",
             )
-            trailer = pick_trailer(videos or (), preferred)
-        extras = TitleExtras(info=info, trailer=trailer, cast=page.cast[:CAST_LIMIT])
+            found = videos or found
+            trailer = pick_trailer(found, preferred)
+        extras = TitleExtras(
+            info=info,
+            trailer=trailer,
+            trailers=pick_trailers(found, preferred),
+            cast=page.cast[:CAST_LIMIT],
+        )
         return _Film(page.details, extras)
 
     async def _english_overview(
@@ -915,6 +939,7 @@ class DiscoveryService:
         return TitleExtras(
             info=info,
             trailer=pick_trailer(videos or (), preferred),
+            trailers=pick_trailers(videos or (), preferred),
             cast=tuple(cast[:CAST_LIMIT]),
         )
 

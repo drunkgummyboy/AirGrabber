@@ -151,6 +151,12 @@ class FakeLibrary:
         return Show(id=show_id, name=f"Show {show_id}")
 
 
+def weeks_view(**values: Any) -> Settings:
+    """Settings on the weeks view, which most of these tests are about (new settings start at
+    the rolling week)."""
+    return Settings(calendar_layout=CalendarLayout.WEEKS, **values)
+
+
 class FakeSettings:
     def __init__(self, settings: Settings) -> None:
         self.current = settings
@@ -265,7 +271,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_tracked_episodes_first_then_one_suggestion(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         # Monday: last week too, so the weekend's episodes are still on screen; it has passed,
         # so its suggestions aren't fetched.
@@ -286,7 +292,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         suggestions = [
             entry(day.day * 100 + n, day, tracked=False) for day in quiet for n in range(16)
         ] + [entry(90 + n, TODAY, tracked=False) for n in range(3)]
-        prefs = Settings(weeks_to_show=1)
+        prefs = weeks_view(weeks_to_show=1)
 
         async def grid_height(cap: int) -> tuple[int, CalendarView]:
             view = self.view(FakeLibrary(tracked, suggestions), FakeSettings(prefs))
@@ -325,7 +331,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
             for n, day in enumerate(weekdays)
             for suggestion in (entry(50, day, tracked=False), entry(60 + n, day, tracked=False))
         ] + [entry(50, next_monday, tracked=False)]
-        view = self.view(FakeLibrary(tracked, suggestions), FakeSettings(Settings(weeks_to_show=2)))
+        view = self.view(FakeLibrary(tracked, suggestions), FakeSettings(weeks_view(weeks_to_show=2)))
         await view.load()
         self.assertEqual(self.cards(view, TODAY), ["full"] * 4 + ["Show 50"])
         for n, day in enumerate(weekdays[1:], start=1):
@@ -346,7 +352,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
             entry(10 + n, GRID_START + timedelta(days=n), tracked=False) for n in range(21)
         ]
         library = FakeLibrary(tracked, suggestions)
-        prefs = Settings(weeks_to_show=2)
+        prefs = weeks_view(weeks_to_show=2)
         with mock.patch("app.ui.views.calendar_view.date", Wednesday):
             view = self.view(library, FakeSettings(prefs))
             await view.load()
@@ -388,7 +394,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         # Show 10 was suggested today and has just been tracked (a library change). TVMaze
         # answers within SUGGESTIONS_WAIT_S: one swap of a grid with its suggestions.
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         view.pack(fill="both", expand=True)
         await view.load()
         self.assertEqual(self.cards(view, TODAY), ["full", "full", "Show 10"])
@@ -424,7 +430,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_quiet_load_shows_episodes_before_suggestions_arrive(self) -> None:
         # TVMaze is slow: after SUGGESTIONS_WAIT_S the episodes go in, the suggestions follow.
         library = self.library(missing=frozenset({100}))
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         view.pack(fill="both", expand=True)
         await view.load()
         old = view._weeks
@@ -471,7 +477,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_quiet_reload_of_other_weeks_builds_in_view(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         old = view._weeks
         view._offset = 1  # another grid than the one on screen: nothing to keep
@@ -491,7 +497,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_an_interrupted_quiet_reload_leaves_nothing_behind(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         view.refresh_quietly()
         async with asyncio.timeout(5):  # halfway through building the hidden grid
@@ -508,7 +514,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_track_on_a_suggestion_says_following_at_once(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         suggestion = self.card_widgets(view, TODAY)[-1]
         self.assertIsInstance(suggestion, SuggestionCard)
@@ -536,7 +542,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_episodes_get_the_amber_note(self) -> None:
         # Show 1 today (a poster card) and show 3 a week ago (a compact card) are missing.
         library = self.library(missing=frozenset({100, 300}))
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         self.assertEqual(library.missing_calls, library.calendar_calls)
         first, second, _suggestion = self.card_widgets(view, TODAY)
@@ -548,7 +554,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_grab_rebuilds_only_its_episodes_card(self) -> None:
         library = self.library(missing=frozenset({100, 300}))
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         first, second, suggestion = self.card_widgets(view, TODAY)
         (compact,) = self.card_widgets(view, GRID_START)
@@ -570,7 +576,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_grab_the_page_cant_take_in_place(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         target = GrabTarget(media_type=MediaType.TV, media_id=1, season=1, episode=1)
         self.assertFalse(view.take_grab(target))  # no complete grid yet: reload
         await view.load()
@@ -591,7 +597,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_without_plex_no_notes_and_connecting_brings_them(self) -> None:
         library = self.library(missing=frozenset({100, 300}))
         library.has_library = False
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         first, second, _suggestion = self.card_widgets(view, TODAY)
         self.assertFalse(first._layout.note)  # no room for a note: none is drawn
@@ -618,7 +624,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         # No Plex token, the folder library switched on with a folder: the marks are back,
         # in its own words ("In your library", not "In Plex").
         settings = FakeSettings(
-            Settings(weeks_to_show=1, folder_library_on=True, series_folders=(r"S:\Series",))
+            weeks_view(weeks_to_show=1, folder_library_on=True, series_folders=(r"S:\Series",))
         )
         library = self.library(missing=frozenset({300}))
         library._in_plex = frozenset({100})  # what the folders hold (the same tables as Plex)
@@ -635,7 +641,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         (compact,) = self.card_widgets(view, GRID_START)
         self.assertIsNotNone(compact.note)  # the missing one's amber note
         # With Plex the same cards keep Plex's words.
-        settings.current = Settings(weeks_to_show=1, plex_token="made-up-token")
+        settings.current = weeks_view(weeks_to_show=1, plex_token="made-up-token")
         view.refresh_quietly()
         assert view._load_task is not None
         await view._load_task
@@ -665,7 +671,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
             episode(6, 8, GRID_START),
         ]
         library = FakeLibrary(tracked, [], missing=frozenset({402}), in_plex=frozenset({403}))
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1, show_suggestions=False)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1, show_suggestions=False)))
         await view.load()
         self.assertEqual(library.plex_calls, library.calendar_calls)
         stack, single = self.card_widgets(view, TODAY)
@@ -693,7 +699,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_suggestions_name_opens_the_show_window(self) -> None:
         opened: list[Show] = []
-        view = self.view(self.library(), FakeSettings(Settings(weeks_to_show=1)), opened.append)
+        view = self.view(self.library(), FakeSettings(weeks_view(weeks_to_show=1)), opened.append)
         await view.load()
         suggestion = self.card_widgets(view, TODAY)[-1]
         self.assertIsInstance(suggestion, SuggestionCard)
@@ -711,7 +717,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_whole_suggestion_card_opens_the_show_but_track(self) -> None:
         opened: list[Show] = []
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)), opened.append)
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)), opened.append)
         await view.load()
         suggestion = self.card_widgets(view, TODAY)[-1]
         self.assertIsInstance(suggestion, SuggestionCard)
@@ -743,7 +749,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_switched_off_suggestions_are_not_fetched(self) -> None:
         library = self.library()
-        prefs = Settings(weeks_to_show=1, show_suggestions=False)
+        prefs = weeks_view(weeks_to_show=1, show_suggestions=False)
         view = self.view(library, FakeSettings(prefs))
         await view.load()
         self.assertEqual(library.suggestion_calls, [])
@@ -753,7 +759,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view._suggestions_toggle.cget("fg_color"), "transparent")
 
     async def test_header_controls_save_the_settings(self) -> None:
-        settings = FakeSettings(Settings())
+        settings = FakeSettings(weeks_view())
         view = self.view(self.library(), settings)
         self.assertEqual(view._week_count.get(), "3")
         self.assertEqual(view._week_count.cget("values"), ["1", "2", "3", "4", "5"])
@@ -771,9 +777,9 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(view._suggestions_toggle.cget("fg_color"), theme.ACCENT)
 
     async def test_reload_shows_settings_saved_elsewhere(self) -> None:
-        settings = FakeSettings(Settings())
+        settings = FakeSettings(weeks_view())
         view = self.view(self.library(), settings)
-        settings.current = Settings(weeks_to_show=5, show_suggestions=False)
+        settings.current = weeks_view(weeks_to_show=5, show_suggestions=False)
         await view.load()
         self.assertEqual(view._week_count.get(), "5")
         self.assertFalse(view._suggestions_shown)
@@ -818,7 +824,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_range_label_keeps_its_width(self) -> None:
         library = self.library()
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1, show_suggestions=False)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1, show_suggestions=False)))
         widths = set()
         for start, end in (
             (date(2026, 10, 12), date(2026, 10, 18)),
@@ -836,7 +842,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_week_navigation(self) -> None:
         library = self.library()
-        prefs = Settings(weeks_to_show=2, show_suggestions=False)
+        prefs = weeks_view(weeks_to_show=2, show_suggestions=False)
         view = self.view(library, FakeSettings(prefs))
         buttons = {
             str(widget.cget("text")): widget
@@ -881,7 +887,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
         picks: list[str] = []
         view = self.view(
             library,
-            FakeSettings(Settings(weeks_to_show=1)),
+            FakeSettings(weeks_view(weeks_to_show=1)),
             on_pick_shows=lambda: picks.append("open"),
         )
         view.pack(fill="both", expand=True)
@@ -909,14 +915,14 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_box_with_a_show_followed(self) -> None:
         library = self.library()
         library.follows = {1: 1}
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)), on_pick_shows=list)
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)), on_pick_shows=list)
         await view.load()
         self.assertFalse(view.empty_box_shown)
 
     async def test_the_box_is_per_person(self) -> None:
         library = self.library()
         library.follows = {1: 2, 2: 0}
-        settings = FakeSettings(Settings(weeks_to_show=1))
+        settings = FakeSettings(weeks_view(weeks_to_show=1))
         view = self.view(library, settings, on_pick_shows=list)
         await view.load()
         self.assertFalse(view.empty_box_shown)
@@ -931,7 +937,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
     async def test_no_box_without_the_window_to_open(self) -> None:
         library = self.library()
         library.follows = {1: 0}
-        view = self.view(library, FakeSettings(Settings(weeks_to_show=1)))
+        view = self.view(library, FakeSettings(weeks_view(weeks_to_show=1)))
         await view.load()
         self.assertFalse(view.empty_box_shown)
         self.assertEqual(library.stats_people, [])
@@ -973,7 +979,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_no_coming_up_row_on_the_weeks_view(self) -> None:
         library = FakeLibrary([entry(1, TODAY + timedelta(days=90), tracked=True)], [])
-        view = self.view(library, FakeSettings(Settings(show_suggestions=False)))
+        view = self.view(library, FakeSettings(weeks_view(show_suggestions=False)))
         await view.load()
         self.assertEqual(library.coming_calls, [])
 

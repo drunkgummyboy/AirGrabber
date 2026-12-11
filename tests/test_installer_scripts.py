@@ -1,7 +1,7 @@
 """install.ps1 and app/uninstall.ps1 in Windows PowerShell 5.1: both parse, the installer's
 shortcuts carry AirGrabber's AppUserModelID, the installer sets up winget when it is missing (found /
 registered / downloaded / given up, with Get-Command, Add-AppxPackage and Invoke-WebRequest stubbed),
-its Prowlarr and failure windows say and do what they should, it installs and sets up qBittorrent
+its failure window says and does what it should, it stores -NoProwlarr (AirGrabber brings its own Prowlarr), it installs and sets up qBittorrent
 only when Windows has no torrent program (registry, winget and AirGrabber's own Python stubbed),
 and the uninstaller removes this install's shortcuts (the Startup one with its `--tray` included)
 and nobody else's.
@@ -143,10 +143,10 @@ foreach ($path in @($env:AG_INSTALLER, $env:AG_UNINSTALLER)) {
 
     def test_every_winget_install_uses_wingets_own_source(self) -> None:
         # Without it a failing Microsoft Store source (e.g. its certificate check) made winget
-        # ask which source to use instead of installing Python / qBittorrent / Prowlarr.
+        # ask which source to use instead of installing Python / qBittorrent.
         text = INSTALLER.read_text(encoding="ascii")
         installs = [line for line in text.splitlines() if "$winget.Source install" in line]
-        self.assertEqual(len(installs), 3)
+        self.assertEqual(len(installs), 2)
         for line in installs:
             self.assertIn(" --exact --source winget ", line)
 
@@ -458,6 +458,60 @@ foreach ($code in @(0, 1, 'throw')) {
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
+class InstallerProwlarrTests(unittest.TestCase):
+    """AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py): the install asks
+    nothing and installs nothing; only -NoProwlarr does something, it stores the choice
+    (main.py --builtin-prowlarr off) and a failure goes on."""
+
+    def _run(self, switch: bool) -> Any:
+        script = _load_installer(("Set-ProwlarrChoice",)) + f"""
+$InstallDir = $env:AG_INSTALL_DIR
+$NoProwlarr = [switch]::new({"$true" if switch else "$false"})
+function Fake-Python {{
+    $global:AgLog.Add('python ' + ($args -join ' '))
+    if ($global:AgCode -eq 'throw') {{ throw 'no python' }}
+    $global:LASTEXITCODE = $global:AgCode
+}}
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($code in @(0, 1, 'throw')) {{
+    $global:AgCode = $code
+    $global:AgLog = New-Object System.Collections.Generic.List[string]
+    $records = @(Set-ProwlarrChoice 'Fake-Python' 6>&1)
+    $results.Add([pscustomobject]@{{
+        host = [string[]]@($records | Where-Object {{ $_ -is [System.Management.Automation.InformationRecord] }} |
+            ForEach-Object {{ [string]$_.MessageData }})
+        log = [string[]]$global:AgLog.ToArray()
+    }})
+}}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $results.ToArray() -Depth 4 -Compress))
+"""
+        return _json_line(_powershell(script, {"AG_INSTALLER": str(INSTALLER), "AG_INSTALL_DIR": _INSTALL_DIR}))
+
+    def test_nothing_happens_without_no_prowlarr(self) -> None:
+        for result in self._run(False):
+            self.assertEqual(result, {"host": [], "log": []})
+
+    def test_no_prowlarr_is_stored_and_a_failure_goes_on(self) -> None:
+        results = self._run(True)
+        failed = (
+            "    AirGrabber could not note that it should not bring Prowlarr, so it may fetch it "
+            "after it starts."
+        )
+        for result in results:
+            self.assertEqual(result["log"], [rf"python {_INSTALL_DIR}\main.py --builtin-prowlarr off"])
+        self.assertEqual([result["host"] for result in results], [[], [failed], [failed]])
+
+    def test_the_question_and_the_winget_install_are_gone(self) -> None:
+        source = INSTALLER.read_text(encoding="ascii")
+        self.assertNotIn("TeamProwlarr", source)
+        self.assertNotIn("Show-ProwlarrDialog", source)
+        self.assertIn("[switch]$Prowlarr,", source)  # older one-line commands still work
+        self.assertIn("[switch]$NoProwlarr", source)
+        body = source[source.index("function Install-AirGrabber {") :]
+        self.assertEqual(body.count("    Set-ProwlarrChoice $python\n"), 1)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
 class InstallerWingetTests(unittest.TestCase):
     """Initialize-Winget: found, registered, downloaded from winget's release, or given up."""
 
@@ -576,12 +630,11 @@ _OTHER_TEXT = (
     "to whoever helped you set this up."
 )
 _DIALOG_FUNCTIONS = (
-    "Initialize-SetupWindow", "Set-DarkTitleBar", "New-SetupDialog", "New-ProwlarrDialog",
-    "Show-ProwlarrDialog", "Get-ProwlarrPlan", "Test-ProwlarrAnswer", "Get-FailureText",
+    "Initialize-SetupWindow", "Set-DarkTitleBar", "New-SetupDialog", "Get-FailureText",
     "New-FailureDialog", "Show-FailureDialog",
 )  # fmt: skip
 
-# Both windows built, never shown; sizes back at 100 % whatever this PowerShell's DPI.
+# The failure window built, never shown; sizes back at 100 % whatever this PowerShell's DPI.
 _DESCRIBE_WINDOWS = """
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 function Get-Html($color) { '#{0:X2}{1:X2}{2:X2}' -f $color.R, $color.G, $color.B }
@@ -612,7 +665,6 @@ function Get-Window($form) {
     $form.Dispose()
 }
 $windows = @(
-    (Get-Window (New-ProwlarrDialog)),
     (Get-Window (New-FailureDialog (New-Object System.Net.WebException 'No internet & no luck')))
 )
 'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $windows -Depth 3 -Compress))
@@ -621,38 +673,12 @@ $windows = @(
 
 @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
 class InstallerWindowTests(unittest.TestCase):
-    """The Prowlarr question and the failure report: their pure logic, the windows' contents (built,
-    never shown), and the fallback when no window can be shown."""
+    """The failure report: its pure logic, the window's contents (built, never shown), and the
+    fallback when no window can be shown."""
 
     def _run(self, script: str, env: dict[str, str] | None = None) -> Any:
         environment = {"AG_INSTALLER": str(INSTALLER), **(env or {})}
         return _json_line(_powershell(_load_installer(_DIALOG_FUNCTIONS) + script, environment))
-
-    def test_prowlarr_plan(self) -> None:
-        # (already installed, -Prowlarr, -NoProwlarr) -> plan
-        cases = {
-            (True, False, False): "installed",
-            (True, True, True): "installed",
-            (False, False, True): "skip",
-            (False, True, True): "skip",  # -NoProwlarr wins
-            (False, True, False): "install",
-            (False, False, False): "ask",
-        }
-        plans = self._run(
-            """
-$plans = foreach ($case in (ConvertFrom-Json $env:AG_CASES)) { Get-ProwlarrPlan $case[0] $case[1] $case[2] }
-'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject @($plans) -Compress))
-""",
-            {"AG_CASES": json.dumps(list(cases))},
-        )
-        self.assertEqual(plans, list(cases.values()))
-
-    def test_only_yes_installs_prowlarr(self) -> None:
-        answers = self._run("""
-$answers = foreach ($answer in @('Yes', 'No', 'Cancel', '', $null)) { Test-ProwlarrAnswer $answer }
-'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject @($answers) -Compress))
-""")
-        self.assertEqual(answers, [True, False, False, False, False])
 
     def test_failure_text_by_error(self) -> None:
         texts = self._run("""
@@ -671,46 +697,24 @@ $texts = foreach ($exception in $errors) { Get-FailureText $exception }
 """)
         self.assertEqual(texts, [_DOWNLOAD_TEXT] * 4 + [_OTHER_TEXT] * 2)
 
-    def test_no_window_means_no_and_the_console_fallback(self) -> None:
+    def test_no_window_means_the_console_fallback(self) -> None:
         # The tests' PowerShell runs with -NonInteractive: nothing may be shown or wait for a click.
         started = time.monotonic()
         result = self._run("""
-$prowlarr = Show-ProwlarrDialog
 $failure = Show-FailureDialog (New-Object System.Exception 'boom')
 $result = [pscustomobject]@{
     ready = Initialize-SetupWindow
-    prowlarr = $prowlarr
-    wants = Test-ProwlarrAnswer $prowlarr
     failureShown = $failure
 }
 'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $result -Compress))
 """)
-        self.assertEqual(result, {"ready": False, "prowlarr": None, "wants": False, "failureShown": False})
+        self.assertEqual(result, {"ready": False, "failureShown": False})
         self.assertLess(time.monotonic() - started, 60)
 
     def test_the_windows_say_what_they_should(self) -> None:
-        prowlarr, failure = self._run(_DESCRIBE_WINDOWS)
+        (failure,) = self._run(_DESCRIBE_WINDOWS)
         common = {"title": "AirGrabber setup", "background": "#161616", "fixed": True, "topMost": True,
                   "autoScale": "Dpi", "width": 480}  # fmt: skip
-        self.assertEqual(
-            prowlarr,
-            {
-                **common,
-                "texts": [
-                    "Find more downloads? | Segoe UI Semibold 14 | #FFFFFF",
-                    "AirGrabber can add Prowlarr, a free helper program that searches more websites for you. "
-                    "It runs quietly in the background. | Segoe UI 10.5 | #A4B2C6",
-                    "Windows will ask for permission once. | Segoe UI 10.5 | #A4B2C6",
-                ],
-                "readOnly": [],
-                "buttons": [
-                    "No thanks | No | Flat | #161616 | #4E6A85 1 | 120x36",
-                    "Yes, add it | Yes | Flat | #4E6A85 | #000000 0 | 120x36",
-                ],
-                "accept": "Yes, add it",  # Enter
-                "cancel": "No thanks",  # Escape; the X closes with Cancel, also a no
-            },
-        )
         self.assertEqual(
             failure,
             {
@@ -879,13 +883,13 @@ foreach ($case in @(@($false, $false), @($true, $false), @($false, $true), @($tr
         # (a torrent program found, -NoQBittorrent) -> plan
         self.assertEqual(plans, ["install", "present", "skip", "skip"])
 
-    def test_it_runs_after_python_and_the_app_and_before_prowlarr(self) -> None:
+    def test_it_runs_after_python_and_the_app_and_before_the_prowlarr_choice(self) -> None:
         source = INSTALLER.read_text(encoding="ascii")
         body = source[source.index("function Install-AirGrabber {") :]
         self.assertLess(body.index("    Install-App\n"), body.index("Install-QBittorrentIfNeeded $python"))
         self.assertLess(body.index("    Install-App\n"), body.index("    Install-Requirements $python"))
         self.assertLess(body.index("    Install-Requirements $python"), body.index("Install-QBittorrentIfNeeded"))
-        self.assertLess(body.index("Install-QBittorrentIfNeeded"), body.index("Install-ProwlarrIfWanted"))
+        self.assertLess(body.index("Install-QBittorrentIfNeeded"), body.index("Set-ProwlarrChoice $python"))
         self.assertIn("[switch]$NoQBittorrent", source)
         self.assertIn("-NoQBittorrent skips that", source)  # documented in the header
 
@@ -1239,6 +1243,42 @@ Remove-Menu $env:AG_MAIN @($commands.PSObject.Properties.Name)
         self.assertIn("    Remove-Menu $mainPy $MenuKeys\n", source)
         # Only after the development-copy check and once AirGrabber has closed.
         self.assertLess(source.index("if (-not (Close-App $mainPy))"), source.index("Remove-Menu $mainPy"))
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
+class UninstallerProwlarrTests(unittest.TestCase):
+    """AirGrabber's own Prowlarr (<data>\\prowlarr) goes with the uninstall, whatever is chosen
+    about the library; nothing else in the data folder is touched."""
+
+    def test_removes_only_the_prowlarr_folder(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            data = Path(temp)
+            (data / "prowlarr" / "bin").mkdir(parents=True)
+            (data / "prowlarr" / "bin" / "Prowlarr.dll").write_bytes(b"x")
+            (data / "airgrabber.db").write_bytes(b"library")
+            script = """
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:AG_UNINSTALLER, [ref]$tokens, [ref]$errors)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    if ($function.Name -eq 'Remove-OwnProwlarr') { . ([scriptblock]::Create($function.Extent.Text)) }
+}
+Remove-OwnProwlarr $env:AG_DATA
+Remove-OwnProwlarr $env:AG_DATA  # nothing there any more: still fine
+'done'
+"""
+            output = _powershell(script, {"AG_UNINSTALLER": str(UNINSTALLER), "AG_DATA": str(data)})
+            self.assertIn("done", output)
+            self.assertFalse((data / "prowlarr").exists())
+            self.assertEqual((data / "airgrabber.db").read_bytes(), b"library")
+
+    def test_it_runs_whatever_is_chosen_about_the_library(self) -> None:
+        source = UNINSTALLER.read_text(encoding="utf-8")
+        self.assertEqual(source.count("    Remove-OwnProwlarr $dataDir\n"), 1)
+        # After AirGrabber has closed, not inside the "delete my library" answer.
+        self.assertLess(source.index("if (-not (Close-App $mainPy))"), source.index("Remove-OwnProwlarr $dataDir"))
+        self.assertNotIn("if ($removeData) {" + chr(10) + "    Remove-OwnProwlarr", source)
 
 
 if __name__ == "__main__":

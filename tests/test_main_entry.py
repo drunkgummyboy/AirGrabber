@@ -60,6 +60,9 @@ class ParseOptionsTests(unittest.TestCase):
             ("--play", FILE, "--tray"): Options(tray=True, play=FILE),
             # install.ps1, once the packages are in (app/services/media_tools.py).
             ("--fetch-tools",): Options(fetch_tools=True),
+            # install.ps1 -NoProwlarr (app/services/builtin_prowlarr.py).
+            ("--builtin-prowlarr", "off"): Options(builtin_prowlarr="off"),
+            ("--builtin-prowlarr",): Options(builtin_prowlarr=""),  # refused by the action
             # Stage 5's one-PC install: start as the server with Windows (app/services/startup.py).
             ("--start-with-windows", "server"): Options(start_with_windows="server"),
             ("--start-with-windows",): Options(start_with_windows=""),  # refused by the action
@@ -378,6 +381,29 @@ class MainTests(unittest.TestCase):
             self.assertLogs("airgrabber", "ERROR"),
         ):
             self.assertEqual(self.main("--start-with-windows", "tray"), 1)
+
+    # `--builtin-prowlarr on|off` (install.ps1 -NoProwlarr): the choice only; no lock, no
+    # hand-over, no window; never the real database (store_choice is faked).
+    def test_the_prowlarr_choice_needs_no_lock_and_hands_nothing_over(self) -> None:
+        store = mock.AsyncMock(return_value=0)
+        with (
+            mock.patch.object(main, "hand_over", side_effect=AssertionError("no hand-over")),
+            mock.patch.object(main, "InstanceLock", side_effect=AssertionError("no lock")),
+            mock.patch("app.services.builtin_prowlarr.store_choice", store),
+        ):
+            self.assertEqual(self.main("--builtin-prowlarr", "off"), 1)  # the (faked) check fails
+            store.assert_not_called()
+            self.requirements.return_value = True
+            self.assertEqual(self.main("--builtin-prowlarr", "off"), 0)
+            store.assert_awaited_once()
+            self.assertEqual(store.await_args_list[0].args[1], False)
+            with self.assertLogs("airgrabber", "WARNING"):
+                self.assertEqual(self.main("--builtin-prowlarr", "maybe"), 1)
+            store.side_effect = OSError("secret-Alex")
+            with self.assertLogs("airgrabber", "ERROR") as logs:
+                self.assertEqual(self.main("--builtin-prowlarr", "on"), 1)
+        self.assertNotIn("Alex", chr(10).join(logs.output))  # the type only
+        self.run_app.assert_not_called()
 
     def test_fetching_the_tools_runs_after_the_package_check(self) -> None:
         fetch = mock.AsyncMock(return_value=0)

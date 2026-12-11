@@ -270,6 +270,14 @@ class InfoLayout(StrEnum):
     TABS = "tabs"  # the info on top, then tabs: (Episodes,) Releases, Cast
 
 
+class LibraryViewChoice(StrEnum):
+    """Library page → "Show my library as" (owner, 2026-12-10), a choice only with both Plex and
+    the folder library (app/services/plex_library.py)."""
+
+    TWO = "two"  # two parts, Plex and Downloaded, never mixed (the default)
+    ONE = "one"  # one list: a title in both shows once, matched by its TMDB id
+
+
 class PlayIn(StrEnum):
     """Settings → Playing → Play in: what Play opens a film or episode from Plex in
     (docs/player/2026-11-13-pc-player-design.md)."""
@@ -371,6 +379,10 @@ def _normalize_url(value: Any) -> Any:
 ServiceUrl = Annotated[str, BeforeValidator(_normalize_url)]
 
 
+def _own_library_view(value: object) -> object:
+    return value if value in tuple(LibraryViewChoice) else None
+
+
 class PairedPhone(BaseModel):
     """A phone paired with the phone connection (app/services/phone/devices.py). Only its
     token's hash is kept: the token itself went to the phone once."""
@@ -383,6 +395,16 @@ class PairedPhone(BaseModel):
     profile_id: int  # the person whose lists this phone follows
     paired_at: UtcDatetime
     manager: bool = True  # a library manager's phone; one saved before there were roles was one
+    # This device's own "Show my library as" (owner, 2026-12-11); None: the same as the PC
+    # (`Settings.library_view`). A value a newer version stored is None too, never a lost phone.
+    library_view: Annotated[
+        LibraryViewChoice | None, BeforeValidator(_own_library_view)
+    ] = None
+
+    @property
+    def one_list(self) -> bool | None:
+        """Its own choice of the one list (True) or two parts (False); None: the PC's."""
+        return None if self.library_view is None else self.library_view is LibraryViewChoice.ONE
 
 
 class ShortItem(BaseModel):
@@ -490,7 +512,9 @@ class Settings(BaseModel):
     # The tray menu's pause: no automatic download starts before then (None: not paused).
     auto_paused_until: datetime | None = None
     first_day: Weekday = Weekday.MONDAY
-    calendar_layout: CalendarLayout = CalendarLayout.WEEKS
+    # The rolling week for new settings (owner, 2026-12-11); stored ones without the key had
+    # the weeks (`stored_settings`).
+    calendar_layout: CalendarLayout = CalendarLayout.ROLLING
     weeks_to_show: int = Field(default=3, ge=1, le=5)
     show_suggestions: bool = True  # the calendar's suggested (untracked) show per day
     # The cards' size on every page, the calendar too (app/ui/card_scale.py). A stored size
@@ -541,6 +565,9 @@ class Settings(BaseModel):
     # The Prowlarr on this PC that AirGrabber already added its public sites to (its base URL);
     # set by the automatic setup only, never shown in the UI.
     prowlarr_seeded_url: str = ""
+    # AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py) while this PC has none
+    # of its own: off when install.ps1 ran with -NoProwlarr; Settings' Prowlarr panel turns it on.
+    prowlarr_builtin: bool = True
     # The torrent program on a NAS or another computer: DownloadMode.REMOTE sends everything
     # there, FOLDER only the releases that have no .torrent file. qBittorrent for new settings;
     # stored settings without the key had Synology's (`stored_settings`).
@@ -557,6 +584,9 @@ class Settings(BaseModel):
     # The first-run welcome was completed or dismissed (or skipped for a library that already had
     # shows); never shown in Settings.
     setup_done: bool = False
+    # The first-start conversation's place: JSON `{"step", "answers", "skipped"}` (app/services/phone/setup.py,
+    # `/v1/setup`). "" = none. This PC's own, never in a backup, never shown in Settings.
+    setup_state: str = ""
     # The "Let's get started" window (app/ui/get_started.py) opened by itself once, after the
     # welcome; it never does again (the empty calendar's box still opens it). Never shown in
     # Settings.
@@ -627,6 +657,10 @@ class Settings(BaseModel):
     folder_library_on: bool = False
     film_folders: tuple[str, ...] = ()
     series_folders: tuple[str, ...] = ()
+    # The Library as two parts or one list, while there are both (shared with the devices).
+    library_view: Annotated[
+        LibraryViewChoice, _known(LibraryViewChoice, LibraryViewChoice.TWO)
+    ] = LibraryViewChoice.TWO
     # The PC player (docs/player/2026-11-13-pc-player-design.md): what Play opens in (Settings →
     # Playing), and the always-this-language rules its menus set. `always_audio`: a language code
     # ("nl"), "" = no rule; `always_subtitles`: "" = no rule, "off" = subtitles off, else a code.
@@ -651,6 +685,15 @@ class Settings(BaseModel):
     # opens for the player and Explorer's extras. Read at the start. This PC's own, never in a
     # backup (app/services/backup.py).
     client_only: bool = False
+    # "Use it away from home" (app/services/away): switched on, signed in to the person's Tailscale
+    # account (until a sign-out), and a phone has come through it once. This PC's own, never in a
+    # backup (app/services/backup.py).
+    away_on: bool = False
+    away_signed_in: bool = False
+    away_connected: bool = False
+    # The scoped firewall rule for Tailscale's own app (the fallback) AirGrabber made, as the ports
+    # it was made for ("58760"); "" when there is none. Taken away again when away is switched off.
+    away_firewall: str = ""
 
     @property
     def remote_configured(self) -> bool:
@@ -735,11 +778,12 @@ class Settings(BaseModel):
 def stored_settings(stored: Mapping[str, Any]) -> dict[str, Any]:
     """Stored settings (the database's, a backup's) as Settings should read them: a key they
     lack means what its default was when they were stored. `remote_kind` was Synology's
-    Download Station before new settings started at qBittorrent. Empty (a new install's):
-    today's defaults."""
+    Download Station before new settings started at qBittorrent, `calendar_layout` the weeks
+    before they started at the rolling week. Empty (a new install's): today's defaults."""
     data = dict(stored)
-    if data and "remote_kind" not in data:
-        data["remote_kind"] = RemoteKind.SYNOLOGY.value
+    if data:
+        data.setdefault("remote_kind", RemoteKind.SYNOLOGY.value)
+        data.setdefault("calendar_layout", CalendarLayout.WEEKS.value)
     return data
 
 

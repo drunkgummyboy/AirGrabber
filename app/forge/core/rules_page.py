@@ -28,16 +28,21 @@ import asyncio
 import logging
 import os
 from collections.abc import Callable, Collection, Mapping, Sequence
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from pydantic import BaseModel, ValidationError
 
-from app.forge.core.rules import rule_notes, rules_refusal
+from app.forge.core.airgrabber_folders import airgrabber_uses
+from app.forge.core.rules import destinations, rule_notes, rules_refusal
 from app.forge.models.media import TypeHint
 from app.forge.models.preset import Preset
-from app.forge.models.rules import Rule, RuleMode
+from app.forge.models.rules import RULE_EXTRAS, Rule, RuleMode
 from app.forge.models.settings import ForgeSettings
 from app.i18n import N_, t
+
+if TYPE_CHECKING:  # rule_preview loads the renamer; only a preview needs it
+    from app.forge.core.rule_preview import RulePreview
+    from app.forge.core.watch import Ignored
 
 log = logging.getLogger(__name__)
 
@@ -92,6 +97,14 @@ class NoteView(BaseModel, frozen=True):
 class PresetChoice(BaseModel, frozen=True):
     name: str
     type: TypeHint
+    fits: tuple[str, ...] = ()  # "shows" / "films": the kinds whose menu lists it
+    extras: dict[str, bool] = {}  # the extras a rule may change, as this preset ticks them
+
+
+def _choice(preset: Preset) -> PresetChoice:
+    fits = {TypeHint.TV: ("shows",), TypeHint.MOVIE: ("films",)}.get(preset.type, ("shows", "films"))
+    extras = {key: bool(getattr(preset.options, key)) for key in sorted(RULE_EXTRAS)}
+    return PresetChoice(name=preset.name, type=preset.type, fits=fits, extras=extras)
 
 
 class RulesPage(BaseModel, frozen=True):
@@ -105,6 +118,7 @@ class RulesPage(BaseModel, frozen=True):
     notify_needs: bool
     daily_summary: bool
     remove_after_forge: bool
+    download_folders: tuple[str, ...] = ()  # what AirGrabber's rule watches (shown, not chosen)
 
 
 class RulesSaved(BaseModel, frozen=True):
@@ -165,7 +179,7 @@ class RulesPageService:
             notes=tuple(
                 tuple(NoteView(level=note.level, text=note.text) for note in row) for row in notes
             ),
-            presets=tuple(PresetChoice(name=p.name, type=p.type) for p in presets),
+            presets=tuple(_choice(preset) for preset in presets),
             series_folder=settings.series_folder,
             movies_folder=settings.movies_folder,
             automatic=settings.automatic,
@@ -173,7 +187,31 @@ class RulesPageService:
             notify_needs=settings.notify_needs,
             daily_summary=settings.daily_summary,
             remove_after_forge=settings.remove_after_forge,
+            download_folders=tuple(
+                use.folder.path
+                for use in airgrabber_uses(settings, destinations(rules, settings))
+                if use.use == "watched"
+            ),
         )
+
+    async def preview(self, rule: Rule, ignored: Ignored | None) -> RulePreview | None:
+        """What the editor would say about `rule` as it is now, unsaved (a rule id that isn't
+        stored: a new one, last); None when it claims to be AirGrabber's rule and isn't, or the
+        other way round. Nothing is stored."""
+        from app.forge.core.rule_preview import preview
+
+        rules = list(self._rules.current)
+        index = next((i for i, one in enumerate(rules) if rule.id and one.id == rule.id), None)
+        theirs = index is not None and rules[index].airgrabber
+        if rule.airgrabber != theirs:
+            return None
+        if index is None:
+            index = len(rules)
+            rules.append(rule.model_copy(update={"id": 0}))
+        else:
+            rules[index] = rule.model_copy(update={"folder": ""}) if theirs else rule
+        presets = await self._presets.list()
+        return await preview(index, rules, self._settings.current, presets, ignored)
 
     async def save(
         self, rules: Sequence[Rule] | None, changes: Mapping[str, object]

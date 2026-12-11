@@ -13,12 +13,18 @@ Borderless in AirGrabber's style; Escape, the ✕ and Cancel close it without se
 A folder library title (docs/folder-library/) goes the same way, in the folders' words: a show lists
 the episode files the folder library has (`episodes_reader`, the PC's person's; nothing is written),
 and the phone copies it from this PC instead of from Plex.
+
+A title in both, in the one list (`InBoth`, `in_both`; docs/folder-library/2026-12-10-one-list-contract.md),
+offers everything either has: Plex's copy where Plex has it, the folders' for what only they have
+(`_read_both`; Plex not answering leaves the folders'). A film goes as Plex's. What the phone holds
+under the other copy's key counts as there too, so nothing goes twice.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -78,6 +84,13 @@ PLEX_AWAY_TEXT = N_("Plex didn't answer, so try again in a moment.")
 NO_EPISODES_TEXT = N_("Plex has no episodes of this show.")
 LOADING_FOLDERS_TEXT = N_("Reading the episodes from your folders…")
 NO_EPISODES_FOLDERS_TEXT = N_("Your folders have no episodes of this show.")
+HOW_BOTH_TEXT = N_(
+    "The phone copies it from Plex, and what only your folders have from this PC, the next time "
+    "the AirGrabber app is open at home."
+)
+LOADING_BOTH_TEXT = N_("Reading the episodes from Plex and your folders…")
+PLEX_AWAY_BOTH_TEXT = N_("Plex didn't answer, so only the episodes in your folders are listed.")
+NO_EPISODES_BOTH_TEXT = N_("Plex and your folders have no episodes of this show.")
 SEASON_TEXT = N_("Season {n}")
 SPECIALS_TEXT = N_("Specials")
 ON_PHONE_TEXT = N_("on the phone")
@@ -130,6 +143,33 @@ def episodes_reader(plex: Episodes, show_videos: ShowVideos, person: Callable[[]
     return read
 
 
+@dataclass(frozen=True, slots=True)
+class InBoth:
+    """A title Plex and the folders both have, in the one list: Plex's titles of it (the one a
+    film goes as first; a show Plex keeps twice has both) and the folders'."""
+
+    plex: tuple[PlexTitle, ...]
+    folders: PlexTitle
+
+
+def in_both(
+    title: PlexTitle,
+    pairs: Mapping[str, tuple[str, ...]] | None,
+    plex: Sequence[PlexTitle],
+    folders: Sequence[PlexTitle],
+) -> InBoth | None:
+    """Both places of `title` (Plex's or the folders') when the one list has it in both, by
+    `pairs` (PlexLibraryService.pairs; None in two parts); else None."""
+    for folder_key, plex_keys in (pairs or {}).items():
+        if title.key != folder_key and title.key not in plex_keys:
+            continue
+        by_key = {one.key: one for one in plex}
+        there = tuple(by_key[key] for key in plex_keys if key in by_key)
+        folder = next((one for one in folders if one.key == folder_key), None)
+        return InBoth(there, folder) if there and folder is not None else None
+    return None
+
+
 def season_text(season: int | None) -> str:
     if not season:
         return t(SPECIALS_TEXT)
@@ -154,15 +194,27 @@ class SendToPhoneDialog(ctk.CTkToplevel):
         sends: PhoneSends,
         episodes: Episodes,
         on_sent: Callable[[str], None],
+        both: InBoth | None = None,
     ) -> None:
+        """`both`: `title` is in Plex and the folders, in the one list (None: one place's)."""
         super().__init__(master, fg_color=theme.BG)
+        if both is not None:  # it goes as Plex's, with Plex's own picture (the card's is the best)
+            main = both.plex[0]
+            title = title.model_copy(update={"key": main.key, "resolution": main.resolution})
         self.title(t(TITLE_TEXT))
         set_window_icon(self)
         self.resizable(False, False)
         self.transient(master)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self._item = title
+        self._both = both
         self._folders = from_folders(title)
+        # The one list: the keys the same video also goes by (its other copy).
+        self._other_keys: dict[str, set[str]] = {}
+        if both is not None and title.kind == "movie":
+            self._other_keys[order_key(title)] = {
+                order_key(one) for one in (*both.plex, both.folders)
+            }
         self._sends = sends
         self._read_episodes = episodes
         self._on_sent = on_sent
@@ -231,7 +283,8 @@ class SendToPhoneDialog(ctk.CTkToplevel):
         scaling = ctk.ScalingTracker.get_widget_scaling(self)
         self._scroll.set_limit(round(max(120, max_dialog_height(master, scaling) - LIST_ROOM) * scaling))
         if title.kind == "show":
-            self.note.configure(text=t(LOADING_FOLDERS_TEXT if self._folders else LOADING_TEXT))
+            loading = LOADING_FOLDERS_TEXT if self._folders else LOADING_TEXT
+            self.note.configure(text=t(LOADING_BOTH_TEXT if both is not None else loading))
             self.send_button.configure(state="disabled")
             self._task = spawn(self._load(), name="send-to-phone-episodes")
         else:
@@ -315,8 +368,12 @@ class SendToPhoneDialog(ctk.CTkToplevel):
 
     # -- what goes ---------------------------------------------------------------------------------
 
+    def _there(self, key: str, taken: frozenset[str]) -> bool:
+        """On the phone or on its way, as this copy or the other one."""
+        return key in taken or not taken.isdisjoint(self._other_keys.get(key, ()))
+
     def _show_film(self) -> None:
-        there = order_key(self._item) in self._sends.taken_keys(self._phone.id)
+        there = self._there(order_key(self._item), self._sends.taken_keys(self._phone.id))
         how = PHONE_SIZED_HOW_TEXT if self._wants_phone_sized() else self._how()
         self.note.configure(text=t(THERE_TEXT if there else how))
         self.send_button.configure(state="disabled" if there else "normal")
@@ -329,9 +386,42 @@ class SendToPhoneDialog(ctk.CTkToplevel):
     def _wants_phone_sized(self) -> bool:
         return self.phone_sized is not None and bool(self.phone_sized.get())
 
+    async def _read_both(self, both: InBoth) -> tuple[list[PlexEpisode], str]:
+        """Every episode either has, Plex's where Plex has it, by season as Plex orders them;
+        and the line above them. Raises PlexError when Plex doesn't answer and the folders have
+        none."""
+        folders = await self._read_episodes(both.folders)
+        plex: list[PlexEpisode] = []
+        try:
+            for title in both.plex:
+                plex += await self._read_episodes(title)
+        except PlexError:
+            if not folders:
+                raise
+            return folders, PLEX_AWAY_BOTH_TEXT
+        found: list[PlexEpisode] = []
+        spots: dict[tuple[int, int], str] = {}  # (season, episode): the key listed for it
+        only_folders = 0
+        for episodes, from_folder in ((plex, False), (folders, True)):
+            for one in episodes:
+                if one.season is not None and one.episode is not None:
+                    listed = spots.setdefault((one.season, one.episode), one.key)
+                    if listed != one.key:
+                        self._other_keys.setdefault(listed, set()).add(one.key)
+                        continue
+                found.append(one)
+                only_folders += from_folder
+        found.sort(key=lambda one: (one.season is None, one.season or 0, one.episode or 0))
+        if not only_folders:
+            return found, HOW_TEXT
+        return found, HOW_BOTH_TEXT if only_folders < len(found) else HOW_FOLDERS_TEXT
+
     async def _load(self) -> None:
         try:
-            episodes = await self._read_episodes(self._item)
+            if self._both is not None:
+                episodes, how = await self._read_both(self._both)
+            else:
+                episodes, how = await self._read_episodes(self._item), self._how()
         except PlexError:
             if self.winfo_exists():
                 self.note.configure(text=t(PLEX_AWAY_TEXT))
@@ -341,9 +431,9 @@ class SendToPhoneDialog(ctk.CTkToplevel):
         self._episodes = episodes
         if not episodes:
             none = NO_EPISODES_FOLDERS_TEXT if self._folders else NO_EPISODES_TEXT
-            self.note.configure(text=t(none))
+            self.note.configure(text=t(NO_EPISODES_BOTH_TEXT if self._both is not None else none))
             return
-        self.note.configure(text=t(self._how()))
+        self.note.configure(text=t(how))
         self._fill_episodes()
 
     def _fill_episodes(self) -> None:
@@ -366,7 +456,7 @@ class SendToPhoneDialog(ctk.CTkToplevel):
             self.season_ticks[season] = tick
             row += 1
             for episode in episodes:
-                there = episode.key in taken
+                there = self._there(episode.key, taken)
                 text = episode_text(episode)
                 if there:
                     text = f"{text}  ({t(ON_PHONE_TEXT)})"

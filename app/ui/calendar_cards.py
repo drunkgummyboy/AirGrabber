@@ -188,11 +188,11 @@ def with_source(text: str, show: Show) -> str:
 
 
 def episode_base(entry: CalendarEntry) -> Base:
-    """A disabled Not Aired; Search for an aired special, which has no episode number to
+    """A disabled Not aired; Search for an aired special, which has no episode number to
     download by; else the Download control (also for an episode downloaded before: that is
     never shown)."""
     if not entry.episode.has_aired():
-        return Base("unavailable", t("Not Aired"))
+        return Base("unavailable", t("Not aired"))
     if entry.episode.number is None:
         return Base("search")
     return Base("download")

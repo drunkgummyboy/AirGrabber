@@ -83,6 +83,9 @@ class PhoneForgeRows:
         built = await services.queue_bands.rows(
             "needs" if show == "needs" else "ready" if show == "ready" else "all"
         )
+        # The files added by hand whose run would fetch a trailer (the window asks for the tools
+        # first; a download never asks).
+        wanting = {one.id for one in await services.hand_queue.files() if one.wants_trailers}
         rows: list[dict[str, Any]] = []
         for row in built.rows:
             body = row.model_dump(mode="json")
@@ -96,6 +99,7 @@ class PhoneForgeRows:
                 first = next((item for item in map(services.queue.get, files) if item), None)
                 body["media_kind"] = first.media.kind.value if first is not None else None
                 body["watched"] = first is not None and first.watched is not None
+                body["wants_trailers"] = any(item_id in wanting for item_id in files)
             rows.append(body)
         pending = [
             item

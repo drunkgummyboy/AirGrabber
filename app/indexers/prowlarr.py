@@ -68,6 +68,9 @@ class ProwlarrIndexer(BaseIndexer):
         super().__init__(http, max_concurrent=max_concurrent, retry_delay=retry_delay)
         self._url = url
         self._api_key = api_key
+        # True while AirGrabber's own Prowlarr is still starting: a search then leaves it out
+        # (no retries, no rest) and the other sources answer; it joins the next search once it is up.
+        self.starting: Callable[[], bool] = lambda: False
 
     def supports(self, request: SearchRequest) -> bool:
         return super().supports(request) and bool(self._base_url() and self._api_key().strip())

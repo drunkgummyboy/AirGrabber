@@ -230,6 +230,8 @@ class FolderLibraryService:
         self._sleep = sleep
         self._read_timeout = read_timeout_s
         self._listeners: list[Listener] = []
+        # Told after what the folders have changed (the devices' `library_changed`).
+        self.on_had_changed: Listener | None = None
         self._found = FolderLibraryStatus()  # the last check's (`on` / `checking` are live)
         self._working = 0  # checks and switch-ons under way
         self._run: asyncio.Task[None] | None = None
@@ -284,6 +286,12 @@ class FolderLibraryService:
             except Exception:
                 log.exception("Folder library listener %r failed", listener)
 
+    def _had_changed(self) -> None:
+        """What is had or the titles changed: the pages hear it, and who else asked to."""
+        self._library.notify_changed()
+        if self.on_had_changed is not None:
+            self.on_had_changed()
+
     def _work(self, step: int) -> None:
         self._working += step
         self._notify()
@@ -318,7 +326,7 @@ class FolderLibraryService:
             await self._files.clear()
             await self._folders.clear()
         log.info("Folder library is off: what an earlier run left of it forgotten")
-        self._library.notify_changed()
+        self._had_changed()
 
     # -- when ----------------------------------------------------------------------------------
 
@@ -416,7 +424,7 @@ class FolderLibraryService:
         if changed is None:
             return
         if changed:
-            self._library.notify_changed()
+            self._had_changed()
         if outcome.arriving:
             self.check_soon(self._quiet + ARRIVING_MARGIN_S)
 
@@ -614,7 +622,7 @@ class FolderLibraryService:
                 len(film_folders), len(series_folders),
                 len(outcome.unreachable) + len(outcome.slow),
             )
-            self._library.notify_changed()  # the pages show what you have and miss from now on
+            self._had_changed()  # the pages show what you have and miss from now on
             if outcome.arriving:
                 self.check_soon(self._quiet + ARRIVING_MARGIN_S)
             return "on"
@@ -649,7 +657,7 @@ class FolderLibraryService:
         self._titles = {}  # what was read is forgotten
         log.info("Folder library switched off, what was read forgotten")
         self._notify()
-        self._library.notify_changed()
+        self._had_changed()
 
     # -- Plex ----------------------------------------------------------------------------------
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -27,6 +28,8 @@ class FakeSetup:
     def __init__(self) -> None:
         self.runs: list[Path] = []
         self.program: list[StepState] = [StepState.WAITING, StepState.DONE]
+        self.gate = asyncio.Event()  # between the first step and the rest
+        self.gate.set()
 
     async def suggestion(self) -> Suggestion | None:
         return Suggestion(Path("D:/Media"), 500 * 1024**3)
@@ -34,12 +37,16 @@ class FakeSetup:
     async def free_space(self, base: Path) -> int | None:
         return 42
 
-    async def run(self, base: Path) -> list[StepResult]:
+    async def run(
+        self, base: Path, on_step: Callable[[StepResult], object] = lambda _result: None
+    ) -> list[StepResult]:
         self.runs.append(base)
-        return [
-            StepResult(Step.FOLDERS, StepState.DONE, "The Downloads, Series and Movies folders are there."),
-            StepResult(Step.PROGRAM, self.program.pop(0), "Close qBittorrent to finish"),
-        ]
+        folders = StepResult(Step.FOLDERS, StepState.DONE, "The Downloads, Series and Movies folders are there.")
+        on_step(folders)
+        await self.gate.wait()
+        program = StepResult(Step.PROGRAM, self.program.pop(0), "Close qBittorrent to finish")
+        on_step(program)
+        return [folders, program]
 
     async def program_step(self, plan: LibraryPlan) -> StepResult:
         return StepResult(Step.PROGRAM, self.program.pop(0), "qBittorrent saves its downloads in the Downloads folder.")
@@ -83,6 +90,24 @@ class LibrarySetupTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(body["running"])
         self.assertGreaterEqual(len(self.told), 3)
         self.assertEqual(self.setup.runs, [Path("D:\\Media")])
+
+    @WINDOWS_ONLY
+    async def test_a_finished_step_shows_while_the_run_goes_on(self) -> None:
+        self.setup.gate.clear()
+        self.setup.program = [StepState.DONE]
+        await self.ask("POST", "/v1/library-setup/run", body={"base": "D:\\Media"})
+        for _ in range(3):
+            await asyncio.sleep(0)
+        body = (await self.ask("GET", "/v1/library-setup")).body
+        self.assertEqual([one["step"] for one in body["steps"]], ["folders"])
+        self.assertTrue(body["running"])
+        self.assertEqual(len(self.told), 1)  # the notice for that step
+        self.setup.gate.set()
+        await self.route.jobs.wait()
+        body = (await self.ask("GET", "/v1/library-setup")).body
+        self.assertEqual([one["step"] for one in body["steps"]], ["folders", "program"])
+        self.assertFalse(body["running"])
+        self.assertEqual(len(self.told), 3)  # each step, then the end
 
     async def test_this_pc_and_windows_only(self) -> None:
         far = await self.ask("POST", "/v1/library-setup/run", body={"base": "D:\\Media"}, peer="192.168.1.9")

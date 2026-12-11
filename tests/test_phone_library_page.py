@@ -8,7 +8,7 @@ import unittest
 from datetime import UTC, datetime
 from typing import Any
 
-from app.models import PairedPhone
+from app.models import LibraryViewChoice, PairedPhone
 from app.models.plex import PlexContinue, PlexTitle, PlexVideo
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.server import Reply, Request
@@ -41,6 +41,10 @@ HEAT = film("folder:movie:949", "Heat", year=1995, thumb="/heat.jpg", resolution
 
 class FakeLibrary:
     def __init__(self) -> None:
+        self.merged = False
+        self.can_merge = True
+        self.shelves_asked: list[str | None] = []
+        self.views: list[bool | None] = []  # the device's own choice, as passed on
         self.followed: list[str] = []
         self.persons: list[int | None] = []
         self.continue_error = False
@@ -52,8 +56,17 @@ class FakeLibrary:
     def shelves(self) -> tuple[str, ...]:
         return ("plex", "downloaded")
 
-    async def contents(self, *, profile_id: int, shelf: str | None = None) -> LibraryContents:
+    def merged_for(self, one_list: bool | None) -> bool:
+        return self.merged if one_list is None else one_list
+
+    async def contents(
+        self, *, profile_id: int, shelf: str | None = None, one_list: bool | None = None
+    ) -> LibraryContents:
         self.persons.append(profile_id)
+        self.shelves_asked.append(shelf)
+        if shelf == "all" and self.merged_for(one_list):
+            folder = film("folder:movie:438631", "Dune", tmdb_id=438631)
+            return LibraryContents(films=(DUNE, HEAT), twins={DUNE.key: folder})
         return LibraryContents(
             shows=(
                 LibraryShow(SEVERANCE, following=True, gaps=2),
@@ -63,8 +76,11 @@ class FakeLibrary:
             checked_at=NOW,
         )
 
-    async def continue_watching(self, shelf: str | None = None, *, profile_id: int | None = None) -> list[PlexContinue]:
+    async def continue_watching(
+        self, shelf: str | None = None, *, profile_id: int | None = None, one_list: bool | None = None
+    ) -> list[PlexContinue]:
         self.persons.append(profile_id)
+        self.views.append(one_list)
         if self.continue_error:
             raise PlexError("down")
         video = PlexVideo(key="501", file="", season=2, episode=3, title="Who Is Alive?",
@@ -82,12 +98,18 @@ class FakeLibrary:
         self.matched.append((title.key, tmdb_id))
         return self.match_answer
 
-    async def continue_watched(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+    async def continue_watched(
+        self, item: PlexContinue, *, profile_id: int | None = None, one_list: bool | None = None
+    ) -> None:
+        self.views.append(one_list)
         if self.change_error:
             raise PlexError("down")
         self.changed.append(("watched", item.video.key, profile_id))
 
-    async def continue_removed(self, item: PlexContinue, *, profile_id: int | None = None) -> None:
+    async def continue_removed(
+        self, item: PlexContinue, *, profile_id: int | None = None, one_list: bool | None = None
+    ) -> None:
+        self.views.append(one_list)
         if self.change_error:
             raise PlexError("down")
         self.changed.append(("removed", item.video.key, profile_id))
@@ -142,12 +164,60 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(heat["thumb"])  # a folder title: TMDB's poster, never a Plex path
         self.assertTrue(heat["poster_url"].startswith("https://image.tmdb.org/"))
 
+    async def test_the_one_list(self) -> None:
+        self.library.merged = True
+        body = (await self.ask("GET", "/v1/library-page",
+                               {"shelf": "all", "kind": "movie", "sort": "name"})).body
+        self.assertEqual((body["shelf"], body["view"], body["shelves"]),
+                         ("all", "one", ["plex", "downloaded"]))
+        dune, heat = body["items"]
+        self.assertEqual({key: dune[key] for key in ("sources", "plex_key", "folder_key", "play_key")},
+                         {"sources": ["plex", "downloaded"], "plex_key": "20",
+                          "folder_key": "folder:movie:438631", "play_key": "movie:438631"})
+        self.assertEqual((heat["sources"], heat["plex_key"], heat["play_key"]),
+                         (["downloaded"], None, "movie:949"))
+
+    async def test_in_two_parts_an_ask_for_the_one_list_gets_the_main_part(self) -> None:
+        body = (await self.ask("GET", "/v1/library-page", {"shelf": "all", "kind": "movie"})).body
+        self.assertEqual((body["shelf"], body["view"]), ("plex", "two"))
+        dune = next(item for item in body["items"] if item["key"] == "20")
+        self.assertEqual((dune["sources"], dune["plex_key"], dune["play_key"]),
+                         (["plex"], "20", "plex:20"))
+        # A device that doesn't know the one list gets its parts as before, chosen or not.
+        self.library.merged = True
+        body = (await self.ask("GET", "/v1/library-page")).body
+        self.assertEqual((body["shelf"], self.library.shelves_asked[-1]), ("plex", None))
+
+    async def test_a_devices_own_view_wins_over_the_pcs(self) -> None:
+        async def asked(own: str | None, path: str, query: dict[str, str]) -> Reply:
+            device = phone(7).model_copy(update={"library_view": LibraryViewChoice(own) if own else None})
+            return await self.routes[("GET", path)](Request("GET", path, query, {}, device))
+
+        everything = {"shelf": "all", "kind": "movie"}
+        for pc_merged, own, expected in (
+            (False, "one", ("all", "one")), (True, "two", ("plex", "two")),
+            (True, None, ("all", "one")), (False, None, ("plex", "two")),
+        ):
+            with self.subTest(pc_merged=pc_merged, own=own):
+                self.library.merged = pc_merged
+                body = (await asked(own, "/v1/library-page", everything)).body
+                self.assertEqual((body["shelf"], body["view"]), expected)
+        await asked("one", "/v1/library-page/continue", {"shelf": "all"})
+        self.assertIs(self.library.views[-1], True)
+        device = phone(7).model_copy(update={"library_view": LibraryViewChoice.TWO})
+        for path in ("/v1/library-page/continue/watched", "/v1/library-page/continue/remove"):
+            self.library.views.clear()
+            request = Request("POST", path, {}, {"shelf": "plex", "key": "501"}, device)
+            self.assertEqual((await self.routes[("POST", path)](request)).status, 204)
+            self.assertEqual(self.library.views, [False, False])  # the read and the change
+
     async def test_continue_watching_with_where_to_go_on(self) -> None:
         severance, dune = (await self.ask("GET", "/v1/library-page/continue")).body["items"]
         self.assertEqual((severance["kind"], severance["line"], severance["progress"]),
                          ("show", "S02E03 · Who Is Alive?", 0.2))
         self.assertEqual(severance["video"]["view_offset_ms"], 600_000)
         self.assertEqual((severance["last_viewed_at"], dune["last_viewed_at"]), (1_764_500_000, None))
+        self.assertEqual(severance["shelf"], "plex")  # the card's own part
         self.assertEqual((dune["kind"], dune["line"], dune["progress"]), ("movie", "2021", None))
         self.assertEqual(self.library.persons, [7])
         self.library.continue_error = True

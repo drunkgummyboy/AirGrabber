@@ -27,7 +27,7 @@ from app.forge.core.parser import VIDEO_EXTENSIONS
 from app.forge.core.planner import trailer_words
 from app.forge.core.settings import ForgeSettingsService
 from app.forge.models.plan import PlannedTrailer
-from app.i18n import t
+from app.i18n import N_, t
 from app.services.media_tools import (
     BLOCKED_TEXT,
     FFMPEG,
@@ -49,7 +49,13 @@ from app.services.media_tools import (
 from app.services.tmdb import TMDBError
 
 __all__ = [
+    "ASK_DOWNLOAD",
+    "ASK_SKIP",
+    "ASK_TEXT",
+    "ASK_TITLE",
     "BLOCKED_TEXT",
+    "DOWNLOADING_TEXT",
+    "INSTALL_FAILED",
     "FFMPEG_SHA256",
     "FFMPEG_URL",
     "FORMAT",
@@ -62,6 +68,17 @@ __all__ = [
 ]
 
 log = logging.getLogger(__name__)
+
+# The question before a run with trailers while the tools aren't there, and what follows it.
+ASK_TITLE = N_("Download trailer tools?")
+ASK_TEXT = N_(
+    "Trailers need two free tools, yt-dlp and ffmpeg (about 140 MB, downloaded "
+    "once from their official GitHub pages and checked before use)."
+)
+ASK_DOWNLOAD = N_("Download")
+ASK_SKIP = N_("Skip trailers")
+DOWNLOADING_TEXT = N_("Downloading the trailer tools…")
+INSTALL_FAILED = N_("Couldn't install the trailer tools: {reason}")
 
 FORMAT = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 SINGLE_FILE_FORMAT = "best[ext=mp4]/best"
@@ -148,6 +165,16 @@ class TrailerService:
         """The tools are being downloaded right now (Forge's start or AirGrabber's own fetch,
         app/services/media_tools.py)."""
         return self._fetcher.busy
+
+    @property
+    def fraction(self) -> float | None:
+        """How far the file being downloaded now is (None: none, or not known)."""
+        return self._fetcher.fraction
+
+    @property
+    def problem(self) -> str | None:
+        """Why the last download of the tools failed (translated); None since one succeeded."""
+        return self._fetcher.problem
 
     async def install_tools(self, on_progress: Progress) -> None:
         try:

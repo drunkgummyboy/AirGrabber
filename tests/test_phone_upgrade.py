@@ -62,6 +62,17 @@ class UpgradeTests(UpgradeCase):
              "quality"},
         )
 
+    async def test_the_hidden_ones_too_are_1080p_or_4k(self) -> None:
+        self.use_sources(
+            self.good("Arrival.2016.720p.WEB.x264-GROUP", h=1),
+            self.good("Arrival.2016.1080p.WEB.x264-GROUP", h=2),
+        )
+        reply = await self.post("/v1/releases", UPGRADE)
+        self.assertEqual(
+            [(item["title"], item["quality"]) for item in reply.body["hidden"]],
+            [("Arrival.2016.1080p.WEB.x264-GROUP", "1080p")],
+        )
+
     async def test_the_chosen_one_is_grabbed(self) -> None:
         self.use_sources(self.good("Dune.2021.1080p.WEB.x264-GROUP", h=2))
         (item,) = await self.releases()

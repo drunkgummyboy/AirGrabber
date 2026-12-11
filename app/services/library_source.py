@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Literal
 
 from app.i18n import N_, t
-from app.models import Settings
+from app.models import LibraryViewChoice, Settings
 from app.services.plex import plex_connected
 
 LibrarySource = Literal["plex", "folders"]
@@ -52,6 +52,16 @@ def has_library(settings: Settings) -> bool:
     """There is a library (Plex, or the folders on): only then do the pages show what you have
     and miss, and do automatic downloads skip what is there."""
     return plex_connected(settings) or folders_on(settings)
+
+
+def library_shown(
+    settings: Settings, own: LibraryViewChoice | None = None
+) -> Literal["two", "one"] | None:
+    """How the Library shows: the owner's choice (or a device's `own`) while there are both Plex
+    and the folders, else None (one source: no choice to make)."""
+    if not (plex_connected(settings) and folders_on(settings)):
+        return None
+    return "one" if (own or settings.library_view) is LibraryViewChoice.ONE else "two"
 
 
 def have_text(settings: Settings) -> str:

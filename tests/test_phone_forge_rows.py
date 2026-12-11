@@ -62,8 +62,16 @@ class RowsTests(unittest.IsolatedAsyncioTestCase):
             return updated
 
         self.settings.update = update
+        self.wanting: list[Any] = []
+
+        async def files() -> list[Any]:
+            return list(self.wanting)
+
         self.runtime = SimpleNamespace(
-            services=SimpleNamespace(queue_bands=self.bands, queue=queue, settings=self.settings)
+            services=SimpleNamespace(
+                queue_bands=self.bands, queue=queue, settings=self.settings,
+                hand_queue=SimpleNamespace(files=files),
+            )
         )
         self.routes = PhoneForgeRows(self.runtime, windows=lambda: True).routes()  # type: ignore[arg-type]
 
@@ -82,6 +90,11 @@ class RowsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("files", line)
         self.assertEqual((band["media_kind"], band["watched"]), ("movie", False))  # 2026-12-01
         self.assertEqual(body["keys"], {"7": "k7"})
+        self.assertFalse(band["wants_trailers"])
+        self.wanting = [SimpleNamespace(id=7, wants_trailers=True)]
+        again = (await self.ask("GET", "/v1/forge/rows", {"show": "needs"})).body
+        self.assertTrue(again["rows"][0]["wants_trailers"])
+        self.bands.shows.pop()
         # The Forge button: everything not done but downloads waiting for the owner.
         self.assertEqual(body["forge_label"], "⚒ Forge 1 file")
         self.assertEqual(self.bands.shows, ["needs"])

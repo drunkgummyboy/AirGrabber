@@ -37,9 +37,16 @@ page; `--forge … FILES` goes to the desktop app through the player host's hand
 (app/player_host/handover.py), before logging and the package check; `--play FILE` to the player
 host's file mode. Shortcuts and registrations keep their commands, so going back to the version
 before needs nothing undone.
+The way back (docs/companion/2026-12-11-way-back-contract.md): `<install>\\.use-window` keeps the old
+window although the desktop app is there. `--switch-to window|app` writes or removes it and starts the
+other one (to the app: once the window has closed, SWITCH_WAIT_S at most); exit code 0 when done, 1 when
+not (no desktop app here, an unknown word, not saved).
 `--fetch-desktop` only fetches the desktop app this release names (app/services/desktop_app.py) and
 puts it in place, and exits: install.ps1 runs it. Exit code 0 when it is there now (or this release
 names none), 1 when not (the server tries again after its start).
+`--builtin-prowlarr on|off` only stores whether this PC brings AirGrabber's own Prowlarr
+(app/services/builtin_prowlarr.py) and exits: install.ps1 -NoProwlarr runs it with `off`; no window,
+no lock; exit code 0 when stored, 1 when not.
 `--fetch-tools` only fetches the video tools (ffmpeg, ffprobe, yt-dlp; app/services/media_tools.py)
 unless they are there, and exits: install.ps1 runs it once the packages are in. No window, no lock;
 exit code 0 when they are there now, 1 when not (the app tries again after its start).
@@ -55,6 +62,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -67,13 +75,14 @@ from app.config import AppPaths, configure_logging, in_image, store_python
 from app.i18n import set_language, t
 from app.identity import set_process_app_id
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, show_running
-from app.update_guard import CONFIRM_AFTER_S, before_start, confirm_started
+from app.update_guard import CONFIRM_AFTER_S, about_to_go_back, before_start, confirm_started
 
 if TYPE_CHECKING:
     from app.services import Services
     from app.ui.main_window import MainWindow
 
 log = logging.getLogger("airgrabber")
+SWITCH_WAIT_S = 90.0  # `--switch-to app`: the window's time to close (its watchdog ends it at 60)
 _background_tasks: set[asyncio.Task[Any]] = set()  # strong references until they finish
 
 
@@ -88,9 +97,11 @@ class Options:
     forge_menu: str | None = None  # "on" / "off": only change the right-click menu, then exit
     play: str | None = None  # a video to play in AirGrabber's player (Explorer's "Open with")
     fetch_tools: bool = False  # only fetch the video tools (install.ps1), then exit
+    builtin_prowlarr: str | None = None  # "on" / "off": only store the choice (install.ps1), then exit
     fetch_desktop: bool = False  # only fetch the desktop app (install.ps1), then exit
     start_with_windows: str | None = None  # "tray" / "server" / "off": only the shortcut, then exit
     server: bool = False  # no window: the background work and the phone connection only
+    switch_to: str | None = None  # "window" / "app": the way back, then exit
 
     @property
     def forge_request(self) -> ForgeRequest | None:
@@ -125,9 +136,11 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument("--forge-menu", nargs="?", const="")  # alone: "" (not on / off)
     parser.add_argument("--play", nargs="?", const="")  # alone: nothing to play
     parser.add_argument("--fetch-tools", action="store_true")
+    parser.add_argument("--builtin-prowlarr", nargs="?", const="")  # alone: "" (not on / off)
     parser.add_argument("--fetch-desktop", action="store_true")
     parser.add_argument("--start-with-windows", nargs="?", const="")  # alone: "" (nothing)
     parser.add_argument("--server", action="store_true")
+    parser.add_argument("--switch-to", nargs="?", const="")  # alone: "" (nothing)
     parser.add_argument("paths", nargs="*")
     namespace, _unknown = parser.parse_known_intermixed_args(_joined_preset(argv))
     preset = namespace.preset
@@ -141,9 +154,11 @@ def parse_options(argv: Sequence[str]) -> Options:
         forge_menu=namespace.forge_menu,
         play=namespace.play or None,
         fetch_tools=bool(namespace.fetch_tools),
+        builtin_prowlarr=namespace.builtin_prowlarr,
         fetch_desktop=bool(namespace.fetch_desktop),
         start_with_windows=namespace.start_with_windows,
         server=bool(namespace.server),
+        switch_to=namespace.switch_to,
     )
 
 
@@ -170,13 +185,21 @@ def main() -> int:
         options.setup_qbittorrent
         or options.forge_menu is not None
         or options.fetch_tools
+        or options.builtin_prowlarr is not None
         or options.fetch_desktop
         or options.start_with_windows is not None
     )
     install = _install_dir()
+    if options.switch_to is not None:
+        return _switch_to(options.switch_to, paths, install)
     if not only_setup and not options.forge and options.play is None:
         desktop_install.swap_in(install)  # a version waiting since an update: in place first
-    if not only_setup and not options.server and desktop_install.present(install):
+    if (
+        not only_setup
+        and not options.server
+        and desktop_install.opens_app(install)
+        and not about_to_go_back(install)  # that start goes through the check below
+    ):
         if options.tray:  # Start with Windows: the server, nothing on screen
             options = replace(options, tray=False, server=True)
         else:
@@ -202,6 +225,9 @@ def main() -> int:
     if options.fetch_tools:
         # Not the app either: no lock (AirGrabber may be running) and no window.
         return _fetch_tools(paths)
+    if options.builtin_prowlarr is not None:
+        # Not the app either: no lock (AirGrabber may be running) and no window.
+        return _builtin_prowlarr(paths, options.builtin_prowlarr)
     if options.fetch_desktop:
         # Not the app either: no lock and no window.
         return _fetch_desktop(paths)
@@ -233,7 +259,10 @@ def main() -> int:
         # Before the package check: a bad update may be what broke the packages.
         if before_start(_install_dir(), paths.databases):
             instance.release()  # else the new copy would find this one still running
-            _relaunch(sys.argv[1:])  # this process still has the left version loaded
+            arguments = sys.argv[1:]
+            if desktop_install.set_aside(_install_dir()):  # back to a version with only the window
+                arguments = [argument for argument in arguments if argument != "--server"]
+            _relaunch(arguments)  # this process still has the left version loaded
             return 0
         try:
             # The Docker image's packages come with it (docker/requirements-server.txt).
@@ -488,6 +517,24 @@ def _fetch_tools(paths: AppPaths) -> int:
         return 1
 
 
+def _builtin_prowlarr(paths: AppPaths, choice: str) -> int:
+    """`--builtin-prowlarr on|off` (install.ps1 -NoProwlarr): store whether this PC brings
+    AirGrabber's own Prowlarr. Never raises; 0 when stored, else 1 (an unknown choice included)."""
+    log.info("=== AirGrabber: its own Prowlarr %s ===", choice or "?")
+    if choice not in ("on", "off"):
+        log.warning("Its own Prowlarr: unknown choice")
+        return 1
+    try:
+        if not ensure_requirements(paths):
+            return 1
+        from app.services.builtin_prowlarr import store_choice
+
+        return asyncio.run(store_choice(paths, choice == "on"))
+    except Exception as exc:  # the type only: a message could hold a path
+        log.error("Storing the Prowlarr choice failed (%s)", type(exc).__name__)
+        return 1
+
+
 def _fetch_desktop(paths: AppPaths) -> int:
     """`--fetch-desktop` (install.ps1): the desktop app this release names, fetched and in place
     (app/services/desktop_app.py). Never raises; 0 when it is there now (or none is named), else 1."""
@@ -531,6 +578,10 @@ def _with_desktop_app(options: Options, paths: AppPaths, install: Path) -> int:
             )
             log.info("Open with: handed to the player")
             return 0
+        failed = desktop_install.failed_before(install, paths.root)
+        if failed is not None:
+            return _window_instead(paths, install, failed)
+        version = desktop_install.installed_version(install)
         lock = InstanceLock(data_dir=paths.root)
         if lock.acquire():  # no server runs: one is started first
             lock.release()
@@ -539,14 +590,76 @@ def _with_desktop_app(options: Options, paths: AppPaths, install: Path) -> int:
             )
             log.info("Started the server for the desktop app")
         arguments = ["--forge"] if options.forge else []
-        desktop_install.start_detached(
-            [str(desktop_install.exe(install)), *arguments], install / desktop_install.DESKTOP_DIR
-        )
+        try:
+            process = desktop_install.start_detached(
+                [str(desktop_install.exe(install)), *arguments], install / desktop_install.DESKTOP_DIR
+            )
+        except OSError as exc:
+            log.error("The desktop app couldn't be opened (%s)", type(exc).__name__)
+            return _window_instead(paths, install, version)
         log.info("Opened the desktop app")
+        if desktop_install.gives_up(process, install, paths.root, version):
+            return _window_instead(paths, install, version)
         return 0
     except OSError as exc:
-        log.error("The desktop app couldn't be opened (%s)", type(exc).__name__)
+        log.error("AirGrabber couldn't be started (%s)", type(exc).__name__)
         return 1
+
+
+def _window_instead(paths: AppPaths, install: Path, version: str | None) -> int:
+    """The desktop app doesn't work here: the old window, so a click never ends in nothing."""
+    log.warning("The desktop app %s didn't get going: the old window instead", version or "?")
+    if desktop_install.fall_back_to_window(install, paths.root, version):
+        try:  # it takes over from the server, as any start that asks for the window
+            desktop_install.start_detached([sys.executable, str(install / "main.py")], install)
+            return 0
+        except OSError as exc:
+            log.error("The old window couldn't be started (%s)", type(exc).__name__)
+    _show_fatal_error(paths)
+    return 1
+
+
+def _switch_to(choice: str, paths: AppPaths, install: Path) -> int:
+    """`--switch-to window|app`: save the choice, then a plain start, which is the one chosen (the
+    window takes over from a running server). Never raises."""
+    paths.ensure()
+    configure_logging(paths)
+    if choice not in ("window", "app") or not desktop_install.present(install):
+        log.warning("Switch: nothing to switch to")
+        return 1
+    window = choice == "window"
+    if not desktop_install.choose_window(install, window):
+        return 1
+    if window:
+        desktop_install.forget_app_mark(install)
+        try:
+            from app.services.phone import way_back
+
+            asyncio.run(way_back.keep_tray())
+        except Exception as exc:
+            log.warning("Start with Windows couldn't be set to the tray (%s)", type(exc).__name__)
+    else:
+        _wait_until_closed(paths)
+        desktop_install.swap_in(install)
+    try:
+        desktop_install.start_detached([sys.executable, str(install / "main.py")], install)
+    except OSError as exc:
+        log.error("AirGrabber couldn't be started (%s)", type(exc).__name__)
+        return 1
+    return 0
+
+
+def _wait_until_closed(paths: AppPaths) -> None:
+    """Until no AirGrabber holds the data folder (the window closing), SWITCH_WAIT_S at most."""
+    deadline = time.monotonic() + SWITCH_WAIT_S
+    while True:
+        lock = InstanceLock(data_dir=paths.root)
+        if lock.acquire():
+            lock.release()
+            return
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.5)
 
 
 def _start_with_windows(choice: str) -> int:

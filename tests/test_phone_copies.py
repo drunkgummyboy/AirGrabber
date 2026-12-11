@@ -17,7 +17,7 @@ from typing import Any
 
 from app import power
 from app.i18n import t
-from app.models import PairedPhone
+from app.models import Movie, PairedPhone
 from app.models.plex import PlexFilmFile
 from app.services.phone.copies import (
     CONVERT_FAILED_TEXT,
@@ -26,6 +26,7 @@ from app.services.phone.copies import (
     ENCODERS,
     LINUX_ENCODERS,
     NOT_POSSIBLE_TEXT,
+    POSTER_AGAIN_S,
     WINDOWS_ENCODERS,
     FETCH_SHARE,
     NO_ROOM_TEXT,
@@ -43,6 +44,7 @@ from app.services.phone.copies import (
 )
 from app.services import media_tools
 from app.services.media_tools import TOOLS_COMING_TEXT
+from app.services.phone import copies as phone_copies
 from app.services.phone.server import FileReply, Reply, Request
 from app.services.plex import PlexUnreachable
 
@@ -1009,6 +1011,69 @@ class ListAndCancelTests(CopiesCase):
         request = Request("DELETE", path, {"key": key, "cancel": "1"}, {}, asker or phone())
         return await copies.routes()["DELETE", "/v1/phone-copies/{key}"](request)
 
+    async def posters(self, copies: PhoneCopies) -> dict[str, str | None]:
+        rows = (await self.listed(copies)).body["copies"]
+        return {row["key"]: row["poster_url"] for row in rows}
+
+    async def with_posters(self, find: Callable[[str], Awaitable[str | None]]) -> PhoneCopies:
+        copies = self.copies(poster=find)
+        await copies.start()
+        await self.post(copies, self.pixel, "501")
+        return copies
+
+    async def test_each_copy_has_its_poster_looked_up_once(self) -> None:
+        asked: list[str] = []
+
+        async def find(key: str) -> str | None:
+            asked.append(key)
+            return f"https://image.tmdb.org/t/p/w185/{key}.jpg"
+
+        copies = await self.with_posters(find)
+        wanted = {"501": "https://image.tmdb.org/t/p/w185/501.jpg"}
+        self.assertEqual(await self.posters(copies), wanted)
+        self.assertEqual(await self.posters(copies), wanted)
+        self.assertEqual(asked, ["501"])
+
+    async def test_no_poster_is_null_and_asked_again_later(self) -> None:
+        asked: list[str] = []
+
+        async def find(key: str) -> str | None:
+            asked.append(key)
+            if len(asked) == 1:
+                raise RuntimeError("TMDB /movie/603: out of reach")
+            return "https://image.tmdb.org/t/p/w185/late.jpg"
+
+        copies = await self.with_posters(find)
+        with self.assertLogs("app.services.phone.copies", logging.INFO) as logs:
+            self.assertEqual(await self.posters(copies), {"501": None})
+        self.assertNotIn("603", "".join(logs.output))
+        self.assertEqual(await self.posters(copies), {"501": None})  # not at once
+        self.now += POSTER_AGAIN_S
+        self.assertEqual(
+            await self.posters(copies), {"501": "https://image.tmdb.org/t/p/w185/late.jpg"}
+        )
+        self.assertEqual(len(asked), 2)
+
+    async def test_a_slow_poster_never_holds_the_list(self) -> None:
+        answer = asyncio.Event()
+
+        async def find(_key: str) -> str | None:
+            await answer.wait()
+            return "https://image.tmdb.org/t/p/w185/slow.jpg"
+
+        copies = await self.with_posters(find)
+        with patch.object(phone_copies, "POSTER_WAIT_S", 0.01):
+            self.assertEqual(await self.posters(copies), {"501": None})
+        answer.set()
+        self.assertEqual(
+            await self.posters(copies), {"501": "https://image.tmdb.org/t/p/w185/slow.jpg"}
+        )
+
+    async def test_without_a_way_to_find_posters_they_are_null(self) -> None:
+        copies = await self.running()
+        await self.post(copies, self.pixel, "501")
+        self.assertEqual(await self.posters(copies), {"501": None})
+
     async def test_the_list_says_what_is_made_for_whom(self) -> None:
         self.hold.clear()
         copies = await self.running()
@@ -1025,7 +1090,7 @@ class ListAndCancelTests(CopiesCase):
         self.assertEqual(
             first,
             {
-                "key": "501", "title": "Dune Part Two", "phones": ["Pixel"],
+                "key": "501", "title": "Dune Part Two", "poster_url": None, "phones": ["Pixel"],
                 "state": "converting", "progress": progress, "size": None, "message": None,
                 "seconds_left": 90,  # 40% of the converting took 60 s
             },
@@ -1153,3 +1218,34 @@ class ListAndCancelTests(CopiesCase):
         self.assertEqual(list(self.folder.iterdir()), [])
         self.assertEqual(self.sends.withdrawn, [])
         self.assertIsNone(copies.state_of("501"))
+
+
+class PosterFinderTests(unittest.IsolatedAsyncioTestCase):
+    """A copy's poster: TMDB's, by the film's own id or the one Plex's last check stored."""
+
+    async def asyncSetUp(self) -> None:
+        self.films: list[int] = []
+
+        async def movie(tmdb_id: int) -> Movie:
+            self.films.append(tmdb_id)
+            poster = None if tmdb_id == 7 else f"/{tmdb_id}.jpg"
+            return Movie(id=tmdb_id, title="A film", poster_path=poster)
+
+        async def plex_film(key: str) -> int | None:
+            return {"501": 603}.get(key)
+
+        self.find = phone_copies.poster_finder(movie, plex_film)
+
+    async def test_a_folder_film_and_a_plex_film(self) -> None:
+        self.assertEqual(await self.find("movie:42"), "https://image.tmdb.org/t/p/w185/42.jpg")
+        self.assertEqual(await self.find("501"), "https://image.tmdb.org/t/p/w185/603.jpg")
+        self.assertEqual(self.films, [42, 603])
+
+    async def test_unknown_is_none(self) -> None:
+        self.assertIsNone(await self.find("999"))  # Plex doesn't know its TMDB film
+        self.assertIsNone(await self.find("movie:7"))  # TMDB has no poster
+        self.assertEqual(self.films, [7])
+
+
+if __name__ == "__main__":
+    unittest.main()

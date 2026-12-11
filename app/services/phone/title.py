@@ -6,7 +6,9 @@ the actor page, the suggestions): exactly `/v1/find`'s result item for it (find.
 which also remembers it as found, so a download, a follow or an episode list takes it as any
 search result) plus the page's details: `backdrop_url`, `tagline`, `genres` (TMDB's English names
 split as the library's route does), `rating`, `runtime` (films), `seasons` and `network`
-(series), `certification` (films, the PC's region), `trailer` (YouTube's only) and `cast` (at
+(series), `certification` (films, the PC's region), `trailer` (YouTube's only), `trailers`
+(added 2026-12-07: YouTube's trailers then teasers, best first, at most discovery.TRAILERS; what
+to try next when one won't play inside the app) and `cast` (at
 most TITLE_CAST, billing order, with TMDB's person id for the actor page). `overview` is the
 extras' (the PC's language, English where TMDB has none) when there is one.
 
@@ -39,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from app.i18n import t
 from app.models import MovieDetails, TVDetails, WatchlistEntry
-from app.models.domain import TitleExtras, TitleInfo
+from app.models.domain import TitleExtras, TitleInfo, Video
 from app.services.discovery import ENGLISH, DiscoveryService
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.find import (
@@ -114,11 +116,15 @@ def _id_of(raw: str) -> int | None:
     return int(raw) or None  # 0 is no TMDB id
 
 
-def _trailer(extras: TitleExtras | None) -> dict[str, str] | None:
-    trailer = extras.trailer if extras is not None else None
-    if trailer is None or trailer.watch_url is None:  # only YouTube's
+def _video(video: Video | None) -> dict[str, str] | None:
+    if video is None or video.watch_url is None:  # only YouTube's
         return None
-    return {"youtube_key": trailer.key, "name": trailer.name}
+    return {"youtube_key": video.key, "name": video.name}
+
+
+def _trailers(extras: TitleExtras | None) -> list[dict[str, str]]:
+    videos = extras.trailers if extras is not None else ()
+    return [shown for shown in map(_video, videos) if shown is not None]
 
 
 def _cast(extras: TitleExtras | None) -> list[dict[str, Any]]:
@@ -160,7 +166,8 @@ def _page(
         "seasons": seasons,
         "network": network,
         "certification": certification or None,
-        "trailer": _trailer(extras),
+        "trailer": _video(extras.trailer if extras is not None else None),
+        "trailers": _trailers(extras),
         "cast": _cast(extras),
     }
     if extras is not None and extras.info.overview:

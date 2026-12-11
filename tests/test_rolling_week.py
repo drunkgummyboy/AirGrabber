@@ -62,8 +62,8 @@ class RollingRangeTests(unittest.TestCase):
             rolling_range(monday, first_day=Weekday.MONDAY, offset=1)[0], date(2026, 11, 16)
         )
 
-    def test_weeks_stays_the_default(self) -> None:
-        self.assertIs(Settings().calendar_layout, CalendarLayout.WEEKS)
+    def test_the_rolling_week_is_the_default(self) -> None:  # new installs (owner, 2026-12-11)
+        self.assertIs(Settings().calendar_layout, CalendarLayout.ROLLING)
 
 
 class PictureTests(unittest.TestCase):

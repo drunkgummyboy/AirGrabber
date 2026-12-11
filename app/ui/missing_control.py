@@ -6,7 +6,8 @@ as had (owner's decision): there are no marks of your own ("I already have this"
 ✓'s tip names the source (app/ui/library_words.py).
 
 The main window runs "Download missing" (one run per show at a time; since 3.0.1 its episodes
-go into the download queue as one batch, `queued_run_report` sums up how it went) and keeps
+go into the download queue as one batch, app/services/missing.py's `queued_run_report` sums up
+how it went) and keeps
 each show's run state in a `MissingRuns`; every My shows card showing a show attaches to it,
 so a card rebuilt mid-run (pages reload after every grab) picks the run's state up, and a
 finished run repaints whichever cards show the show by then. Which episodes are missing is
@@ -24,7 +25,7 @@ import customtkinter as ctk
 from PIL import Image
 
 from app.i18n import N_, t
-from app.models import MissingRunReport, QueueEvent, QueueState, Show
+from app.models import MissingRunReport, Show
 from app.ui import theme
 from app.ui.borderless import disc_image
 from app.ui.plain_popup import PlainPopup
@@ -148,35 +149,6 @@ class MissingRunState:
     @property
     def working(self) -> bool:
         return self.report is None
-
-
-def queued_run_report(
-    show_id: int, total: int, events: Sequence[QueueEvent], left_over: int = 0
-) -> MissingRunReport:
-    """What a "Download missing" run did, from its episodes' last events in the download
-    queue: grabbed, downloaded already, nothing good enough yet; a failed grab's reason ends
-    it (the queue dropped the rest of the batch). `left_over`: missing beyond the run's cap."""
-    downloaded: list[str] = []
-    already: list[str] = []
-    not_found: list[str] = []
-    error: str | None = None
-    for event in events:
-        if event.state is QueueState.DONE:
-            grabbed = event.result is not None and event.result.grab is not None
-            (downloaded if grabbed else already).append(event.label)
-        elif event.state is QueueState.NOTHING:
-            not_found.append(event.label)
-        elif event.state is QueueState.FAILED and error is None:
-            error = event.message
-    return MissingRunReport(
-        show_id=show_id,
-        total=total,
-        downloaded=tuple(downloaded),
-        already=tuple(already),
-        not_found=tuple(not_found),
-        left_over=left_over,
-        error=error,
-    )
 
 
 class RunView(Protocol):

@@ -37,6 +37,21 @@ class DockerFilesTests(unittest.TestCase):
         self.assertIn("COPY docker/requirements-server.txt", text)
         self.assertIn("USER airgrabber", text)  # never as root
 
+    def test_the_image_builds_the_away_helper_itself_and_hands_it_to_the_app(self) -> None:
+        from app.services.away.helper import HELPER_ENV
+
+        text = (DOCKER / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("COPY helpers/away", text)
+        self.assertIn("AS away-helper", text)
+        self.assertIn("CGO_ENABLED=0", text)  # nothing from the system but the kernel
+        self.assertIn("COPY --from=away-helper /out/airgrab-away /usr/local/bin/airgrab-away", text)
+        self.assertIn(f"{HELPER_ENV}=/usr/local/bin/airgrab-away", text)
+        self.assertLess(text.index("AS away-helper"), text.index("FROM python"))
+        self.assertTrue((ROOT / "helpers" / "away" / "go.mod").is_file())
+        self.assertTrue((ROOT / "helpers" / "away" / "go.sum").is_file())
+        ignored = (ROOT / ".dockerignore").read_text(encoding="utf-8").split()
+        self.assertNotIn("helpers", ignored)  # the build needs its source
+
     def test_the_sample_compose_shares_the_nas_network(self) -> None:
         text = (DOCKER / "compose.yaml").read_text(encoding="utf-8")
         self.assertIn("network_mode: host", text)  # the finder's broadcast, home addresses
@@ -52,12 +67,14 @@ class DockerFilesTests(unittest.TestCase):
             if isinstance(target, ast.Name) and target.id.startswith("PUBLISHED_")
         }
         self.assertIn("docker", published["PUBLISHED_DIRS"])
+        self.assertIn("helpers", published["PUBLISHED_DIRS"])
         self.assertIn(".dockerignore", published["PUBLISHED_FILES"])
 
     def test_installed_windows_copies_never_get_them(self) -> None:
         from app.services.updates import APP_ENTRIES
 
         self.assertNotIn("docker", APP_ENTRIES)
+        self.assertNotIn("helpers", APP_ENTRIES)  # the helper is fetched, checksum-verified
 
 
 class InImageTests(unittest.TestCase):

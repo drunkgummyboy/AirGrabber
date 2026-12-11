@@ -175,6 +175,21 @@ def going_back(install_dir: Path) -> bool:
     return (install_dir / PREVIOUS_DIR / _ASKED).exists()
 
 
+def about_to_go_back(install_dir: Path) -> bool:
+    """The next `before_start` puts the version before back: asked, or it didn't get going."""
+    if previous_version(install_dir) is None:
+        return False
+    if going_back(install_dir):
+        return True
+    text = _read(install_dir / PREVIOUS_DIR / _STARTS)
+    return text is not None and text.isdecimal() and int(text) >= MAX_UNFINISHED_STARTS
+
+
+def previous_has(install_dir: Path, file: Path) -> bool:
+    """Whether the version that can be gone back to had `file` (relative to the install)."""
+    return (install_dir / PREVIOUS_DIR / _FILES / file).is_file()
+
+
 def take_went_back(install_dir: Path) -> WentBack | None:
     """What the last start did, once."""
     marker = install_dir / WENT_BACK_FILE

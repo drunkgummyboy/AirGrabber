@@ -45,6 +45,7 @@ from app.i18n import N_, t
 from app.models import PairedPhone
 from app.health import RECORD
 from app.services.phone.devices import DeviceStore
+from app.services.phone.proxy_line import PROXY_ACK, parse_proxy_line
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ PORTS = (PORT, 47760, 0)  # tried in this order (0: a free port Windows picks)
 LOOPBACK = "127.0.0.1"  # `start(host=LOOPBACK)`: reachable from this PC only
 READ_TIMEOUT = 10.0  # seconds for a whole request to arrive; also for its answer to leave
 TLS_TIMEOUT = 10.0  # seconds for the TLS greeting and goodbye, each
+INGRESS_TIMEOUT = 5.0  # seconds for the away helper's PROXY line to arrive
 LINGER_TIME = 2.0  # seconds to wait for what's still coming after an early answer
 MAX_BODY = 64 * 1024
 # A backup loaded from the app (backup_page.py) is bigger: these routes alone take up to this much,
@@ -69,7 +71,7 @@ _WARN_EVERY = 60.0  # seconds between warnings about one kind of refused connect
 # (play.py: a loopback peer with this run's file-mode secret from this-pc.json).
 _PUBLIC_ROUTES = frozenset({("POST", "/v1/pair"), ("POST", "/v1/play/file/subtitles")})
 # These wait by design, so their length says nothing about AirGrabber's health.
-_WAITING_ROUTES = frozenset({("GET", "/v1/events")})
+_WAITING_ROUTES = frozenset({("GET", "/v1/events"), ("POST", "/v1/forge/scan")})
 # What a Companion can do, said on every request as a comma-separated list
 # (docs/folder-library/2026-11-16-companion-contract.md).
 CAPABILITY_HEADER = "x-companion-can"
@@ -110,6 +112,7 @@ ErrorCode = Literal[
     "folder_timeout",  # 504: a folder (a share asleep) didn't answer in time; try again
     "last_manager",  # 409: it would leave no library manager's device (manage.py)
     "not_following",  # 404: the phone's person doesn't follow that show (shows.py)
+    "no_such_show",  # 404: TVMaze has no show with that number (find.py's fix-match)
     "nothing_to_undo",  # 404: no removal of that show to undo now (shows.py)
     "plex_unreachable",  # 502: plex.tv didn't answer for a sign-in code (plex_setup.py)
     "folders_unreachable",  # 409: no folder of a list could be read (in time) (folder_setup.py)
@@ -526,6 +529,8 @@ class PhoneServer:
         self._key = key
         self._server: asyncio.Server | None = None
         self.port: int | None = None  # the port it listens on, while it runs
+        self._ingress: asyncio.Server | None = None  # the away helper's door (start_ingress)
+        self.ingress_port: int | None = None
         self._connections: set[asyncio.Task[None]] = set()
         self._next_warning: dict[str, float] = {}
 
@@ -539,9 +544,7 @@ class PhoneServer:
         use, or kept by Windows)."""
         if self._server is not None:
             return
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(self._cert, self._key)
+        context = self._tls_context()
 
         # TLS starts per connection, in _serve: whoever gets refused doesn't even get a handshake.
         async def open_on(host: str | None, port: int) -> asyncio.Server:
@@ -554,11 +557,40 @@ class PhoneServer:
         )
         log.info("Phone connection listening on port %d", self.port)
 
+    def _tls_context(self) -> ssl.SSLContext:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(self._cert, self._key)
+        return context
+
+    async def start_ingress(self) -> int:
+        """The away helper's door (app/services/away): a listener on 127.0.0.1, on a free port,
+        whose connections each start with a PROXY line (proxy_line.py) naming the tailnet address
+        the phone really has. That address, never 127.0.0.1, is then the peer (and the PC's own
+        tailnet address the one it reached), so nothing that trusts a loopback peer (this_pc.py's
+        pairing code, the file-mode secret, the PC-only actions) works through it. Returns its
+        port; asking again gives the same one."""
+        if self._ingress is not None and self.ingress_port is not None:
+            return self.ingress_port
+        context = self._tls_context()
+        self._ingress = await asyncio.start_server(
+            partial(self._accept_ingress, context), host=LOOPBACK, port=0, limit=_MAX_HEAD
+        )
+        self.ingress_port = bound_port(self._ingress)
+        return self.ingress_port
+
     async def stop(self) -> None:
         """Stop listening and drop every open connection, also those still being worked on."""
         server, self._server = self._server, None
         self.port = None
+        ingress, self._ingress = self._ingress, None
+        self.ingress_port = None
+        if ingress is not None:
+            ingress.close()
+            ingress.abort_clients()
         if server is None:
+            if ingress is not None:
+                await ingress.wait_closed()
             return
         server.close()
         server.abort_clients()
@@ -567,16 +599,53 @@ class PhoneServer:
             connection.cancel()
         await asyncio.gather(*connections, return_exceptions=True)
         await server.wait_closed()
+        if ingress is not None:
+            await ingress.wait_closed()
         log.info("Phone connection stopped")
+
+    async def _accept_ingress(
+        self,
+        context: ssl.SSLContext,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+    ) -> None:
+        """A connection the away helper hands over: its PROXY line first (a bad one, a late one
+        or one naming an address off the tailnet drops it), then the ACK that lets the phone's
+        bytes through, then as any other connection with the tailnet address as its peer."""
+        try:
+            async with asyncio.timeout(INGRESS_TIMEOUT):
+                line = await reader.readuntil(b"\r\n")
+        except (TimeoutError, OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+            writer.close()
+            return
+        peer = parse_proxy_line(line)
+        if peer is None:
+            self._warn_now_and_then("Refused a tailnet connection with a wrong header")
+            writer.close()
+            return
+        try:
+            writer.write(PROXY_ACK)
+            await writer.drain()
+        except OSError:
+            writer.close()
+            return
+        self._accept(context, reader, writer, peer=peer.source, local=peer.destination)
 
     def _accept(
         self,
         context: ssl.SSLContext,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        peer: str | None = None,
+        local: str | None = None,
     ) -> None:
-        peer = writer.get_extra_info("peername")
-        if peer is None or not is_home_address(str(peer[0])):
+        """`peer` / `local`: the addresses the away helper's PROXY line named (else the
+        connection's own)."""
+        if peer is None:
+            seen = writer.get_extra_info("peername")
+            peer = str(seen[0]) if seen else None
+        if peer is None or not is_home_address(peer):
             self._warn_now_and_then("Refused a connection from outside the home network")
             writer.close()
             return
@@ -587,7 +656,7 @@ class PhoneServer:
         # The phone's TLS greeting may be on its way already; left to the plain reader, it's lost.
         cast(asyncio.ReadTransport, writer.transport).pause_reading()
         connection = asyncio.create_task(
-            self._serve(context, reader, writer), name="phone-connection"
+            self._serve(context, reader, writer, peer=peer, local=local), name="phone-connection"
         )
         self._connections.add(connection)
         connection.add_done_callback(self._connections.discard)
@@ -603,6 +672,9 @@ class PhoneServer:
         context: ssl.SSLContext,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
+        *,
+        peer: str | None = None,
+        local: str | None = None,
     ) -> None:
         # A handshake that doesn't finish never reaches the streams, so writer.wait_closed() would
         # wait for nothing and keep the connection's place taken.
@@ -618,7 +690,11 @@ class PhoneServer:
             writer.transport.abort()
             raise
         try:
-            answer = await self._answer(reader, _local_address(writer), _peer_address(writer))
+            answer = await self._answer(
+                reader,
+                local if local is not None else _local_address(writer),
+                peer if peer is not None else _peer_address(writer),
+            )
             if answer is not None:
                 async with asyncio.timeout(READ_TIMEOUT):
                     writer.write(answer.data)
