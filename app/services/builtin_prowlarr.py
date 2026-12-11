@@ -30,7 +30,8 @@ states and counts: never a URL, a port, a path, the key, or an exception's text.
 
 The key only goes to our own Prowlarr. The port is picked before Prowlarr binds it, so another program
 could take it first and answer in its place. Prowlarr's /ping needs no key and is only a first sign:
-`running` (and `trusts`, which the setup and the searches ask before they send the key to this address)
+`running` (and `trusts`, which the setup and the searches ask before they send the key to this address, 127.0.0.1
+and the port alone: any other spelling of it is refused)
 needs the system to say that our process, and nothing else, holds the port (`owns_port`:
 GetExtendedTcpTable on Windows, /proc/net/tcp and the process's own socket files on Linux). It is asked
 again at every poll while Prowlarr runs. When something else holds it, Prowlarr is ended and started
@@ -42,7 +43,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import ipaddress
 import logging
 import os
 import platform
@@ -578,38 +578,16 @@ def owns_port(pid: int, port: int) -> bool | None:
         return None
 
 
-def _is_this_pc(host: str) -> bool:
-    """`host` reaches this PC's own loopback (or the wildcard address, which a program bound to every
-    address answers): localhost, 127.0.0.0/8 in any spelling (127.1, a number, hex), ::1, ::, 0.0.0.0,
-    the IPv4-mapped forms, and this PC's own name."""
-    name = host.strip().strip("[]").rstrip(".").lower()
-    if not name:
-        return False
-    if name == "localhost" or name.endswith(".localhost") or name == socket.gethostname().lower():
-        return True
-    with contextlib.suppress(OSError):  # the old forms: 127.1, 2130706433, 0x7f.0.0.1
-        packed = socket.inet_aton(name)
-        return packed[0] == 127 or packed == bytes(4)
-    with contextlib.suppress(ValueError):
-        address = ipaddress.ip_address(name.partition("%")[0])
-        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-            address = address.ipv4_mapped
-        return address.is_loopback or address.is_unspecified
-    return False
-
-
-def reaches_port_here(url: str, port: int) -> bool | None:
-    """Whether `url` names `port` on this PC, however the address is spelled (None: it can't be read)."""
+def _destination(url: str) -> tuple[str, int] | None:
+    """The host (as written, lower case) and port `url` goes to; None when it can't be read."""
     text = url.strip()
     try:
         parts = urlsplit(text if "://" in text else f"http://{text}")
         host = parts.hostname
-        found = parts.port or {"https": 443}.get(parts.scheme.lower(), 80)
+        port = parts.port or {"https": 443}.get(parts.scheme.lower(), 80)
     except ValueError:
         return None
-    if not host:
-        return None
-    return found == port and _is_this_pc(host)
+    return (host, port) if host else None
 
 
 def _port_of(base_url: str) -> int:
@@ -828,18 +806,25 @@ class BuiltInProwlarr:
         return BuiltInStatus(self._state, self._fraction, self._problem)
 
     def trusts(self, url: str) -> bool:
-        """The API key may go to `url`. False for our own address until our process is seen to hold
-        its port (and again once it stops, or something else takes it); any other Prowlarr is the
-        person's own."""
+        """The API key may go to `url`. Our own Prowlarr is only ever at the literal 127.0.0.1 and its
+        port (what config.xml and Settings hold), and only that address is checked (`owns_port` reads
+        the IPv4 loopback): the key goes there once our process is seen to hold the port, never again
+        after it stops or something else takes it. Any other address on that port (localhost, ::1,
+        0.0.0.0, this PC's name or its network address, a number) is refused whatever holds it: it
+        could reach another program, and nothing of ours writes it. Every other port is the
+        person's own Prowlarr. An address that can't be read gets no key."""
         if not url.strip():
             return True  # nothing to send it to
         mine = self.local()
         if mine is None:
             return True
-        reaches = reaches_port_here(url, _port_of(mine.base_url))
-        if reaches is None:  # an address that can't be read: no key
+        found = _destination(url)
+        if found is None:
             return False
-        return self._verified if reaches else True
+        host, port = found
+        if port != _port_of(mine.base_url):
+            return True
+        return host == _LOOPBACK and self._verified
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)

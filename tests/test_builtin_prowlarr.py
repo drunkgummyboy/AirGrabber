@@ -725,42 +725,57 @@ class SomethingElseOnThePortTests(ServiceCase):
         self.assertEqual(self.checked[-1], (self.processes[0].pid, 51234))
         self.assertEqual(self.readied, 1)
 
-    async def test_every_spelling_of_this_pc_on_its_port_is_the_same_address(self) -> None:
+    async def test_the_key_goes_only_to_the_exact_address_prowlarr_was_given(self) -> None:
         self.owner_of = lambda _pid, _port: None
         await self.service._reconcile()
         await self.until(lambda: len(self.checked) > 1)
         local = self.service.local()
         assert local is not None
         port = int(local.base_url.rsplit(":", 1)[1])
+        self.assertEqual(local.base_url, f"http://127.0.0.1:{port}")  # the one address we ever write
         this_pc = socket.gethostname()
-        ours = [
+        other_spellings = [
             f"http://localhost:{port}",
             f"HTTP://LOCALHOST.:{port}/",
             f"localhost:{port}",
-            f"http://127.0.0.1:{port}/prowlarr",
             f"http://127.1:{port}",
             f"http://127.0.0.2:{port}",
+            f"http://127.0.0.1.:{port}",
             f"http://2130706433:{port}",
             f"http://0x7f.0.0.1:{port}",
             f"http://0.0.0.0:{port}",
             f"http://[::1]:{port}",
             f"http://[::]:{port}",
             f"http://[::ffff:127.0.0.1]:{port}",
-            f"http://user:pass@127.0.0.1:{port}",
             f"http://{this_pc}:{port}",
             f"http://app.localhost:{port}",
-        ]
-        for url in ours:
-            self.assertFalse(self.service.trusts(url), url)
-        theirs = [
-            f"http://localhost:{port + 1}",  # another port is another program
-            f"http://192.168.1.9:{port}",  # another PC
+            f"http://192.168.1.9:{port}",  # this PC's address on the network, or another PC's
             f"http://prowlarr.example.test:{port}",
-            "http://localhost:9696",
+        ]
+        ours = [
+            f"http://127.0.0.1:{port}",
+            f"http://127.0.0.1:{port}/",
+            f"http://127.0.0.1:{port}/prowlarr",
+            f"https://user:pass@127.0.0.1:{port}",
+            f"127.0.0.1:{port}",
+        ]
+        elsewhere = [
+            f"http://localhost:{port + 1}",  # another port is another program
+            "http://127.0.0.1:9696",
+            "http://192.168.1.9:9696",
+            "http://prowlarr.example.test:9696",
             "",
         ]
-        for url in theirs:
+        for url in ours + other_spellings:
+            self.assertFalse(self.service.trusts(url), url)  # not confirmed yet
+        for url in elsewhere:
             self.assertTrue(self.service.trusts(url), url)
+        self.owner_of = lambda _pid, _port: True
+        await self.until(lambda: self.service.status().state == "running")
+        for url in ours + elsewhere:
+            self.assertTrue(self.service.trusts(url), url)
+        for url in other_spellings:  # even confirmed: only that address is checked, none other gets it
+            self.assertFalse(self.service.trusts(url), url)
         self.assertFalse(self.service.trusts(f"http://127.0.0.1:{port}x"))  # can't be read: no key
         self.assertFalse(self.service.trusts("http://[::1"))
 
