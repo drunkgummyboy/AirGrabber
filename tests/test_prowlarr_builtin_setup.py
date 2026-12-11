@@ -38,6 +38,10 @@ class FakeBuiltIn:
         self.is_wanted = wanted
         self.states = list(states) or [BuiltInStatus("off")]
         self.enabled = 0
+        self.trusted = True  # our process holds its port
+
+    def trusts(self, url: str) -> bool:
+        return self.trusted
 
     def wanted(self) -> bool:
         return self.is_wanted
@@ -100,6 +104,17 @@ class ConnectTests(BuiltInCase):
         self.assertTrue(result.connected)
         self.assertEqual(settings.current.prowlarr_url, BASE)
         self.assertEqual(settings.current.prowlarr_api_key.get_secret_value(), KEY)
+
+    async def test_the_key_goes_nowhere_while_its_own_prowlarr_is_not_the_one_there(self) -> None:
+        self.write_ours()
+        settings = settings_service(prowlarr_url=OTHER_BASE, prowlarr_api_key=OTHER_KEY)
+        builtin = FakeBuiltIn(self.ours)
+        builtin.trusted = False  # something else may hold the port
+        service = self.setup(settings, builtin)
+        result = await service.run()
+        self.assertFalse(result.connected)
+        await service.status()
+        self.assertEqual([request for request in self.server.requests if "x-api-key" in request.headers], [])
 
     async def test_without_its_config_nothing_is_asked(self) -> None:
         settings = settings_service()

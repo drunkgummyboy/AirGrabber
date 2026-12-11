@@ -922,6 +922,28 @@ class ProwlarrTests(IndexerTestCase):
             all(cls.search_timeout is None for cls in (ApibayIndexer, EztvIndexer, YtsIndexer))
         )
 
+    async def test_the_key_goes_only_to_an_address_that_is_trusted(self) -> None:
+        server = FakeServer(ok(STATUS))
+        indexer = self.prowlarr(server)
+        asked: list[str] = []
+
+        def trusts(url: str) -> bool:
+            asked.append(url)
+            return url != "http://localhost:9696"  # AirGrabber's own, not confirmed
+
+        indexer.trusts = trusts
+        with self.assertRaises(IndexerError):
+            await indexer.test()
+        # Settings' Test button carries the gate to the address it tries, whatever Settings holds.
+        with self.assertRaises(IndexerError):
+            await indexer.with_connection("localhost:9696", PROWLARR_KEY).test()
+        with self.assertRaises(IndexerError):
+            await indexer.with_connection("http://localhost:9696/", PROWLARR_KEY).search(EPISODE)
+        self.assertEqual(server.requests, [])  # nothing, and so no key, was sent
+        self.assertIn("http://localhost:9696", asked)
+        other = indexer.with_connection("http://192.168.1.9:9696", PROWLARR_KEY)
+        self.assertEqual(await other.test(), "Prowlarr 1.24.3.4754")
+
     async def test_test_reports_the_version(self) -> None:
         server = FakeServer(ok(STATUS))
         self.assertEqual(await self.prowlarr(server).test(), "Prowlarr 1.24.3.4754")

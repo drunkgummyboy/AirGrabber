@@ -1527,6 +1527,7 @@ NL: dict[str, str] = {
     # app/indexers/prowlarr.py
     "Prowlarr: the URL answered, but not like Prowlarr does; check the URL":
         "Prowlarr: de URL antwoordt, maar niet zoals Prowlarr; controleer de URL",
+    "Prowlarr is starting: try again in a moment": "Prowlarr start nog op: probeer het zo nog eens",
     "Prowlarr is not set up: enter its URL and API key in Settings":
         "Prowlarr is niet ingesteld: vul de URL en API-sleutel in bij Instellingen",
     "Prowlarr API key contains invalid characters":

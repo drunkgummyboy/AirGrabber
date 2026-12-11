@@ -71,6 +71,10 @@ class ProwlarrIndexer(BaseIndexer):
         # True while AirGrabber's own Prowlarr is still starting: a search then leaves it out
         # (no retries, no rest) and the other sources answer; it joins the next search once it is up.
         self.starting: Callable[[], bool] = lambda: False
+        # Whether the API key may go to an address: False for AirGrabber's own Prowlarr until its
+        # process is confirmed to hold the port (a program that took the port would get the key).
+        # Checked on the address actually used, so Settings' Test button can't get round it.
+        self.trusts: Callable[[str], bool] = lambda _url: True
 
     def supports(self, request: SearchRequest) -> bool:
         return super().supports(request) and bool(self._base_url() and self._api_key().strip())
@@ -93,7 +97,10 @@ class ProwlarrIndexer(BaseIndexer):
     def with_connection(self, url: str, api_key: str) -> ProwlarrIndexer:
         """The same indexer for another URL and key (Settings' Test connection tries what its
         fields hold without storing it)."""
-        return ProwlarrIndexer(self._http, url=lambda: url, api_key=lambda: api_key)
+        other = ProwlarrIndexer(self._http, url=lambda: url, api_key=lambda: api_key)
+        other.starting = self.starting
+        other.trusts = self.trusts
+        return other
 
     async def test(self) -> str:
         """'Prowlarr <version>' when the configured URL and key work; IndexerError otherwise."""
@@ -127,6 +134,8 @@ class ProwlarrIndexer(BaseIndexer):
             raise IndexerError(t("Prowlarr is not set up: enter its URL and API key in Settings"))
         if not (key.isascii() and key.isprintable()):  # e.g. a pasted zero-width space
             raise IndexerError(t("Prowlarr API key contains invalid characters"))
+        if not self.trusts(base):  # AirGrabber's own, not confirmed yet: the key stays here
+            raise IndexerError(t("Prowlarr is starting: try again in a moment"))
         return base, {"X-Api-Key": key}
 
     def _status_error(self, path: str, status: int) -> IndexerError:

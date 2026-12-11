@@ -441,6 +441,7 @@ class Services:
         )
         prowlarr_setup.attach_builtin(self.builtin_prowlarr)
         search.prowlarr_starting(self._builtin_prowlarr_starting)
+        search.prowlarr_trusts(self.builtin_prowlarr.trusts)
         # Windows' Smart App Control refusing them: one `video_tools_blocked` notice (the window
         # says it in its status bar too); the features that need them say it themselves.
         self._stop_blocked_notice = self.media_tools.when_blocked(
@@ -919,12 +920,11 @@ class Services:
                     await self._close_the_rest()
 
     def _builtin_prowlarr_starting(self) -> bool:
-        """The connected Prowlarr is AirGrabber's own and it isn't answering yet (after a start):
-        searches leave it out meanwhile, so no search waits for it."""
-        if self.builtin_prowlarr.status().state not in ("getting", "starting"):
-            return False
-        local = self.builtin_prowlarr.local()
-        return local is not None and self.settings.current.prowlarr_url.strip().rstrip("/") == local.base_url
+        """The connected Prowlarr is AirGrabber's own and isn't confirmed to be there (starting, stopped,
+        or something else holds its port): searches leave it out meanwhile, so no search waits for it and
+        the key goes nowhere (BuiltInProwlarr.trusts)."""
+        url = self.settings.current.prowlarr_url
+        return not self.builtin_prowlarr.trusts(url)
 
     async def _builtin_prowlarr_ready(self) -> None:
         """AirGrabber's own Prowlarr answers: connect to it and add the sites (the start's setup

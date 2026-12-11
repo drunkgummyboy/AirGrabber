@@ -27,6 +27,14 @@ tried again with growing pauses).
 
 The API key is a secret: it lives in config.xml and Settings only and travels in a header. Logs give
 states and counts: never a URL, a port, a path, the key, or an exception's text.
+
+The key only goes to our own Prowlarr. The port is picked before Prowlarr binds it, so another program
+could take it first and answer in its place. Prowlarr's /ping needs no key and is only a first sign:
+`running` (and `trusts`, which the setup and the searches ask before they send the key to this address)
+needs the system to say that our process, and nothing else, holds the port (`owns_port`:
+GetExtendedTcpTable on Windows, /proc/net/tcp and the process's own socket files on Linux). It is asked
+again at every poll while Prowlarr runs. When something else holds it, Prowlarr is ended and started
+again on another port; a check that can't be made (None) leaves it unconfirmed, never trusted.
 """
 
 from __future__ import annotations
@@ -34,6 +42,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import logging
 import os
 import platform
@@ -41,6 +50,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import sys
 import tarfile
 import time
@@ -50,6 +60,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import IO, TYPE_CHECKING, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -472,6 +483,143 @@ def prepare_config(
     return LocalProwlarr(f"http://127.0.0.1:{port}", key)
 
 
+# -- who holds the port -----------------------------------------------------------------------
+
+_LOOPBACK = "127.0.0.1"
+_EVERY_ADDRESS = "0.0.0.0"
+_TCP_TABLE_OWNER_PID_LISTENER = 3
+_ROW = struct.Struct("<I4sIIII")  # MIB_TCPROW_OWNER_PID: state, address, port, remote address, port, pid
+_NO_SPACE = 122  # ERROR_INSUFFICIENT_BUFFER
+
+
+def _parse_tcp_table(data: bytes) -> list[tuple[str, int, int]]:
+    """The rows of a MIB_TCPTABLE_OWNER_PID as (local address, local port, owning pid); nothing when
+    the table is cut short."""
+    if len(data) < 4:
+        return []
+    (count,) = struct.unpack_from("<I", data, 0)
+    if 4 + count * _ROW.size > len(data):
+        return []
+    rows: list[tuple[str, int, int]] = []
+    for index in range(count):
+        _state, address, port, _remote, _remote_port, pid = _ROW.unpack_from(data, 4 + index * _ROW.size)
+        rows.append((socket.inet_ntoa(address), socket.ntohs(port & 0xFFFF), pid))
+    return rows
+
+
+def _held_by(rows: Sequence[tuple[str, int, int]], pid: int, port: int) -> bool:
+    """`pid` listens on `port` (127.0.0.1 or every address) and no other program does."""
+    holders = {owner for address, found, owner in rows if found == port and address in (_LOOPBACK, _EVERY_ADDRESS)}
+    return holders == {pid}
+
+
+def _windows_rows() -> list[tuple[str, int, int]] | None:
+    import ctypes
+    from ctypes import wintypes
+
+    function = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    function.argtypes = (
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.BOOL,
+        wintypes.ULONG,
+        ctypes.c_int,
+        wintypes.ULONG,
+    )
+    function.restype = wintypes.DWORD
+    size = wintypes.DWORD(0)
+    for _ in range(5):  # the table may grow between the two calls
+        buffer = ctypes.create_string_buffer(max(size.value, 1))
+        code = function(buffer, ctypes.byref(size), False, socket.AF_INET, _TCP_TABLE_OWNER_PID_LISTENER, 0)
+        if code == 0:
+            return _parse_tcp_table(buffer.raw[: size.value])
+        if code != _NO_SPACE:
+            return None
+    return None
+
+
+def _socket_held_by(net_tcp: str, inodes: set[str], port: int) -> bool:
+    """/proc/net/tcp: there is a listening socket on `port` (127.0.0.1 or every address) and each
+    one is among `inodes`."""
+    found = False
+    for line in net_tcp.splitlines()[1:]:
+        fields = line.split()
+        if len(fields) < 10 or fields[3] != "0A":  # listening
+            continue
+        address, _, local_port = fields[1].partition(":")
+        if address not in ("0100007F", "00000000") or int(local_port, 16) != port:
+            continue
+        found = True
+        if fields[9] not in inodes:
+            return False
+    return found
+
+
+def _linux_owns(pid: int, port: int) -> bool:
+    inodes: set[str] = set()
+    for entry in os.listdir(f"/proc/{pid}/fd"):
+        with contextlib.suppress(OSError):  # a file that closed meanwhile
+            target = os.readlink(f"/proc/{pid}/fd/{entry}")
+            if target.startswith("socket:["):
+                inodes.add(target[8:-1])
+    return _socket_held_by(Path("/proc/net/tcp").read_text(encoding="ascii"), inodes, port)
+
+
+def owns_port(pid: int, port: int) -> bool | None:
+    """Whether process `pid` is the only program listening on 127.0.0.1:`port`: True; something
+    else does (or nothing): False; the system couldn't say: None. Blocking: call it in a thread."""
+    try:
+        if sys.platform == "win32":
+            rows = _windows_rows()
+            return None if rows is None else _held_by(rows, pid, port)
+        return _linux_owns(pid, port)
+    except Exception as exc:  # the type only: this runs in a thread and must not raise
+        log.warning("Prowlarr's port couldn't be checked (%s)", type(exc).__name__)
+        return None
+
+
+def _is_this_pc(host: str) -> bool:
+    """`host` reaches this PC's own loopback (or the wildcard address, which a program bound to every
+    address answers): localhost, 127.0.0.0/8 in any spelling (127.1, a number, hex), ::1, ::, 0.0.0.0,
+    the IPv4-mapped forms, and this PC's own name."""
+    name = host.strip().strip("[]").rstrip(".").lower()
+    if not name:
+        return False
+    if name == "localhost" or name.endswith(".localhost") or name == socket.gethostname().lower():
+        return True
+    with contextlib.suppress(OSError):  # the old forms: 127.1, 2130706433, 0x7f.0.0.1
+        packed = socket.inet_aton(name)
+        return packed[0] == 127 or packed == bytes(4)
+    with contextlib.suppress(ValueError):
+        address = ipaddress.ip_address(name.partition("%")[0])
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        return address.is_loopback or address.is_unspecified
+    return False
+
+
+def reaches_port_here(url: str, port: int) -> bool | None:
+    """Whether `url` names `port` on this PC, however the address is spelled (None: it can't be read)."""
+    text = url.strip()
+    try:
+        parts = urlsplit(text if "://" in text else f"http://{text}")
+        host = parts.hostname
+        found = parts.port or {"https": 443}.get(parts.scheme.lower(), 80)
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return found == port and _is_this_pc(host)
+
+
+def _port_of(base_url: str) -> int:
+    """The port in a `http://127.0.0.1:port` address (0 when it has none)."""
+    try:
+        return urlsplit(base_url).port or 0
+    except ValueError:
+        return 0
+
+
 # -- a leftover from a crash (away from Windows) ----------------------------------------------
 
 
@@ -604,6 +752,7 @@ class BuiltInProwlarr:
         clock: Callable[[], float] = time.monotonic,
         free: Callable[[int], bool] = port_is_free,
         pick: Callable[[], int] = free_port,
+        owns: Callable[[int, int], bool | None] = owns_port,
         reap: Callable[[Path, Path], bool] = reap_leftover,
     ) -> None:
         """`ready` runs once Prowlarr answers (the automatic setup); `installed_config` is where
@@ -621,7 +770,11 @@ class BuiltInProwlarr:
         self._clock = clock
         self._free = free
         self._pick = pick
+        self._owns = owns
         self._reap = reap
+        self._verified = False  # the system said our process, and nothing else, holds the port
+        self._port = 0
+        self._avoid: int | None = None  # a port something else answered on: not that one again
         self._process: Process | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._waiter: asyncio.Task[None] | None = None
@@ -673,6 +826,20 @@ class BuiltInProwlarr:
 
     def status(self) -> BuiltInStatus:
         return BuiltInStatus(self._state, self._fraction, self._problem)
+
+    def trusts(self, url: str) -> bool:
+        """The API key may go to `url`. False for our own address until our process is seen to hold
+        its port (and again once it stops, or something else takes it); any other Prowlarr is the
+        person's own."""
+        if not url.strip():
+            return True  # nothing to send it to
+        mine = self.local()
+        if mine is None:
+            return True
+        reaches = reaches_port_here(url, _port_of(mine.base_url))
+        if reaches is None:  # an address that can't be read: no key
+            return False
+        return self._verified if reaches else True
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -736,6 +903,10 @@ class BuiltInProwlarr:
             if not await asyncio.to_thread(self._files.present):
                 return
         if self._process is not None:
+            if self._verified:  # still ours? (a program may have taken the port since)
+                process = self._process
+                if await asyncio.to_thread(self._owns, process.pid, self._port) is False:
+                    await self._port_taken()
             return  # running, or just ended: `_ended` says so
         if self._clock() < self._retry_at:
             return
@@ -764,7 +935,14 @@ class BuiltInProwlarr:
         data = self._files.data_dir
         try:
             before = self.local()
-            local = await asyncio.to_thread(prepare_config, data, free=self._free, pick=self._pick)
+            avoid = self._avoid
+
+            def free(port: int) -> bool:
+                return port != avoid and self._free(port)
+
+            local = await asyncio.to_thread(prepare_config, data, free=free, pick=self._pick)
+            self._avoid = None
+            self._port = _port_of(local.base_url)
             await self._follow_port(before, local)
             await asyncio.to_thread(self._reap, self._folder / PID_FILE, data)
             args = (str(program), f"-data={data}", "-nobrowser")
@@ -777,6 +955,7 @@ class BuiltInProwlarr:
                 self._pause_after_failure()
             return
         self._process = process
+        self._verified = False
         self._started_at = self._clock()
         self._job.add(process.pid)
         with contextlib.suppress(OSError):
@@ -805,6 +984,7 @@ class BuiltInProwlarr:
         if self._process is not process:
             return  # stopped on purpose
         self._process = None
+        self._verified = False
         if self._waiter is not None:
             self._waiter.cancel()
         (self._folder / PID_FILE).unlink(missing_ok=True)
@@ -829,12 +1009,25 @@ class BuiltInProwlarr:
         self._set("blocked", t(BLOCKED_TEXT))
 
     async def _await_ready(self, process: Process, local: LocalProwlarr) -> None:
-        """Ask /ping until it answers (a first start builds its database first)."""
+        """Ask /ping until it answers (a first start builds its database first), then until the system
+        says our process holds the port: only then it runs and the key may go there."""
         began = self._clock()
+        warned = False
         while process.returncode is None and not self._closed:
             if await self._answers(local.base_url):
+                held = await asyncio.to_thread(self._owns, process.pid, self._port)
                 if self._process is not process:
                     return
+                if held is False:  # a program that took the port first answers in its place
+                    await self._port_taken()
+                    return
+                if held is None:
+                    if not warned:
+                        log.warning("Prowlarr's port can't be checked: the key isn't sent")
+                        warned = True
+                    await self._sleep(SLOW_POLL_S if self._clock() - began > READY_SLOW_AFTER_S else READY_POLL_S)
+                    continue
+                self._verified = True
                 self._set("running")
                 self._publish()
                 log.info("Prowlarr answers")
@@ -849,6 +1042,15 @@ class BuiltInProwlarr:
             slow = self._clock() - began > READY_SLOW_AFTER_S
             await self._sleep(SLOW_POLL_S if slow else READY_POLL_S)
 
+    async def _port_taken(self) -> None:
+        """Something else holds Prowlarr's port: it is ended, and started again on another port."""
+        log.warning("Something else holds Prowlarr's port: starting it again on another port")
+        self._avoid = self._port
+        await self._stop_process()
+        self._pause_after_failure()
+        self._publish()
+        self.kick()
+
     async def _answers(self, base: str) -> bool:
         try:  # /ping needs no key, so none is sent
             reply = await self._http.get(
@@ -861,6 +1063,7 @@ class BuiltInProwlarr:
 
     async def _stop_process(self) -> None:
         process, self._process = self._process, None
+        self._verified = False
         for task in (self._waiter, self._watcher):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()

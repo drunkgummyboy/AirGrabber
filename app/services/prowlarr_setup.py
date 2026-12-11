@@ -199,6 +199,8 @@ class BuiltInSide(Protocol):
 
     def status(self) -> BuiltInStatus: ...
 
+    def trusts(self, url: str) -> bool: ...
+
     async def enable(self) -> None: ...
 
 
@@ -862,8 +864,12 @@ class ProwlarrSetupService:
     ) -> httpx.Response | None:
         """One request with the key in its header; None (logged) when nothing answered.
 
-        Redirects are not followed, so the key never travels anywhere but `base`.
+        Redirects are not followed, so the key never travels anywhere but `base`. Nor to AirGrabber's
+        own address while its process isn't confirmed to hold the port (BuiltInProwlarr.trusts).
         """
+        if self._builtin is not None and not self._builtin.trusts(base):
+            log.info("Prowlarr setup: %s not asked, its own Prowlarr isn't confirmed there yet", path)
+            return None
         try:
             return await self._http.request(
                 method,

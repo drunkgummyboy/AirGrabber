@@ -613,6 +613,12 @@ class TorrentSearchService:
             if isinstance(indexer, ProwlarrIndexer):
                 indexer.starting = starting
 
+    def prowlarr_trusts(self, trusts: Callable[[str], bool]) -> None:
+        """Tell the Prowlarr indexer which addresses may get the API key."""
+        for indexer in self._indexers:
+            if isinstance(indexer, ProwlarrIndexer):
+                indexer.trusts = trusts
+
     def _rest_left(self, indexer: BaseIndexer) -> float:
         """Seconds `indexer` still rests; 0 when it searches."""
         until = self._rest_until.get(indexer.name)

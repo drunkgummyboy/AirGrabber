@@ -8,13 +8,17 @@ import asyncio
 import hashlib
 import io
 import logging
+import os
+import socket
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
-from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -434,6 +438,10 @@ class ServiceCase(FilesCase):
         self.job = FakeJob()
         self.readied = 0
         self.ready_error: Exception | None = None
+        self.owner_of: Callable[[int, int], bool | None] = lambda _pid, _port: True  # our process holds it
+        self.checked: list[tuple[int, int]] = []
+        self.taken: set[int] = set()  # ports something else holds
+        self.next_ports: list[int] = []
         patch = mock.patch("app.power.on_battery", return_value=False)
         self.battery = patch.start()
         self.addCleanup(patch.stop)
@@ -456,6 +464,20 @@ class ServiceCase(FilesCase):
     async def nap(self, _seconds: float) -> None:
         await asyncio.sleep(0)
 
+    def owns(self, pid: int, port: int) -> bool | None:
+        self.checked.append((pid, port))
+        return self.owner_of(pid, port)
+
+    def pick(self) -> int:
+        return self.next_ports.pop(0) if self.next_ports else 51234
+
+    async def until(self, done: Callable[[], bool]) -> None:
+        for _ in range(200):
+            if done():
+                return
+            await asyncio.sleep(0.005)
+        self.fail("it didn't come to that")
+
     def make(self, files: ProwlarrFiles | None = None, **settings: Any) -> BuiltInProwlarr:
         return BuiltInProwlarr(
             self.paths,
@@ -468,8 +490,9 @@ class ServiceCase(FilesCase):
             job=self.job,
             sleep=self.nap,
             clock=self.clock,
-            free=lambda _port: True,
-            pick=lambda: 51234,
+            free=lambda port: port not in self.taken,
+            pick=self.pick,
+            owns=self.owns,
             reap=lambda _pidfile, _data: False,
         )
 
@@ -681,6 +704,146 @@ class RestartTests(ServiceCase):
         self.assertEqual(self.service.status().state, "running")
 
 
+class SomethingElseOnThePortTests(ServiceCase):
+    """The API key only goes to our own Prowlarr: a program that took the port first (or later) never
+    gets it, and nothing is sent to an address until our process is seen to hold it."""
+
+    async def test_the_key_is_trusted_only_once_our_process_holds_the_port(self) -> None:
+        self.assertTrue(self.service.trusts("http://127.0.0.1:51234"))  # nothing of ours yet
+        self.owner_of = lambda _pid, _port: None
+        await self.service._reconcile()
+        await self.until(lambda: len(self.checked) > 1)
+        local = self.service.local()
+        assert local is not None
+        self.assertFalse(self.service.trusts(local.base_url))  # can't tell: no
+        self.assertFalse(self.service.trusts(local.base_url + "/"))
+        self.assertTrue(self.service.trusts("http://192.168.1.9:9696"))  # a Prowlarr that isn't ours
+        self.assertEqual(self.readied, 0)
+        self.owner_of = lambda _pid, _port: True
+        await self.until(lambda: self.service.status().state == "running")
+        self.assertTrue(self.service.trusts(local.base_url))
+        self.assertEqual(self.checked[-1], (self.processes[0].pid, 51234))
+        self.assertEqual(self.readied, 1)
+
+    async def test_every_spelling_of_this_pc_on_its_port_is_the_same_address(self) -> None:
+        self.owner_of = lambda _pid, _port: None
+        await self.service._reconcile()
+        await self.until(lambda: len(self.checked) > 1)
+        local = self.service.local()
+        assert local is not None
+        port = int(local.base_url.rsplit(":", 1)[1])
+        this_pc = socket.gethostname()
+        ours = [
+            f"http://localhost:{port}",
+            f"HTTP://LOCALHOST.:{port}/",
+            f"localhost:{port}",
+            f"http://127.0.0.1:{port}/prowlarr",
+            f"http://127.1:{port}",
+            f"http://127.0.0.2:{port}",
+            f"http://2130706433:{port}",
+            f"http://0x7f.0.0.1:{port}",
+            f"http://0.0.0.0:{port}",
+            f"http://[::1]:{port}",
+            f"http://[::]:{port}",
+            f"http://[::ffff:127.0.0.1]:{port}",
+            f"http://user:pass@127.0.0.1:{port}",
+            f"http://{this_pc}:{port}",
+            f"http://app.localhost:{port}",
+        ]
+        for url in ours:
+            self.assertFalse(self.service.trusts(url), url)
+        theirs = [
+            f"http://localhost:{port + 1}",  # another port is another program
+            f"http://192.168.1.9:{port}",  # another PC
+            f"http://prowlarr.example.test:{port}",
+            "http://localhost:9696",
+            "",
+        ]
+        for url in theirs:
+            self.assertTrue(self.service.trusts(url), url)
+        self.assertFalse(self.service.trusts(f"http://127.0.0.1:{port}x"))  # can't be read: no key
+        self.assertFalse(self.service.trusts("http://[::1"))
+
+    async def test_a_program_that_answers_in_its_place_is_left_and_another_port_used(self) -> None:
+        self.next_ports = [51234, 52000]
+        self.owner_of = lambda _pid, port: port != 51234  # a squatter holds the first one
+        with self.assertLogs(LOGGER, level=logging.DEBUG) as logged:
+            await self.service._reconcile()
+            await self.until(lambda: self.processes[0].terminated)
+            await self.settle()
+            self.assertEqual((self.readied, self.service.status().state), (0, "failed"))
+            self.assertFalse(self.service.trusts("http://127.0.0.1:51234"))
+            self.taken.add(51234)  # what the system would say now
+            self.clock.now = self.service._retry_at + 0.1
+            await self.service._reconcile()
+            await self.until(lambda: self.service.status().state == "running")
+        local = self.service.local()
+        assert local is not None
+        self.assertEqual(local.base_url, "http://127.0.0.1:52000")
+        self.assertTrue(self.service.trusts(local.base_url))
+        self.assertEqual(self.readied, 1)
+        text = "\n".join(record.getMessage() for record in logged.records)
+        self.assertIn("another port", text)
+        for secret in (local.api_key, "127.0.0.1", "51234", "52000", self.tmp.name):
+            self.assertNotIn(secret, text)
+
+    async def test_a_program_that_takes_the_port_later_ends_it_too(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        local = self.service.local()
+        assert local is not None
+        self.owner_of = lambda _pid, _port: False
+        await self.service._reconcile()
+        self.assertTrue(self.processes[0].terminated)
+        self.assertEqual(self.service.status().state, "failed")
+        self.assertFalse(self.service.trusts(local.base_url))
+        self.assertEqual(self.readied, 1)  # not set up again with it
+
+    async def test_a_check_that_cannot_be_made_later_keeps_what_was_known(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        local = self.service.local()
+        assert local is not None
+        self.owner_of = lambda _pid, _port: None
+        await self.service._reconcile()
+        self.assertEqual(self.service.status().state, "running")
+        self.assertTrue(self.service.trusts(local.base_url))
+
+    async def test_it_is_not_trusted_after_it_stopped_or_crashed(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        local = self.service.local()
+        assert local is not None
+        self.processes[0].finish(1)
+        await self.settle()
+        self.assertFalse(self.service.trusts(local.base_url))  # the port is anybody's now
+        await self.service.aclose()
+        self.assertFalse(self.service.trusts(local.base_url))
+
+    async def test_searches_leave_its_own_prowlarr_out_until_it_is_confirmed(self) -> None:
+        from app.services import Services
+
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        local = self.service.local()
+        assert local is not None
+        away = SimpleNamespace(builtin_prowlarr=self.service, settings=self.settings)
+        for url, expected in ((local.base_url, False), ("http://192.168.1.9:9696", False), ("", False)):
+            await self.configure(prowlarr_url=url)
+            self.assertIs(Services._builtin_prowlarr_starting(away), expected)  # type: ignore[arg-type]
+        await self.configure(prowlarr_url=local.base_url)
+        self.processes[0].finish(1)
+        await self.settle()
+        self.assertIs(Services._builtin_prowlarr_starting(away), True)  # type: ignore[arg-type]
+
+    async def test_the_probe_never_carries_the_key(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        asked = [request for request in self.github.requests if request.url.path == "/ping"]
+        self.assertTrue(asked)
+        self.assertTrue(all("x-api-key" not in request.headers for request in asked))
+
+
 class FetchTests(ServiceCase):
     async def test_a_failed_fetch_is_tried_again_in_an_hour(self) -> None:
         self.github.data = b"something else"
@@ -750,6 +913,63 @@ class LogTests(ServiceCase):
         text = "\n".join(record.getMessage() for record in logged.records)
         for secret in (local.api_key, local.base_url, "127.0.0.1", self.tmp.name, "51234"):
             self.assertNotIn(secret, text)
+
+
+def tcp_row(address: bytes, port: int, pid: int) -> bytes:
+    """One MIB_TCPROW_OWNER_PID: state, local address, local port (network order), remote address, port, pid."""
+    return struct.pack("<I4sIIII", 2, address, socket.htons(port), 0, 0, pid)
+
+
+def tcp_table(*rows: bytes) -> bytes:
+    return struct.pack("<I", len(rows)) + b"".join(rows)
+
+
+LOOPBACK = bytes([127, 0, 0, 1])
+EVERYWHERE = bytes(4)
+OUTSIDE = bytes([192, 168, 1, 5])
+
+
+class WhoHoldsThePortTests(unittest.TestCase):
+    """Whether Prowlarr's own process holds the port its address names (and nothing else does)."""
+
+    def test_the_windows_table_is_read(self) -> None:
+        table = tcp_table(tcp_row(LOOPBACK, 51234, 4242), tcp_row(EVERYWHERE, 80, 4))
+        self.assertEqual(module._parse_tcp_table(table), [("127.0.0.1", 51234, 4242), ("0.0.0.0", 80, 4)])
+        self.assertEqual(module._parse_tcp_table(b""), [])
+        self.assertEqual(module._parse_tcp_table(tcp_table(tcp_row(LOOPBACK, 1, 1))[:-3]), [])  # cut short
+
+    def test_ours_alone_is_ours(self) -> None:
+        rows = [("127.0.0.1", 51234, 4242), ("0.0.0.0", 80, 4)]
+        self.assertIs(module._held_by(rows, 4242, 51234), True)
+        self.assertIs(module._held_by(rows, 4243, 51234), False)  # someone else's
+        self.assertIs(module._held_by(rows, 4242, 51235), False)  # nobody listens there
+        # Anything else on the same port, even on every address, is a reason to say no.
+        both = [*rows, ("0.0.0.0", 51234, 999)]
+        self.assertIs(module._held_by(both, 4242, 51234), False)
+        elsewhere = [*rows, ("192.168.1.5", 51234, 999)]  # another address can't take its connections
+        self.assertIs(module._held_by(elsewhere, 4242, 51234), True)
+
+    def test_linux_looks_at_the_socket_files(self) -> None:
+        net = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:C822 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7001 1 0\n"
+            "   1: 00000000:0050 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 7002 1 0\n"
+            "   2: 0100007F:C822 0100007F:9999 01 00000000:00000000 00:00000000 00000000  1000        0 7003 1 0\n"
+        )
+        mine = {"7001"}
+        self.assertIs(module._socket_held_by(net, mine, 0xC822), True)
+        self.assertIs(module._socket_held_by(net, {"7009"}, 0xC822), False)
+        self.assertIs(module._socket_held_by(net, mine, 80), False)  # 7002 isn't in its files
+        self.assertIs(module._socket_held_by(net, mine, 9999), False)  # nothing listens there
+
+    def test_a_real_listener_is_found_through_the_system(self) -> None:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            port = listener.getsockname()[1]
+            self.assertIs(module.owns_port(os.getpid(), port), True)
+            self.assertIs(module.owns_port(os.getpid() + 7919, port), False)
+        self.assertIs(module.owns_port(os.getpid(), port), False)  # closed again
 
 
 class StoreChoiceTests(unittest.IsolatedAsyncioTestCase):
