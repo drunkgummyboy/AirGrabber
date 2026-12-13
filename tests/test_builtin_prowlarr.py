@@ -277,8 +277,11 @@ class ConfigTests(unittest.TestCase):
         local = prepare_config(self.data)
         values = self.values()
         self.assertEqual(values["BindAddress"], "127.0.0.1")
-        self.assertEqual(values["AuthenticationMethod"], "None")
+        # Prowlarr's own page opens a window nobody can close while the method is "None": External
+        # is its "someone else does the sign-in" (no sign-in of its own, as for None).
+        self.assertEqual(values["AuthenticationMethod"], "External")
         self.assertEqual(values["AuthenticationRequired"], "DisabledForLocalAddresses")
+        self.assertEqual(values["AllowedHosts"], "127.0.0.1")  # host names it answers to: this one
         self.assertEqual(values["UpdateMechanism"], "External")
         self.assertEqual(values["UpdateAutomatically"], "False")
         self.assertEqual(values["AnalyticsEnabled"], "False")
@@ -311,10 +314,28 @@ class ConfigTests(unittest.TestCase):
         prepare_config(self.data)
         values = self.values()
         self.assertEqual(values["Theme"], "dark")
-        self.assertEqual(values["AuthenticationMethod"], "None")
+        self.assertEqual(values["AuthenticationMethod"], "External")
         self.assertEqual(values["UrlBase"], "")
         self.assertEqual(values["BindAddress"], "127.0.0.1")
         self.assertRegex(values["ApiKey"], r"^[0-9a-f]{32}$")
+
+    def test_a_config_from_an_earlier_start_gets_a_valid_method(self) -> None:
+        self.data.mkdir(parents=True)
+        (self.data / "config.xml").write_text(
+            "<Config><AuthenticationMethod>None</AuthenticationMethod>"
+            "<AuthenticationRequired>DisabledForLocalAddresses</AuthenticationRequired></Config>",
+            encoding="utf-8",
+        )
+        prepare_config(self.data)
+        self.assertEqual(self.values()["AuthenticationMethod"], "External")
+
+    def test_allowed_hosts_the_person_set_stay(self) -> None:
+        self.data.mkdir(parents=True)
+        (self.data / "config.xml").write_text(
+            "<Config><AllowedHosts>nas.example.test</AllowedHosts></Config>", encoding="utf-8"
+        )
+        prepare_config(self.data)
+        self.assertEqual(self.values()["AllowedHosts"], "nas.example.test")
 
     def test_a_config_that_cannot_be_read_is_made_again(self) -> None:
         self.data.mkdir(parents=True)
@@ -438,6 +459,10 @@ class ServiceCase(FilesCase):
         self.job = FakeJob()
         self.readied = 0
         self.ready_error: Exception | None = None
+        self.ready_answers: list[bool | None] = []  # what each call says: False = unfinished, try again
+        self.naps: list[float] = []
+        self.hold_long = False  # a pause of a minute or more waits until the test lets it go
+        self.let_go = asyncio.Event()
         self.owner_of: Callable[[int, int], bool | None] = lambda _pid, _port: True  # our process holds it
         self.checked: list[tuple[int, int]] = []
         self.taken: set[int] = set()  # ports something else holds
@@ -456,12 +481,18 @@ class ServiceCase(FilesCase):
         self.processes.append(process)
         return process
 
-    async def ready(self) -> None:
+    async def ready(self) -> bool | None:
         self.readied += 1
         if self.ready_error is not None:
             raise self.ready_error
+        return self.ready_answers.pop(0) if self.ready_answers else None
 
-    async def nap(self, _seconds: float) -> None:
+    async def nap(self, seconds: float) -> None:
+        self.naps.append(seconds)
+        if self.hold_long and seconds >= 60:
+            await self.let_go.wait()
+            self.let_go.clear()
+            return
         await asyncio.sleep(0)
 
     def owns(self, pid: int, port: int) -> bool | None:
@@ -553,6 +584,7 @@ class ServiceTests(ServiceCase):
         self.assertEqual(self.readied, 1)
 
     async def test_a_setup_that_fails_does_not_stop_it(self) -> None:
+        self.hold_long = True  # its next try is a minute away, not at once
         self.ready_error = RuntimeError("boom")
         await self.service._reconcile()
         await self.settle()
@@ -857,6 +889,138 @@ class SomethingElseOnThePortTests(ServiceCase):
         asked = [request for request in self.github.requests if request.url.path == "/ping"]
         self.assertTrue(asked)
         self.assertTrue(all("x-api-key" not in request.headers for request in asked))
+
+
+class SetupRetryTests(ServiceCase):
+    """A setup that isn't finished when Prowlarr first answers (its site list isn't downloaded yet) is
+    tried again while Prowlarr runs: after 1 min, 5 min, then hourly; never by waiting for a launch."""
+
+    def waits(self) -> list[float]:
+        return [seconds for seconds in self.naps if seconds >= 60]
+
+    async def test_an_unfinished_setup_is_tried_again_after_growing_pauses(self) -> None:
+        self.ready_answers = [False, False, False, False, True]
+        await self.service._reconcile()
+        await self.until(lambda: self.readied == 5)
+        await self.settle()
+        self.assertEqual(self.waits(), [60.0, 300.0, 3600.0, 3600.0])
+        self.assertEqual(self.readied, 5)  # done: no more
+        self.assertEqual(self.service.status().state, "running")
+
+    async def test_a_finished_setup_is_not_asked_again(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.readied == 1)
+        await self.settle()
+        self.assertEqual((self.readied, self.waits()), (1, []))
+        self.ready_answers = [None]  # "nothing to say" counts as done too
+        self.assertEqual(self.readied, 1)
+
+    async def test_a_setup_that_fails_is_tried_again_too(self) -> None:
+        self.hold_long = True
+        self.ready_error = RuntimeError("boom")
+        await self.service._reconcile()
+        await self.until(lambda: self.waits() == [60.0])
+        self.assertEqual(self.readied, 1)
+        self.let_go.set()
+        await self.until(lambda: self.waits() == [60.0, 300.0])
+        self.ready_error = None
+        self.let_go.set()
+        await self.until(lambda: self.readied == 3)
+        await self.settle()
+        self.assertEqual(self.waits(), [60.0, 300.0])  # done
+        self.assertEqual(self.service.status().state, "running")
+
+    async def test_it_stops_when_prowlarr_stops(self) -> None:
+        self.hold_long = True
+        self.ready_answers = [False] * 50
+        await self.service._reconcile()
+        await self.until(lambda: self.waits() == [60.0])
+        self.processes[0].finish(1)
+        await self.settle()
+        self.let_go.set()
+        await self.settle()
+        self.assertEqual(self.readied, 1)  # not for a Prowlarr that is gone
+
+    async def test_it_stops_when_closing(self) -> None:
+        self.hold_long = True
+        self.ready_answers = [False] * 50
+        await self.service._reconcile()
+        await self.until(lambda: self.waits() == [60.0])
+        await self.service.aclose()
+        self.let_go.set()
+        await self.settle()
+        self.assertEqual(self.readied, 1)
+
+    async def test_a_restarted_prowlarr_runs_the_setup_again(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.readied == 1)
+        self.processes[0].finish(1)
+        await self.settle()
+        self.clock.now = self.service._retry_at + 0.1
+        await self.service._reconcile()
+        await self.until(lambda: self.readied == 2)
+
+
+class ConfirmedLogTests(ServiceCase):
+    async def test_the_log_says_when_its_own_address_is_confirmed_and_when_not(self) -> None:
+        with self.assertLogs(LOGGER, level=logging.INFO) as logged:
+            await self.service._reconcile()
+            await self.until(lambda: self.service.status().state == "running")
+            self.owner_of = lambda _pid, _port: False
+            await self.service._reconcile()
+        lines = [record.getMessage() for record in logged.records]
+        confirmed = [line for line in lines if "confirmed" in line]
+        self.assertEqual(
+            confirmed,
+            ["Prowlarr's own address is confirmed: the API key may go there",
+             "Prowlarr's own address isn't confirmed any more: something else holds its port"],
+        )
+        local = self.service.local()
+        assert local is not None
+        text = "\n".join(lines)
+        for secret in (local.api_key, "127.0.0.1", "51234", self.tmp.name):
+            self.assertNotIn(secret, text)
+
+    async def test_an_address_in_another_spelling_is_said_once(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        with self.assertLogs(LOGGER, level=logging.INFO) as logged:
+            for _ in range(3):
+                self.assertFalse(self.service.trusts("http://localhost:51234"))
+        lines = [record.getMessage() for record in logged.records]
+        self.assertEqual(lines, ["Prowlarr: only the address AirGrabber wrote gets the API key"])
+
+    async def test_a_crash_is_said_too(self) -> None:
+        await self.service._reconcile()
+        await self.until(lambda: self.service.status().state == "running")
+        with self.assertLogs(LOGGER, level=logging.INFO) as logged:
+            self.processes[0].finish(1)
+            await self.settle()
+        text = "\n".join(record.getMessage() for record in logged.records)
+        self.assertIn("isn't confirmed any more: Prowlarr stopped", text)
+
+
+class ReadyHookTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_setup_hook_says_whether_it_is_finished(self) -> None:
+        from app.models import ProwlarrSetupResult
+        from app.services import Services
+
+        for result, expected in (
+            (ProwlarrSetupResult(connected=True), True),
+            (ProwlarrSetupResult(added=("Knaben",), unfinished=True), False),
+            (ProwlarrSetupResult(unfinished=True), False),
+        ):
+            posted: list[ProwlarrSetupResult] = []
+
+            async def run(result: ProwlarrSetupResult = result) -> ProwlarrSetupResult:
+                return result
+
+            away = SimpleNamespace(
+                prowlarr_setup=SimpleNamespace(run=run),
+                notices=SimpleNamespace(post_prowlarr_setup=posted.append),
+            )
+            self.assertIs(await Services._builtin_prowlarr_ready(away), expected)  # type: ignore[arg-type]
+            self.assertEqual(posted, [result])
 
 
 class FetchTests(ServiceCase):

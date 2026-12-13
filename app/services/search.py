@@ -606,12 +606,27 @@ class TorrentSearchService:
         # In memory only, by indexer name: failures in a row, and when a rest ends.
         self._failures: dict[str, int] = {}
         self._rest_until: dict[str, float] = {}
+        self._waiting: dict[str, bool] = {}  # by name: left out because its own Prowlarr isn't confirmed
 
     def prowlarr_starting(self, starting: Callable[[], bool]) -> None:
         """Tell the Prowlarr indexer how to know AirGrabber's own Prowlarr is still starting."""
         for indexer in self._indexers:
             if isinstance(indexer, ProwlarrIndexer):
                 indexer.starting = starting
+
+    def _note_waiting(self, indexer: BaseIndexer, request: SearchRequest) -> None:
+        """Say in the log, once per change, that AirGrabber's own Prowlarr is left out of searches
+        (not confirmed yet) and when it is searched again."""
+        if not isinstance(indexer, ProwlarrIndexer) or not indexer.supports(request):
+            return
+        waiting = indexer.starting()
+        if self._waiting.get(indexer.name, False) == waiting:
+            return
+        self._waiting[indexer.name] = waiting
+        if waiting:
+            log.info("%s is left out of searches until its own Prowlarr is confirmed", indexer.label)
+        else:
+            log.info("%s is searched again", indexer.label)
 
     def prowlarr_trusts(self, trusts: Callable[[str], bool]) -> None:
         """Tell the Prowlarr indexer which addresses may get the API key."""
@@ -681,6 +696,7 @@ class TorrentSearchService:
         tasks: dict[asyncio.Task[_Outcome], int] = {}  # running search -> indexer position
         try:
             for index, indexer in enumerate(self._indexers):
+                self._note_waiting(indexer, request)
                 reason = _skip_reason(indexer, request, settings)
                 resting = False
                 if reason is None and (left := self._rest_left(indexer)):
@@ -751,6 +767,7 @@ class TorrentSearchService:
                 failure = t("unexpected error")
         else:
             self._answered(indexer)
+            log.debug("%s answered: %d releases", indexer.label, len(releases))
             state = IndexerState.FOUND if releases else IndexerState.EMPTY
             return status.model_copy(update={"state": state, "count": len(releases)}), releases
         return status.model_copy(update={"state": IndexerState.FAILED, "message": failure}), []

@@ -162,13 +162,19 @@ class TMDBClient:
 
     async def tv_premieres(self, start: date, end: date) -> list[DiscoverShow]:
         """English-language shows first airing between `start` and `end`, most popular first."""
-        params = {
-            "sort_by": "popularity.desc",
-            "with_original_language": "en",
-            "first_air_date.gte": start.isoformat(),
-            "first_air_date.lte": end.isoformat(),
-        }
-        return await self._list("/discover/tv", params, _discover_show)
+        return await self._list("/discover/tv", _premiere_params(start, end), _discover_show)
+
+    async def trending_tv_page(self, page: int) -> ResultPage[DiscoverShow]:
+        """Page `page` of `trending_tv`'s list (a shelf filled up after hidden shows)."""
+        return await self._page("/trending/tv/week", {}, _discover_show, page)
+
+    async def tv_on_the_air_page(self, page: int) -> ResultPage[DiscoverShow]:
+        return await self._page("/tv/on_the_air", {}, _discover_show, page)
+
+    async def tv_premieres_page(
+        self, start: date, end: date, page: int
+    ) -> ResultPage[DiscoverShow]:
+        return await self._page("/discover/tv", _premiere_params(start, end), _discover_show, page)
 
     async def trending_movies(self) -> list[Movie]:
         """This week's trending films (first page, at most 20)."""
@@ -654,6 +660,15 @@ def _logged(path: str) -> str:
 
 def _movie(raw: object) -> Movie:
     return TMDBMovieItem.model_validate(raw).to_movie()
+
+
+def _premiere_params(start: date, end: date) -> dict[str, str]:
+    return {
+        "sort_by": "popularity.desc",
+        "with_original_language": "en",
+        "first_air_date.gte": start.isoformat(),
+        "first_air_date.lte": end.isoformat(),
+    }
 
 
 def _discover_show(raw: object) -> DiscoverShow:

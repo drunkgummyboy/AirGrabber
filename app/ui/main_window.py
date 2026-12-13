@@ -186,6 +186,7 @@ _OFF_PAGE_SETTINGS = frozenset(
         "prowlarr_url",
         "prowlarr_api_key",
         "prowlarr_seeded_url",
+        "prowlarr_seeded_set",
         "prowlarr_builtin",
         "remote_kind",
         "remote_url",

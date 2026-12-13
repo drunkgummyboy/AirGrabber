@@ -41,6 +41,7 @@ from app.models import (
 )
 from app.models.person import Person, PersonMatch
 from app.models.plex import PlexFilms, PlexShows
+from app.services.discover_hide import Hidden
 from app.services.library import LibraryService
 from app.services.release_dates import ReleaseDates
 from app.services.tmdb import (
@@ -60,6 +61,11 @@ T = TypeVar("T")
 Clock = Callable[[], datetime]
 
 DASHBOARD_TTL = timedelta(minutes=30)
+# How far a list is followed past its first pages to fill a shelf that hidden titles left short
+# (app/services/discover_hide.py): series shelves by this many pages, the digital shelves by
+# this many rounds of DIGITAL_PAGES.
+TOP_UP_PAGES = 3
+DIGITAL_TOP_UPS = 2
 DETAILS_TTL = timedelta(hours=24)
 DETAILS_KEPT = 2000  # per kind of details: the oldest stored go first (the phone's search feeds them)
 SHELF_SIZE = 18
@@ -214,6 +220,7 @@ class _Shelves(Generic[T]):
     lists: Mapping[str, tuple[T, ...]]
     stored_at: datetime
     listing: int = 0  # the movie dashboard's: its See more state (`_MoviePaging`)
+    hidden: Hidden = Hidden()  # what was left out: another choice fetches again
 
 
 @dataclass(slots=True)
@@ -227,6 +234,18 @@ class _MoviePaging:
     spare: Mapping[str, tuple[Movie, ...]] = field(default_factory=dict)
     goes_on: frozenset[str] = frozenset()
     pages: dict[tuple[str, int], tuple[tuple[Movie, ...], bool]] = field(default_factory=dict)
+    # The last TMDB page each shelf's films came from: the dashboard's, and each See more page's
+    # (more than usual when hidden titles made it go further).
+    used: Mapping[str, int] = field(default_factory=dict)
+    reached: dict[tuple[str, int], int] = field(default_factory=dict)
+
+    def first_page(self, shelf: str, page: int) -> int:
+        """The TMDB page See more's page `page` starts at."""
+        step = 1 if shelf == "trending" else DIGITAL_PAGES
+        before = self.reached.get((shelf, page - 1))
+        if before is None:
+            before = self.used.get(shelf, step) + (page - 2) * step
+        return before + 1
 
     @property
     def more(self) -> frozenset[str]:
@@ -335,9 +354,12 @@ class DiscoveryService:
         *,
         clock: Clock = _utc_now,
         release_dates: Path | None = None,
+        hidden: Callable[[], Hidden] = Hidden,
     ) -> None:
         """`release_dates`: the file the digital shelves' dates are kept in across starts
-        (app/services/release_dates.py); None keeps them for this run only."""
+        (app/services/release_dates.py); None keeps them for this run only. `hidden`: what the
+        lists leave out (app/services/discover_hide.py), asked on every call."""
+        self._hidden = hidden
         self._tmdb = tmdb
         self._tvmaze = tvmaze
         self._library = library
@@ -402,18 +424,28 @@ class DiscoveryService:
         complete one). See `_load_shelves` for errors.
         """
         today = self._today()
-        lists = None if force else self._fresh(self._tv_shelves, today)
+        hidden = self._hidden()
+        lists = None if force else self._fresh(self._tv_shelves, today, hidden)
         failed: tuple[str, ...] = ()
         if lists is None:
             generation = self._generation
+            end = today + PREMIERES_AHEAD
             fetchers: dict[str, Callable[[], Awaitable[list[DiscoverShow]]]] = {
-                "trending": self._tmdb.trending_tv,
-                "on_air": self._tmdb.tv_on_the_air,
-                "premieres": lambda: self._tmdb.tv_premieres(today, today + PREMIERES_AHEAD),
+                "trending": lambda: self._shown_shows(
+                    hidden, self._tmdb.trending_tv, self._tmdb.trending_tv_page
+                ),
+                "on_air": lambda: self._shown_shows(
+                    hidden, self._tmdb.tv_on_the_air, self._tmdb.tv_on_the_air_page
+                ),
+                "premieres": lambda: self._shown_shows(
+                    hidden,
+                    lambda: self._tmdb.tv_premieres(today, end),
+                    lambda page: self._tmdb.tv_premieres_page(today, end, page),
+                ),
             }
             lists, failed = await self._load_shelves("TV", fetchers)
             if not failed and generation == self._generation:
-                self._tv_shelves = _Shelves(today, lists, self._clock())
+                self._tv_shelves = _Shelves(today, lists, self._clock(), hidden=hidden)
         is_tracked = await self.tracked_matcher(profile_id)
         shelves = {
             name: tuple(DiscoverShowEntry(show=show, is_tracked=is_tracked(show)) for show in shows)
@@ -429,6 +461,34 @@ class DiscoveryService:
             failed=failed,
         )
 
+    async def _shown_shows(
+        self,
+        hidden: Hidden,
+        first: Callable[[], Awaitable[list[DiscoverShow]]],
+        further: Callable[[int], Awaitable[ResultPage[DiscoverShow]]],
+    ) -> list[DiscoverShow]:
+        """A series shelf's shows without the hidden ones; when that leaves it short, the list's
+        next pages fill it (at most TOP_UP_PAGES). A further page that fails only ends that."""
+        if not hidden:
+            return await first()
+        start = await further(1)  # the same request, and it says whether the list goes on
+        shown = [show for show in start.items if not hidden.show(show)]
+        if len(shown) == len(start.items) or start.is_last:
+            return shown
+        seen = {show.id for show in start.items}
+        for number in range(2, 2 + TOP_UP_PAGES):
+            if len(shown) >= SHELF_SIZE:
+                break
+            page = await _optional_call(further(number), MediaType.TV, "further page")
+            if page is None:
+                break
+            new = [show for show in page.items if show.id not in seen]
+            seen.update(show.id for show in new)
+            shown.extend(show for show in new if not hidden.show(show))
+            if page.is_last or not new:
+                break
+        return shown
+
     async def _because(
         self, profile_id: int, is_tracked: Callable[[DiscoverShow], bool]
     ) -> tuple[str, tuple[DiscoverShowEntry, ...]]:
@@ -442,6 +502,7 @@ class DiscoveryService:
         if not entries:
             return "", ()
         start = self._today().toordinal() % len(entries)
+        hidden = self._hidden()
         for entry in entries[start:] + entries[:start]:
             try:
                 tmdb_id = await self._tmdb_id_of(entry.show)
@@ -454,7 +515,7 @@ class DiscoveryService:
             shown = tuple(
                 DiscoverShowEntry(show=show, is_tracked=False)
                 for show in picks
-                if not is_tracked(show)
+                if not is_tracked(show) and not hidden.show(show)
             )[:SHELF_SIZE]
             if shown:
                 return entry.show.name, shown
@@ -495,16 +556,17 @@ class DiscoveryService:
         `more_movies` goes on from (the cached lists' own, also after a newer fetch).
         """
         today = self._today()
+        hidden = self._hidden()
         cached = self._movie_shelves
-        lists = None if force else self._fresh(cached, today)
+        lists = None if force else self._fresh(cached, today, hidden)
         listing = cached.listing if lists is not None and cached is not None else 0
         failed: tuple[str, ...] = ()
         if lists is None:
             generation = self._generation
-            fetched: dict[str, tuple[list[Movie], bool]] = {}
+            fetched: dict[str, tuple[list[Movie], bool, int]] = {}
 
             def shelf(
-                name: str, fetch: Callable[[], Awaitable[tuple[list[Movie], bool]]]
+                name: str, fetch: Callable[[], Awaitable[tuple[list[Movie], bool, int]]]
             ) -> Callable[[], Awaitable[list[Movie]]]:
                 async def run() -> list[Movie]:
                     fetched[name] = await fetch()
@@ -515,12 +577,16 @@ class DiscoveryService:
             fetchers: dict[str, Callable[[], Awaitable[list[Movie]]]] = {
                 "just_dropped": shelf(
                     "just_dropped",
-                    lambda: self._first_digital_releases(*self._window("just_dropped", today)),
+                    lambda: self._first_digital_releases(
+                        *self._window("just_dropped", today), hidden
+                    ),
                 ),
-                "trending": shelf("trending", self._trending_first),
+                "trending": shelf("trending", lambda: self._trending_first(hidden)),
                 "upcoming": shelf(
                     "upcoming",
-                    lambda: self._first_digital_releases(*self._window("upcoming", today)),
+                    lambda: self._first_digital_releases(
+                        *self._window("upcoming", today), hidden
+                    ),
                 ),
             }
             lists, failed = await self._load_shelves("Movie", fetchers)
@@ -530,11 +596,12 @@ class DiscoveryService:
                 today,
                 spare={name: tuple(fetched[name][0][SHELF_SIZE:]) for name in lists},
                 goes_on=frozenset(name for name in lists if fetched[name][1]),
+                used={name: fetched[name][2] for name in lists},
             )
             if generation == self._generation:
                 self._keep_paging(listing, paging)
                 if not failed:
-                    self._movie_shelves = _Shelves(today, lists, self._clock(), listing)
+                    self._movie_shelves = _Shelves(today, lists, self._clock(), listing, hidden)
         paging_of = self._movie_pagings.get(listing)
         on_shelves = {movie.id for movies in lists.values() for movie in movies}
         in_plex, in_folders = await self._films_had(on_shelves | set(also))
@@ -579,6 +646,7 @@ class DiscoveryService:
         if paging is None:  # not kept (or cleared): today's windows, nothing beyond 18
             paging = _MoviePaging(self._today(), goes_on=frozenset(MOVIE_SHELVES))
             self._keep_paging(listing, paging)
+        hidden = self._hidden()
         found = paging.pages.get((shelf, page))
         if found is None:
             generation = self._generation
@@ -586,14 +654,25 @@ class DiscoveryService:
             if page == 2 and shelf not in paging.goes_on:
                 films: list[Movie] = []
                 goes_on = False  # TMDB's list ended with the dashboard's pages: the spare only
+                used = 0
             else:
-                films, goes_on = await self._next_films(shelf, page, paging.day)
+                first = paging.first_page(shelf, page)
+                films, goes_on, used = await self._next_films(shelf, first, paging.day, hidden)
             found = ((*spare, *films), goes_on)
             if generation == self._generation and self._movie_pagings.get(listing) is paging:
                 paging.pages[(shelf, page)] = found
+                if used:
+                    paging.reached[(shelf, page)] = used
         movies, goes_on = found
+        # The choice may have changed since these were fetched.
+        movies = tuple(movie for movie in movies if not hidden.film(movie))
         in_plex, in_folders = await self._films_had(movie.id for movie in movies)
         return MoviePage(movies=movies, more=goes_on, in_plex=in_plex, in_folders=in_folders)
+
+    def left_out(self, movie: Movie) -> bool:
+        """Whether Settings leaves this film out now (the Movies page's cards that See more
+        added before the choice changed)."""
+        return self._hidden().film(movie)
 
     async def _films_had(self, ids: Iterable[int]) -> tuple[frozenset[int], frozenset[int]]:
         """Of the films `ids`, the ones had: (the main source's, beside Plex the folders' own)."""
@@ -608,55 +687,120 @@ class DiscoveryService:
             return day - JUST_DROPPED_SINCE, day
         return day + timedelta(days=1), day + UPCOMING_AHEAD
 
-    async def _trending_first(self) -> tuple[list[Movie], bool]:
-        """The trending shelf's first page, and whether TMDB has more (its `total_pages`)."""
+    async def _trending_first(self, hidden: Hidden) -> tuple[list[Movie], bool, int]:
+        """The trending shelf's first page (more when hidden films leave it short), whether TMDB
+        has more (its `total_pages`), and the last page read."""
         result = await self._tmdb.trending_movies_page(1)
-        return list(result.items), not result.is_last
+        shown = [movie for movie in result.items if not hidden.film(movie)]
+        left_out = len(shown) < len(result.items)
+        seen = {movie.id for movie in result.items}
+        used = 1
+        while left_out and len(shown) < SHELF_SIZE and not result.is_last and used <= TOP_UP_PAGES:
+            page = await _optional_call(
+                self._tmdb.trending_movies_page(used + 1), MediaType.MOVIE, "further page"
+            )
+            if page is None:
+                break
+            result, used = page, used + 1
+            new = [movie for movie in result.items if movie.id not in seen]
+            seen.update(movie.id for movie in new)
+            shown.extend(movie for movie in new if not hidden.film(movie))
+        return shown, not result.is_last, used
 
-    async def _next_films(self, shelf: str, page: int, day: date) -> tuple[list[Movie], bool]:
-        """`more_movies`' TMDB request(s) for a shelf's page `page` (2 or later), and whether
-        the list goes on after them."""
+    async def _next_films(
+        self, shelf: str, first: int, day: date, hidden: Hidden
+    ) -> tuple[list[Movie], bool, int]:
+        """`more_movies`' TMDB request(s) for a shelf from TMDB's page `first`: the films, whether
+        the list goes on after them, and the last page read. When everything on them is hidden it
+        reads on (at most TOP_UP_PAGES more times), so a page doesn't come up empty."""
+        step = 1 if shelf == "trending" else DIGITAL_PAGES
+        films: list[Movie] = []
+        goes_on = True
+        used = first - 1
+        for attempt in range(1 + TOP_UP_PAGES):
+            try:
+                films, goes_on, left_out = await self._tmdb_films(shelf, used + 1, day, hidden)
+            except TMDBError as exc:
+                if attempt == 0 or _is_fatal(exc):
+                    raise
+                log.info("TMDB movie: no further page: %s", type(exc).__name__)
+                break
+            used += step
+            if films or not left_out or not goes_on:
+                break
+        return films, goes_on, used
+
+    async def _tmdb_films(
+        self, shelf: str, first: int, day: date, hidden: Hidden
+    ) -> tuple[list[Movie], bool, bool]:
+        """One See more page's worth from TMDB's page `first`: the films shown, whether the list
+        goes on, and whether any were hidden."""
         if shelf == "trending":
-            if page > MAX_PAGE:
-                return [], False
-            result = await self._tmdb.trending_movies_page(page)
-            return list(result.items), not result.is_last
+            if first > MAX_PAGE:
+                return [], False, False
+            result = await self._tmdb.trending_movies_page(first)
+            shown = [movie for movie in result.items if not hidden.film(movie)]
+            return shown, not result.is_last, len(shown) < len(result.items)
         start, end = self._window(shelf, day)
-        first = (page - 1) * DIGITAL_PAGES + 1
         numbers = range(first, min(first + DIGITAL_PAGES, MAX_PAGE + 1))
         if not numbers:
-            return [], False
+            return [], False, False
+        pages = await self._digital_pages(start, end, numbers)
+        shown_pages = [[m for m in page.items if not hidden.film(m)] for page in pages]
+        left_out = sum(map(len, shown_pages)) < sum(len(page.items) for page in pages)
+        films = await self._first_digital_only(shown_pages, start, end)
+        return films, not any(page.is_last for page in pages), left_out
+
+    async def _digital_pages(
+        self, start: date, end: date, numbers: range
+    ) -> list[ResultPage[Movie]]:
+        """These pages of TMDB's digital releases; one that fails fails them all."""
         results = await asyncio.gather(
             *(self._tmdb.digital_releases_page(start, end, page=n) for n in numbers),
             return_exceptions=True,
         )
         if (error := _first_failure(results)) is not None:
             raise error
-        pages = [result for result in results if isinstance(result, ResultPage)]
-        films = await self._first_digital_only([result.items for result in pages], start, end)
-        return films, not any(result.is_last for result in pages)
+        return [result for result in results if isinstance(result, ResultPage)]
 
-    async def _first_digital_releases(self, start: date, end: date) -> tuple[list[Movie], bool]:
+    async def _first_digital_releases(
+        self, start: date, end: date, hidden: Hidden
+    ) -> tuple[list[Movie], bool, int]:
         """Films whose FIRST digital release in the region falls in [start, end], most popular
-        first, and whether TMDB's list goes on after them (its `total_pages`).
+        first, whether TMDB's list goes on after them (its `total_pages`), and the last page read.
 
         TMDB lists a film when any of its digital releases falls in the window, so re-releases
         show up there too. The first DIGITAL_PAGES pages are fetched and filtered
-        (`_first_digital_only`). A failing page fails the shelf; a missing or rejected key
+        (`_first_digital_only`), and up to DIGITAL_TOP_UPS rounds more while hidden films leave
+        the shelf short. A failing first page fails the shelf; a missing or rejected key
         propagates, also from the details.
         """
-        results = await asyncio.gather(
-            *(
-                self._tmdb.digital_releases_page(start, end, page=n)
-                for n in range(1, DIGITAL_PAGES + 1)
-            ),
-            return_exceptions=True,
-        )
-        if (error := _first_failure(results)) is not None:
-            raise error
-        pages = [result for result in results if isinstance(result, ResultPage)]
-        films = await self._first_digital_only([page.items for page in pages], start, end)
-        return films, bool(pages) and not any(page.is_last for page in pages)
+        films: list[Movie] = []
+        seen: set[int] = set()
+        left_out = goes_on = False
+        used = 0
+        for attempt in range(1 + DIGITAL_TOP_UPS):
+            try:
+                pages = await self._digital_pages(
+                    start, end, range(used + 1, used + DIGITAL_PAGES + 1)
+                )
+            except TMDBError as exc:
+                if attempt == 0 or _is_fatal(exc):
+                    raise
+                log.info("TMDB movie: no further page: %s", type(exc).__name__)
+                break
+            used += DIGITAL_PAGES
+            new: list[list[Movie]] = []
+            for page in pages:
+                fresh = [movie for movie in page.items if movie.id not in seen]
+                seen.update(movie.id for movie in fresh)
+                new.append([movie for movie in fresh if not hidden.film(movie)])
+                left_out = left_out or len(new[-1]) < len(fresh)
+            films.extend(await self._first_digital_only(new, start, end))
+            goes_on = bool(pages) and not any(page.is_last for page in pages)
+            if not (left_out and len(films) < SHELF_SIZE and goes_on):
+                break
+        return films, goes_on, used
 
     async def _first_digital_only(
         self, pages: Sequence[Sequence[Movie]], start: date, end: date
@@ -710,10 +854,11 @@ class DiscoveryService:
         return self._clock().astimezone().date()
 
     def _fresh(
-        self, cached: _Shelves[T] | None, today: date
+        self, cached: _Shelves[T] | None, today: date, hidden: Hidden
     ) -> Mapping[str, tuple[T, ...]] | None:
-        """The cached lists if they are recent and were fetched for today's date windows."""
-        if cached is None or cached.day != today:
+        """The cached lists if they are recent, were fetched for today's date windows and leave
+        out what is left out now."""
+        if cached is None or cached.day != today or cached.hidden != hidden:
             return None
         return cached.lists if _is_fresh(cached.stored_at, self._clock(), DASHBOARD_TTL) else None
 

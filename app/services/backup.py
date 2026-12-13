@@ -108,6 +108,7 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "tray_notice_shown",
         "start_with_windows",  # mirrors the Startup-folder shortcut on this PC
         "prowlarr_seeded_url",  # the Prowlarr on this PC that got AirGrabber's sites
+        "prowlarr_seeded_set",  # …and which list of sites it got
         "prowlarr_builtin",  # whether this PC runs AirGrabber's own Prowlarr
         "current_profile",  # who is selected on this PC (the people themselves are in it)
         "recent_searches",  # what was searched on this PC

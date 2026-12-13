@@ -288,6 +288,7 @@ class PairingTests(ServiceCase):
                 "people": True,  # the people sharing AirGrabber (people.py)
                 "watchlist": True,  # the person's film watchlist (watchlist.py)
                 "discover_shelves": True,  # the window's Discover / Movies shelves (discover.py)
+                "discover_hide": True,  # `/v1/settings`' hidden languages and genres
                 "pc_settings": True,  # the rest of the PC's Settings (pc_settings.py)
                 "upgrade": True,  # Library's Upgrade through /v1/releases (upgrade.py)
                 "forge_more": True,  # CC, Leave it alone, the preset card (forge_more.py)

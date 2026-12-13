@@ -762,6 +762,7 @@ class ProwlarrSetupResult(DomainModel):
 
     connected: bool = False  # found it and saved its URL and API key in Settings
     added: tuple[str, ...] = ()  # names of the public sites added to it, in the order added
+    unfinished: bool = False  # something is still missing (its site list isn't there yet): ask again later
 
 
 class ProwlarrState(StrEnum):
@@ -778,6 +779,9 @@ class ProwlarrStatus(DomainModel):
 
     state: ProwlarrState
     sites: int | None = Field(default=None, ge=0)  # CONNECTED_LOCAL: its enabled sites, if read
+    # …of which it has stopped asking for now (they keep failing); None when it couldn't be read
+    sites_failing: int | None = Field(default=None, ge=0)
+    retrying: bool = False  # setup hasn't finished adding the sites and will try again
     address: str = ""  # the web address "Open Prowlarr" opens; "" when there is none
     built_in: bool = False  # the Prowlarr is AirGrabber's own (app/services/builtin_prowlarr.py)
     fraction: float | None = Field(default=None, ge=0, le=1)  # GETTING: how far the download is

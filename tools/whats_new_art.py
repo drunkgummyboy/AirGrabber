@@ -963,6 +963,60 @@ def draw_floating_bar() -> Image.Image:
     return layer.image
 
 
+def draw_new_app() -> Image.Image:
+    """The new Windows app: its window (a bar of tabs and a search pill, a big sunset banner
+    with a title, a row of posters), a small TV with a play button in front of its corner, and a
+    cast sign at the left."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.45), 0.55, 0.22))
+
+    # The cast sign: a dot and two quarter circles.
+    layer.paint(solid(ON_ACCENT), Mask().add(circle(48, 150, 4.5)).done())
+    for radius in (19, 32):
+        layer.paint(
+            solid(ON_ACCENT), Mask().line(_arc((45, 153), radius, -90), 5, round_ends=True).done()
+        )
+
+    # The window and its top bar: the sign, four tabs (the first one open), search.
+    layer.rect(110, 17, 470, 206, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(110, 17, 470, 206, 14, 1.5))
+    layer.rect(128, 30, 14, 14, 4, STEEL)
+    layer.rect(152, 34, 40, 6, 3, ON_ACCENT)
+    for x, width in ((200, 34), (242, 46), (296, 30)):
+        layer.rect(x, 34, width, 6, 3, MUTED, opacity=0.5)
+    layer.rect(490, 31, 74, 12, 6, SURFACE)
+
+    # The banner: a sunset over mountains, with a title and a line under it.
+    box: Box = (128, 54, 436, 86)
+    banner = Layer()
+    banner.rect(*box, 0, down(box, ((0, "#e58a5f", 1), (1, "#6a4d7e", 1))))
+    banner.paint(solid("#ffe2b0"), Mask().add(circle(470, 96, 20)).done())
+    banner.paint(
+        solid("#46396a"),
+        Mask()
+        .add(((128, 133), (260, 90), (340, 124), (450, 84), (564, 121), (564, 140), (128, 140)))
+        .done(),
+    )
+    banner.paint(solid("#2a2748"), Mask().add(((128, 140), (207, 111), (332, 140))).done())
+    layer.over(banner, clip=rect_mask(*box, 8))
+    layer.rect(142, 104, 110, 8, 4, WHITE)
+    layer.rect(142, 118, 70, 5, 2.5, ON_ACCENT)
+
+    # The row of posters.
+    colours = ("#7a5c8e", "#3f7a75", "#b5664f", "#506b87", "#8a7a45", "#5a4a75")
+    for index, colour in enumerate(colours):
+        layer.rect(128 + index * 74, 150, 66, 66, 6, colour)
+
+    # The TV in front of the window's corner, playing.
+    layer.rect(520, 115, 156, 91, 9, WINDOW)
+    layer.paint(solid(STEEL), border_mask(520, 115, 156, 91, 9, 2))
+    screen: Box = (526, 121, 144, 79)
+    layer.rect(*screen, 4, down(screen, ((0, "#e58a5f", 1), (1, "#4a3a68", 1))))
+    layer.paint(solid(WHITE), Mask().add(((588, 148), (615, 160.5), (588, 173))).done())
+    layer.rect(570, 212, 56, 6, 3, STEEL)
+    return layer.image
+
+
 def round_top_corners(image: Image.Image) -> Image.Image:
     """The top corners transparent: the card's own corners show there."""
     big = Image.new("L", (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE), 0)
@@ -980,7 +1034,7 @@ def round_top_corners(image: Image.Image) -> Image.Image:
 
 # File name in app/assets/whats_new -> its drawing.
 PICTURES: dict[str, Callable[[], Image.Image]] = {
-    "player.png": draw_floating_bar,
+    "new_app.png": draw_new_app,
 }
 
 

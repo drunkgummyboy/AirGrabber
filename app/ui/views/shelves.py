@@ -264,6 +264,10 @@ class ShelvesView(BaseView, Generic[T]):
         """A load starts every shelf at its first page again: forget what the page kept of
         See more's pages (`MoreItems.accept`)."""
 
+    def _left_out(self, item: T) -> bool:
+        """Whether an item See more added earlier is one Settings leaves out now."""
+        return False
+
     def _identity(self, item: T) -> object:
         """What makes `item` the same title as another on a shelf (See more adds it once)."""
         return self._item_key(item)
@@ -395,7 +399,11 @@ class ShelvesView(BaseView, Generic[T]):
                 shelves.append(shelf)
                 continue
             known = {self._identity(item) for item in shelf.items}
-            extra = tuple(item for item in added.items if self._identity(item) not in known)
+            extra = tuple(
+                item
+                for item in added.items
+                if self._identity(item) not in known and not self._left_out(item)
+            )
             shelves.append(
                 dataclasses.replace(shelf, items=(*shelf.items, *extra), more=added.more)
             )

@@ -87,8 +87,14 @@ class FakeServer:
     def __init__(self, *replies: httpx.Response | Exception) -> None:
         self.replies = list(replies)
         self.requests: list[httpx.Request] = []
+        # Prowlarr's list of sites is asked first; here it is unknown (404) unless a test says.
+        self.sites: httpx.Response = httpx.Response(404)
+        self.site_requests: list[httpx.Request] = []
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/v1/indexer"):
+            self.site_requests.append(request)
+            return self.sites
         self.requests.append(request)
         reply = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
         if isinstance(reply, Exception):
@@ -790,6 +796,173 @@ STATUS = {
 }
 
 
+class SiteServer:
+    """Prowlarr with sites: its list of them, and for each site (by id) how its search answers: a
+    response, an exception, or "hang" (a slow site: Prowlarr answers only when every site has)."""
+
+    def __init__(self, sites: list[dict[str, Any]], answers: dict[int, Any]) -> None:
+        self.listing = httpx.Response(200, json=sites)
+        self.answers = answers
+        self.requests: list[httpx.Request] = []
+        self.listed: list[httpx.Request] = []
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/api/v1/indexer"):
+            self.listed.append(request)
+            return self.listing
+        self.requests.append(request)
+        answer = self.answers[int(request.url.params["indexerIds"])]
+        if answer == "hang":
+            await asyncio.sleep(30)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer  # type: ignore[no-any-return]
+
+
+def site(number: int, *, enable: bool = True, protocol: str = "torrent") -> dict[str, Any]:
+    return {"id": number, "name": f"Site {number}", "enable": enable, "protocol": protocol}
+
+
+def release(title: str, *, seeders: int = 5, indexer: str = "Site") -> dict[str, Any]:
+    return {
+        "title": title,
+        "protocol": "torrent",
+        "indexer": indexer,
+        "seeders": seeders,
+        "magnetUrl": "magnet:?xt=urn:btih:7904FF59D2A3DFF190B79DFA9D1BD5DF91A29E2A",
+        "size": 1000,
+    }
+
+
+class ProwlarrSitesTests(IndexerTestCase):
+    """One slow site must not take every other site's answer with it: Prowlarr answers a search only
+    once all of them have, so each site is asked on its own and the ones that answer in time count."""
+
+    def indexer(self, server: SiteServer, budget: float = 5.0) -> ProwlarrIndexer:
+        indexer = self.prowlarr(server)
+        indexer.budget_s = budget
+        return indexer
+
+    async def test_each_enabled_torrent_site_is_asked_on_its_own(self) -> None:
+        server = SiteServer(
+            [site(1), site(2, enable=False), site(3), site(4, protocol="usenet")],
+            {1: ok([release("A 1")]), 3: ok([release("B 3")])},
+        )
+        releases = await self.indexer(server).search(EPISODE)
+        self.assertEqual([r.title for r in releases], ["A 1", "B 3"])
+        self.assertEqual(sorted(r.url.params["indexerIds"] for r in server.requests), ["1", "3"])
+        for request in server.requests:
+            self.assertEqual(request.url.params["query"], "Severance S02E01")
+            self.assertEqual(request.url.params["categories"], "5000")
+            self.assertEqual(request.headers["X-Api-Key"], PROWLARR_KEY)
+            self.assertNotIn(PROWLARR_KEY, str(request.url))
+        [listed] = server.listed
+        self.assertEqual(listed.headers["X-Api-Key"], PROWLARR_KEY)
+
+    async def test_a_site_that_files_everything_as_other_is_asked_without_a_category(self) -> None:
+        # Prowlarr leaves out a site lacking the category asked for: TorrentsCSV lists only "Other".
+        other = {**site(2), "capabilities": {"categories": [{"id": 8000, "name": "Other"}]}}
+        tv = {**site(1), "capabilities": {"categories": [{"id": 5000, "name": "TV"}]}}
+        unknown = {**site(3), "capabilities": {"categories": []}}
+        server = SiteServer([tv, other, unknown, site(4)], {n: ok([release(f"R{n}")]) for n in (1, 2, 3, 4)})
+        releases = await self.indexer(server).search(EPISODE)
+        self.assertEqual(sorted(r.title for r in releases), ["R1", "R2", "R3", "R4"])
+        categories = {
+            r.url.params["indexerIds"]: r.url.params.get("categories") for r in server.requests
+        }
+        self.assertEqual(categories, {"1": "5000", "2": None, "3": "5000", "4": "5000"})
+
+    async def test_a_film_search_asks_the_movie_category_of_the_sites_that_list_it(self) -> None:
+        movies = {**site(1), "capabilities": {"categories": [{"id": 2000, "name": "Movies"}]}}
+        tv_only = {**site(2), "capabilities": {"categories": [{"id": 5000, "name": "TV"}]}}
+        server = SiteServer([movies, tv_only], {1: ok([release("M")]), 2: ok([release("T")])})
+        await self.indexer(server).search(MOVIE)
+        categories = {
+            r.url.params["indexerIds"]: r.url.params.get("categories") for r in server.requests
+        }
+        self.assertEqual(categories, {"1": "2000", "2": None})
+
+    async def test_a_slow_site_does_not_cost_the_answers_of_the_others(self) -> None:
+        server = SiteServer(
+            [site(1), site(2), site(3)],
+            {1: ok([release("fast 1")]), 2: "hang", 3: ok([release("fast 3")])},
+        )
+        with self.assertLogs(LOGGER, "INFO") as logged:
+            releases = await self.indexer(server, budget=0.3).search(EPISODE)
+        self.assertEqual([r.title for r in releases], ["fast 1", "fast 3"])
+        text = "\n".join(logged.output)
+        self.assertIn("Prowlarr: 2 of 3 sites answered, 1 too slow, 0 failed", text)
+        for secret in (PROWLARR_KEY, PROWLARR_URL, "9696"):
+            self.assertNotIn(secret, text)
+
+    async def test_a_site_that_fails_does_not_cost_the_others_either(self) -> None:
+        server = SiteServer(
+            [site(1), site(2), site(3)],
+            {1: httpx.Response(504), 2: ok([release("kept")]), 3: httpx.ConnectError("no")},
+        )
+        with self.assertLogs(LOGGER, "INFO") as logged:
+            releases = await self.indexer(server).search(EPISODE)
+        self.assertEqual([r.title for r in releases], ["kept"])
+        self.assertIn("1 of 3 sites answered, 0 too slow, 2 failed", "\n".join(logged.output))
+
+    async def test_sites_that_all_fail_are_an_error_like_before(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: httpx.Response(504), 2: httpx.Response(401)})
+        with self.assertRaises(IndexerError):
+            await self.indexer(server).search(EPISODE)
+
+    async def test_when_no_site_answers_in_time_it_says_so(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: "hang", 2: "hang"})
+        with self.assertRaises(IndexerUnavailable) as caught:
+            await self.indexer(server, budget=0.2).search(EPISODE)
+        self.assertEqual(str(caught.exception), "Prowlarr: no site answered in time")
+
+    async def test_sites_that_answer_nothing_make_an_empty_answer_and_the_second_query_follows(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: ok([]), 2: ok([])})
+        request = with_queries(EPISODE, "a", "b", "c")
+        self.assertEqual(await self.indexer(server).search(request), [])
+        self.assertEqual(sorted(r.url.params["query"] for r in server.requests), ["a", "a", "b", "b"])
+
+    async def test_no_sites_at_all_means_no_search(self) -> None:
+        server = SiteServer([], {})
+        self.assertEqual(await self.indexer(server).search(EPISODE), [])
+        self.assertEqual(server.requests, [])
+
+    async def test_a_list_that_cannot_be_read_falls_back_to_the_one_search(self) -> None:
+        for listing in (
+            httpx.Response(500),
+            httpx.Response(401),
+            httpx.Response(200, json={"not": "a list"}),
+            httpx.Response(200, json=[{"name": "no id"}]),
+            httpx.Response(200, text="not json"),
+        ):
+            with self.subTest(listing=listing.status_code):
+                server = FakeServer(ok(load("prowlarr_search.json")))
+                server.sites = listing
+                releases = await self.prowlarr(server).search(EPISODE)
+                self.assertEqual(len(releases), 3)
+                [request] = server.requests
+                self.assertNotIn("indexerIds", request.url.params)
+
+    async def test_the_time_is_one_budget_for_all_queries(self) -> None:
+        server = SiteServer([site(1)], {1: "hang"})
+        request = with_queries(EPISODE, "a", "b")
+        indexer = self.indexer(server, budget=0.3)
+        with self.assertRaises(IndexerUnavailable):
+            await indexer.search(request)
+        self.assertEqual([r.url.params["query"] for r in server.requests], ["a"])  # none left for b
+
+    async def test_it_is_cancelled_cleanly(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: "hang", 2: "hang"})
+        task = asyncio.create_task(self.indexer(server, budget=20.0).search(EPISODE))
+        for _ in range(50):
+            await asyncio.sleep(0.01)
+            if len(server.requests) == 2:
+                break
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+
 class ProwlarrTests(IndexerTestCase):
     async def test_supports_reads_settings_on_every_call(self) -> None:
         settings = {"url": "", "key": ""}
@@ -921,6 +1094,9 @@ class ProwlarrTests(IndexerTestCase):
         self.assertTrue(
             all(cls.search_timeout is None for cls in (ApibayIndexer, EztvIndexer, YtsIndexer))
         )
+
+    async def test_searches_wait_longer_than_the_client_default_and_budget_is_shared(self) -> None:
+        self.assertEqual(ProwlarrIndexer.budget_s, 34.0)  # inside search_timeout (40 s)
 
     async def test_the_key_goes_only_to_an_address_that_is_trusted(self) -> None:
         server = FakeServer(ok(STATUS))

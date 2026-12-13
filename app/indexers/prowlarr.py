@@ -2,10 +2,18 @@
 
 Secret hygiene: the API key travels only in the `X-Api-Key` header, but the `downloadUrl` of
 every release embeds it. Those links are stored on the release and never logged or quoted.
+
+Prowlarr answers one search only once every site it asks has answered, so a site that retries for
+minutes (a 504, Cloudflare) would hold every other site's answer back past our time limit and leave
+a search with nothing. When Prowlarr lists its sites (`/api/v1/indexer`) each enabled torrent site is
+asked on its own, side by side, within one budget; the ones that answer count, the log says how many
+were too slow or failed (counts only). Without that list it is one search over all sites, as before.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Callable
 from datetime import datetime
 
@@ -16,6 +24,7 @@ from app.i18n import t
 from app.indexers.base import (
     BaseIndexer,
     IndexerError,
+    IndexerUnavailable,
     WireModel,
     http_url,
     magnet_link,
@@ -24,7 +33,10 @@ from app.indexers.base import (
 from app.models.domain import SearchKind, SearchRequest, TorrentRelease
 from app.models.types import Count
 
+log = logging.getLogger(__name__)
+
 _SEARCH_PATH = "/api/v1/search"
+_INDEXER_PATH = "/api/v1/indexer"
 _STATUS_PATH = "/api/v1/system/status"
 _TV_CATEGORY = "5000"
 _MOVIE_CATEGORY = "2000"
@@ -33,6 +45,22 @@ _LIMIT = "100"
 # Prowlarr answers a search only once every site it asks has answered (each within 15 s, plus
 # retries), so its searches get longer than the shared client's 10 s read timeout.
 _SEARCH_TIMEOUT = httpx.Timeout(30.0, connect=5.0)
+# Prowlarr's one search over every site waits for the slowest (a site that retries for minutes holds
+# every other site's answer back), so each site is asked on its own: the ones that answer within
+# this budget count, the rest are left. One budget for both queries, inside `search_timeout`.
+_BUDGET_S = 34.0
+_MIN_QUERY_S = 3.0  # less than this is left: no second query
+
+
+def _lists_category(site: object, category: str) -> bool:
+    """Whether a site of Prowlarr's list names the top-level `category` among its own. True when the
+    list doesn't say (then the search keeps its category, as it always did)."""
+    capabilities = site.get("capabilities") if isinstance(site, dict) else None
+    categories = capabilities.get("categories") if isinstance(capabilities, dict) else None
+    if not isinstance(categories, list):
+        return True
+    ids = {str(c.get("id")) for c in categories if isinstance(c, dict)}
+    return not ids or category in ids
 
 
 class _ProwlarrRelease(WireModel):
@@ -54,6 +82,7 @@ class ProwlarrIndexer(BaseIndexer):
     label = "Prowlarr"
     kinds = frozenset(SearchKind)
     search_timeout = 40.0  # room for one slow 30 s answer plus the second query
+    budget_s = _BUDGET_S
 
     def __init__(
         self,
@@ -61,7 +90,7 @@ class ProwlarrIndexer(BaseIndexer):
         *,
         url: Callable[[], str],
         api_key: Callable[[], str],
-        max_concurrent: int = 2,
+        max_concurrent: int = 8,  # one request per site, side by side
         retry_delay: float = 1.0,
     ) -> None:
         """`url` and `api_key` are read on every call, so changes in Settings apply at once."""
@@ -84,15 +113,111 @@ class ProwlarrIndexer(BaseIndexer):
             return []
         base, headers = self._connection()
         category = _MOVIE_CATEGORY if request.kind is SearchKind.MOVIE else _TV_CATEGORY
-
-        async def search_query(query: str) -> list[TorrentRelease]:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.budget_s
+        sites = await self._sites(base, headers, category)
+        for query in text_queries(request)[:_MAX_QUERIES]:
+            left = deadline - loop.time()
+            if left < min(_MIN_QUERY_S, self.budget_s / 4):
+                break
             params = {"query": query, "type": "search", "categories": category, "limit": _LIMIT}
+            if sites is None:
+                releases = await self._one_search(base, headers, params, left)
+            else:
+                releases = await self._site_searches(base, headers, params, sites, left)
+            if releases:
+                return releases
+        return []
+
+    async def _sites(
+        self, base: str, headers: dict[str, str], category: str
+    ) -> list[tuple[int, bool]] | None:
+        """The torrent sites Prowlarr has switched on, as (id, whether the site lists `category`
+        among its own); None when its list can't be read (then one search over all of them is made,
+        as before). Prowlarr leaves out a site that lacks the category asked for: one that files
+        everything as "Other" (TorrentsCSV) is asked without it."""
+        try:
+            payload = await self._get_json(base, _INDEXER_PATH, headers=headers, failed_attempts=1)
+        except IndexerError:
+            return None
+        if not isinstance(payload, list):
+            return None
+        ids: list[tuple[int, bool]] = []
+        for item in payload:
+            number = item.get("id") if isinstance(item, dict) else None
+            if not isinstance(number, int) or isinstance(number, bool):
+                return None
+            if item.get("enable") is False or str(item.get("protocol", "torrent")).lower() != "torrent":
+                continue
+            ids.append((number, _lists_category(item, category)))
+        return ids
+
+    async def _one_search(
+        self, base: str, headers: dict[str, str], params: dict[str, str], left: float
+    ) -> list[TorrentRelease]:
+        timeout = _SEARCH_TIMEOUT if left >= 30.0 else httpx.Timeout(left, connect=5.0)
+        payload = await self._get_json(
+            base, _SEARCH_PATH, params, headers=headers, timeout=timeout
+        )
+        return self._parse_releases(_SEARCH_PATH, payload, self._release)
+
+    async def _site_searches(
+        self,
+        base: str,
+        headers: dict[str, str],
+        params: dict[str, str],
+        sites: list[tuple[int, bool]],
+        left: float,
+    ) -> list[TorrentRelease]:
+        """The same search asked of each site on its own, side by side, for at most `left` seconds:
+        what the sites that answered found, in the sites' order. Raises when none answered."""
+        if not sites:
+            return []
+        timeout = httpx.Timeout(left, connect=5.0)
+
+        async def ask(site: int, lists_category: bool) -> list[TorrentRelease]:
+            asked = params if lists_category else {k: v for k, v in params.items() if k != "categories"}
             payload = await self._get_json(
-                base, _SEARCH_PATH, params, headers=headers, timeout=_SEARCH_TIMEOUT
+                base,
+                _SEARCH_PATH,
+                {**asked, "indexerIds": str(site)},
+                headers=headers,
+                failed_attempts=1,  # Prowlarr's own retries are inside its answer
+                timeout=timeout,
             )
             return self._parse_releases(_SEARCH_PATH, payload, self._release)
 
-        return await self._first_hit(text_queries(request)[:_MAX_QUERIES], search_query)
+        tasks = [
+            asyncio.create_task(ask(site, lists), name="prowlarr site") for site, lists in sites
+        ]
+        try:
+            await asyncio.wait(tasks, timeout=left)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        found: list[TorrentRelease] = []
+        slow = failed = 0
+        first_error: IndexerError | None = None
+        for task in tasks:
+            if task.cancelled():
+                slow += 1
+            elif (error := task.exception()) is None:
+                found.extend(task.result())
+            elif isinstance(error, IndexerError):
+                failed += 1
+                first_error = first_error or error
+            else:
+                raise error
+        answered = len(tasks) - slow - failed
+        report = log.info if slow or failed else log.debug
+        report("Prowlarr: %d of %d sites answered, %d too slow, %d failed", answered, len(tasks), slow, failed)
+        if not answered:
+            if first_error is not None:
+                raise first_error
+            raise IndexerUnavailable(t("Prowlarr: no site answered in time"))
+        return found
 
     def with_connection(self, url: str, api_key: str) -> ProwlarrIndexer:
         """The same indexer for another URL and key (Settings' Test connection tries what its

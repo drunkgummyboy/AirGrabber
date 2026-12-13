@@ -26,6 +26,7 @@ from app.models import (
     TVDetails,
 )
 from app.models.plex import PlexScan
+from app.services.discover_hide import hidden_from
 from app.services.discovery import DiscoveryService
 from app.services.library import LibraryService
 from app.services.phone.server import Reply, Request
@@ -192,6 +193,14 @@ class WhatIsSuggestedTests(SuggestionsCase):
         )
         self.tmdb.trending_movies.return_value = [film(1), film(3), film(2)]
         self.assertEqual(await self.ids("movie"), [1, 2, 3])
+
+    async def test_hidden_languages_leave_the_watchlist_alone(self) -> None:
+        await self.settings.update(discover_hide_languages=("hi",))
+        self.discovery._hidden = lambda: hidden_from(self.settings.current)
+        hindi = {"original_language": "hi"}
+        await self.want(film(1).model_copy(update=hindi), digital=OUT_LAST_YEAR)
+        self.tmdb.trending_movies.return_value = [film(2).model_copy(update=hindi), film(3)]
+        self.assertEqual(await self.ids("movie"), [1, 3])
 
     async def test_an_item_has_what_the_app_reads(self) -> None:
         self.tmdb.trending_movies.return_value = [

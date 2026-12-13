@@ -254,6 +254,54 @@ class SectionTests(TkCase):
         self.assertFalse(part.ready)
 
 
+class PointerTests(TkCase):
+    """The Subtitles page says what is in use and links to Accounts & keys, where the
+    account and own key are."""
+
+    def pointed(self, settings: SettingsService | None = None) -> SubtitlesSection:
+        self.stored = settings if settings is not None else self.settings()
+        page = SettingsPage(self.root, "Subtitles", "note")
+        page.frame.pack()
+        self.page = page
+        accounts = SettingsPage(self.root, "Accounts & keys", "note")
+        accounts.frame.pack()
+        parts = FakeParts(self.source, self.stored)
+        return SubtitlesSection(page, FakeStarter(parts), accounts_page=accounts)
+
+    async def test_the_link_opens_accounts_and_keys(self) -> None:
+        opened: list[str] = []
+        self.root.show_section = opened.append
+        part = self.pointed()
+        texts = _labels(self.page.frame)
+        self.assertIn("Your OpenSubtitles account and own key:", texts)
+        assert part.accounts_link is not None
+        self.assertEqual(part.accounts_link.cget("text"), "Accounts & keys")
+        part.accounts_link.click()
+        self.assertEqual(opened, [PAGE_ACCOUNTS])
+
+    async def test_it_says_what_is_in_use_and_never_the_key(self) -> None:
+        part = self.pointed()
+        label = part.in_use_label
+        assert label is not None
+
+        def shown() -> str:
+            return str(label.cget("text"))
+
+        self.assertEqual(shown(), "In use: AirGrabber's key, 5 downloads a day.")
+        await self.stored.update(opensubtitles_own_key="SECRETKEY")
+        self.assertEqual(shown(), "In use: your own key.")
+        await self.stored.update(opensubtitles_username="alex", opensubtitles_password="pw")
+        self.assertEqual(shown(), "In use: your account alex and your own key.")
+        await self.stored.update(opensubtitles_own_key="")
+        self.assertEqual(shown(), "In use: your account alex.")
+        self.assertNotIn("SECRETKEY", " ".join(_labels(self.page.frame)))
+
+    async def test_no_pointer_where_the_account_box_is_on_the_page_itself(self) -> None:
+        part = self.section()
+        self.assertIsNone(part.accounts_link)
+        self.assertNotIn("Your OpenSubtitles account and own key:", _labels(self.page.frame))
+
+
 class StoreTests(TkCase):
     async def test_each_change_stores_itself(self) -> None:
         part = self.section()
@@ -538,7 +586,7 @@ class AirGrabberTests(TkCase):
         self.assertIsInstance(window.parts[PAGE_SUBTITLES], SubtitlesSection)
         names = window.sections
         self.assertEqual(names.index(PAGE_SUBTITLES), names.index(PAGE_NAMING) + 1)
-        # Its OpenSubtitles box is on Accounts & keys, the same part.
+        # Its account and own key are on Accounts & keys, the same part; this page points there.
         self.assertIs(window.parts[PAGE_ACCOUNTS], window.parts[PAGE_SUBTITLES])
         part = window.parts[PAGE_SUBTITLES]
         assert isinstance(part, SubtitlesSection)
@@ -546,8 +594,11 @@ class AirGrabberTests(TkCase):
         accounts = _labels(window.page(PAGE_ACCOUNTS))
         for text in ("OpenSubtitles", "Create a free account", "Own API key"):
             self.assertIn(text, accounts)
-            self.assertNotIn(text, _labels(window.page(PAGE_SUBTITLES)))
-        self.assertIn("Languages", _labels(window.page(PAGE_SUBTITLES)))
+        subtitles = _labels(window.page(PAGE_SUBTITLES))
+        for text in ("Create a free account", "Own API key"):
+            self.assertNotIn(text, subtitles)
+        for text in ("Languages", "OpenSubtitles", "Accounts & keys"):
+            self.assertIn(text, subtitles)
 
 
 if __name__ == "__main__":

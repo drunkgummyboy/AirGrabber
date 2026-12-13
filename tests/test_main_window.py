@@ -88,6 +88,7 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "prowlarr_url": "http://127.0.0.1:9696",
     "prowlarr_api_key": "0123456789abcdef0123456789abcdef",
     "prowlarr_seeded_url": "http://127.0.0.1:9696",
+    "prowlarr_seeded_set": 2,
     "prowlarr_builtin": False,
     "remote_kind": "synology",  # new settings start at qBittorrent
     "remote_url": "https://nas.local:5001",
@@ -190,6 +191,9 @@ PAGE_CHANGES: dict[str, Any] = {
     "calendar_layout": "weeks",
     "weeks_to_show": 5,
     "show_suggestions": False,
+    "discover_hide_languages": ("hi",),
+    "discover_hide_film_genres": (27,),
+    "discover_hide_show_genres": (10764,),
     "tmdb_api_key": "tmdb",
     "excluded_keywords": "cam",
     "preferred_groups": "ELiTE",

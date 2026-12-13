@@ -21,7 +21,6 @@ from app.i18n import N_, t
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
     "4.0.0": (
-        N_("AirGrabber has a new Windows app: quicker, with help setting it up and a short tour."),
         N_("Your shows, films, library and MediaForge are all in it, and you can cast to your TV."),
         N_("Prefer the old window? Settings › Updates & backup takes you back, and back again."),
     ),
@@ -377,15 +376,11 @@ class Feature(NamedTuple):
 
 # Version -> its big features, at most 3.
 FEATURES: dict[str, tuple[Feature, ...]] = {
-    "3.28.0": (
+    "4.0.0": (
         Feature(
-            N_("The player's new look"),
-            N_(
-                "One floating control bar, with the title in a small pill, so you see more of "
-                "the picture. The episode list, the sleep timer and the settings are in that "
-                "bar too."
-            ),
-            "player.png",
+            N_("A new Windows app"),
+            N_("AirGrabber has a new Windows app: quicker, with help setting it up and a short tour."),
+            "new_app.png",
         ),
     ),
 }

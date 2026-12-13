@@ -43,6 +43,13 @@ from app.models.settings import (
 )
 from app.media_player_logic import language_key
 from app.services.auto_pause import longest_pause
+from app.services.discover_hide import (
+    FILM_GENRE_CHOICES,
+    SHOW_GENRE_CHOICES,
+    genre_choices,
+    genre_groups,
+    language_choices,
+)
 from app.services.library_source import library_shown
 from app.services.phone.server import (
     Handler,
@@ -84,6 +91,10 @@ SHARED_FIELDS = (
     "play_in",
     # Added 2026-12-10: the Library as "two" parts or "one" list.
     "library_view",
+    # Added 2026-12-12: what the discovery lists leave out (app/services/discover_hide.py).
+    "discover_hide_languages",
+    "discover_hide_film_genres",
+    "discover_hide_show_genres",
 )
 _SWITCHES = frozenset({"auto_download_new_shows", "auto_download_new_films"})
 _QUALITIES = frozenset({"quality_tv", "quality_movie"})
@@ -99,6 +110,10 @@ _SHARED_SHOWN = frozenset(
         "play_in_choices",
         "library_view_choices",
         "library_view_offered",
+        "discover_language_choices",
+        "discover_film_genre_choices",
+        "discover_show_genre_choices",
+        "discover_genre_choices",
     }
 )
 _HOURS: dict[str, tuple[int, ...]] = {
@@ -112,6 +127,8 @@ _SIZES = frozenset({"size_tv_min_gb", "size_tv_max_gb", "size_movie_min_gb", "si
 _PLAY_IN = frozenset(choice.value for choice in PlayIn)
 _LIBRARY_VIEWS = frozenset(choice.value for choice in LibraryViewChoice)
 _CODE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz-_")
+_HIDDEN_GENRES = frozenset({"discover_hide_film_genres", "discover_hide_show_genres"})
+_MOST_HIDDEN = 100  # far more than there are to choose from
 _PHONE_FIELDS = frozenset({"name", "profile_id", "library_view"})
 _PHONE_SHOWN = frozenset({"profiles", "manager", "library_view_choices"})
 # A device's own "Show my library as": "pc" is the same as the PC.
@@ -180,6 +197,14 @@ def _always_ok(value: object, *, subtitles: bool) -> bool:
     if code == "off":
         return subtitles
     return len(code) <= 16 and set(code) <= _CODE_LETTERS and bool(language_key(code))
+
+
+def _language_code(value: object) -> bool:
+    return isinstance(value, str) and 2 <= len(value) <= 3 and value.isascii() and value.isalpha()
+
+
+def _list_of(value: object, ok: Callable[[Any], bool]) -> bool:
+    return isinstance(value, list) and len(value) <= _MOST_HIDDEN and all(map(ok, value))
 
 
 def _whole_number(value: object) -> bool:
@@ -257,6 +282,32 @@ class PhoneSettings:
             "library_view": current.library_view.value,
             "library_view_choices": [choice.value for choice in LibraryViewChoice],
             "library_view_offered": library_shown(current) is not None,
+            # Added 2026-12-12: left out of the discovery lists; the choices with their names.
+            "discover_hide_languages": list(current.discover_hide_languages),
+            "discover_hide_film_genres": list(current.discover_hide_film_genres),
+            "discover_hide_show_genres": list(current.discover_hide_show_genres),
+            "discover_language_choices": [
+                {"id": code, "name": name}
+                for code, name in language_choices(current.discover_hide_languages)
+            ],
+            "discover_film_genre_choices": [
+                {"id": genre_id, "name": name}
+                for genre_id, name in genre_choices(FILM_GENRE_CHOICES)
+            ],
+            "discover_show_genre_choices": [
+                {"id": genre_id, "name": name}
+                for genre_id, name in genre_choices(SHOW_GENRE_CHOICES)
+            ],
+            # One choice per genre for films and series together.
+            "discover_genre_choices": [
+                {
+                    "id": group.key,
+                    "name": group.name,
+                    "film_genres": list(group.film_ids),
+                    "show_genres": list(group.show_ids),
+                }
+                for group in genre_groups()
+            ],
         }
 
     def _phone(self, phone: PairedPhone) -> dict[str, Any]:
@@ -370,6 +421,14 @@ class PhoneSettings:
                 if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                     raise _bad(f"{name} not a list of codes", LANGUAGES_TEXT)
                 changes[name] = value
+            elif name == "discover_hide_languages":
+                if not _list_of(value, _language_code):
+                    raise _bad(f"{name} not a list of codes", UNUSABLE_TEXT)
+                changes[name] = value
+            elif name in _HIDDEN_GENRES:
+                if not _list_of(value, lambda item: _whole_number(item) and item > 0):
+                    raise _bad(f"{name} not a list of ids", UNUSABLE_TEXT)
+                changes[name] = value
             else:  # auto_paused_until
                 changes[name] = self._pause(value)
         if not changes:
@@ -383,6 +442,8 @@ class PhoneSettings:
             if not tried.subtitle_languages:  # none AirGrabber knows (the model drops those)
                 raise _bad("no known subtitle language", LANGUAGES_TEXT)
             changes["subtitle_languages"] = tried.subtitle_languages
+        for name in changes.keys() & (_HIDDEN_GENRES | {"discover_hide_languages"}):
+            changes[name] = getattr(tried, name)  # as the model tidies them
         return changes
 
     def _pause(self, value: object) -> datetime | None:

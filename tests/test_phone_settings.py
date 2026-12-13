@@ -15,6 +15,13 @@ from app.models import (
 )
 from app.models.settings import QUALITY_NAMES
 from app.services.auto_pause import longest_pause
+from app.services.discover_hide import (
+    FILM_GENRE_CHOICES,
+    SHOW_GENRE_CHOICES,
+    genre_choices,
+    genre_groups,
+    language_choices,
+)
 from app.services.phone.server import Handler
 from app.services.phone.settings import PhoneSettings
 from tests.test_phone_service import ServiceCase
@@ -93,6 +100,27 @@ class ReadTests(SettingsCase):
                 "library_view": "two",
                 "library_view_choices": ["two", "one"],
                 "library_view_offered": False,  # not both Plex and the folders here
+                "discover_hide_languages": [],
+                "discover_hide_film_genres": [],
+                "discover_hide_show_genres": [],
+                "discover_language_choices": [
+                    {"id": code, "name": name} for code, name in language_choices()
+                ],
+                "discover_film_genre_choices": [
+                    {"id": id, "name": name} for id, name in genre_choices(FILM_GENRE_CHOICES)
+                ],
+                "discover_show_genre_choices": [
+                    {"id": id, "name": name} for id, name in genre_choices(SHOW_GENRE_CHOICES)
+                ],
+                "discover_genre_choices": [
+                    {
+                        "id": group.key,
+                        "name": group.name,
+                        "film_genres": list(group.film_ids),
+                        "show_genres": list(group.show_ids),
+                    }
+                    for group in genre_groups()
+                ],
             },
         )
         self.assertEqual(
@@ -520,3 +548,62 @@ class SizesAndPlayInTests(SettingsCase):
     async def test_a_viewer_cant(self) -> None:
         status, _ = await self.change(self.viewer, {"shared": {"play_in": "vlc"}})
         self.assertEqual(status, 403)
+
+
+class HiddenTests(SettingsCase):
+    """What the discovery lists leave out (added 2026-12-12)."""
+
+    async def test_a_manager_sets_and_clears_it(self) -> None:
+        status, body = await self.change(
+            self.manager,
+            {
+                "shared": {
+                    "discover_hide_languages": ["HI", "ta", "hi"],
+                    "discover_hide_film_genres": [27],
+                    "discover_hide_show_genres": [10764, 10767],
+                }
+            },
+        )
+        self.assertEqual(status, 200, body)
+        current = self.settings.current
+        self.assertEqual(current.discover_hide_languages, ("hi", "ta"))
+        self.assertEqual(current.discover_hide_film_genres, (27,))
+        self.assertEqual(current.discover_hide_show_genres, (10764, 10767))
+        self.assertEqual(body["shared"]["discover_hide_languages"], ["hi", "ta"])
+        status, _ = await self.change(self.manager, {"shared": {"discover_hide_languages": []}})
+        self.assertEqual((status, self.settings.current.discover_hide_languages), (200, ()))
+
+    async def test_anything_else_is_refused_whole(self) -> None:
+        for shared in (
+            {"discover_hide_languages": "hi"},
+            {"discover_hide_languages": ["hindi"]},
+            {"discover_hide_languages": ["hi", 3]},
+            {"discover_hide_languages": ["aa"] * 101},
+            {"discover_hide_film_genres": 27},
+            {"discover_hide_film_genres": ["27"]},
+            {"discover_hide_film_genres": [True]},
+            {"discover_hide_show_genres": [0]},
+            {"discover_hide_languages": ["hi"], "discover_hide_show_genres": [-1]},
+        ):
+            with self.subTest(shared=shared):
+                status, body = await self.change(self.manager, {"shared": shared})
+                self.assertEqual(status, 400, body)
+        self.assertEqual(self.settings.current.discover_hide_languages, ())
+
+    async def test_not_for_a_viewers_phone(self) -> None:
+        status, _ = await self.change(
+            self.viewer, {"shared": {"discover_hide_languages": ["hi"]}}
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(self.settings.current.discover_hide_languages, ())
+
+    async def test_the_choices_sent_back_change_nothing(self) -> None:
+        _, before = await self.read(self.manager)
+        status, after = await self.change(self.manager, {"shared": before["shared"] | {
+            "language": before["shared"]["language"],
+        }})
+        self.assertEqual(status, 200, after)
+
+    async def test_hello_says_the_pc_can_leave_titles_out(self) -> None:
+        _, body = await self.ask("GET", "/v1/hello", token=self.viewer)
+        self.assertIs(body["discover_hide"], True)

@@ -1,7 +1,8 @@
 """Settings › Subtitles: the languages (tags), Hearing impaired, the downloads left today and the
 credit line OpenSubtitles asks for; and, in one "OpenSubtitles" box on Accounts & keys
 (`accounts_page`), the optional account with Sign in and "Create a free account" and the
-optional own API key with Check. One part for both pages.
+optional own API key with Check. One part for both pages. The Subtitles page then says which of
+them is in use (never the key) and links to Accounts & keys (owner's request, 2026-12-12).
 
 The settings stay AirGrabber's (`Settings`, the same fields), read and written through
 `services.airgrabber_settings`, so what was set comes along and backups don't change. Like the
@@ -45,7 +46,8 @@ from app.ui import theme
 from app.ui.dialog_kit import BUTTON_HEIGHT, BUTTON_RADIUS, DETAIL_SIZE, SMALL_SIZE, text_label
 from app.ui.missing_control import popup_menu
 from app.ui.settings_commit import Committer, Refused, TextCommit, commit_fields
-from app.ui.settings_layout import box_inner
+from app.ui.settings_layout import PageLink, box_inner
+from app.ui.settings_pages_registry import PAGE_ACCOUNTS
 from app.ui.tasks import spawn
 
 if TYPE_CHECKING:
@@ -73,6 +75,12 @@ HEARING_TITLE = N_("Hearing impaired")
 HEARING_TEXT = N_("Subtitles that also describe sounds.")
 OPENSUBTITLES_TITLE = N_("OpenSubtitles")  # its box on Accounts & keys
 ACCOUNT_HINT = N_("Optional: 20 a day instead of 5.")
+# On the Subtitles page: what is in use, and where to set it.
+POINTER_TEXT = N_("Your OpenSubtitles account and own key:")
+USING_ACCOUNT_TEXT = N_("In use: your account {name}.")
+USING_ACCOUNT_KEY_TEXT = N_("In use: your account {name} and your own key.")
+USING_OWN_KEY_TEXT = N_("In use: your own key.")
+USING_APP_KEY_TEXT = N_("In use: AirGrabber's key, 5 downloads a day.")
 SIGN_UP_TEXT = N_("Create a free account")
 ADD_TEXT = N_("+ Add")
 SIGN_IN_TEXT = N_("Sign in")
@@ -151,6 +159,15 @@ def own_key_needs_check(typed: str, checked: str | None) -> bool:
     that was stored or accepted already (`checked`)."""
     key = typed.strip()
     return bool(key) and key != (checked or "").strip()
+
+
+def in_use_text(settings: Settings) -> str:
+    """Which OpenSubtitles account and key are stored for use; never the key itself."""
+    name = settings.opensubtitles_username.strip()
+    own = bool(settings.opensubtitles_own_key.get_secret_value().strip())
+    if name:
+        return t(USING_ACCOUNT_KEY_TEXT if own else USING_ACCOUNT_TEXT, name=name)
+    return t(USING_OWN_KEY_TEXT if own else USING_APP_KEY_TEXT)
 
 
 # -- what the widgets need ------------------------------------------------------------------------
@@ -563,6 +580,8 @@ class SubtitlesSection:
         self.account: AccountRow | None = None
         self.own_key: OwnKeyRow | None = None
         self.quota_label: ctk.CTkLabel | None = None
+        self.in_use_label: ctk.CTkLabel | None = None  # with `accounts_link`: the pointer
+        self.accounts_link: PageLink | None = None
         self._hearing_names = {t(name): value for value, name in HEARING_NAMES.items()}
 
         # Shown until Forge has started (or why it can't), here and on Accounts & keys.
@@ -656,6 +675,8 @@ class SubtitlesSection:
         accounts = self._accounts_page
         if accounts is None:
             self._account_box(page, parts, current)
+        else:
+            self._pointer_box(page, current)
 
         foot: SettingsBox = page.box(search_title=t(CREDIT_TEXT))
         self.quota_label = foot.text("")
@@ -670,6 +691,16 @@ class SubtitlesSection:
                 box.frame.grid_configure(pady=gap)
         self._show_quota()
         self._unsubscribe = parts.airgrabber_settings.subscribe(self._stored_elsewhere)
+
+    def _pointer_box(self, page: SettingsPage, current: Settings) -> None:
+        """The Subtitles page's OpenSubtitles box: what is in use, and a link to the account
+        and own key on Accounts & keys."""
+        box = page.box(t(OPENSUBTITLES_TITLE))
+        self.in_use_label = box.text(in_use_text(current))
+        box.add(self.in_use_label, gap=2, sticky="w")
+        box.add(box.text(t(POINTER_TEXT)), gap=8, sticky="w")
+        self.accounts_link = PageLink(box.body, t(PAGE_ACCOUNTS), PAGE_ACCOUNTS, size=_TEXT_SIZE)
+        box.add(self.accounts_link, gap=0, sticky="w")
 
     def _account_box(self, page: SettingsPage, parts: _Parts, current: Settings) -> SettingsBox:
         """The OpenSubtitles box: the account (with "Create a free account") and the own key."""
@@ -832,6 +863,8 @@ class SubtitlesSection:
         if self.languages is None or not self.languages.winfo_exists():
             return
         self.languages.show(current.subtitle_languages)
+        if self.in_use_label is not None:
+            self.in_use_label.configure(text=in_use_text(current))
         if self.hearing is not None:
             name = t(HEARING_NAMES[current.subtitles_hearing_impaired])
             if self.hearing.get() != name:

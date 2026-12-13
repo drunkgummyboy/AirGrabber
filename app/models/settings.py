@@ -475,6 +475,29 @@ class PhoneContents(BaseModel):
     reported_at: UtcDatetime
 
 
+def _hidden_languages(value: Any) -> tuple[str, ...]:
+    """Codes of 2 or 3 letters (TMDB's `original_language`), lower case, each once; anything
+    else is dropped."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    codes = (item.strip().lower() for item in value if isinstance(item, str))
+    return tuple(
+        dict.fromkeys(c for c in codes if 2 <= len(c) <= 3 and c.isascii() and c.isalpha())
+    )
+
+
+def _hidden_genres(value: Any) -> tuple[int, ...]:
+    """TMDB genre ids, each once; anything else is dropped."""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(
+        dict.fromkeys(
+            item for item in value
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        )
+    )
+
+
 class Settings(BaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
@@ -517,6 +540,12 @@ class Settings(BaseModel):
     calendar_layout: CalendarLayout = CalendarLayout.ROLLING
     weeks_to_show: int = Field(default=3, ge=1, le=5)
     show_suggestions: bool = True  # the calendar's suggested (untracked) show per day
+    # Left out of the discovery lists, not of search (app/services/discover_hide.py): original
+    # languages, and TMDB genre ids for films and for series (they differ). Shared with the
+    # devices.
+    discover_hide_languages: Annotated[tuple[str, ...], BeforeValidator(_hidden_languages)] = ()
+    discover_hide_film_genres: Annotated[tuple[int, ...], BeforeValidator(_hidden_genres)] = ()
+    discover_hide_show_genres: Annotated[tuple[int, ...], BeforeValidator(_hidden_genres)] = ()
     # The cards' size on every page, the calendar too (app/ui/card_scale.py). A stored size
     # stays as it is.
     card_size: CardSize = CardSize.M
@@ -565,6 +594,9 @@ class Settings(BaseModel):
     # The Prowlarr on this PC that AirGrabber already added its public sites to (its base URL);
     # set by the automatic setup only, never shown in the UI.
     prowlarr_seeded_url: str = ""
+    # Which list of public sites that setup had (`CURATED_SET` in app/services/prowlarr_setup.py):
+    # a Prowlarr seeded with an older list is brought up to date once; 0 = the first list.
+    prowlarr_seeded_set: int = Field(default=0, ge=0)
     # AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py) while this PC has none
     # of its own: off when install.ps1 ran with -NoProwlarr; Settings' Prowlarr panel turns it on.
     prowlarr_builtin: bool = True

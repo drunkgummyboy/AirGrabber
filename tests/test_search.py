@@ -933,6 +933,36 @@ class SearchServiceTests(unittest.IsolatedAsyncioTestCase):
         [again, *_rest] = [update async for update in service.search(EPISODE)]
         self.assertEqual(again.statuses[1].state, IndexerState.SEARCHING)
 
+    async def test_the_log_says_what_prowlarr_did_in_a_search_and_why_it_sat_out(self) -> None:
+        def answer(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json=[])
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(answer))
+        self.addAsyncCleanup(http.aclose)
+        prowlarr = ProwlarrIndexer(http, url=lambda: "http://127.0.0.1:51234", api_key=lambda: "k" * 32)
+        service = TorrentSearchService([prowlarr], settings_service())
+        starting = [True]
+        service.prowlarr_starting(lambda: starting[0])
+        with self.assertLogs(LOGGER, "DEBUG") as logs:
+            [_ async for _ in service.search(EPISODE)]
+            [_ async for _ in service.search(EPISODE)]  # still starting: said once
+            starting[0] = False
+            [_ async for _ in service.search(EPISODE)]
+            [_ async for _ in service.search(EPISODE)]
+        lines = [record.getMessage() for record in logs.records]
+        self.assertEqual(
+            [line for line in lines if "Prowlarr" in line],
+            [
+                "Prowlarr is left out of searches until its own Prowlarr is confirmed",
+                "Prowlarr is searched again",
+                "Prowlarr answered: 0 releases",
+                "Prowlarr answered: 0 releases",
+            ],
+        )
+        text = "\n".join(lines)
+        for secret in ("127.0.0.1", "51234", "k" * 32):
+            self.assertNotIn(secret, text)
+
     async def test_disabled_wins_over_unsupported(self) -> None:
         service = TorrentSearchService(
             [fake("yts", kinds={SearchKind.MOVIE})], settings_service(disabled_indexers="yts")

@@ -71,6 +71,7 @@ class FakeDiscovery:
         self.listings: list[int] = []
         self.gate: asyncio.Event | None = None
         self.dashboard_gate: asyncio.Event | None = None
+        self.hidden: set[int] = set()  # what Settings leaves out now
 
     async def movie_dashboard(self, *, force: bool = False, also: Sequence[int] = ()) -> MovieDashboard:
         self.forced.append(force)
@@ -78,6 +79,9 @@ class FakeDiscovery:
         if self.dashboard_gate is not None:
             await self.dashboard_gate.wait()
         return self.dashboard
+
+    def left_out(self, movie: Movie) -> bool:
+        return movie.id in self.hidden
 
     async def plex_films(self) -> Any:  # the watchlist shelf's (not built here)
         raise AssertionError("not asked")
@@ -359,6 +363,18 @@ class SeeMoreTests(TkCase):
         await self.see_more("trending")
         self.assertEqual(self.discovery.asked[-1], ("trending", 3))  # it goes on from there
 
+
+    async def test_an_added_film_hidden_since_goes_at_the_next_reload(self) -> None:
+        self.discovery.pages[("trending", 2)] = MoviePage(
+            movies=(film(6, ACTION), film(7, COMEDY)), more=True
+        )
+        await self.see_more("trending")
+        self.discovery.hidden = {7}  # its language or genre was switched off in Settings
+        self.view.refresh_quietly()
+        assert self.view._load_task is not None
+        await self.view._load_task
+        await self.settle()
+        self.assertNotIn(7, self.cards("trending"))
 
     async def test_a_page_landing_while_the_filter_renders_again(self) -> None:
         self.discovery.pages[("trending", 2)] = MoviePage(

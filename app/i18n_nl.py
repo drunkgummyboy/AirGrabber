@@ -1449,6 +1449,7 @@ NL: dict[str, str] = {
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
     # What's new in 4.0.0 (app/whats_new.py)
+    "A new Windows app": "Een nieuwe Windows-app",
     "AirGrabber has a new Windows app: quicker, with help setting it up and a short tour.":
         'AirGrabber heeft een nieuwe Windows-app: sneller, met hulp bij het instellen en een korte rondleiding.',
     "Your shows, films, library and MediaForge are all in it, and you can cast to your TV.":
@@ -1527,6 +1528,7 @@ NL: dict[str, str] = {
     # app/indexers/prowlarr.py
     "Prowlarr: the URL answered, but not like Prowlarr does; check the URL":
         "Prowlarr: de URL antwoordt, maar niet zoals Prowlarr; controleer de URL",
+    "Prowlarr: no site answered in time": "Prowlarr: geen enkele site antwoordde op tijd",
     "Prowlarr is starting: try again in a moment": "Prowlarr start nog op: probeer het zo nog eens",
     "Prowlarr is not set up: enter its URL and API key in Settings":
         "Prowlarr is niet ingesteld: vul de URL en API-sleutel in bij Instellingen",
@@ -1893,9 +1895,6 @@ NL: dict[str, str] = {
         "Speler: houd de muis ingedrukt op het beeld voor 2× snelheid, volume tot 150%, en aftiteling overslaan bij films.",
     "Torrents that Download Station called invalid are now sent as a magnet link.":
         "Torrents die Download Station ongeldig noemde, gaan nu als magnetlink.",
-    "The player's new look": "De speler in een nieuw jasje",
-    "One floating control bar, with the title in a small pill, so you see more of the picture. The episode list, the sleep timer and the settings are in that bar too.":
-        "Eén zwevende bedieningsbalk, met de titel in een klein label, zodat je meer van het beeld ziet. De afleveringenlijst, de slaaptimer en de instellingen zitten ook in die balk.",
     "MediaForge's video tools now come with AirGrabber: trailers work without switching anything on first.":
         "De videohulpmiddelen van MediaForge komen nu met AirGrabber mee: trailers werken zonder eerst iets aan te zetten.",
     "▶ Play also finds films in your library folders, and when Plex runs on this PC.":
@@ -2947,6 +2946,10 @@ NL: dict[str, str] = {
     "Getting Prowlarr ready…": "Prowlarr wordt klaargemaakt…",
     "Prowlarr is starting…": "Prowlarr wordt gestart…",
     "✓ Prowlarr is built in": "✓ Prowlarr zit in AirGrabber",
+    "⚠ Prowlarr is built in": "⚠ Prowlarr zit in AirGrabber",
+    "⚠ Connected to Prowlarr on this PC": "⚠ Verbonden met Prowlarr op deze pc",
+    "{working} of {total} sites working": "{working} van de {total} sites werken",
+    "retrying": "probeert opnieuw",
     "Prowlarr is fetched once the laptop is plugged in.":
         "Prowlarr wordt opgehaald zodra de laptop aan de lader ligt.",
     "AirGrabber couldn't get Prowlarr. It tries again by itself.":
@@ -2955,4 +2958,37 @@ NL: dict[str, str] = {
         "Slimme app-beheer van Windows blokkeert Prowlarr, dus het kan niet starten.",
     "Prowlarr stopped. AirGrabber starts it again by itself.":
         "Prowlarr is gestopt. AirGrabber start het zelf opnieuw.",
+    # Settings → Pages (app/ui/settings_hide.py)
+    "Languages to hide": "Talen om te verbergen",
+    "Films and series first made in a ticked language are left out of Movies and Discover. Search still finds them.":
+        "Films en series die oorspronkelijk in een aangevinkte taal zijn gemaakt, staan niet in "
+        "Films en Ontdekken. Zoeken vindt ze nog wel.",
+    "Genres to hide": "Genres om te verbergen",
+    "Films and series of a ticked genre are left out of Movies and Discover. Search still finds them.":
+        "Films en series van een aangevinkt genre staan niet in Films en Ontdekken. Zoeken "
+        "vindt ze nog wel.",
+    # Hidden languages and genres (app/services/discover_hide.py)
+    "Tamil": "Tamil",
+    "Telugu": "Telugu",
+    "Malayalam": "Malayalam",
+    "Kannada": "Kannada",
+    "Bengali": "Bengaals",
+    "Cantonese": "Kantonees",
+    "Chinese": "Chinees",
+    "Filipino": "Filipijns",
+    "Marathi": "Marathi",
+    "Persian": "Perzisch",
+    "Punjabi": "Punjabi",
+    "Thai": "Thais",
+    "Urdu": "Urdu",
+    "Vietnamese": "Vietnamees",
+    "Science Fiction": "Sciencefiction",
+    "TV Movie": "Tv-film",
+    "Action & Adventure": "Actie en avontuur",
+    "Kids": "Kinderen",
+    "News": "Nieuws",
+    "Reality": "Reality",
+    "Soap": "Soap",
+    "Talk": "Praatprogramma",
+    "War & Politics": "Oorlog en politiek",
 }

@@ -12,6 +12,7 @@ from unittest import mock
 from app.i18n import current_language, set_language
 from app.models import Episode, MovieDetails, PairedPhone, TVDetails
 from app.models.plex import PlexShows
+from app.services.discover_hide import hidden_from
 from app.services.discovery import SHELF_SIZE
 from app.services.phone.discover import PhoneDiscover, chip_id, service_list
 from app.services.phone.server import Reply, Request
@@ -412,3 +413,20 @@ class WordsTests(DiscoverCase):
 class HelperTests(DiscoverCase):
     def test_service_list(self) -> None:
         self.assertEqual(service_list([("B",), ("a", "B"), ("c",)]), ["B", "a", "c"])
+
+
+class HiddenTests(DiscoverCase):
+    """What Settings leaves out is gone from the shelves and See more (app/services/discover_hide.py)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.discovery._hidden = lambda: hidden_from(self.settings.current)
+
+    async def test_left_out_of_the_shelves(self) -> None:
+        await self.settings.update(discover_hide_languages=("hi",))
+        indian = film(2, "Jawan").model_copy(update={"original_language": "hi"})
+        self.digital([film(1, "Arrival"), indian], [])
+        self.tmdb.trending_movies.return_value = [indian, film(3, "Dune")]
+        body = await self.page("movie")
+        self.assertEqual(ids(shelf(body, "just_dropped")["items"]), [1])
+        self.assertEqual(ids(shelf(body, "trending")["items"]), [3])

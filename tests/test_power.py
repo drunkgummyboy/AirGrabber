@@ -22,7 +22,11 @@ class PowerTests(unittest.TestCase):
             ((0, 128), False),  # no battery at all
             (None, False),  # Windows didn't say
         ):
-            with patch.object(power, "_read_status", lambda status=status: status):
+            with (
+                patch("sys.platform", "win32"),  # on_battery() is False anywhere else
+                patch.object(power, "in_image", return_value=False),
+                patch.object(power, "_read_status", lambda status=status: status),
+            ):
                 self.assertEqual(power.on_battery(), expected, status)
 
     def test_a_read_that_fails_is_mains(self) -> None:

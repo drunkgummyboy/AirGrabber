@@ -1116,6 +1116,8 @@ class PhoneService:
             "watchlist": True,  # `/v1/watchlist…` (watchlist.py): the person's films and switches
             # `/v1/discover` and `/v1/discover/more` (discover.py): the window's Discover / Movies shelves
             "discover_shelves": True,
+            # `/v1/settings`' `discover_hide_*`: languages and genres left out of the discovery lists
+            "discover_hide": True,
             # `/v1/torrent-app`, `/v1/phone-connection`, `/v1/windows…`, `/v1/subtitles/quota`
             # (pc_settings.py): the rest of the PC's Settings, for the desktop app
             "pc_settings": True,

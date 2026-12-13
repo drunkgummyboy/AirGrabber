@@ -717,6 +717,13 @@ NL: dict[str, str] = {
     "Subtitles that also describe sounds.": "Ondertitels die ook geluiden beschrijven.",
     "Optional: 20 a day instead of 5.": "Optioneel: 20 per dag in plaats van 5.",
     "Own API key": "Eigen API-sleutel",
+    "Your OpenSubtitles account and own key:": "Je OpenSubtitles-account en eigen sleutel:",
+    "In use: your account {name}.": "In gebruik: je account {name}.",
+    "In use: your account {name} and your own key.":
+        "In gebruik: je account {name} en je eigen sleutel.",
+    "In use: your own key.": "In gebruik: je eigen sleutel.",
+    "In use: AirGrabber's key, 5 downloads a day.":
+        "In gebruik: de sleutel van AirGrabber, 5 downloads per dag.",
     "Optional. Only needed if you have your own API key from opensubtitles.com":
         "Optioneel. Alleen nodig als je een eigen API-sleutel van opensubtitles.com hebt",
     "Found: {languages}": "Gevonden: {languages}",

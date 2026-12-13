@@ -175,6 +175,9 @@ class MovieView(ShelvesView[Movie]):
     def _from_folders(self, item: Movie) -> bool:
         return item.id in self._in_folders or item.id in self._more_in_folders
 
+    def _left_out(self, item: Movie) -> bool:
+        return self._discovery.left_out(item)
+
     def _identity(self, item: Movie) -> object:
         return item.id
 

@@ -36,6 +36,12 @@ needs the system to say that our process, and nothing else, holds the port (`own
 GetExtendedTcpTable on Windows, /proc/net/tcp and the process's own socket files on Linux). It is asked
 again at every poll while Prowlarr runs. When something else holds it, Prowlarr is ended and started
 again on another port; a check that can't be made (None) leaves it unconfirmed, never trusted.
+
+`ready` (the automatic setup) runs once Prowlarr is confirmed. A first start answers /ping before it has
+downloaded its site list, so the setup may find nothing to add: it then says it isn't finished (False)
+and is asked again after SETUP_RETRY_S (1 min, 5 min, then hourly) for as long as this Prowlarr runs; a
+restart runs it again. The log says when the address is confirmed or isn't any more, and how a setup went
+(counts only).
 """
 
 from __future__ import annotations
@@ -93,6 +99,7 @@ RETRY_S = (5.0, 15.0, 60.0, 300.0)  # the pauses between starts of a Prowlarr th
 BLOCKED_RETRY_S = 3600.0  # Windows said no: not again for an hour
 STABLE_S = 120.0  # a run this long starts the pauses over
 READY_POLL_S = 1.0
+SETUP_RETRY_S = (60.0, 300.0, 3600.0)  # an unfinished setup is asked again after these, then hourly
 READY_SLOW_AFTER_S = 180.0  # then asked every SLOW_POLL_S (a first start builds its database)
 SLOW_POLL_S = 15.0
 STOP_WAIT_S = 8.0
@@ -460,8 +467,11 @@ def prepare_config(
         "UrlBase": "",
         "EnableSsl": "False",
         "LaunchBrowser": "False",
-        # Local addresses need no sign-in: nothing but this PC can reach 127.0.0.1.
-        "AuthenticationMethod": "None",
+        # Local addresses need no sign-in: nothing but this PC can reach 127.0.0.1. "None" would
+        # leave a window on Prowlarr's own page that can't be closed ("select a valid method");
+        # "External" is the method for "someone else signs people in" and, like None, asks for
+        # no sign-in at all (same handler in Prowlarr's source).
+        "AuthenticationMethod": "External",
         "AuthenticationRequired": "DisabledForLocalAddresses",
         # The pinned version is the version: Prowlarr's own updater would replace our files.
         "UpdateMechanism": "External",
@@ -474,6 +484,14 @@ def prepare_config(
         if element is None:
             element = ET.SubElement(root, tag)
         element.text = value
+    # The host names it answers to: this one (Prowlarr adds localhost and this PC's name itself).
+    # Needed whenever sign-in is not required for local addresses, and keeps a web page that points
+    # its own name at this address from talking to it. A list the person made stays.
+    hosts = root.find("AllowedHosts")
+    if hosts is None:
+        hosts = ET.SubElement(root, "AllowedHosts")
+    if not (hosts.text or "").strip():
+        hosts.text = "127.0.0.1"
     part = path.with_name("config.xml.part")
     payload = ET.tostring(root, encoding="unicode").encode("utf-8")
     descriptor = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -681,7 +699,7 @@ class Process(Protocol):
 
 
 type Spawn = Callable[[Sequence[str], Path, Mapping[str, str]], Awaitable[Process]]
-type Ready = Callable[[], Awaitable[None]]
+type Ready = Callable[[], Awaitable[bool | None]]  # False: not finished, ask again later
 
 
 async def spawn_process(args: Sequence[str], cwd: Path, env: Mapping[str, str]) -> Process:
@@ -751,6 +769,7 @@ class BuiltInProwlarr:
         self._owns = owns
         self._reap = reap
         self._verified = False  # the system said our process, and nothing else, holds the port
+        self._said_spelling = False
         self._port = 0
         self._avoid: int | None = None  # a port something else answered on: not that one again
         self._process: Process | None = None
@@ -824,7 +843,12 @@ class BuiltInProwlarr:
         host, port = found
         if port != _port_of(mine.base_url):
             return True
-        return host == _LOOPBACK and self._verified
+        if host != _LOOPBACK:
+            if not self._said_spelling:
+                self._said_spelling = True
+                log.info("Prowlarr: only the address AirGrabber wrote gets the API key")
+            return False
+        return self._verified
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -969,7 +993,7 @@ class BuiltInProwlarr:
         if self._process is not process:
             return  # stopped on purpose
         self._process = None
-        self._verified = False
+        self._confirm(False, "Prowlarr stopped")
         if self._waiter is not None:
             self._waiter.cancel()
         (self._folder / PID_FILE).unlink(missing_ok=True)
@@ -1012,24 +1036,52 @@ class BuiltInProwlarr:
                         warned = True
                     await self._sleep(SLOW_POLL_S if self._clock() - began > READY_SLOW_AFTER_S else READY_POLL_S)
                     continue
-                self._verified = True
+                self._confirm(True)
                 self._set("running")
                 self._publish()
                 log.info("Prowlarr answers")
-                if self._ready is not None:
-                    try:
-                        await self._ready()
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        log.warning("Prowlarr: the setup after its start failed (%s)", type(exc).__name__)
+                await self._setup_until_done(process)
                 return
             slow = self._clock() - began > READY_SLOW_AFTER_S
             await self._sleep(SLOW_POLL_S if slow else READY_POLL_S)
 
+    def _confirm(self, confirmed: bool, why: str = "") -> None:
+        """Record whether our process is confirmed to hold the port; a change is said in the log."""
+        if confirmed == self._verified:
+            return
+        self._verified = confirmed
+        if confirmed:
+            log.info("Prowlarr's own address is confirmed: the API key may go there")
+        else:
+            log.info("Prowlarr's own address isn't confirmed any more: %s", why)
+
+    async def _setup_until_done(self, process: Process) -> None:
+        """The setup after the start; while it says it isn't finished (the site list isn't downloaded
+        yet on a first start) again after SETUP_RETRY_S's pauses, for as long as this Prowlarr runs."""
+        if self._ready is None:
+            return
+        attempt = 0
+        while True:
+            try:
+                finished = await self._ready() is not False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.warning("Prowlarr: the setup after its start failed (%s)", type(exc).__name__)
+                finished = False
+            if finished:
+                return
+            pause = SETUP_RETRY_S[min(attempt, len(SETUP_RETRY_S) - 1)]
+            attempt += 1
+            log.info("Prowlarr: the setup isn't finished; trying again in %d min", round(pause / 60))
+            await self._sleep(pause)
+            if self._process is not process or process.returncode is not None or self._closed:
+                return
+
     async def _port_taken(self) -> None:
         """Something else holds Prowlarr's port: it is ended, and started again on another port."""
         log.warning("Something else holds Prowlarr's port: starting it again on another port")
+        self._confirm(False, "something else holds its port")
         self._avoid = self._port
         await self._stop_process()
         self._pause_after_failure()
@@ -1048,7 +1100,7 @@ class BuiltInProwlarr:
 
     async def _stop_process(self) -> None:
         process, self._process = self._process, None
-        self._verified = False
+        self._confirm(False, "Prowlarr is being stopped")
         for task in (self._waiter, self._watcher):
             if task is not None and task is not asyncio.current_task():
                 task.cancel()

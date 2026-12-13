@@ -22,12 +22,14 @@ from app.database import SettingsRepository
 from app.models import ProwlarrSetupResult, ProwlarrState, ProwlarrStatus, Settings
 from app.services.prowlarr_setup import (
     CURATED,
+    CURATED_SET,
     WINGET_COMMAND,
     LocalProwlarr,
     ProwlarrSetupService,
     WingetRunner,
     on_this_pc,
     parse_config,
+    prowlarr_words,
     read_local_config,
     run_winget,
 )
@@ -39,7 +41,8 @@ LOGGER = "app.services.prowlarr_setup"
 KEY = "0123456789abcdef0123456789abcdef"  # the key in the fixture configs
 BASE = "http://127.0.0.1:9696"  # what fixtures/prowlarr_setup/config.xml points at
 STATUS = {"appName": "Prowlarr", "instanceName": "Prowlarr", "version": "2.3.0.5236"}
-CURATED_NAMES = ("Knaben", "LimeTorrents", "TorrentDownload", "showRSS", "Nyaa.si")
+CURATED_NAMES = ("Knaben", "TorrentsCSV", "LimeTorrents", "kickasstorrents.ws", "Nyaa.si")
+KAT_MIRRORS = ("https://kickasstorrents.bz/", "https://kkickass.com/", "https://kkat.net/")
 
 Reply = (
     httpx.Response
@@ -67,6 +70,31 @@ def body(request: httpx.Request) -> Any:
     return json.loads(request.content)
 
 
+def current_list() -> list[dict[str, Any]]:
+    """GET /api/v1/indexer of a Prowlarr that holds exactly the current CURATED list, as setup adds
+    the sites (the priorities of CURATED, no tags, no address of their own)."""
+    return [
+        site("", definition, priority, number)
+        for number, (definition, priority) in enumerate(CURATED, start=30)
+    ]
+
+
+def site(
+    name: str, definition: str, priority: int, number: int, **more: Any
+) -> dict[str, Any]:
+    """One site of Prowlarr's own list."""
+    return {
+        "id": number,
+        "name": name or definition,
+        "definitionName": definition,
+        "enable": True,
+        "priority": priority,
+        "tags": [],
+        "fields": [{"name": "baseUrl", "value": None}],
+        **more,
+    }
+
+
 def created(request: httpx.Request) -> httpx.Response:
     """POST /api/v1/indexer when Prowlarr's test passes: 201 with the saved indexer."""
     return ok({**body(request), "id": 15}, 201)
@@ -84,6 +112,7 @@ class FakeProwlarr:
             ("GET", "/api/v1/appprofile"): [ok(load("appprofile.json"))],
             ("GET", "/api/v1/indexer"): [ok(load("indexer_list_empty.json"))],
             ("GET", "/api/v1/indexer/schema"): [ok(load("indexer_schema.json"))],
+            ("GET", "/api/v1/indexerstatus"): [ok([])],
             ("POST", "/api/v1/indexer"): [created],
         }
         self.requests: list[httpx.Request] = []
@@ -350,7 +379,9 @@ class DiscoveryTests(SetupTestCase):
         )
         repository = mock.Mock(spec=SettingsRepository)
         # The sites were added on an earlier launch.
-        settings = SettingsService(repository, Settings(prowlarr_seeded_url=BASE))
+        settings = SettingsService(
+            repository, Settings(prowlarr_seeded_url=BASE, prowlarr_seeded_set=CURATED_SET)
+        )
         result = await self.run_setup(settings)
         self.assertEqual(result, ProwlarrSetupResult(connected=True))
         self.assertEqual(self.time.sleeps, [1.0, 1.0, 1.0])
@@ -368,7 +399,7 @@ class DiscoveryTests(SetupTestCase):
         self.server.on("GET", "/ping", httpx.ConnectError("refused"))
         settings = settings_service()
         with self.assertLogs(LOGGER, "INFO") as logs:
-            self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+            self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
         self.assertEqual(self.time.now, 60.0)
         self.assertEqual(self.server.paths(), ["/ping"] * 61)
         self.assertEqual(settings.current, Settings())
@@ -377,7 +408,7 @@ class DiscoveryTests(SetupTestCase):
     async def test_a_rejected_key_saves_nothing(self) -> None:
         self.server.on("GET", "/api/v1/system/status", httpx.Response(401))
         settings = settings_service()
-        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
         self.assertEqual(self.server.paths(), ["/ping", "/api/v1/system/status"])
         self.assertEqual(settings.current, Settings())
 
@@ -394,7 +425,7 @@ class DiscoveryTests(SetupTestCase):
                 self.server.on("GET", "/api/v1/system/status", reply)
                 settings = settings_service()
                 with self.assertLogs(LOGGER, "INFO"):
-                    self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+                    self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
                 self.assertEqual(settings.current, Settings())
                 self.assertNotIn("/api/v1/indexer", self.server.paths())
 
@@ -406,7 +437,7 @@ class DiscoveryTests(SetupTestCase):
             return ok(STATUS)
 
         self.server.on("GET", "/api/v1/system/status", user_saves_settings)
-        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
         self.assertEqual(settings.current.prowlarr_url, "http://nas.local:9696")
         self.assertEqual(settings.current.prowlarr_api_key.get_secret_value(), "nas")
         self.assertEqual(settings.current.prowlarr_seeded_url, "")
@@ -423,7 +454,7 @@ class DiscoveryTests(SetupTestCase):
                 "/api/v1/appprofile",
                 "/api/v1/indexer",
                 "/api/v1/indexer/schema",
-                *["/api/v1/indexer"] * 5,
+                *["/api/v1/indexer"] * len(CURATED),
             ],
         )
         current = settings.current
@@ -435,7 +466,9 @@ class DiscoveryTests(SetupTestCase):
 
     async def test_url_base_is_kept(self) -> None:
         self.server.prefix = "/prowlarr"
-        settings = settings_service(prowlarr_seeded_url="http://127.0.0.1:9697/prowlarr")
+        settings = settings_service(
+            prowlarr_seeded_url="http://127.0.0.1:9697/prowlarr", prowlarr_seeded_set=CURATED_SET
+        )
         result = await self.run_setup(settings, config_path=FIXTURES / "config_urlbase.xml")
         self.assertEqual(result, ProwlarrSetupResult(connected=True))
         self.assertEqual(
@@ -500,7 +533,7 @@ class SeedingTests(SetupTestCase):
                 ],
             },
         )
-        lime = posted[1]
+        lime = posted[2]
         self.assertEqual(
             {k: v for k, v in lime.items() if k != "fields"},
             {
@@ -527,6 +560,11 @@ class SeedingTests(SetupTestCase):
                 for f in entry["fields"]
                 if f.get("type") != "info"
             ]
+            if payload["definitionName"] == "kickasstorrents-ws":  # on its first working mirror
+                expected = [
+                    {**field, "value": KAT_MIRRORS[0]} if field["name"] == "baseUrl" else field
+                    for field in expected
+                ]
             self.assertEqual(payload["fields"], expected)
             self.assertFalse(any(f["name"].startswith("info_") for f in payload["fields"]))
         self.assert_secret_hygiene()
@@ -557,7 +595,7 @@ class SeedingTests(SetupTestCase):
                     # The same name from another definition: Prowlarr wants unique names.
                     {"id": 2, "name": "limeTORRENTS", "definitionName": "limetorrents-clone"},
                     # The same definition under the user's own name.
-                    {"id": 3, "name": "My TD", "definitionName": "TorrentDownload"},
+                    {"id": 3, "name": "My KAT", "definitionName": "kickasstorrents-ws"},
                     {"id": 4, "name": "Odd", "definitionName": None},
                     "garbage",
                 ]
@@ -565,22 +603,24 @@ class SeedingTests(SetupTestCase):
         )
         settings = self.configured()
         result = await self.run_setup(settings)
-        self.assertEqual(result, ProwlarrSetupResult(added=("showRSS", "Nyaa.si")))
-        self.assertEqual([p["name"] for p in self.server.posted()], ["showRSS", "Nyaa.si"])
+        self.assertEqual(result, ProwlarrSetupResult(added=("TorrentsCSV", "Nyaa.si")))
+        self.assertEqual([p["name"] for p in self.server.posted()], ["TorrentsCSV", "Nyaa.si"])
         self.assertEqual(settings.current.prowlarr_seeded_url, BASE)
 
     async def test_nothing_to_add_completes(self) -> None:
-        self.server.on("GET", "/api/v1/indexer", ok(load("indexer_list.json")))
+        self.server.on("GET", "/api/v1/indexer", ok(current_list()))
         settings = self.configured()
         self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
         self.assertEqual(self.server.posted(), [])
+        self.assertEqual(self.server.paths("DELETE"), [])
         self.assertEqual(settings.current.prowlarr_seeded_url, BASE)
+        self.assertEqual(settings.current.prowlarr_seeded_set, CURATED_SET)
 
     async def test_sites_failing_their_test_are_skipped(self) -> None:
         refusals = {
             "LimeTorrents": load("indexer_post_failed_cloudflare.json"),
-            "TorrentDownload": load("indexer_post_failed_unreachable.json"),
-            "showRSS": load("indexer_post_duplicate_name.json"),
+            "kickasstorrents.ws": load("indexer_post_failed_unreachable.json"),
+            "TorrentsCSV": load("indexer_post_duplicate_name.json"),
             "Nyaa.si": load("indexer_post_invalid_profile.json"),
         }
 
@@ -593,12 +633,14 @@ class SeedingTests(SetupTestCase):
         with self.assertLogs(LOGGER, "INFO") as logs:
             result = await self.run_setup(settings)
         self.assertEqual(result, ProwlarrSetupResult(added=("Knaben",)))
-        self.assertEqual(len(self.server.posted()), 5)
+        # Knaben, TorrentsCSV, LimeTorrents and Nyaa.si once each; KickassTorrents on its three
+        # mirrors and then its own address.
+        self.assertEqual(len(self.server.posted()), 8)
         self.assertEqual(settings.current.prowlarr_seeded_url, BASE)  # final: not retried
         output = "\n".join(logs.output)
         self.assertIn("LimeTorrents not added (its test was blocked by Cloudflare)", output)
-        self.assertIn("TorrentDownload not added (its test failed)", output)
-        self.assertIn("showRSS not added (rejected: PredicateValidator on Name)", output)
+        self.assertIn("kickasstorrents.ws not added (its test failed)", output)
+        self.assertIn("TorrentsCSV not added (rejected: PredicateValidator on Name)", output)
         self.assertIn(
             "Nyaa.si not added (rejected: PredicateValidator on Name; "
             "GreaterThanValidator on AppProfileId)",
@@ -622,10 +664,10 @@ class SeedingTests(SetupTestCase):
                 settings = self.configured()
                 with self.assertLogs(LOGGER, "INFO") as logs:
                     result = await self.run_setup(settings)
-                self.assertEqual(result, ProwlarrSetupResult(added=("Knaben",)))
+                self.assertEqual(result, ProwlarrSetupResult(added=("Knaben",), unfinished=True))
                 self.assertEqual(len(self.server.posted()), 2)  # stopped at the failure
                 self.assertEqual(settings.current.prowlarr_seeded_url, "")
-                self.assertIn("trying again next launch", "\n".join(logs.output))
+                self.assertIn("trying again later", "\n".join(logs.output))
 
     async def test_failing_reads_leave_the_run_unfinished(self) -> None:
         for path in ("/api/v1/appprofile", "/api/v1/indexer", "/api/v1/indexer/schema"):
@@ -635,7 +677,9 @@ class SeedingTests(SetupTestCase):
                     self.server.on("GET", path, failure)
                     settings = self.configured()
                     with self.assertLogs(LOGGER, "WARNING"):
-                        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+                        self.assertEqual(
+                            await self.run_setup(settings), ProwlarrSetupResult(unfinished=True)
+                        )
                     self.assertEqual(self.server.posted(), [])
                     self.assertEqual(settings.current.prowlarr_seeded_url, "")
 
@@ -645,28 +689,37 @@ class SeedingTests(SetupTestCase):
         settings = self.configured()
         with self.assertLogs(LOGGER, "INFO") as logs:
             result = await self.run_setup(settings)
-        self.assertEqual(result, ProwlarrSetupResult(added=("Knaben",)))
-        self.assertEqual([p["name"] for p in self.server.posted()], ["Knaben"])
-        self.assertEqual(settings.current.prowlarr_seeded_url, "")  # tried again next launch
+        self.assertEqual(result, ProwlarrSetupResult(added=("Knaben", "TorrentsCSV"), unfinished=True))
+        self.assertEqual([p["name"] for p in self.server.posted()], ["Knaben", "TorrentsCSV"])
+        self.assertEqual(settings.current.prowlarr_seeded_url, "")  # tried again later
         self.assertIn("not downloaded", "\n".join(logs.output))
+        self.assertIn("Prowlarr setup: 0 sites were there, 2 added", "\n".join(logs.output))
+
+    async def test_the_counts_of_a_finished_run_are_logged(self) -> None:
+        with self.assertLogs(LOGGER, "INFO") as logs:
+            result = await self.run_setup(self.configured())
+        self.assertFalse(result.unfinished)
+        self.assertIn(
+            f"Prowlarr setup: 0 sites were there, {len(CURATED_NAMES)} added", "\n".join(logs.output)
+        )
 
     async def test_a_site_prowlarr_no_longer_offers(self) -> None:
-        schema = [e for e in load("indexer_schema.json") if e["definitionName"] != "showrss"]
+        schema = [e for e in load("indexer_schema.json") if e["definitionName"] != "nyaasi"]
         self.server.on("GET", "/api/v1/indexer/schema", ok(schema))
         settings = self.configured()
         result = await self.run_setup(settings)
-        added = ("Knaben", "LimeTorrents", "TorrentDownload", "Nyaa.si")
+        added = ("Knaben", "TorrentsCSV", "LimeTorrents", "kickasstorrents.ws")
         self.assertEqual(result, ProwlarrSetupResult(added=added))
         self.assertEqual(settings.current.prowlarr_seeded_url, BASE)
 
     async def test_unsuitable_sites_are_skipped(self) -> None:
         schema = load("indexer_schema.json")
         for entry in schema:
-            if entry["definitionName"] == "showrss":  # "Other" only: never asked by AirGrabber
-                entry["capabilities"]["categories"] = [{"id": 8000, "name": "Other"}]
+            if entry["definitionName"] == "TorrentsCSV":  # "Other" only and no TV / movie search
+                entry["capabilities"] = {"categories": [{"id": 8000, "name": "Other"}]}
             if entry["definitionName"] == "nyaasi":
                 entry["privacy"] = "private"
-            if entry["definitionName"] == "torrentdownload":
+            if entry["definitionName"] == "kickasstorrents-ws":
                 entry["protocol"] = "usenet"
         self.server.on("GET", "/api/v1/indexer/schema", ok(schema))
         settings = self.configured()
@@ -688,7 +741,7 @@ class SeedingTests(SetupTestCase):
         self.assertEqual(result.added, CURATED_NAMES)
 
     async def test_already_done_means_no_requests(self) -> None:
-        settings = self.configured(prowlarr_seeded_url=BASE)
+        settings = self.configured(prowlarr_seeded_url=BASE, prowlarr_seeded_set=CURATED_SET)
         self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
         self.assertEqual(self.server.requests, [])
 
@@ -709,7 +762,7 @@ class SeedingTests(SetupTestCase):
     async def test_a_stored_key_that_fails_means_no_seeding(self) -> None:
         self.server.on("GET", "/api/v1/system/status", httpx.Response(401))
         settings = self.configured(prowlarr_api_key="ffffffffffffffffffffffffffffffff")
-        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+        self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
         self.assertEqual(self.server.paths(), ["/api/v1/system/status"])
         self.assertEqual(settings.current.prowlarr_seeded_url, "")
 
@@ -760,7 +813,7 @@ class SeedingTests(SetupTestCase):
                     self.server.on("POST", "/api/v1/appprofile", create)
                 settings = self.configured()
                 with self.assertLogs(LOGGER, "WARNING"):
-                    self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult())
+                    self.assertEqual(await self.run_setup(settings), ProwlarrSetupResult(unfinished=True))
                 self.assertEqual(self.server.posted(), [])
                 self.assertEqual(settings.current.prowlarr_seeded_url, "")
 
@@ -794,7 +847,232 @@ class SeedingTests(SetupTestCase):
         first, second = await asyncio.gather(service.run(), service.run())
         self.assertEqual(first.added, CURATED_NAMES)
         self.assertEqual(second, ProwlarrSetupResult())  # saw the marker the first one set
-        self.assertEqual(len(self.server.posted()), 5)
+        self.assertEqual(len(self.server.posted()), len(CURATED))
+
+
+class SeedingUpdateTests(SetupTestCase):
+    """A Prowlarr seeded with an earlier list: it gets the new sites and loses the ones dropped,
+    but only those that still look as setup added them."""
+
+    def configured(self, **values: Any) -> SettingsService:
+        values.setdefault("prowlarr_url", BASE)
+        values.setdefault("prowlarr_api_key", KEY)
+        values.setdefault("prowlarr_seeded_url", BASE)  # seeded, with the first list (set 0)
+        return settings_service(**values)
+
+    def earlier_list(self) -> list[dict[str, Any]]:
+        """GET /api/v1/indexer as the first list left it: Knaben, LimeTorrents, TorrentDownload
+        (20), showRSS (25), Nyaa.si, each as setup added it."""
+        return [
+            site("", "Knaben", 10, 15),
+            site("", "limetorrents", 15, 16),
+            site("", "torrentdownload", 20, 17),
+            site("", "showrss", 25, 18),
+            site("", "nyaasi", 30, 19),
+        ]
+
+    def builtin(self, settings: SettingsService) -> ProwlarrSetupService:
+        """The service with AirGrabber's own Prowlarr at BASE (its config is the fixture's)."""
+        service = self.service(settings)
+        service.attach_builtin(OwnProwlarr(FIXTURES / "config.xml"))
+        return service
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.server.on("GET", "/api/v1/indexer", ok(self.earlier_list()))
+        self.server.on("DELETE", "/api/v1/indexer/17", httpx.Response(200, json={}))
+        self.server.on("DELETE", "/api/v1/indexer/18", httpx.Response(200, json={}))
+
+    async def test_an_earlier_list_gets_the_new_sites_and_loses_the_old_ones(self) -> None:
+        settings = self.configured()
+        with self.assertLogs(LOGGER, "INFO") as logs:
+            result = await self.builtin(settings).run()
+        self.assertEqual(result, ProwlarrSetupResult(added=("TorrentsCSV", "kickasstorrents.ws")))
+        self.assertEqual(self.server.paths("DELETE"), ["/api/v1/indexer/17", "/api/v1/indexer/18"])
+        self.assertEqual(
+            [(p["definitionName"], p["priority"]) for p in self.server.posted()],
+            [("TorrentsCSV", 12), ("kickasstorrents-ws", 20)],
+        )
+        self.assertEqual(settings.current.prowlarr_seeded_set, CURATED_SET)
+        self.assertEqual(settings.current.prowlarr_seeded_url, BASE)
+        output = "\n".join(logs.output)
+        self.assertIn("2 retired sites taken out", output)
+        self.assertNotIn(KEY, output)
+        self.assert_secret_hygiene()
+
+    async def test_it_is_done_once(self) -> None:
+        settings = self.configured()
+        service = self.builtin(settings)
+        await service.run()
+        requests = len(self.server.requests)
+        self.assertEqual(await service.run(), ProwlarrSetupResult())
+        self.assertEqual(len(self.server.requests), requests)
+
+    async def test_a_prowlarr_that_is_not_ours_keeps_showrss(self) -> None:
+        # showRSS at 25 is also what Prowlarr's page gives a site a person adds.
+        settings = self.configured()
+        result = await self.service(settings).run()
+        self.assertEqual(result.added, ("TorrentsCSV", "kickasstorrents.ws"))
+        self.assertEqual(self.server.paths("DELETE"), ["/api/v1/indexer/17"])
+
+    async def test_sites_the_person_changed_or_added_stay(self) -> None:
+        kept = {
+            "another priority": site("", "torrentdownload", 25, 17),
+            "tagged": site("", "torrentdownload", 20, 17, tags=[3]),
+            "an address of their own": site(
+                "", "torrentdownload", 20, 17, fields=[{"name": "baseUrl", "value": "https://x.example/"}]
+            ),
+        }
+        for case, torrentdownload in kept.items():
+            with self.subTest(case):
+                self.server = FakeProwlarr()
+                self.server.on(
+                    "GET",
+                    "/api/v1/indexer",
+                    ok([*self.earlier_list()[:2], torrentdownload, *self.earlier_list()[4:]]),
+                )
+                settings = self.configured()
+                await self.builtin(settings).run()
+                self.assertEqual(self.server.paths("DELETE"), [])
+                self.assertEqual(settings.current.prowlarr_seeded_set, CURATED_SET)
+
+    async def test_a_site_that_could_not_be_taken_out_is_tried_again(self) -> None:
+        self.server.on("DELETE", "/api/v1/indexer/17", httpx.Response(500))
+        settings = self.configured()
+        with self.assertLogs(LOGGER, "INFO"):
+            result = await self.builtin(settings).run()
+        self.assertTrue(result.unfinished)
+        self.assertEqual(settings.current.prowlarr_seeded_set, 0)
+        self.assertEqual(settings.current.prowlarr_seeded_url, BASE)
+
+    async def test_a_site_that_is_already_gone_counts_as_taken_out(self) -> None:
+        self.server.on("DELETE", "/api/v1/indexer/17", httpx.Response(404))
+        settings = self.configured()
+        result = await self.builtin(settings).run()
+        self.assertFalse(result.unfinished)
+        self.assertEqual(settings.current.prowlarr_seeded_set, CURATED_SET)
+
+    async def test_the_current_set_is_left_alone(self) -> None:
+        settings = self.configured(prowlarr_seeded_set=CURATED_SET)
+        self.assertEqual(await self.builtin(settings).run(), ProwlarrSetupResult())
+        self.assertEqual(self.server.requests, [])
+
+
+class MirrorTests(SetupTestCase):
+    """KickassTorrents' own first address is dead from here: setup tries its mirrors."""
+
+    def configured(self) -> SettingsService:
+        return settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+
+    def kat_posts(self) -> list[Any]:
+        return [p for p in self.server.posted() if p["definitionName"] == "kickasstorrents-ws"]
+
+    def base_urls(self) -> list[Any]:
+        return [
+            {f["name"]: f["value"] for f in p["fields"]}["baseUrl"] for p in self.kat_posts()
+        ]
+
+    def failing(self, *dead: str | None) -> None:
+        """Prowlarr's test fails for KickassTorrents on these base addresses (None: its own)."""
+
+        def post(request: httpx.Request) -> httpx.Response:
+            payload = body(request)
+            address = {f["name"]: f["value"] for f in payload["fields"]}["baseUrl"]
+            if payload["definitionName"] == "kickasstorrents-ws" and address in dead:
+                return ok(load("indexer_post_failed_unreachable.json"), 400)
+            return created(request)
+
+        self.server.on("POST", "/api/v1/indexer", post)
+
+    async def test_the_first_mirror_is_used(self) -> None:
+        settings = self.configured()
+        result = await self.run_setup(settings)
+        self.assertIn("kickasstorrents.ws", result.added)
+        self.assertEqual(self.base_urls(), [KAT_MIRRORS[0]])
+
+    async def test_a_dead_mirror_falls_back_to_the_next(self) -> None:
+        self.failing(KAT_MIRRORS[0], KAT_MIRRORS[1])
+        result = await self.run_setup(self.configured())
+        self.assertIn("kickasstorrents.ws", result.added)
+        self.assertEqual(self.base_urls(), [KAT_MIRRORS[0], KAT_MIRRORS[1], KAT_MIRRORS[2]])
+
+    async def test_when_every_mirror_is_dead_the_definitions_own_address_is_tried_last(self) -> None:
+        self.failing(*KAT_MIRRORS)
+        settings = self.configured()
+        result = await self.run_setup(settings)
+        self.assertIn("kickasstorrents.ws", result.added)  # its own address passed
+        self.assertEqual(self.base_urls(), [*KAT_MIRRORS, None])
+
+    async def test_without_any_working_address_setup_still_finishes(self) -> None:
+        self.failing(*KAT_MIRRORS, None)
+        settings = self.configured()
+        result = await self.run_setup(settings)
+        self.assertEqual(result.added, ("Knaben", "TorrentsCSV", "LimeTorrents", "Nyaa.si"))
+        self.assertFalse(result.unfinished)
+        self.assertEqual(settings.current.prowlarr_seeded_set, CURATED_SET)
+        self.assertEqual(len(self.kat_posts()), 4)
+
+    async def test_a_mirror_the_definition_no_longer_offers_is_not_tried(self) -> None:
+        schema = load("indexer_schema.json")
+        for entry in schema:
+            if entry["definitionName"] == "kickasstorrents-ws":
+                entry["indexerUrls"] = [url for url in entry["indexerUrls"] if "kkickass" not in url]
+        self.server.on("GET", "/api/v1/indexer/schema", ok(schema))
+        self.failing(KAT_MIRRORS[0])
+        await self.run_setup(self.configured())
+        self.assertEqual(self.base_urls(), [KAT_MIRRORS[0], KAT_MIRRORS[2]])
+
+    async def test_other_sites_are_asked_once_and_without_an_address(self) -> None:
+        post = self.server.posted
+        await self.run_setup(self.configured())
+        others = [p for p in post() if p["definitionName"] != "kickasstorrents-ws"]
+        self.assertEqual(len(others), len(CURATED) - 1)
+        for payload in others:
+            self.assertIsNone({f["name"]: f["value"] for f in payload["fields"]}["baseUrl"])
+
+    async def test_a_site_with_no_mirrors_is_not_asked_twice_when_its_test_fails(self) -> None:
+        def post(request: httpx.Request) -> httpx.Response:
+            if body(request)["definitionName"] == "limetorrents":
+                return ok(load("indexer_post_failed_cloudflare.json"), 400)
+            return created(request)
+
+        self.server.on("POST", "/api/v1/indexer", post)
+        await self.run_setup(self.configured())
+        lime = [p for p in self.server.posted() if p["definitionName"] == "limetorrents"]
+        self.assertEqual(len(lime), 1)
+
+
+class SuitableTests(SetupTestCase):
+    async def test_a_site_that_files_everything_as_other_is_added_when_it_takes_tv_and_movie_searches(
+        self,
+    ) -> None:
+        # TorrentsCSV: categories are only "Other" (8000); AirGrabber asks it without categories.
+        schema = load("indexer_schema.json")
+        [csv] = [e for e in schema if e["definitionName"] == "TorrentsCSV"]
+        self.assertEqual([c["id"] for c in csv["capabilities"]["categories"]], [8000])
+        result = await self.run_setup(settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY))
+        self.assertIn("TorrentsCSV", result.added)
+
+
+class OwnProwlarr:
+    """AirGrabber's own Prowlarr as the setup sees it, running and trusted, with `config_path`."""
+
+    available = True
+
+    def __init__(self, config_path: Path) -> None:
+        self.config_path = config_path
+
+    def wanted(self) -> bool:
+        return True
+
+    def trusts(self, url: str) -> bool:
+        return True
+
+    def status(self) -> Any:
+        return mock.Mock(state="running", fraction=None, problem="")
+
+    async def enable(self) -> None:
+        return None
 
 
 class OnThisPcTests(unittest.TestCase):
@@ -864,11 +1142,88 @@ class StatusTests(SetupTestCase):
         self.server.on("GET", "/api/v1/indexer", ok(load("indexer_list.json")))
         status = await self.status(self.configured())
         self.assertEqual(
-            status, ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, address=BASE)
+            status, ProwlarrStatus(
+                state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=0, address=BASE
+            )
         )
-        self.assertEqual(self.server.paths(), ["/api/v1/system/status", "/api/v1/indexer"])
+        self.assertEqual(
+            self.server.paths(),
+            ["/api/v1/system/status", "/api/v1/indexer", "/api/v1/indexerstatus"],
+        )
         self.assertEqual(self.server.posted(), [])
         self.assert_secret_hygiene()
+
+    async def test_sites_prowlarr_stopped_asking_for_are_counted(self) -> None:
+        sites = load("indexer_list.json")  # ids 15-19, all switched on
+        sites[3]["enable"] = False  # a failing one the person switched off: not counted at all
+        self.server.on("GET", "/api/v1/indexer", ok(sites))
+        self.server.on(
+            "GET",
+            "/api/v1/indexerstatus",
+            ok(
+                [
+                    {"indexerId": 17, "disabledTill": "2999-01-01T00:00:00Z"},  # backed off
+                    {"indexerId": 18, "disabledTill": "2999-01-01T00:00:00Z"},  # switched off
+                    {"indexerId": 16, "disabledTill": "2001-01-01T00:00:00Z"},  # ready again
+                    {"indexerId": 15},  # failed once, not stopped
+                    {"indexerId": 99, "disabledTill": "2999-01-01T00:00:00Z"},  # not ours
+                    "garbage",
+                ]
+            ),
+        )
+        status = await self.status(self.configured())
+        self.assertEqual((status.sites, status.sites_failing), (4, 1))
+        self.assertEqual(
+            prowlarr_words(status).text, "✓ Connected to Prowlarr on this PC · 3 of 4 sites working"
+        )
+        self.assertEqual(prowlarr_words(status).tone, "ok")
+        self.assertEqual(self.server.posted(), [])
+        self.assert_secret_hygiene()
+
+    async def test_none_working_is_a_warning(self) -> None:
+        self.server.on("GET", "/api/v1/indexer", ok(load("indexer_list.json")))
+        self.server.on(
+            "GET",
+            "/api/v1/indexerstatus",
+            ok([{"indexerId": n, "disabledTill": "2999-01-01T00:00:00Z"} for n in range(15, 20)]),
+        )
+        words = prowlarr_words(await self.status(self.configured()))
+        self.assertEqual(
+            (words.text, words.tone),
+            ("⚠ Connected to Prowlarr on this PC · 0 of 5 sites working", "warn"),
+        )
+
+    async def test_the_failures_unreadable_leaves_the_plain_count(self) -> None:
+        self.server.on("GET", "/api/v1/indexer", ok(load("indexer_list.json")))
+        self.server.on("GET", "/api/v1/indexerstatus", httpx.Response(500))
+        with self.assertLogs(LOGGER, "WARNING") as logs:
+            status = await self.status(self.configured())
+        self.assertEqual((status.sites, status.sites_failing), (5, None))
+        self.assertEqual(prowlarr_words(status).text, "✓ Connected to Prowlarr on this PC · 5 sites")
+        self.assertNotIn(KEY, "\n".join(logs.output))
+
+    async def test_nothing_to_report_without_the_sites_list(self) -> None:
+        self.server.on("GET", "/api/v1/indexer", httpx.Response(500))
+        with self.assertLogs(LOGGER, "WARNING"):
+            status = await self.status(self.configured())
+        self.assertEqual((status.sites, status.sites_failing), (None, None))
+        self.assertNotIn("/api/v1/indexerstatus", self.server.paths())
+
+    async def test_retrying_is_said_while_setup_has_sites_left_to_add(self) -> None:
+        self.server.on("GET", "/api/v1/indexer", ok(load("indexer_list.json")))
+        native = [e for e in load("indexer_schema.json") if e["implementation"] != "Cardigann"]
+        self.server.on("GET", "/api/v1/indexer/schema", ok(native))  # definitions not downloaded
+        settings = settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+        service = self.service(settings)
+        self.assertTrue((await service.run()).unfinished)
+        status = await service.status()
+        self.assertTrue(status.retrying)
+        self.assertEqual(
+            prowlarr_words(status).text, "✓ Connected to Prowlarr on this PC · 5 sites · retrying"
+        )
+        self.server.on("GET", "/api/v1/indexer/schema", ok(load("indexer_schema.json")))
+        self.assertFalse((await service.run()).unfinished)
+        self.assertFalse((await service.status()).retrying)
 
     async def test_only_switched_on_sites_count(self) -> None:
         sites = load("indexer_list.json")
@@ -892,7 +1247,9 @@ class StatusTests(SetupTestCase):
         settings = self.configured(prowlarr_url=url)
         status = await self.status(settings, config_path=self.missing_config())
         self.assertEqual(
-            status, ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=0, address=url)
+            status, ProwlarrStatus(
+                state=ProwlarrState.CONNECTED_LOCAL, sites=0, sites_failing=0, address=url
+            )
         )
 
     async def test_connected_elsewhere(self) -> None:
@@ -935,7 +1292,9 @@ class StatusTests(SetupTestCase):
         settings = settings_service()
         status = await self.status(settings)
         self.assertEqual(
-            status, ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, address=BASE)
+            status, ProwlarrStatus(
+                state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=0, address=BASE
+            )
         )
         current = settings.current
         self.assertEqual(

@@ -21,6 +21,7 @@ from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportS
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
 from app.services.desktop_app import DesktopAppService
+from app.services.discover_hide import hidden_from
 from app.services.discovery import DiscoveryService
 from app.services.download_again import DownloadAgain
 from app.services.download_queue import QUEUE_FILE, DownloadQueue
@@ -805,7 +806,11 @@ class Services:
                 http, api_key=lambda: settings.current.tmdb_api_key.get_secret_value()
             )
             discovery = DiscoveryService(
-                tmdb, tvmaze, library, release_dates=paths.root / RELEASE_DATES_FILE
+                tmdb,
+                tvmaze,
+                library,
+                release_dates=paths.root / RELEASE_DATES_FILE,
+                hidden=lambda: hidden_from(settings.current),
             )
             _clear_discovery_on_key_change(settings, discovery)
             images = ImageCache(http, paths.posters)
@@ -926,10 +931,13 @@ class Services:
         url = self.settings.current.prowlarr_url
         return not self.builtin_prowlarr.trusts(url)
 
-    async def _builtin_prowlarr_ready(self) -> None:
+    async def _builtin_prowlarr_ready(self) -> bool:
         """AirGrabber's own Prowlarr answers: connect to it and add the sites (the start's setup
-        found no config yet)."""
-        self.notices.post_prowlarr_setup(await self.prowlarr_setup.run())
+        found no config yet). False while that isn't finished (its site list isn't downloaded yet):
+        the built-in asks again later."""
+        result = await self.prowlarr_setup.run()
+        self.notices.post_prowlarr_setup(result)
+        return not result.unfinished
 
     async def _close_the_rest(self) -> None:
         try:

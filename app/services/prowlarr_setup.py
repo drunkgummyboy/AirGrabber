@@ -3,11 +3,14 @@
 Connecting: when Settings has no Prowlarr yet, read the config.xml in Prowlarr's installer data
 folder, wait for Prowlarr to answer, check the key, and save its URL and key in Settings.
 
-Adding sites: once per Prowlarr, and only for the Prowlarr on this PC (never one on a NAS the
-user typed in), add the curated public sites in `CURATED` that it lacks. Prowlarr tests every
-site before saving it, so sites that are blocked on this network are simply not added. Existing
-indexers, app profiles, proxies and tags are never changed or deleted. A run that could not finish
-(Prowlarr gone, key rejected, site definitions not downloaded yet) is tried again next launch.
+Adding sites: once per Prowlarr and per list (`CURATED_SET`), and only for the Prowlarr on this PC
+(never one on a NAS the user typed in), add the curated public sites in `CURATED` that it lacks.
+Prowlarr tests every site before saving it, so sites that are blocked on this network are simply
+not added; a site whose first address is dead (`MIRRORS`) is tried on each of its mirrors. A
+Prowlarr seeded with an older list gets the new sites once and loses the sites we added and then
+dropped (`RETIRED`: only one that still looks exactly as we added it); everything else (indexers,
+app profiles, proxies and tags) is never changed or deleted. A run that could not finish (Prowlarr
+gone, key rejected, site definitions not downloaded yet) is tried again.
 
 For Settings: `status` tells where AirGrabber stands with Prowlarr, and `install` brings one: its
 own (app/services/builtin_prowlarr.py: switched on and waited for) when this system has a build,
@@ -34,6 +37,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, TypeVar
@@ -57,13 +61,36 @@ CONFIG_PATH = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "Prowla
 
 # The public sites added to a Prowlarr on this PC: (definitionName as Prowlarr offers it,
 # priority 1-50 where lower is preferred), best first.
+# Chosen 2026-12-12 from a probe of every public site from a Dutch connection (several tries, minutes
+# apart): they answer with films and series without Cloudflare's challenge or FlareSolverr.
 CURATED: tuple[tuple[str, int], ...] = (
     ("Knaben", 10),
+    ("TorrentsCSV", 12),
     ("limetorrents", 15),
-    ("torrentdownload", 20),
-    ("showrss", 25),
+    ("kickasstorrents-ws", 20),
     ("nyaasi", 30),
 )
+# Which list a Prowlarr was seeded with (`Settings.prowlarr_seeded_set`); raise it when CURATED or
+# RETIRED changes so the Prowlarrs seeded before get the change once.
+CURATED_SET = 2
+# Sites the first list held and this one dropped (Cloudflare blocks one; the other is a feed that
+# cannot be searched): (definition, the priority we gave it, only in AirGrabber's own Prowlarr).
+# One goes only when it still looks as we added it: that priority, no tags, no address of its own.
+# showRSS's 25 is also what Prowlarr's page gives a site a person adds, so it is only taken out of
+# AirGrabber's own Prowlarr, where nobody installed anything; TorrentDownload's 20 is nobody's default.
+RETIRED: tuple[tuple[str, int, bool], ...] = (
+    ("torrentdownload", 20, False),
+    ("showrss", 25, True),
+)
+# Definitions whose first address is dead from here: the mirrors to try, in order, as `baseUrl`
+# (each must also be one the definition offers), then the definition's own first address.
+MIRRORS: dict[str, tuple[str, ...]] = {
+    "kickasstorrents-ws": (
+        "https://kickasstorrents.bz/",
+        "https://kkickass.com/",
+        "https://kkat.net/",
+    ),
+}
 
 _MAX_CONFIG_BYTES = 64 * 1024
 _DEFAULT_PORT = 9696
@@ -77,6 +104,7 @@ _PING_PATH = "/ping"
 _STATUS_PATH = "/api/v1/system/status"
 _APP_PROFILE_PATH = "/api/v1/appprofile"
 _INDEXER_PATH = "/api/v1/indexer"
+_INDEXER_STATUS_PATH = "/api/v1/indexerstatus"
 _SCHEMA_PATH = "/api/v1/indexer/schema"
 
 _PING_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
@@ -149,10 +177,22 @@ def prowlarr_words(status: ProwlarrStatus) -> ProwlarrWords:
             text += f" {round(status.fraction * 100)}%"
         return ProwlarrWords(text, "muted")
     if state is ProwlarrState.CONNECTED_LOCAL:
-        text = t("✓ Prowlarr is built in") if status.built_in else t("✓ Connected to Prowlarr on this PC")
-        if status.sites is not None:
-            text += f" · {site_count(status.sites)}"
-        return ProwlarrWords(text, "ok", open_button=can_open)
+        total, failing = status.sites, status.sites_failing or 0
+        none_work = bool(total) and failing >= (total or 0)
+        if none_work:  # every site it has is being left out: a ✓ would say the opposite
+            text = t("⚠ Prowlarr is built in") if status.built_in else t("⚠ Connected to Prowlarr on this PC")
+        else:
+            text = t("✓ Prowlarr is built in") if status.built_in else t("✓ Connected to Prowlarr on this PC")
+        if total is not None:
+            if failing and total:
+                text += " · " + t(
+                    "{working} of {total} sites working", working=max(total - failing, 0), total=total
+                )
+            else:
+                text += f" · {site_count(total)}"
+        if status.retrying:
+            text += " · " + t("retrying")
+        return ProwlarrWords(text, "warn" if none_work else "ok", open_button=can_open)
     if state is ProwlarrState.CONNECTED_REMOTE:
         return ProwlarrWords(
             t("✓ Connected to Prowlarr at {address}", address=host_port(status.address)),
@@ -354,13 +394,16 @@ class _AppProfile(_Wire):
     id: int = Field(gt=0)
 
 
-class _Indexer(_Wire):
-    name: str | None = None
-    definition_name: str | None = Field(default=None, alias="definitionName")
-
-
 class _IndexerSwitch(_Wire):
     enable: bool = False  # Prowlarr asks this site in searches
+
+
+class _IndexerFailure(_Wire):
+    """A site Prowlarr has had failures from (GET /api/v1/indexerstatus): while `disabledTill` is
+    ahead it isn't asked."""
+
+    indexer_id: int = Field(alias="indexerId")
+    disabled_till: datetime | None = Field(default=None, alias="disabledTill")
 
 class _Category(_Wire):
     id: int
@@ -368,12 +411,34 @@ class _Category(_Wire):
 
 class _Capabilities(_Wire):
     categories: tuple[_Category, ...] = ()  # top-level categories; sub-categories are ignored
+    tv_search_params: tuple[str, ...] = Field(default=(), alias="tvSearchParams")
+    movie_search_params: tuple[str, ...] = Field(default=(), alias="movieSearchParams")
 
 
 class _Field(_Wire):
     name: str
     type: str | None = None
     value: JsonValue = None
+
+
+class _Indexer(_Wire):
+    """One site of the Prowlarr's own list (GET /api/v1/indexer)."""
+
+    id: int | None = None
+    name: str | None = None
+    definition_name: str | None = Field(default=None, alias="definitionName")
+    enable: bool = False
+    priority: int | None = None
+    tags: tuple[object, ...] = ()
+    settings: tuple[_Field, ...] = Field(default=(), alias="fields")
+
+    @property
+    def own_address(self) -> bool:
+        """Whether it was given an address of its own (`baseUrl`)."""
+        return any(
+            setting.name == "baseUrl" and isinstance(setting.value, str) and setting.value.strip()
+            for setting in self.settings
+        )
 
 
 class _SchemaEntry(_Wire):
@@ -387,22 +452,29 @@ class _SchemaEntry(_Wire):
     privacy: str = ""
     capabilities: _Capabilities = _Capabilities()
     settings: tuple[_Field, ...] = Field(default=(), alias="fields")
+    indexer_urls: tuple[str, ...] = Field(default=(), alias="indexerUrls")
 
     @property
     def suitable(self) -> bool:
-        """A public torrent site that Prowlarr would ask in AirGrabber's TV or movie searches
-        (it only queries sites whose categories cover the requested ones)."""
+        """A public torrent site AirGrabber can ask for TV or movies: its categories cover them, or
+        (TorrentsCSV lists everything as "Other") it takes a plain TV / movie search, which
+        `ProwlarrIndexer` then asks without categories."""
         categories = {category.id for category in self.capabilities.categories}
+        searches = bool(
+            self.capabilities.tv_search_params or self.capabilities.movie_search_params
+        )
         return (
             self.protocol.casefold() == "torrent"
             and self.privacy.casefold() == "public"
-            and bool(categories & _SEARCHED_CATEGORIES)
+            and (bool(categories & _SEARCHED_CATEGORIES) or searches)
         )
 
-    def payload(self, profile_id: int, priority: int) -> dict[str, JsonValue]:
+    def payload(
+        self, profile_id: int, priority: int, base_url: str | None = None
+    ) -> dict[str, JsonValue]:
         """The new indexer as the web UI would send it. Fields keep the definition's defaults
-        (baseUrl stays empty, so the site follows future domain changes); info texts are left
-        out. `enable` makes Prowlarr test the site before saving it."""
+        (baseUrl stays empty, so the site follows future domain changes, unless `base_url` picks
+        a mirror); info texts are left out. `enable` makes Prowlarr test the site before saving it."""
         return {
             "name": self.name,
             "definitionName": self.definition_name,
@@ -414,7 +486,12 @@ class _SchemaEntry(_Wire):
             "priority": priority,
             "tags": [],
             "fields": [
-                {"name": setting.name, "value": setting.value}
+                {
+                    "name": setting.name,
+                    "value": base_url
+                    if base_url is not None and setting.name == "baseUrl"
+                    else setting.value,
+                }
                 for setting in self.settings
                 if setting.type != "info"
             ],
@@ -424,6 +501,7 @@ class _SchemaEntry(_Wire):
 class _Outcome(Enum):
     ADDED = "added"
     SKIPPED = "skipped"  # Prowlarr refused this one site; final
+    TEST_FAILED = "test_failed"  # its test failed (blocked, unreachable): another mirror may work
     STOPPED = "stopped"  # Prowlarr itself failed; the run is incomplete
 
 
@@ -459,6 +537,7 @@ class ProwlarrSetupService:
         self._winget = winget
         self._lock = asyncio.Lock()
         self._builtin: BuiltInSide | None = None
+        self._unfinished = False  # the last run left sites to add: it is asked again
 
     def attach_builtin(self, builtin: BuiltInSide) -> None:
         """AirGrabber's own Prowlarr: its config.xml is read when no installed Prowlarr has one."""
@@ -485,30 +564,42 @@ class ProwlarrSetupService:
         url = current.prowlarr_url
         key = current.prowlarr_api_key.get_secret_value()
         configured = bool(url or key)
-        if configured and (not (url and key) or current.prowlarr_seeded_url == url):
+        if configured and (not (url and key) or self._seeded(url)):
             return ProwlarrSetupResult()
-        local, _ours = await self._read_local()
+        local, ours = await self._read_local()
         if local is None:
             return ProwlarrSetupResult()
         connected = False
         if not configured:
             if not await self._connect(local):
-                return ProwlarrSetupResult()
+                self._unfinished = True
+                return ProwlarrSetupResult(unfinished=True)
             connected = True
             url, key = local.base_url, local.api_key
         elif url != local.base_url:
             return ProwlarrSetupResult()  # a Prowlarr elsewhere is the user's to set up
         elif not await self._is_prowlarr(url, key):
-            return ProwlarrSetupResult()
-        if self._settings.current.prowlarr_seeded_url == url:
+            self._unfinished = True
+            return ProwlarrSetupResult(unfinished=True)
+        if self._seeded(url):
+            self._unfinished = False
             return ProwlarrSetupResult(connected=connected)
-        added, complete = await self._add_sites(url, key)
+        its_own = ours is not None and url.strip().rstrip("/") == ours.base_url
+        added, complete = await self._add_sites(url, key, its_own=its_own)
+        self._unfinished = not complete
         if complete:
-            await self._settings.update(prowlarr_seeded_url=url)
+            await self._settings.update(
+                prowlarr_seeded_url=url, prowlarr_seeded_set=CURATED_SET
+            )
             log.info("Prowlarr setup: public sites done for the Prowlarr on this PC")
         else:
-            log.info("Prowlarr setup: adding public sites is unfinished; trying again next launch")
-        return ProwlarrSetupResult(connected=connected, added=added)
+            log.info("Prowlarr setup: adding public sites is unfinished; trying again later")
+        return ProwlarrSetupResult(connected=connected, added=added, unfinished=not complete)
+
+    def _seeded(self, url: str) -> bool:
+        """Whether the Prowlarr at `url` already got the current list of sites."""
+        current = self._settings.current
+        return current.prowlarr_seeded_url == url and current.prowlarr_seeded_set >= CURATED_SET
 
     # -- Settings: status and install ----------------------------------------------------------
 
@@ -530,10 +621,12 @@ class ProwlarrSetupService:
             return ProwlarrStatus(state=ProwlarrState.NOT_CONNECTED, address=installed)
         if await self._is_prowlarr(url, key):
             if on_this_pc(url, local):
-                sites = await self._enabled_sites(url, key)
+                sites, failing = await self._site_health(url, key)
                 return ProwlarrStatus(
                     state=ProwlarrState.CONNECTED_LOCAL,
                     sites=sites,
+                    sites_failing=failing,
+                    retrying=self._unfinished,
                     address=url,
                     built_in=ours is not None and url.strip().rstrip("/") == ours.base_url,
                 )
@@ -652,12 +745,26 @@ class ProwlarrSetupService:
                 return local, False
             await self._sleep(_PING_INTERVAL_S)
 
-    async def _enabled_sites(self, base: str, key: str) -> int | None:
-        """How many sites Prowlarr has switched on; None when the list could not be read."""
+    async def _site_health(self, base: str, key: str) -> tuple[int | None, int | None]:
+        """(how many sites Prowlarr has switched on, how many of those it has stopped asking for
+        now because they kept failing); each None when it could not be read. Read-only."""
         payload = await self._get_list(base, _INDEXER_PATH, key)
         if payload is None:
-            return None
-        return sum(1 for site in _parse_each(_IndexerSwitch, payload) if site.enable)
+            return None, None
+        enabled = {
+            site.id for site in _parse_each(_Indexer, payload) if site.enable and site.id is not None
+        }
+        sites = sum(1 for site in _parse_each(_IndexerSwitch, payload) if site.enable)
+        stopped = await self._get_list(base, _INDEXER_STATUS_PATH, key)
+        if stopped is None:
+            return sites, None
+        now = datetime.now(UTC)
+        failing = {
+            status.indexer_id
+            for status in _parse_each(_IndexerFailure, stopped)
+            if status.disabled_till is not None and status.disabled_till > now
+        }
+        return sites, len(failing & enabled)
 
     # -- connecting --------------------------------------------------------------------------
 
@@ -711,20 +818,24 @@ class ProwlarrSetupService:
 
     # -- adding sites ------------------------------------------------------------------------
 
-    async def _add_sites(self, base: str, key: str) -> tuple[tuple[str, ...], bool]:
-        """Add the curated sites Prowlarr lacks: (names added, whether the run was complete)."""
+    async def _add_sites(
+        self, base: str, key: str, *, its_own: bool = False
+    ) -> tuple[tuple[str, ...], bool]:
+        """Bring Prowlarr to the current list: take out the retired sites we added, then add the
+        curated sites it lacks: (names added, whether the run was complete). `its_own`: it is
+        AirGrabber's own Prowlarr."""
         profile_id = await self._app_profile(base, key)
         if profile_id is None:
             return (), False
         existing = await self._existing(base, key)
         if existing is None:
             return (), False
-        names, definitions = existing
+        names, definitions, sites = existing
         schema = await self._schema(base, key)
         if schema is None:
             return (), False
         added: list[str] = []
-        complete = True
+        complete = await self._retire(base, key, sites, its_own=its_own)
         for definition_name, priority in CURATED:
             raw = schema.entries.get(definition_name.casefold())
             if raw is None:
@@ -748,13 +859,43 @@ class ProwlarrSetupService:
             if not entry.suitable:
                 log.info("Prowlarr setup: %s is no public TV/movie site; skipped", entry.name)
                 continue
-            outcome = await self._add(base, key, entry, profile_id, priority)
+            outcome = await self._add_on_a_mirror(base, key, entry, profile_id, priority)
             if outcome is _Outcome.ADDED:
                 added.append(entry.name)
             elif outcome is _Outcome.STOPPED:
                 complete = False
                 break
+        log.info("Prowlarr setup: %d sites were there, %d added", len(names), len(added))
         return tuple(added), complete
+
+    async def _retire(
+        self, base: str, key: str, sites: list[_Indexer], *, its_own: bool
+    ) -> bool:
+        """Delete the sites of an earlier list that are no longer wanted and still look exactly as
+        setup added them. False when one could not be deleted (asked again later)."""
+        complete = True
+        gone = 0
+        for definition_name, priority, only_its_own in RETIRED:
+            if only_its_own and not its_own:
+                continue
+            for site in sites:
+                if (
+                    site.id is None
+                    or (site.definition_name or "").casefold() != definition_name
+                    or site.priority != priority
+                    or site.tags
+                    or site.own_address
+                ):
+                    continue
+                response = await self._request("DELETE", base, f"{_INDEXER_PATH}/{site.id}", key)
+                if response is not None and (response.is_success or response.status_code == 404):
+                    gone += 1
+                    log.info("Prowlarr setup: took out %s, no longer in the list", definition_name)
+                else:
+                    complete = False
+        if gone:
+            log.info("Prowlarr setup: %d retired sites taken out", gone)
+        return complete
 
     async def _app_profile(self, base: str, key: str) -> int | None:
         """The lowest app profile id; one is created when there is none. None on failure."""
@@ -779,8 +920,11 @@ class ProwlarrSetupService:
         log.info("Prowlarr setup: created an app profile for the new sites")
         return created[0].id
 
-    async def _existing(self, base: str, key: str) -> tuple[set[str], set[str]] | None:
-        """The case-folded (names, definition names) of the indexers Prowlarr already has."""
+    async def _existing(
+        self, base: str, key: str
+    ) -> tuple[set[str], set[str], list[_Indexer]] | None:
+        """The case-folded (names, definition names) of the indexers Prowlarr already has, and
+        the indexers themselves."""
         payload = await self._get_list(base, _INDEXER_PATH, key)
         if payload is None:
             return None
@@ -789,7 +933,7 @@ class ProwlarrSetupService:
         definitions = {
             indexer.definition_name.casefold() for indexer in indexers if indexer.definition_name
         }
-        return names, definitions
+        return names, definitions, indexers
 
     async def _schema(self, base: str, key: str) -> _Schema | None:
         payload = await self._get_list(base, _SCHEMA_PATH, key, timeout=_SCHEMA_TIMEOUT)
@@ -806,15 +950,44 @@ class ProwlarrSetupService:
             has_definitions = has_definitions or item.get("implementation") == "Cardigann"
         return _Schema(entries, has_definitions)
 
-    async def _add(
+    async def _add_on_a_mirror(
         self, base: str, key: str, entry: _SchemaEntry, profile_id: int, priority: int
+    ) -> _Outcome:
+        """Add a site; one whose first address is dead (`MIRRORS`) is tried on each mirror the
+        definition offers, then on its own first address. The first that passes Prowlarr's test
+        stays."""
+        offered = {url.casefold() for url in entry.indexer_urls}
+        mirrors = [
+            mirror
+            for mirror in MIRRORS.get(entry.definition_name.casefold(), ())
+            if mirror.casefold() in offered
+        ]
+        if not mirrors:
+            outcome = await self._add(base, key, entry, profile_id, priority)
+            return _Outcome.SKIPPED if outcome is _Outcome.TEST_FAILED else outcome
+        outcome = await self._add(base, key, entry, profile_id, priority, mirrors[0])
+        for index, mirror in enumerate([*mirrors[1:], None], start=2):
+            if outcome is not _Outcome.TEST_FAILED:
+                break
+            log.info("Prowlarr setup: %s tried on address %d", entry.name, index)
+            outcome = await self._add(base, key, entry, profile_id, priority, mirror)
+        return _Outcome.SKIPPED if outcome is _Outcome.TEST_FAILED else outcome
+
+    async def _add(
+        self,
+        base: str,
+        key: str,
+        entry: _SchemaEntry,
+        profile_id: int,
+        priority: int,
+        mirror: str | None = None,
     ) -> _Outcome:
         response = await self._request(
             "POST",
             base,
             _INDEXER_PATH,
             key,
-            body=entry.payload(profile_id, priority),
+            body=entry.payload(profile_id, priority, mirror),
             timeout=_ADD_TIMEOUT,
         )
         if response is None:
@@ -824,8 +997,9 @@ class ProwlarrSetupService:
             log.info("Prowlarr setup: added %s", entry.name)
             return _Outcome.ADDED
         if status == 400:
-            log.info("Prowlarr setup: %s not added (%s)", entry.name, _refusal(response))
-            return _Outcome.SKIPPED
+            reason = _refusal(response)
+            log.info("Prowlarr setup: %s not added (%s)", entry.name, reason)
+            return _Outcome.SKIPPED if reason.startswith("rejected") else _Outcome.TEST_FAILED
         log.warning("Prowlarr setup: %s answered HTTP %d", _INDEXER_PATH, status)
         return _Outcome.STOPPED
 

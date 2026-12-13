@@ -77,6 +77,7 @@ from app.models.backup import BackupLoadResult
 from app.models.settings import AUTO_WAIT_CHOICES, STUCK_CHOICES, TextSize
 from app.models.settings import QUALITY_NAMES as QUALITY_NAMES  # the menu's names, in order
 from app.services.backup import BackupService
+from app.services.discover_hide import genre_groups, language_choices
 from app.services.folder_library.service import FolderLibraryService
 from app.services.away.service import AwayService
 from app.services.phone.service import PhoneService
@@ -173,6 +174,12 @@ from app.ui.settings_commit import (
     text_commit,
 )
 from app.ui.settings_chips import ChipList
+from app.ui.settings_hide import (
+    TickGrid,
+    genres_to_store,
+    languages_to_store,
+    ticked_genres,
+)
 from app.ui.settings_layout import SCREEN_RESERVE as SCREEN_RESERVE
 from app.ui.settings_layout import dialog_height as dialog_height
 from app.ui.settings_layout import sidebar_width as _sidebar_width
@@ -289,6 +296,17 @@ INFO_LAYOUT_TEXT = N_("Where a film's or series' info window shows its releases.
 SPOTLIGHT_TITLE = N_("Spotlight")
 SPOTLIGHT_SWITCH = N_("Move the spotlight to the next title by itself")
 SPOTLIGHT_SHOWN_SWITCH = N_("Show the spotlight at the top of the window")
+
+HIDE_LANGUAGES_TITLE = N_("Languages to hide")
+HIDE_LANGUAGES_TEXT = N_(
+    "Films and series first made in a ticked language are left out of Movies and Discover. "
+    "Search still finds them."
+)
+HIDE_GENRES_TITLE = N_("Genres to hide")
+HIDE_GENRES_TEXT = N_(
+    "Films and series of a ticked genre are left out of Movies and Discover. Search still "
+    "finds them."
+)
 
 LANGUAGE_TITLE = N_("Language")
 LANGUAGE_TEXT = N_("The language of AirGrabber's pages, buttons and messages.")
@@ -857,6 +875,10 @@ class SettingsDialog(ctk.CTkToplevel):
         self._spotlight_motion = ctk.BooleanVar(value=current.spotlight_motion)
         self._spotlight_shown = ctk.BooleanVar(value=current.spotlight_shown)
         self._spotlight_motion_switch: ctk.CTkSwitch | None = None  # greyed while it's hidden
+        # Pages → what Movies and Discover leave out (app/ui/settings_hide.py).
+        self.hidden_languages: TickGrid | None = None
+        self.hidden_genres: TickGrid | None = None
+        self._genre_groups = genre_groups()
         self._library_choice = ctk.StringVar(
             value=choice_name(LIBRARY_VIEW_NAMES, current.library_view)
         )
@@ -1944,7 +1966,42 @@ class SettingsDialog(ctk.CTkToplevel):
         spotlight.add(self._spotlight_motion_switch, sticky="w")
         self._show_spotlight_motion()
         self._trace(self._spotlight_shown, lambda *_args: self._show_spotlight_motion())
+        self._build_hidden_languages(page)
+        self._build_hidden_genres(page)
         return True
+
+    def _build_hidden_languages(self, page: _Page) -> None:
+        box = page.box(t(HIDE_LANGUAGES_TITLE), t(HIDE_LANGUAGES_TEXT))
+        stored = self._settings.current.discover_hide_languages
+        choices = language_choices(stored)
+        offered = [code for code, _name in choices]
+
+        def chosen(ticked: set[str]) -> None:
+            current = self._settings.current.discover_hide_languages
+            codes = languages_to_store(current, offered, ticked)
+            self._commit(box, discover_hide_languages=codes)
+
+        self.hidden_languages = TickGrid(
+            box.body, choices=choices, ticked=stored, on_change=chosen, width=box_inner()
+        )
+        box.add(self.hidden_languages)
+
+    def _build_hidden_genres(self, page: _Page) -> None:
+        box = page.box(t(HIDE_GENRES_TITLE), t(HIDE_GENRES_TEXT))
+        groups = self._genre_groups
+
+        def chosen(ticked: set[str]) -> None:
+            films, shows = genres_to_store(self._settings.current, groups, ticked)
+            self._commit(box, discover_hide_film_genres=films, discover_hide_show_genres=shows)
+
+        self.hidden_genres = TickGrid(
+            box.body,
+            choices=[(group.key, group.name) for group in groups],
+            ticked=ticked_genres(self._settings.current, groups),
+            on_change=chosen,
+            width=box_inner(),
+        )
+        box.add(self.hidden_genres)
 
     def _build_library_choice(self, page: _Page) -> None:
         """The Library page's own menu, here too."""
@@ -2823,6 +2880,10 @@ class SettingsDialog(ctk.CTkToplevel):
         self._word_fields["excluded_keywords"].show([self._stored_words("excluded_keywords")])
         for name, chips in self.group_chips.items():
             chips.show(getattr(current, name))
+        if self.hidden_languages is not None:
+            self.hidden_languages.show(current.discover_hide_languages)
+        if self.hidden_genres is not None:
+            self.hidden_genres.show(ticked_genres(current, self._genre_groups))
         if self._card_preview is not None:
             self._card_preview.show(current.card_size, current.card_size)
 
