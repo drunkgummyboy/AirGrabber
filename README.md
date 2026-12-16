@@ -4,49 +4,72 @@
 
 <p align="center">
   <b>Never miss an episode. Keep your library tidy.</b><br>
-  A free Windows app that shows when your series air, finds them, and names and files them for you.
+  A free Windows app that shows when your series and films come out, finds them, and names and files them for you.
 </p>
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
   <a href="#what-it-does">What it does</a> ·
+  <a href="#everyone-at-home">Everyone at home</a> ·
   <a href="#mediaforge">MediaForge</a> ·
   <a href="#safe-updates">Safe updates</a>
   <br><br>
   <a href="https://github.com/drunkgummyboy/AirGrabber/actions/workflows/tests.yml"><img src="https://github.com/drunkgummyboy/AirGrabber/actions/workflows/tests.yml/badge.svg?branch=main" alt="Tests"></a>
 </p>
 
-<p align="center"><img src="screenshots/tour.gif" alt="A short tour of AirGrabber: the calendar, Discover, MediaForge and its history"></p>
+<p align="center"><img src="screenshots/tour.gif" alt="A short tour of AirGrabber: the calendar, Series, Movies, a show's page, your downloads and who may do what"></p>
 
 ## What it does
 
-**Follow your series.** A calendar shows which episodes air this week, with Netflix, Disney+ and other
-streaming shows on it too. Prefer today in the middle? Choose the rolling week under ⚙ Settings → Looks.
-Discover what's new and filter it by service.
+**Follow your series and films.** The calendar shows what comes out this week: new episodes, Netflix,
+Disney+ and other streaming shows, and the films on your ★ Watchlist. **Calendar**, **Series**,
+**Movies** and your **Library** are each one click away at the top.
 
-<p align="center"><img src="screenshots/calendar.png" width="800" alt="The calendar with this week's episodes"></p>
+<p align="center"><img src="screenshots/calendar.png" width="800" alt="The calendar with this week's episodes and films"></p>
 
-<p align="center"><img src="screenshots/discover.png" width="800" alt="Discover: what's trending, with a filter for each streaming service"></p>
+**Discover something new.** Series and Movies show what's trending and new this season; filter them by
+genre or streaming service. Open a show or film for its cast, seasons and what's missing, and follow,
+play or download it right there.
+
+<p align="center"><img src="screenshots/series.png" width="800" alt="Series: trending shows and new this season, with a filter for each streaming service"></p>
+
+<p align="center"><img src="screenshots/title.png" width="800" alt="A show's page with its cast, seasons and episodes"></p>
+
+**Search and send.** **Search shows & movies…** finds what's in your library, films, series and people
+at once. AirGrabber searches several torrent websites for you and sends a result to qBittorrent,
+Transmission or Synology Download Station with one click.
+
+**See where each download is.** The ⬇ **Downloads** page shows every download's steps: **Found →
+Downloading → Sorted → Ready**. When one needs you, it says why and offers a button to sort it out. The
+bell 🔔 keeps what needs you and what happened in the last week.
+
+<p align="center"><img src="screenshots/downloads.png" width="800" alt="The Downloads page: each download's steps from found to ready"></p>
+
+**Watch straight away.** AirGrabber's own player, Beam, plays what's in Plex or your folders: it
+carries on where you stopped, offers to skip the intro and starts the next episode. Or choose
+**▶ Play on a TV…** to send it to a Chromecast or another Cast TV.
 
 **Rename everything properly: MediaForge.** A free, built-in renamer in the style of FileBot. Your own
-naming format with visible codes, posters, trailers and subtitles. Turn on quality in the name, NFO files
-or background pictures if your setup needs them. See every new name before anything changes, undo any run
-later, and search your whole history.
+naming format, posters, trailers and subtitles. See every new name before anything changes, undo any
+run later, and let rules file new downloads by themselves.
 
 <p align="center"><img src="screenshots/mediaforge.png" width="800" alt="MediaForge's queue with the new names of the files"></p>
 
-**Search and send.** Search several torrent indexers at once, or your own Prowlarr, and
-send a result to qBittorrent, Transmission or Synology Download Station with one click.
-
-**Watch straight away.** AirGrabber's own player plays what's in Plex or your folders: it carries on
-where you stopped, offers to skip the intro and starts the next episode.
-
 **On your phone too.** The free Companion app for Android brings your library to your phone: browse and
-watch, search for something new to download, and copy films onto the phone for later. Switch it on in
-⚙ Settings → Phone connection. It only works on your home network.
+watch, search for something new, and copy films onto the phone for later. Switch it on in Settings ›
+**Phone connection**; your PC then gives the phone its app and keeps it up to date. It only works on
+your home network.
 
-**Fits what you already use.** Connect Plex to see what you have and what's missing. Everyone at home can
-have their own list. Light and dark look, English and Dutch.
+## Everyone at home
+
+Everyone at home can have their own list. Click your name at the top right and choose **What they can
+do…** to decide, per person, who may download, follow new series, change Tonight's picks, use
+MediaForge or change the settings. Download and Follow can also be **Ask first**: that person's request
+shows up in your bell 🔔, and you choose **Allow** or **No**.
+
+<p align="center"><img src="screenshots/people.png" width="800" alt="What they can do: each person's rights, with Yes, Ask first or No"></p>
+
+<p align="center"><img src="screenshots/requests.png" width="800" alt="Requests in the bell, each with Allow and No"></p>
 
 | | |
 |---|---|
@@ -54,6 +77,7 @@ have their own list. Light and dark look, English and Dutch.
 | **Licence** | Open source, [MIT](LICENSE) |
 | **Runs on** | Windows 10 and 11 |
 | **Your data** | Stays on your PC |
+| **Fits** | Plex or your own folders, light and dark look, English and Dutch |
 | **Optional** | A free [TMDB key](https://www.themoviedb.org/settings/api) unlocks Discover, pictures and MediaForge's names; the app walks you through it |
 
 > AirGrabber doesn't host, store or share any video. What you download is up to you: only download what
@@ -61,7 +85,8 @@ have their own list. Light and dark look, English and Dutch.
 
 Series and film information and pictures come from [TVmaze](https://www.tvmaze.com) and
 [TMDB](https://www.themoviedb.org). This product uses the TMDB API but is not endorsed or certified by
-TMDB. The pictures above show real shows and films; their posters belong to their owners.
+TMDB. The pictures above show real shows and films; their posters belong to their owners. The people
+in them are made up.
 
 ## Install
 
@@ -76,7 +101,8 @@ On Windows 10 or 11:
 
 3. Follow the questions.
 
-AirGrabber then appears in the Start menu and on your desktop, and opens by itself. MediaForge gets
+AirGrabber then appears in the Start menu and on your desktop, and opens by itself; a short tour shows
+you around. MediaForge gets
 its own Start-menu entry and an entry in the right-click menu of files and folders. If you don't have
 Python yet (the program AirGrabber runs on), the installer adds it for you. If you have no torrent
 program yet, it also installs qBittorrent (the free program AirGrabber downloads with) and sets it up
@@ -101,12 +127,16 @@ irm https://raw.githubusercontent.com/drunkgummyboy/AirGrabber/main/install.ps1 
 ## Safe updates
 
 AirGrabber updates itself: new versions download in the background and install when you close it.
-You can also check under ⚙ Settings → **Check for updates**. Your library and settings are kept.
+You can also check under Settings › **Updates & backup** › **Check for updates**. Your library and
+settings are kept.
 
 - **Tested first.** Every version has to pass thousands of automatic tests before anyone gets it.
 - **A way back.** If a new version won't start, AirGrabber returns to the one before by itself. If it
-  starts but you don't like it, choose **Go back to version …** under ⚙ Settings → Updates. It then waits
-  for a newer version.
+  starts but you don't like it, choose **Go back to version …** under Settings › Updates & backup. It
+  then waits for a newer version.
+- **The old window is still there.** Prefer AirGrabber's old window? Settings › Updates & backup ›
+  **Go back to the old window**. **Use the new app again** in the old window's Settings brings the new
+  one back.
 
 ## Uninstall
 
@@ -128,20 +158,18 @@ MediaForge renames downloaded episodes and films with their official names from 
 `Gold Rush (2010) - S17E05 - The Big Pour.mkv`) and moves them into your Series and Movies folders, with
 posters and, if you want, trailers. Every rename can be undone.
 
-**Opening it**: **MediaForge** in the Series · Movies · MediaForge switch of AirGrabber's window
-(its amber number says how many files need you), **Open MediaForge** in the tray icon's menu, or
-**MediaForge** in the Start menu. Drag files or folders from Explorer anywhere onto AirGrabber's
-window to add them. The 🕘 at the top shows the History of what was renamed, where every run can be
-undone. In **Auto** every show and film gets its preset by itself and you can change it on its card;
+**Opening it**: the **MediaForge** button at the top of AirGrabber (its number says how many files
+need you), or **MediaForge** in the Start menu. Drag files or folders from Explorer onto AirGrabber
+to add them. **🕘 History** at the top shows what was renamed, where every run can be undone. In **Auto** every show and film gets its preset by itself and you can change it on its card;
 **Manual** shows the preset bar with the naming code and the extras.
 
 **The right-click menu**: select files or folders in Explorer, right-click and choose
 **MediaForge → Forge: <preset>** (on Windows 11 first **Show more options**). A small window shows
 the new names; nothing is renamed until you click **Rename**. It works while AirGrabber is closed
-too. Turn it on or off under ⚙ Settings → **MediaForge → Right-click menu**.
+too. You can turn it off in Settings.
 
-**Renaming on its own**: under ⚙ Settings → **MediaForge → Auto-rename**, choose your Series
-and Movies folders and set up rules for the folders to watch (AirGrabber's own download folder has
+**Renaming on its own**: under Settings › **Sorting**, choose your Series and Movies folders and set
+up **Rules** for the folders to watch (AirGrabber's own download folder has
 a ready-made rule). Each rule says which files it takes (shows, films, 4K or not), how to name them
 and where they go (a library folder, another folder, or sorted inside the folder it watches); the
 first rule from the top that fits a file takes it, and a file no rule fits is left alone. A
@@ -153,11 +181,9 @@ Downloads page shows the download as finished with where it went ("Renamed → S
 
 1. Install AirGrabber as above and close the old MediaForge.
 2. Open MediaForge from AirGrabber. It asks **Bring over your MediaForge settings, presets and
-   history?**: choose **Bring over**. (Not now? It asks again next time, and ⚙ Settings →
-   MediaForge → Auto-rename has a **Bring over…** button.) Your TMDB key comes along when
-   AirGrabber doesn't have one yet.
-3. Choose **Remove the old MediaForge** (offered after the import, and in ⚙ Settings → MediaForge
-   while the old one is installed). Until it is removed, AirGrabber's MediaForge doesn't rename
+   history?**: choose **Bring over**. (Not now? It asks again next time.) Your TMDB key comes along
+   when AirGrabber doesn't have one yet.
+3. Choose **Remove the old MediaForge** (offered after the import). Until it is removed, AirGrabber's MediaForge doesn't rename
    anything on its own, so the two never move the same files. The old MediaForge's data is never
    deleted.
 
