@@ -76,6 +76,10 @@ UPCOMING_AHEAD = timedelta(days=21)
 # Pages of TMDB's digital-release lists fetched per shelf: re-releases are filtered out
 # afterwards, so one page (20 films) could leave a shelf short.
 DIGITAL_PAGES = 2
+# The calendar's popular new releases (`popular_digital`): films whose dates are read at once while
+# looking for them, and the week windows whose lists are kept.
+POPULAR_BATCH = 8
+WEEKS_KEPT = 40
 # The movie dashboard's shelves, by name (MovieDashboard's fields, `more_movies`' `shelf`).
 MOVIE_SHELVES = ("just_dropped", "trending", "upcoming")
 # The movie dashboard's last fetches whose See more state is kept (`MovieDashboard.listing`):
@@ -202,6 +206,15 @@ def _is_fresh(stored_at: datetime, now: datetime, ttl: timedelta) -> bool:
 class _Entry(Generic[T]):
     value: T
     stored_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DigitalFilm:
+    """A film with the day it first comes out digitally in the client's region, and in cinemas."""
+
+    movie: Movie
+    digital: date
+    cinema: date | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -374,6 +387,8 @@ class DiscoveryService:
         self._movie_details = _DetailsCache("tmdb-movie", tmdb.movie_details, DETAILS_TTL, clock)
         # Not cleared by clear_cache: a film's release dates don't depend on the key.
         self._release_dates = ReleaseDates(release_dates, clock)
+        # TMDB's digital releases per week window (`popular_digital`).
+        self._week_films: dict[tuple[date, date], _Entry[tuple[Movie, ...]]] = {}
         self._season_trailers: dict[tuple[int, int], _Entry[Video | None]] = {}
         self._tv_details = _DetailsCache("tmdb-tv", tmdb.tv_details, DETAILS_TTL, clock)
         # The info window's extras by TMDB id (in the app's language, which is fixed per run).
@@ -385,6 +400,9 @@ class DiscoveryService:
         # A film's info window: its extras and its details from one TMDB request.
         self._films = _DetailsCache("tmdb-film", self._fetch_film, DETAILS_TTL, clock)
         self._tv_extras = _DetailsCache("tmdb-tv-extras", self._fetch_tv_extras, DETAILS_TTL, clock)
+        self._tv_backdrops = _DetailsCache(
+            "tmdb-tv-backdrop", tmdb.tv_backdrop, DETAILS_TTL, clock
+        )
         # TVMaze id → its TMDB id by IMDb id (None: TMDB knows none), for a show's extras.
         self._tmdb_ids: dict[int, _Entry[int | None]] = {}
         self._genre_names: dict[MediaType, _Entry[Mapping[int, str]]] = {}
@@ -399,6 +417,7 @@ class DiscoveryService:
         self._tv_shelves = None
         self._movie_shelves = None
         self._movie_pagings.clear()
+        self._week_films.clear()
         self._generation += 1
         self._movie_details.clear()
         self._tv_details.clear()
@@ -408,6 +427,7 @@ class DiscoveryService:
         self._shows.clear()
         self._films.clear()
         self._tv_extras.clear()
+        self._tv_backdrops.clear()
         self._tmdb_ids.clear()
         self._genre_names.clear()
         self._recommended.clear()
@@ -668,6 +688,74 @@ class DiscoveryService:
         movies = tuple(movie for movie in movies if not hidden.film(movie))
         in_plex, in_folders = await self._films_had(movie.id for movie in movies)
         return MoviePage(movies=movies, more=goes_on, in_plex=in_plex, in_folders=in_folders)
+
+    async def popular_digital(
+        self, start: date, end: date, *, count: int, leave_out: Callable[[Movie], bool]
+    ) -> list[DigitalFilm]:
+        """The `count` most popular films whose first digital release in the region falls in
+        [start, end], without the hidden ones and those `leave_out` names; a film without a known
+        digital date isn't one. The calendar's weeks.
+
+        TMDB's list is cached like the dashboards'; the films' dates come from their details (the
+        shared cache), read only until `count` are found. TMDB errors propagate when the list
+        can't be read or the key is missing or refused.
+        """
+        listed = await self._week_candidates(start, end)
+        hidden = self._hidden()
+        candidates = [film for film in listed if not (hidden.film(film) or leave_out(film))]
+        await self._release_dates.load()
+        found: list[DigitalFilm] = []
+        try:
+            for at in range(0, len(candidates), POPULAR_BATCH):
+                dated = await asyncio.gather(
+                    *(
+                        self._digital_film(film, start, end)
+                        for film in candidates[at : at + POPULAR_BATCH]
+                    ),
+                    return_exceptions=True,
+                )
+                if (error := _first_failure(dated)) is not None:
+                    raise error  # only fatal errors get here: _digital_film drops the film otherwise
+                found.extend(one for one in dated if isinstance(one, DigitalFilm))
+                if len(found) >= count:
+                    break
+        finally:
+            await self._release_dates.save()
+        return found[:count]
+
+    async def _week_candidates(self, start: date, end: date) -> tuple[Movie, ...]:
+        """TMDB's digital releases between these days, most popular first; kept DASHBOARD_TTL."""
+        cached = self._week_films.get((start, end))
+        if cached is not None and _is_fresh(cached.stored_at, self._clock(), DASHBOARD_TTL):
+            return cached.value
+        generation = self._generation
+        pages = await self._digital_pages(start, end, range(1, DIGITAL_PAGES + 1))
+        films = tuple({film.id: film for page in pages for film in page.items}.values())
+        if generation == self._generation:
+            self._week_films[(start, end)] = _Entry(films, self._clock())
+            while len(self._week_films) > WEEKS_KEPT:
+                del self._week_films[next(iter(self._week_films))]
+        return films
+
+    async def _digital_film(self, movie: Movie, start: date, end: date) -> DigitalFilm | None:
+        """The film with its dates, when its first digital release is known and in the window."""
+        known = self._release_dates.lookup(movie.id)
+        if known is not None and (known.digital is None or not start <= known.digital <= end):
+            return None  # read lately: no need for its details
+        try:
+            details = await self.movie_details(movie.id)
+        except TMDBError as exc:
+            if _is_fatal(exc):
+                raise
+            log.debug("A film's details are unavailable: %s", type(exc).__name__)
+            return None
+        if known is None:
+            read_at = self._movie_details.stored_at(movie.id)
+            self._release_dates.remember(movie.id, details.digital_release, read_at)
+        digital = details.digital_release
+        if digital is None or not start <= digital <= end:
+            return None
+        return DigitalFilm(movie, digital, details.theatrical_release)
 
     def left_out(self, movie: Movie) -> bool:
         """Whether Settings leaves this film out now (the Movies page's cards that See more
@@ -940,6 +1028,11 @@ class DiscoveryService:
         propagate."""
         return await self._shows.get(tv_id)
 
+    async def tv_backdrop(self, tv_id: int) -> str | None:
+        """A show's backdrop picture path by its TMDB id (the phones' calendar cards), None when
+        it has none; cached for DETAILS_TTL. TMDB errors propagate."""
+        return await self._tv_backdrops.get(tv_id)
+
     async def movie_extras(self, movie_id: int) -> TitleExtras:
         """A film's details in the app's language (the overview in English where TMDB has none
         in it), its trailer (`pick_trailer`) and its first CAST_LIMIT actors; cached for
@@ -1142,7 +1235,12 @@ class DiscoveryService:
         return match
 
     async def track(
-        self, show: DiscoverShow, *, profile_id: int, match: Show | None = None
+        self,
+        show: DiscoverShow,
+        *,
+        profile_id: int,
+        match: Show | None = None,
+        auto_download: bool | None = None,
     ) -> Show:
         """Add a TMDB show to a person's library through its TVMaze counterpart (`resolve`, or
         `match` when the caller resolved it just now); returns that show.
@@ -1151,7 +1249,9 @@ class DiscoveryService:
         """
         if match is None:
             match = await self.resolve(show)
-        tracked = await self._library.track(match.id, profile_id=profile_id)
+        tracked = await self._library.track(
+            match.id, profile_id=profile_id, auto_download=auto_download
+        )
         self._tracked_via_tmdb[show.id] = tracked.id
         return tracked
 

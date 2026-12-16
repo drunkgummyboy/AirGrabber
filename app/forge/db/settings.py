@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from typing import Any
 
 from app.forge.db.database import Database
 from app.forge.models.settings import ForgeSettings
 
 _KEY = "app"
+
+
+def switch_automatic_off(conn: sqlite3.Connection) -> None:
+    """In a copy of forge.db (tools/nightwatch_copy.py): nothing is renamed or moved on its own.
+    The rest of the stored document stays as it was, unknown keys included."""
+    row = conn.execute("SELECT value FROM settings WHERE key = ?", (_KEY,)).fetchone()
+    document = json.loads(row[0]) if row else {}
+    document["automatic"] = "off"
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_KEY, json.dumps(document)),
+    )
 
 
 class SettingsRepo:

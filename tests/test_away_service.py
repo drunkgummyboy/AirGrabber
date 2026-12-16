@@ -400,6 +400,21 @@ class RunningTests(AwayCase):
         await self.away.aclose()
         self.assertIsNotNone(process.returncode)
 
+    async def test_closing_everything_still_stops_the_helper(self) -> None:
+        """AirGrabber closing (tasks.cancel_all, then aclose): the cancelled reader must not wait
+        for a helper nobody has told to end yet (Quit hung for a minute, 2026-12-13)."""
+        process = await self.running()
+        reader = next(task for task in asyncio.all_tasks() if task.get_name() == "away-helper")
+        self.task.cancel()
+        reader.cancel()
+        _, waiting = await asyncio.wait({self.task, reader}, timeout=2.0)
+        if waiting:
+            process.finish()  # so the test itself can end
+        self.assertEqual(waiting, set(), "closing waited for the helper to end by itself")
+        await self.away.aclose()
+        self.assertIn("stop", process.sent)
+        self.assertEqual(process.returncode, 0)
+
     async def test_a_helper_that_ignores_stop_is_killed(self) -> None:
         process = await self.running()
         process.stdin.write = lambda data: None  # never hears it

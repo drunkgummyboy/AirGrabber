@@ -282,6 +282,14 @@ class TMDBClient:
             key=lambda part: (part.release_date is None, part.release_date or date.min, part.id),
         )
 
+    async def tv_backdrop(self, tv_id: int) -> str | None:
+        """A show's backdrop picture path; None when TMDB has none."""
+        path = f"/tv/{tv_id}"
+        payload = await self._get_json(path, {})
+        return _parse_one(
+            path, payload, lambda raw: TMDBTVInfo.model_validate(raw).backdrop_path or None
+        )
+
     async def tv(self, tv_id: int) -> DiscoverShow:
         """A show as TMDB's lists describe it, from its details: for a show known only by its id
         (a row of the phones' shortlist)."""

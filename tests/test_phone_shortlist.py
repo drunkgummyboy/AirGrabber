@@ -10,7 +10,7 @@ from unittest import mock
 
 from app.database import Database
 from app.i18n import t
-from app.models import Settings, ShortItem
+from app.models import FAMILY, MANAGER, Rights, Settings, ShortItem
 from app.services.backup import settings_for_backup
 from app.services.phone.server import PhoneServer, Reply, Request
 from app.services.phone.shortlist import MAX_ITEMS, Shortlist
@@ -70,17 +70,63 @@ class ShortlistCase(PhoneCase):
         return Shortlist(settings, self.profiles, self.suggestions, plex_film=plex_film, now=lambda: NOW)
 
     async def ask(
-        self, method: str, key: str | None = None, body: dict[str, Any] | None = None
+        self, method: str, key: str | None = None, body: dict[str, Any] | None = None,
+        *, rights: Rights | None = None,
     ) -> Reply:
         pattern = "/v1/shortlist" if key is None else "/v1/shortlist/{key}"
         query = {} if key is None else {"key": key}
-        request = Request(method, "/v1/shortlist", query, body or {}, self.phone)
+        request = Request(method, "/v1/shortlist", query, body or {}, self.phone, rights=rights)
         reply = await self.service.routes()[(method, pattern)](request)
         json.dumps(reply.body)  # what the server sends
         return reply
 
     async def keys(self) -> list[str]:
         return [item["key"] for item in (await self.ask("GET")).body["items"]]
+
+
+class RemovalRightTests(ShortlistCase):
+    """Adding takes the `tonight_add` right; taking off goes by `tonight_remove`."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        await self.ask("PUT", "movie-438631", DUNE)  # the manager's
+        kim = await self.profiles.add("Kim", self.profiles.current.colour)
+        self.phone = self.phone_of(kim.id)
+
+    async def test_only_their_own(self) -> None:
+        await self.ask("PUT", "show-77", SEVERANCE, rights=FAMILY)
+        listed = (await self.ask("GET", rights=FAMILY)).body["items"]
+        self.assertEqual([item["can_remove"] for item in listed], [False, True])
+        refused = await self.ask("DELETE", "movie-438631", rights=FAMILY)
+        self.assertEqual((refused.status, refused.body["error"]), (403, "not_allowed"))
+        self.assertEqual(await self.keys(), ["movie-438631", "show-77"])
+        await self.ask("DELETE", "show-77", rights=FAMILY)
+        self.assertEqual(await self.keys(), ["movie-438631"])
+
+    async def test_clearing_takes_only_their_own(self) -> None:
+        await self.ask("PUT", "show-77", SEVERANCE, rights=FAMILY)
+        await self.ask("DELETE", rights=FAMILY)
+        self.assertEqual(await self.keys(), ["movie-438631"])
+
+    async def test_nothing_may_be_taken_off_or_added(self) -> None:
+        for method, key, body in (
+            ("PUT", "show-77", SEVERANCE),
+            ("DELETE", "movie-438631", None),
+            ("DELETE", None, None),
+        ):
+            with self.subTest(method=method, key=key):
+                reply = await self.ask(method, key, body, rights=Rights())
+                self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
+        self.assertEqual(await self.keys(), ["movie-438631"])
+
+    async def test_a_row_from_before_is_nobodys(self) -> None:
+        old = self.settings.current.phone_shortlist[0].model_copy(update={"added_by_id": None})
+        await self.settings.update(phone_shortlist=(old,))
+        self.phone = self.phone_of(1)
+        refused = await self.ask("DELETE", "movie-438631", rights=FAMILY)
+        self.assertEqual(refused.status, 403)
+        await self.ask("DELETE", "movie-438631", rights=MANAGER)
+        self.assertEqual(await self.keys(), [])
 
 
 class ChangeTests(ShortlistCase):
@@ -96,8 +142,8 @@ class ChangeTests(ShortlistCase):
         added_at = item.pop("added_at")
         self.assertEqual(
             item,
-            {"key": "movie-438631", **DUNE, "added_by": "Pixel", "tmdb_id": 438631,
-             "keys": ["movie-438631"]},
+            {"key": "movie-438631", **DUNE, "added_by": "Pixel", "added_by_id": 1,
+             "tmdb_id": 438631, "keys": ["movie-438631"], "can_remove": True},
         )
         self.assertTrue(added_at.startswith("2026-11-07T12:00:00"), added_at)
 

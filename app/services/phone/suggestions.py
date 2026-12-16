@@ -171,6 +171,10 @@ class Suggestions:
         self._films.update((movie.id, movie) for movie in films)
         self._shows.update((show.id, show) for show in shows)
 
+    def remembered(self, tmdb_id: int) -> tuple[Movie | None, DiscoverShow | None]:
+        """The film and the series of that TMDB id offered this run (for "Ask first")."""
+        return self._films.get(tmdb_id), self._shows.get(tmdb_id)
+
     async def _suggestions(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:

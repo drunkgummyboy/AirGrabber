@@ -46,6 +46,7 @@ from dataclasses import dataclass
 import httpx
 from pydantic import SecretStr
 
+from app import identity
 from app.i18n import t
 from app.models import DownloadState, RemoteKind, RemoteStatus, RemoteTask, Settings
 from app.services.remote import (
@@ -177,6 +178,8 @@ class QBittorrentClient:
     async def set_save_path(self, folder: str) -> None:
         """qBittorrent's default save folder, through its preferences (`app/setPreferences`,
         `save_path`), on the kept session. Raises RemoteError. The folder is never logged."""
+        if identity.TEST_COPY:  # one qBittorrent for both (app/identity.py)
+            raise RemoteError(t("This is the test copy: it leaves qBittorrent's settings alone."))
         await self._call(
             "POST", "app/setPreferences", data={"json": json.dumps({"save_path": folder})}
         )

@@ -22,7 +22,14 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from app.i18n import N_, t
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply, manager_only
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    forge_only,
+)
 
 if TYPE_CHECKING:
     from app.forge.runtime import ForgeRuntime
@@ -44,11 +51,11 @@ class PhoneForgeSorting:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("GET", "/v1/forge/sorting/ignored"): manager_only(self._ignored),
-            ("POST", "/v1/forge/sorting/ignored/{id}/stop"): manager_only(self._stop),
-            ("POST", "/v1/forge/sorting/ignored/{id}/again"): manager_only(self._again),
-            ("GET", "/v1/forge/sorting/airgrabber"): manager_only(self._airgrabber),
-            ("POST", "/v1/forge/sorting/airgrabber/{id}/add-rule"): manager_only(self._add_rule),
+            ("GET", "/v1/forge/sorting/ignored"): forge_only(self._ignored),
+            ("POST", "/v1/forge/sorting/ignored/{id}/stop"): forge_only(self._stop),
+            ("POST", "/v1/forge/sorting/ignored/{id}/again"): forge_only(self._again),
+            ("GET", "/v1/forge/sorting/airgrabber"): forge_only(self._airgrabber),
+            ("POST", "/v1/forge/sorting/airgrabber/{id}/add-rule"): forge_only(self._add_rule),
         }
 
     def _entry(self, request: Request) -> str | None:

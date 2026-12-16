@@ -52,6 +52,7 @@ from app.health import RECORD
 from app import desktop_install as files
 from app.config import in_image, store_python
 from app.i18n import t
+from app import identity
 from app.update_guard import is_development_copy, remove_tree
 
 if TYPE_CHECKING:
@@ -69,7 +70,7 @@ CHECK_EVERY_S = 60.0
 RESTART_POLL_S = 2.0  # the app waits on this to come back after its Restart
 RETRY_AFTER_S = 3600.0
 BACKGROUND_FLAG = "--background"
-REGISTRY_KEY = r"Software\AirGrabber"  # under HKEY_CURRENT_USER
+REGISTRY_KEY = rf"Software\{identity.NAMES.folder}"  # under HKEY_CURRENT_USER
 DESKTOP_APP_VALUE = "DesktopApp"
 SERVER_START_VALUE = "ServerStart"
 _FILE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.zip$")
@@ -110,6 +111,8 @@ def parse_release(text: str) -> DesktopRelease | None:
 
 
 def installed_release(install_dir: Path) -> DesktopRelease | None:
+    if identity.TEST_COPY:  # its desktop app is put there by hand: never fetched over
+        return None
     try:
         text = install_dir.joinpath(*RELEASE_FILE).read_text(encoding="utf-8")
     except OSError:

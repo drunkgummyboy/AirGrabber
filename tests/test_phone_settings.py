@@ -49,7 +49,7 @@ class SettingsCase(ServiceCase):
         )
         await self.service.set_on(True)
         _, manager = await self.pair("Sam's phone")  # the first phone pairs as a manager's
-        _, viewer = await self.pair("Kim's phone")
+        _, viewer = await self.pair("Kim's phone", await self.viewer_person())
         self.manager, self.manager_id = manager["token"], manager["phone_id"]
         self.viewer, self.viewer_id = viewer["token"], viewer["phone_id"]
 
@@ -128,10 +128,14 @@ class ReadTests(SettingsCase):
             {
                 "name": "Sam's phone",
                 "profile_id": self.profiles.current_id,
-                "profiles": [{"id": self.profiles.current_id, "name": "Me"}],
+                "profiles": [
+                    {"id": self.profiles.current_id, "name": "Me"},
+                    {"id": await self.viewer_person(), "name": "Viewer"},
+                ],
                 "manager": True,
                 "library_view": "pc",
                 "library_view_choices": ["pc", "two", "one"],
+                "calendar_only_watchlist": False,
             },
         )
 
@@ -145,7 +149,11 @@ class ReadTests(SettingsCase):
         self.assertIs(body["phone"]["manager"], False)
         self.assertEqual(
             body["phone"]["profiles"],
-            [{"id": self.profiles.current_id, "name": "Me"}, {"id": kim.id, "name": "Kim"}],
+            [
+                {"id": self.profiles.current_id, "name": "Me"},
+                {"id": await self.viewer_person(), "name": "Viewer"},
+                {"id": kim.id, "name": "Kim"},
+            ],
         )
 
     async def test_quality_labels_stay_english_on_a_dutch_pc(self) -> None:
@@ -168,6 +176,7 @@ class ReadTests(SettingsCase):
         status, body = await self.ask("GET", "/v1/hello", token=self.viewer)
         self.assertEqual(status, 200)
         self.assertIs(body["settings"], True)
+        self.assertIs(body["calendar_films"], True)
 
 
 class SharedTests(SettingsCase):
@@ -378,6 +387,41 @@ class PhoneTests(SettingsCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["phone"]["profile_id"], kim.id)
         self.assertEqual(self.stored_phone(self.manager_id).profile_id, kim.id)
+
+    async def test_only_my_watchlist_is_the_persons_own(self) -> None:
+        """Any phone, for the person it follows: the others keep the popular films."""
+        mine = self.stored_phone(self.viewer_id).profile_id
+        for on, stored in ((True, (mine,)), (True, (mine,)), (False, ())):
+            status, body = await self.change(
+                self.viewer, {"phone": {"calendar_only_watchlist": on}}
+            )
+            self.assertEqual((status, body["phone"]["calendar_only_watchlist"]), (200, on))
+            self.assertEqual(self.settings.current.calendar_only_watchlist, stored)
+        await self.change(self.viewer, {"phone": {"calendar_only_watchlist": True}})
+        _, managers = await self.read(self.manager)
+        self.assertIs(managers["phone"]["calendar_only_watchlist"], False)
+        for wrong in (1, "yes"):
+            with self.subTest(wrong=wrong):
+                status, body = await self.change(
+                    self.viewer, {"phone": {"calendar_only_watchlist": wrong}}
+                )
+                self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertEqual(self.settings.current.calendar_only_watchlist, (mine,))
+
+    async def test_an_echoed_switch_stays_with_the_person_it_was_shown_for(self) -> None:
+        kim = await self.profiles.add("Kim", self.profiles.current.colour)
+        mine = self.stored_phone(self.manager_id).profile_id
+        status, body = await self.change(
+            self.manager, {"phone": {"profile_id": kim.id, "calendar_only_watchlist": True}}
+        )
+        self.assertEqual((status, body["phone"]["calendar_only_watchlist"]), (200, False))
+        self.assertEqual(self.settings.current.calendar_only_watchlist, (mine,))
+
+    async def test_a_removed_persons_switch_goes_with_them(self) -> None:
+        kim = await self.profiles.add("Kim", self.profiles.current.colour)
+        await self.settings.update(calendar_only_watchlist=(kim.id,))
+        await self.profiles.remove(kim.id)
+        self.assertEqual(self.settings.current.calendar_only_watchlist, ())
 
     async def test_only_an_existing_person(self) -> None:
         own = self.stored_phone(self.manager_id).profile_id

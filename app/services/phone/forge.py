@@ -66,7 +66,7 @@ from app.services.phone.server import (
     Request,
     bad_request,
     error_reply,
-    manager_only,
+    forge_only,
 )
 from app.services.profiles import ProfileService
 
@@ -317,11 +317,11 @@ class PhoneForge:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("GET", "/v1/forge"): manager_only(self._list),
-            ("GET", "/v1/forge/{id}/search"): manager_only(self._search),
-            ("POST", "/v1/forge/{id}/choose"): manager_only(self._choose),
-            ("POST", "/v1/forge/{id}/replace"): manager_only(self._replace),
-            ("POST", "/v1/forge/{id}/keep"): manager_only(self._keep),
+            ("GET", "/v1/forge"): forge_only(self._list),
+            ("GET", "/v1/forge/{id}/search"): forge_only(self._search),
+            ("POST", "/v1/forge/{id}/choose"): forge_only(self._choose),
+            ("POST", "/v1/forge/{id}/replace"): forge_only(self._replace),
+            ("POST", "/v1/forge/{id}/keep"): forge_only(self._keep),
         }
 
     async def _facts_now(

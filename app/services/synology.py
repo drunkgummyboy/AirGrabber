@@ -42,8 +42,9 @@ no size yet). A NAS offering only DownloadStation2 isn't asked (no documented wa
 task's files there): `FilesUnknown`. `remove_with_files` is `remove`: Download Station's
 `delete` can't delete a finished file, only an unfinished task's partial download.
 
-Secret hygiene: the password and the sid only ever travel in POST bodies, messages and log
-records name the NAS by host and port only, a task's `uri` (which may hold a tracker passkey) is
+Secret hygiene: the password only ever travels in POST bodies, and so does the sid, except for a
+.torrent upload, whose address carries it as well (`_Session.call`; no request address is ever
+logged). Messages and log records name the NAS by host and port only, a task's `uri` (which may hold a tracker passkey) is
 read for its hash or file name and then dropped, and no httpx exception is chained to (or left as
 the context of) a RemoteError.
 """
@@ -617,12 +618,19 @@ class _Session:
             form[key] = json.dumps(value) if api.json_params else _plain(value)
         if self._sid is not None:
             form["_sid"] = self._sid
-        payload = await self._request("POST", api.path, data=form, files=files)
+        # An upload's sign-in goes in the address too: DSM 6.2 doesn't read it from a multipart
+        # body and answers 119 (the owner's NAS, 2026-12-13; Sonarr sends it there as well).
+        query = {"_sid": self._sid} if files is not None and self._sid is not None else None
+        payload = await self._request("POST", api.path, params=query, data=form, files=files)
         if not isinstance(payload, dict):
             raise DownloadStationError(self._unexpected())
         if payload.get("success") is True:
             return payload.get("data")
         code = _error_code(payload.get("error"))
+        log.info(
+            "Download Station on %s: %s v%s %s answered error %s",
+            self.host, name, form["version"], method, code if code is not None else "?",
+        )
         message = None
         if code is not None:
             message = (errors or {}).get(code) or _COMMON_ERRORS.get(code)

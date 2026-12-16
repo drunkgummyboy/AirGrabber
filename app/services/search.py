@@ -634,6 +634,10 @@ class TorrentSearchService:
             if isinstance(indexer, ProwlarrIndexer):
                 indexer.trusts = trusts
 
+    def resting(self) -> tuple[str, ...]:
+        """The labels of the sites sitting searches out after failing (the bell)."""
+        return tuple(indexer.label for indexer in self._indexers if self._rest_left(indexer))
+
     def _rest_left(self, indexer: BaseIndexer) -> float:
         """Seconds `indexer` still rests; 0 when it searches."""
         until = self._rest_until.get(indexer.name)

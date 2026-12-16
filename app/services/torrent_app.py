@@ -42,6 +42,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import PureWindowsPath
 
+from app import identity
 from app.i18n import t
 from app.models import (
     DownloadMode,
@@ -286,6 +287,7 @@ def _read_registry(hive: str, key: str, value: str) -> str | None:
 
 def _write_user_class(key: str, value: str, data: str) -> None:
     """REG_SZ `value` = `data` under HKCU\\Software\\Classes\\`key`. Raises OSError."""
+    identity.refuse_shared_write()
     if sys.platform != "win32":
         raise OSError("the registry is only written on Windows")
     import winreg
@@ -571,6 +573,9 @@ async def reinstall_qbittorrent(
         if progress is not None:
             progress(text)
 
+    if identity.TEST_COPY:  # the real AirGrabber's qBittorrent too
+        log.info("The test copy doesn't reinstall qBittorrent")
+        return QBittorrentInstallResult.FAILED
     problem = await _run_winget(
         WINGET_REINSTALL_COMMAND,
         lambda: report(t("Reinstalling qBittorrent…")),

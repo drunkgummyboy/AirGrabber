@@ -20,6 +20,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
+from app import identity
+
 log = logging.getLogger(__name__)
 
 # All of these as in install.ps1 (Register-Uninstaller and the constants at its top).
@@ -56,6 +58,8 @@ def ensure_uninstall_entry(
     Call it for installed copies only (never a development copy; see updates.is_development_copy).
     Blocking (registry + file system): call it through `asyncio.to_thread` from the event loop.
     """
+    if identity.TEST_COPY:  # "Installed apps" shows the real AirGrabber only
+        return
     if registry is None:
         if sys.platform != "win32":
             return

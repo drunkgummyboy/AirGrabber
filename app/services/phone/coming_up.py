@@ -29,6 +29,12 @@ It answers without a library too (2026-12-11), as the window's calendar lists th
 nothing says what is had, so no `note`, and nothing is `downloaded`, not even a grab the Downloads
 page finished.
 
+Episodes and films carry `backdrop_url` for the calendar's cards (backdrops.py), and the answer
+says `backdrops_pending` while some are still being looked up.
+
+`films=1` (hello's `calendar_films`) asks for the calendar's films instead: `items` then holds no
+films, and `films` has them on their digital day (calendar_films.py).
+
 A `downloading` item also says how far it is (`progress`, app/services/phone/progress.py: 0 to
 100, null when the Downloads page doesn't know); the others carry no `progress`.
 
@@ -44,7 +50,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from app.i18n import t
@@ -70,6 +76,10 @@ from app.services.phone.server import Handler, Reply, Request, bad_request, erro
 from app.services.profiles import ProfileService
 from app.services.quick_download import QuickDownloadService
 from app.services.watchlist import WatchlistService, available_on, is_out
+
+if TYPE_CHECKING:  # calendar_films.py reads this module (through watchlist.py)
+    from app.services.phone.backdrops import Backdrops
+    from app.services.phone.calendar_films import CalendarFilms, FilmState
 
 DEFAULT_DAYS = 21
 MAX_DAYS = 366
@@ -283,12 +293,17 @@ class ComingUp:
         clock: Callable[[], float] = time.monotonic,
         tmdb_id_of: Callable[[Show], Awaitable[int | None]] | None = None,
         folders_only: Callable[[], bool] = lambda: False,
+        calendar: CalendarFilms | None = None,
+        backdrops: Backdrops | None = None,
     ) -> None:
         """`now`: an aware instant, whose time zone decides which day "today" is; `clock`:
         seconds. Both for tests. `tmdb_id_of`: a (TVMaze) show's TMDB id
         (DiscoveryService.show_tmdb_id): an episode's `tmdb_id`, which the tablet opens the show's
         page by (the tracking contract, 2026-11-23); without it, or without one, null.
-        `folders_only`: the folder library is the only source (a note's "in_library" words)."""
+        `folders_only`: the folder library is the only source (a note's "in_library" words).
+        `calendar`: the calendar's films (`films=1`). `backdrops`: the cards' scene pictures."""
+        self._calendar = calendar
+        self._backdrops = backdrops
         self._tmdb_id_of = tmdb_id_of
         self._folders_only = folders_only
         self._library = library
@@ -326,9 +341,19 @@ class ComingUp:
         if window is None:
             return bad_request()
         start, end = window
+        loop = asyncio.get_running_loop()
+        until = loop.time() + LOOKUP_WAIT_S  # the pictures wait within the ids' own time
+        # Beside the episodes' own lookups, so their waits don't add up.
+        calendar = None
+        if request.query.get("films") == "1" and self._calendar is not None:
+            calendar = asyncio.create_task(
+                self._calendar_films(self._calendar, request.phone.profile_id, start, end)
+            )
         items, pending = await self._episodes(request.phone.profile_id, start, end, now)
+        unnamed = pending  # an episode without its id has no picture yet either
         self._warm(request.phone.profile_id)  # after this ask's own lookups are queued: they go first
-        items += await self._films(request.phone.profile_id, start, end, today)
+        if calendar is None:
+            items += await self._films(request.phone.profile_id, start, end, today)
         if request.query.get("suggestions") == "1":
             more, late = await self._suggestions(request.phone.profile_id, start, end, today)
             items += more
@@ -344,7 +369,41 @@ class ComingUp:
         )
         # `tmdb_pending` (added 2026-12-06): some `tmdb_id`s are null only because their lookup is still
         # running; asking again a few seconds later has them.
-        return Reply(200, {"items": items, "tmdb_pending": pending})
+        body: dict[str, Any] = {"items": items, "tmdb_pending": pending}
+        films: list[dict[str, Any]] = []
+        if calendar is not None:
+            assert self._calendar is not None
+            films, body["films_pending"] = await calendar
+            body["films"] = films
+            body["only_watchlist"] = self._calendar.only_watchlist(request.phone.profile_id)
+        if self._backdrops is not None:
+            wait = max(0.0, min(self._backdrops.wait_s, until - loop.time()))
+            late = await self._backdrops.add([*items, *films], wait)
+            body["backdrops_pending"] = late or unnamed
+        return Reply(200, body)
+
+    async def _calendar_films(
+        self, calendar: CalendarFilms, person: int, start: date, end: date
+    ) -> tuple[list[dict[str, Any]], bool]:
+        plex = await self._library.plex_films()
+        return await calendar.films(person, start, end, plex=plex, state=self._film_state(plex))
+
+    def _film_state(self, plex: PlexFilms) -> FilmState:
+        page = self._page()
+        progress = progress_now(self._status)
+
+        def film_state(movie_id: int, imdb_id: str | None, out: bool) -> dict[str, Any]:
+            found = self._state(
+                (GrabTarget(media_type=MediaType.MOVIE, media_id=movie_id),),
+                out=out,
+                have=plex.has(movie_id, imdb_id),
+                page=page,
+            )
+            if found != "downloading":
+                return {"state": found}
+            return {"state": found, "progress": progress.film(movie_id)}
+
+        return film_state
 
     async def _episodes(
         self, person: int, start: date, end: date, now: datetime
@@ -502,14 +561,19 @@ class ComingUp:
         queue = [
             show
             for show in {entry.show.id: entry.show for entry in entries}.values()
-            if self._known(show.id) is None
+            if self._known(show.id) is None or self._backdrops is not None
         ]
 
         async def worker() -> None:
             while queue:
                 show = queue.pop()
-                if self._known(show.id) is None:
+                tmdb_id = (
                     await self._lookup(show, urgent=False)
+                    if self._known(show.id) is None
+                    else self._ids[show.id][0]
+                )
+                if tmdb_id is not None and self._backdrops is not None:
+                    await self._backdrops.warm(tmdb_id)
 
         await asyncio.gather(*(worker() for _ in range(WARM_AT_ONCE)), return_exceptions=True)
 

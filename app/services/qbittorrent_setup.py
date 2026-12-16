@@ -65,6 +65,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path, PureWindowsPath
 
+from app import identity
 from app.models import QBittorrentSetupResult as SetupResult
 from app.models import QBittorrentState
 from app.services import qbittorrent_webui as webui
@@ -141,6 +142,7 @@ SET_ASIDE_NAME = "{name} (before reinstall {when})"
 def set_aside(folders: tuple[Path, ...], when: str) -> int:
     """Rename each folder that exists to SET_ASIDE_NAME beside it (a number after it when that
     name is taken); how many were. Raises OSError (the ones before stay renamed)."""
+    identity.refuse_shared_write()
     moved = 0
     for folder in folders:
         if not folder.is_dir():
@@ -685,6 +687,7 @@ class QBittorrentSetup:
     def _write(self, original: str | None, values: Mapping[IniKey, str]) -> None:
         """`values` set in the file (made when missing), the original backed up once; the new
         text written whole, then swapped in. Raises OSError."""
+        identity.refuse_shared_write()  # one qBittorrent for both: the test copy leaves it
         path = self.path
         changed = set_values(original if original is not None else "", values)
         path.parent.mkdir(parents=True, exist_ok=True)

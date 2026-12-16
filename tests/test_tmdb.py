@@ -1301,6 +1301,17 @@ class PersonTests(TMDBTestCase):
         with self.assertRaises(TMDBError):
             await self.client(FakeTMDB(ok({"id": "x"}))).person(1)
 
+    async def test_a_found_person_says_what_they_are_known_for(self) -> None:
+        payload = {"results": [{
+            "id": 5, "name": "Denis", "known_for_department": "Directing", "profile_path": "/d.jpg",
+            "known_for": [{"title": "Dune"}, {"name": "A Series"}, {"id": 1}, "x"],
+        }]}
+        (found,) = await self.client(FakeTMDB(ok(payload))).search_people("Denis")
+        self.assertEqual(
+            (found.department, found.known_for), ("Directing", ("Dune", "A Series"))
+        )
+        self.assertEqual(found.photo_url(), "https://image.tmdb.org/t/p/w185/d.jpg")
+
     async def test_searching_people(self) -> None:
         server = FakeTMDB(ok(load("extras_search_person.json")))
         client = self.client(server)

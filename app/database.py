@@ -21,6 +21,7 @@ import aiosqlite
 from pydantic import BaseModel, ValidationError
 
 from app.models import (
+    FAMILY,
     FIRST_PROFILE_ID,
     CalendarEntry,
     DownloadRecord,
@@ -32,6 +33,7 @@ from app.models import (
     Movie,
     Profile,
     ProfileColour,
+    Rights,
     Settings,
     Show,
     WatchlistEntry,
@@ -349,6 +351,42 @@ FOLDER_TABLES_MIGRATION = """
 """
 
 # Entry i upgrades the schema from version i to i + 1. Append only — never edit a shipped entry.
+# v14: what each person may do (app/models/rights.py), and what waits for someone to approve it
+# (app/services/approvals.py). Only new tables: an older version's start doesn't see them.
+RIGHTS_MIGRATION = """
+    CREATE TABLE person_rights (
+        profile_id INTEGER PRIMARY KEY REFERENCES profiles (id) ON DELETE CASCADE,
+        rights     TEXT    NOT NULL                         -- JSON: app.models.Rights
+    ) STRICT;
+    CREATE TABLE approval_requests (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        profile_id INTEGER NOT NULL REFERENCES profiles (id) ON DELETE CASCADE,
+        thing      TEXT    NOT NULL,                        -- one request per person and thing
+        payload    TEXT    NOT NULL,                        -- JSON: the call to make on approval
+        created_at TEXT    NOT NULL,                        -- UTC ISO-8601
+        UNIQUE (profile_id, thing)
+    ) STRICT;
+"""
+
+# The bell (app/services/notice_store.py): notices kept 7 days and what each device has read.
+# New tables only, so an older version's start can live with them (app/update_guard.py).
+NOTICES_MIGRATION = """
+    CREATE TABLE kept_notices (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        at           TEXT NOT NULL,
+        kind         TEXT NOT NULL,
+        payload      TEXT NOT NULL,               -- the notice's values, as JSON
+        for_person   INTEGER REFERENCES profiles (id) ON DELETE CASCADE,
+        for_managers INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX ix_kept_notices_at ON kept_notices (at);
+    CREATE TABLE notice_reads (
+        device_id TEXT NOT NULL,
+        notice_id INTEGER NOT NULL REFERENCES kept_notices (id) ON DELETE CASCADE,
+        PRIMARY KEY (device_id, notice_id)
+    ) WITHOUT ROWID;
+"""
+
 MIGRATIONS: tuple[str, ...] = (
     """
     CREATE TABLE shows (
@@ -505,6 +543,9 @@ MIGRATIONS: tuple[str, ...] = (
     FOLDER_LIBRARY_MIGRATION,
     # v13: the folders' own titles, episodes, films and state; see FOLDER_TABLES_MIGRATION.
     FOLDER_TABLES_MIGRATION,
+    # v14: rights per person and approval requests; see RIGHTS_MIGRATION.
+    RIGHTS_MIGRATION,
+    NOTICES_MIGRATION,
 )
 
 SHOW_COLUMNS = tuple(Show.model_fields)
@@ -692,6 +733,18 @@ _AUTO_GIVEN_UP_SQL = f"""
       AND a.gave_up = 1 AND a.tries >= 1
     ORDER BY julianday(a.last_try) DESC, julianday(e.airstamp) DESC, e.id DESC
     LIMIT :limit
+"""
+
+# The episodes being looked for (the download journey): aired within [aired_from, aired_until],
+# looked after and not given up, with their tries.
+_AUTO_LOOKING_SQL = f"""
+    SELECT {_SHOW_FIELDS}, {_EPISODE_FIELDS}, 0 AS is_downloaded,
+           COALESCE(a.tries, 0) AS looking_tries, a.last_try AS looking_try
+    {_AUTO_ELIGIBLE}
+      AND julianday(e.airstamp) >= julianday(:aired_from)
+      AND julianday(e.airstamp) <= julianday(:aired_until)
+    {_AUTO_ORDER}
+    LIMIT 100
 """
 
 # Those aired within [aired_from, aired_until], and those aired before it never tried (missed
@@ -905,6 +958,8 @@ class Database:
         self._conn = conn
         self._lock = asyncio.Lock()
         self.profiles = ProfileRepository(self)
+        self.requests = RequestRepository(self)
+        self.notices = NoticeRepository(self)
         self.library = LibraryRepository(self)
         self.history = HistoryRepository(self)
         self.settings = SettingsRepository(self)
@@ -1003,7 +1058,34 @@ def _profile(row: sqlite3.Row) -> Profile:
         colour = ProfileColour(row["colour"])
     except ValueError:  # a newer version's colour
         colour = ProfileColour.BLUE
-    return Profile(id=row["id"], name=row["name"], colour=colour, created_at=row["created_at"])
+    return Profile(
+        id=row["id"],
+        name=row["name"],
+        colour=colour,
+        created_at=row["created_at"],
+        rights=_rights(row["rights"]) if "rights" in row.keys() else None,
+    )
+
+
+def _rights(text: str | None) -> Rights | None:
+    """A stored row's rights; one that doesn't read allows nothing."""
+    if text is None:
+        return None
+    try:
+        return Rights.model_validate_json(text)
+    except ValidationError:
+        log.warning("A person's stored rights don't read: they may do nothing")
+        return Rights()
+
+
+_PEOPLE_SQL = (
+    "SELECT p.*, r.rights AS rights FROM profiles AS p "
+    "LEFT JOIN person_rights AS r ON r.profile_id = p.id ORDER BY p.id"
+)
+_SET_RIGHTS_SQL = (
+    "INSERT INTO person_rights (profile_id, rights) VALUES (?, ?) "
+    "ON CONFLICT (profile_id) DO UPDATE SET rights = excluded.rights"
+)
 
 
 class ProfileRepository:
@@ -1015,19 +1097,31 @@ class ProfileRepository:
         self._db = db
 
     async def all(self) -> list[Profile]:
-        """Every person, oldest first."""
-        rows = await self._db.fetch_all("SELECT * FROM profiles ORDER BY id")
+        """Every person, oldest first, with what they may do (None: not stored yet)."""
+        rows = await self._db.fetch_all(_PEOPLE_SQL)
         return [_profile(row) for row in rows]
 
-    async def add(self, name: str | None, colour: ProfileColour, when: datetime) -> Profile:
+    async def set_rights(self, profile_id: int, rights: Rights) -> None:
+        async with self._db.transaction() as conn:
+            await conn.execute(_SET_RIGHTS_SQL, (profile_id, rights.model_dump_json()))
+
+    async def add(
+        self,
+        name: str | None,
+        colour: ProfileColour,
+        when: datetime,
+        rights: Rights | None = None,
+    ) -> Profile:
         async with self._db.transaction() as conn:
             cursor = await conn.execute(
                 "INSERT INTO profiles (name, colour, created_at) VALUES (?, ?, ?)",
                 (name, colour.value, _utc(when)),
             )
             row_id = cursor.lastrowid
+            if rights is not None:
+                await conn.execute(_SET_RIGHTS_SQL, (row_id, rights.model_dump_json()))
             rows = await conn.execute_fetchall("SELECT * FROM profiles WHERE id = ?", (row_id,))
-        return _profile(list(rows)[0])
+        return _profile(list(rows)[0]).model_copy(update={"rights": rights})
 
     async def update(self, profile_id: int, *, name: str | None, colour: ProfileColour) -> bool:
         """A person's name (None: unnamed, "Me") and colour; False when they are gone."""
@@ -1044,6 +1138,107 @@ class ProfileRepository:
             cursor = await conn.execute(
                 "DELETE FROM profiles WHERE id = ? AND (SELECT COUNT(*) FROM profiles) > 1",
                 (profile_id,),
+            )
+            return cursor.rowcount > 0
+
+
+class NoticeRepository:
+    """The bell's kept notices and each device's read marks."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def add(
+        self,
+        *,
+        at: datetime,
+        kind: str,
+        payload: str,
+        for_person: int | None,
+        for_managers: bool,
+        drop_before: datetime,
+    ) -> None:
+        """Keep one, and drop what was posted before `drop_before`. One for a person who is
+        gone is not kept."""
+        async with self._db.transaction() as conn:
+            await conn.execute("DELETE FROM kept_notices WHERE at < ?", (_utc(drop_before),))
+            await conn.execute(
+                "INSERT INTO kept_notices (at, kind, payload, for_person, for_managers) "
+                "SELECT :at, :kind, :payload, :person, :managers WHERE :person IS NULL "
+                "OR EXISTS (SELECT 1 FROM profiles WHERE id = :person)",
+                {
+                    "at": _utc(at), "kind": kind, "payload": payload,
+                    "person": for_person, "managers": for_managers,
+                },
+            )
+
+    async def since(self, moment: datetime, kind: str | None = None) -> list[sqlite3.Row]:
+        """Those posted at or after `moment`, newest first."""
+        return await self._db.fetch_all(
+            "SELECT * FROM kept_notices WHERE at >= :since AND (:kind IS NULL OR kind = :kind) "
+            "ORDER BY id DESC",
+            {"since": _utc(moment), "kind": kind},
+        )
+
+    async def read_by(self, device_id: str) -> frozenset[int]:
+        rows = await self._db.fetch_all(
+            "SELECT notice_id FROM notice_reads WHERE device_id = ?", (device_id,)
+        )
+        return frozenset(row["notice_id"] for row in rows)
+
+    async def mark_read(self, device_id: str, notice_ids: Iterable[int]) -> None:
+        """Ids of no kept notice are passed over."""
+        async with self._db.transaction() as conn:
+            await conn.executemany(
+                "INSERT OR IGNORE INTO notice_reads (device_id, notice_id) "
+                "SELECT ?, id FROM kept_notices WHERE id = ?",
+                [(device_id, notice_id) for notice_id in notice_ids],
+            )
+
+
+class RequestRepository:
+    """Requests waiting for a library manager (app/services/approvals.py); one per person and
+    thing. Removing a person removes theirs (the foreign key cascades)."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+
+    async def put(self, profile_id: int, thing: str, payload: str, when: datetime) -> tuple[int, bool]:
+        """Keep a request: (its id, True when it is new). Asked again, the open one takes the
+        newer payload and keeps its place."""
+        async with self._db.transaction() as conn:
+            rows = list(
+                await conn.execute_fetchall(
+                    "SELECT id FROM approval_requests WHERE profile_id = ? AND thing = ?",
+                    (profile_id, thing),
+                )
+            )
+            if rows:
+                request_id = int(rows[0][0])
+                await conn.execute(
+                    "UPDATE approval_requests SET payload = ? WHERE id = ?", (payload, request_id)
+                )
+                return request_id, False
+            cursor = await conn.execute(
+                "INSERT INTO approval_requests (profile_id, thing, payload, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (profile_id, thing, payload, _utc(when)),
+            )
+            assert cursor.lastrowid is not None
+            return cursor.lastrowid, True
+
+    async def all(self) -> list[tuple[int, int, str, str]]:
+        """(id, person, payload, when it was asked), the oldest first."""
+        rows = await self._db.fetch_all(
+            "SELECT id, profile_id, payload, created_at FROM approval_requests"
+            " ORDER BY created_at, id"
+        )
+        return [(int(row[0]), int(row[1]), str(row[2]), str(row[3])) for row in rows]
+
+    async def remove(self, request_id: int) -> bool:
+        async with self._db.transaction() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM approval_requests WHERE id = ?", (request_id,)
             )
             return cursor.rowcount > 0
 
@@ -1164,6 +1359,36 @@ class LibraryRepository:
             },
         )
         return [_calendar_entry(row, is_tracked=True) for row in rows]
+
+    async def auto_looking(
+        self, *, aired_from: datetime, aired_until: datetime
+    ) -> list[tuple[CalendarEntry, int, datetime | None]]:
+        """The episodes the automatic downloads are looking for that aired in the window, with
+        how often each was tried and when last."""
+        rows = await self._db.fetch_all(
+            _AUTO_LOOKING_SQL,
+            {"aired_from": _utc(aired_from), "aired_until": _utc(aired_until)},
+        )
+        return [
+            (
+                _calendar_entry(row, is_tracked=True),
+                row["looking_tries"],
+                datetime.fromisoformat(row["looking_try"]).astimezone(UTC)
+                if row["looking_try"]
+                else None,
+            )
+            for row in rows
+        ]
+
+    async def followers(self) -> dict[int, tuple[int, ...]]:
+        """Who follows each followed show."""
+        rows = await self._db.fetch_all(
+            "SELECT show_id, profile_id FROM tracked_shows ORDER BY show_id, profile_id"
+        )
+        people: dict[int, list[int]] = {}
+        for row in rows:
+            people.setdefault(row["show_id"], []).append(row["profile_id"])
+        return {show: tuple(ids) for show, ids in people.items()}
 
     async def record_auto_attempt(self, episode_id: int, when: datetime) -> None:
         """Count one more automatic try at an episode (ignored if the episode is gone). A
@@ -2050,6 +2275,16 @@ class WatchlistRepository:
         )
         return _watchlist_entry(row) if row else None
 
+    async def owners(self) -> dict[int, tuple[int, ...]]:
+        """Whose lists each film is on."""
+        rows = await self._db.fetch_all(
+            "SELECT movie_id, profile_id FROM watchlist ORDER BY movie_id, profile_id"
+        )
+        people: dict[int, list[int]] = {}
+        for row in rows:
+            people.setdefault(row["movie_id"], []).append(row["profile_id"])
+        return {movie: tuple(ids) for movie, ids in people.items()}
+
     async def films(self) -> list[WatchlistEntry]:
         """Every film on anyone's list, once (see _FILMS_SQL)."""
         return _readable(await self._db.fetch_all(_FILMS_SQL))
@@ -2620,6 +2855,19 @@ class WatchPlaceRepository:
         return found
 
 
+def rewrite_copied_settings(
+    conn: sqlite3.Connection, values: Mapping[str, object], drop: Iterable[str]
+) -> None:
+    """In a copy of the database (tools/nightwatch_copy.py), whatever its version: `values` stored,
+    the `drop` keys removed (back to their defaults)."""
+    conn.executemany("DELETE FROM settings WHERE key = ?", [(key,) for key in drop])
+    conn.executemany(
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [(key, json.dumps(value)) for key, value in values.items()],
+    )
+
+
 class SettingsRepository:
     """Preferences as key/value rows, validated as one `Settings` model on the way out."""
 
@@ -2741,6 +2989,10 @@ def _backup_grab(row: sqlite3.Row) -> BackupGrab:
     return BackupGrab(record=DownloadRecord.model_validate(fields), cleared=bool(row["cleared"]))
 
 
+def _backup_rights(person: BackupProfile) -> str:
+    return Rights.model_validate(person.rights or {}).model_dump_json()
+
+
 def _film_row(film: BackupFilm, profile_id: int) -> dict[str, Any]:
     return {
         "profile_id": profile_id,
@@ -2802,7 +3054,7 @@ class BackupRepository:
         """Everything a backup holds from the database, as one consistent snapshot. A
         watchlist film whose stored data no longer reads is left out (and logged)."""
         async with self._db.transaction() as conn:
-            profile_rows = await conn.execute_fetchall("SELECT * FROM profiles ORDER BY id")
+            profile_rows = await conn.execute_fetchall(_PEOPLE_SQL)
             show_rows = await conn.execute_fetchall(_BACKUP_SHOWS_SQL)
             episode_rows = await conn.execute_fetchall(_BACKUP_EPISODES_SQL)
             have_rows = await conn.execute_fetchall(_BACKUP_HAVE_SQL)
@@ -2814,6 +3066,7 @@ class BackupRepository:
                 name=person.name,
                 colour=person.colour.value,
                 created_at=person.created_at,
+                rights=person.rights.model_dump(mode="json") if person.rights else None,
             )
             for person in (_profile(row) for row in profile_rows)
         )
@@ -2902,6 +3155,8 @@ class BackupRepository:
                             "created_at = COALESCE(?, created_at) WHERE id = ?",
                             (person.name, _backup_colour(person).value, created, here_id),
                         )
+                        if person.rights is not None:
+                            await conn.execute(_SET_RIGHTS_SQL, (here_id, _backup_rights(person)))
                 for person in extra:
                     created = _utc(person.created_at or when)
                     cursor = await conn.execute(
@@ -2911,6 +3166,11 @@ class BackupRepository:
                     assert cursor.lastrowid is not None
                     mapping[person.id] = cursor.lastrowid
                     people_added += 1
+                    # A backup from before rights: they start as anyone new does.
+                    added = _backup_rights(person) if person.rights is not None else None
+                    await conn.execute(
+                        _SET_RIGHTS_SQL, (cursor.lastrowid, added or FAMILY.model_dump_json())
+                    )
                 if replace and unmatched:
                     gone = json.dumps(sorted(person.id for person in unmatched))
                     cursor = await conn.execute(

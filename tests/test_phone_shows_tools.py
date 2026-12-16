@@ -56,7 +56,8 @@ class FakeLibrary:
 
     async def import_shows(self, entries: Sequence[str],
                            progress: Callable[[int, int], None] | None = None, *,
-                           profile_id: int) -> ImportResult:
+                           profile_id: int,
+                           auto_download: bool | None = None) -> ImportResult:
         self.imported.append((list(entries), profile_id))
         await self.gate.wait()
         if progress is not None:

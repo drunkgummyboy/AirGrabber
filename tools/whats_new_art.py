@@ -1017,6 +1017,175 @@ def draw_new_app() -> Image.Image:
     return layer.image
 
 
+def _scene(layer: Layer, box: Box, index: int) -> None:
+    """A small film still: a tinted picture with a sun or mountains, no words."""
+    colour, dark = _POSTERS[index % len(_POSTERS)]
+    x, y, width, height = box
+    still = Layer()
+    still.rect(*box, 0, down(box, ((0, colour, 1), (1, dark, 1))))
+    if index % 2:
+        still.paint(solid("#ffe2b0", 0.9), Mask().add(circle(x + width * 0.72, y + height * 0.38, height * 0.17)).done())
+    still.paint(
+        solid(dark, 0.85),
+        Mask()
+        .add(
+            (
+                (x, y + height),
+                (x, y + height * 0.72),
+                (x + width * 0.3, y + height * 0.38),
+                (x + width * 0.52, y + height * 0.66),
+                (x + width * 0.72, y + height * 0.5),
+                (x + width, y + height * 0.76),
+                (x + width, y + height),
+            )
+        )
+        .done(),
+    )
+    layer.over(still, clip=rect_mask(*box, 4))
+
+
+def _play_badge(layer: Layer, x: float, y: float) -> None:
+    """A film's mark: a round badge with a play triangle."""
+    layer.paint(solid(WINDOW, 0.85), Mask().add(circle(x, y, 8)).done())
+    layer.paint(solid(WHITE), Mask().add(((x - 2.5, y - 4), (x + 4.5, y), (x - 2.5, y + 4))).done())
+
+
+def draw_new_menu() -> Image.Image:
+    """The new menu: the window's bar with four tabs (the first open) and under it a week of
+    cards, each with a still from its show; films carry a play badge."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.5), 0.6, 0.2))
+    layer.rect(60, 22, 600, 198, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(60, 22, 600, 198, 14, 1.5))
+    layer.rect(78, 34, 14, 14, 4, STEEL)
+    layer.rect(104, 31, 62, 20, 10, STEEL)
+    layer.rect(116, 38, 38, 6, 3, WINDOW)
+    for x, width in ((182, 40), (236, 46), (296, 40)):
+        layer.rect(x, 38, width, 6, 3, MUTED, opacity=0.55)
+    layer.rect(560, 32, 84, 18, 9, SURFACE)
+    layer.rect(571, 39, 30, 4, 2, MUTED, opacity=0.5)
+    # A week: five days, today's marked.
+    for day in range(5):
+        x = 78 + day * 114
+        if day == 1:
+            layer.paint(solid(STEEL, 0.14), rect_mask(x - 4, 58, 116, 154, 9))
+            layer.paint(solid(STEEL), border_mask(x - 4, 58, 116, 154, 9, 1.4))
+        layer.rect(x + 2, 64, 34, 6, 3, WHITE if day == 1 else MUTED, opacity=1 if day == 1 else 0.6)
+        tall = (day % 2) == 0
+        heights = (60, 64) if tall else (70, 54)
+        y = 78
+        for row, height in enumerate(heights):
+            box: Box = (x, y, 108, height)
+            layer.rect(*box, 7, "#262c33")
+            _scene(layer, (x + 4, y + 4, 100, height - 28), day * 2 + row)
+            layer.rect(x + 8, y + height - 18, 62, 5, 2.5, WHITE)
+            layer.rect(x + 8, y + height - 9, 40, 4, 2, MUTED)
+            if (day + row) % 3 == 0:
+                _play_badge(layer, x + 92, y + 16)
+            y += height + 6
+    return layer.image
+
+
+def _person(layer: Layer, x: float, index: int) -> None:
+    """A person: a round head over their shoulders, in one of the posters' colours."""
+    colour, dark = _POSTERS[index % len(_POSTERS)]
+    layer.paint(solid(colour), Mask().add(circle(x, 66, 15)).done())
+    shoulders: Box = (x - 28, 86, 56, 34)
+    layer.rect(*shoulders, 16, down(shoulders, ((0, colour, 1), (1, dark, 1))))
+
+
+def _switch(layer: Layer, x: float, y: float, state: str) -> None:
+    """A switch: on (steel, knob right), ask first (amber, knob in the middle), off (dark, knob left)."""
+    track, knob = {"on": (STEEL, 24), "ask": ("#e0b44a", 13), "off": ("#3a3f46", 3)}[state]
+    layer.rect(x, y, 44, 18, 9, track)
+    layer.paint(solid(WHITE if state != "off" else MUTED), Mask().add(circle(x + knob - 0 + 8, y + 9, 7)).done())
+
+
+def draw_rights() -> Image.Image:
+    """Who may do what: three people, each with their own switches (on, ask first, off), and a
+    request that waits for a yes or a no."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.4, 0.5), 0.6, 0.2))
+    layer.rect(36, 22, 394, 198, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(36, 22, 394, 198, 14, 1.5))
+    rows = (("on", "on", "on"), ("on", "ask", "off"), ("ask", "off", "off"))
+    for index, states in enumerate(rows):
+        x = 98 + index * 122
+        _person(layer, x, index)
+        for line, state in enumerate(states):
+            _switch(layer, x - 22, 134 + line * 26, state)
+    # The way to the request: three dots.
+    for step in range(3):
+        layer.paint(solid(STEEL, 0.4 + 0.3 * step), Mask().add(circle(446 + step * 9, 120, 2.6)).done())
+    # The request: a poster and two lines, a person, a yes and a no.
+    layer.rect(478, 46, 200, 150, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(478, 46, 200, 150, 14, 1.5))
+    poster: Box = (494, 62, 52, 76)
+    layer.rect(*poster, 6, down(poster, ((0, "#e0b44a", 1), (1, "#5a3a12", 1))))
+    layer.rect(558, 70, 96, 8, 4, WHITE)
+    layer.rect(558, 86, 66, 6, 3, MUTED)
+    layer.paint(solid("#4ac0d8"), Mask().add(circle(568, 114, 9)).done())
+    layer.rect(584, 110, 52, 6, 3, MUTED, opacity=0.6)
+    layer.paint(solid("#2FA572"), Mask().add(circle(536, 168, 15)).done())
+    layer.paint(
+        solid(WHITE),
+        Mask().line(((528, 168), (534, 174), (545, 162)), 3.2, round_ends=True).done(),
+    )
+    layer.paint(solid("#3a3f46"), Mask().add(circle(594, 168, 15)).done())
+    layer.paint(solid(MUTED), Mask().line(((588, 162), (600, 174)), 3.2, round_ends=True).done())
+    layer.paint(solid(MUTED), Mask().line(((600, 162), (588, 174)), 3.2, round_ends=True).done())
+    return layer.image
+
+
+def draw_journey() -> Image.Image:
+    """The download's road: five stops from looking to ready, the first ones done, one on its
+    way with its card, the film waiting at the end."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.55), 0.65, 0.2))
+    layer.rect(36, 22, 648, 198, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(36, 22, 648, 198, 14, 1.5))
+    stops = [106 + step * 127 for step in range(5)]
+    road_y = 176
+    layer.paint(solid(MUTED, 0.35), Mask().line(((stops[0], road_y), (stops[-1], road_y)), 4, round_ends=True).done())
+    layer.paint(solid(STEEL), Mask().line(((stops[0], road_y), (stops[2], road_y)), 4, round_ends=True).done())
+    for number, x in enumerate(stops):
+        if number < 2:
+            layer.paint(solid(STEEL), Mask().add(circle(x, road_y, 12)).done())
+            layer.paint(
+                solid(WINDOW),
+                Mask().line(((x - 5, road_y), (x - 1.5, road_y + 4), (x + 5.5, road_y - 4)), 2.6, round_ends=True).done(),
+            )
+        elif number == 2:
+            layer.paint(glow(STEEL, (x / VIEW_WIDTH, road_y / 240), 0.08, 0.55))
+            layer.paint(solid(STEEL), Mask().add(circle(x, road_y, 15)).done())
+            layer.paint(solid(WINDOW), Mask().add(circle(x, road_y, 9)).done())
+            layer.paint(solid(WHITE), Mask().add(circle(x, road_y, 4.5)).done())
+        else:
+            layer.paint(solid("#4a5563"), Mask().add(circle(x, road_y, 12)).done())
+            layer.paint(solid(WINDOW), Mask().add(circle(x, road_y, 8.5)).done())
+    # Looking: a magnifier over the first stop.
+    layer.paint(solid(ON_ACCENT), border_mask(stops[0] - 11, 112, 22, 22, 11, 3.4))
+    layer.paint(solid(ON_ACCENT), Mask().line(((stops[0] + 8, 132), (stops[0] + 17, 142)), 4, round_ends=True).done())
+    layer.paint(solid(STEEL, 0.6), Mask().line(((stops[0], 150), (stops[0], 160)), 2.4, round_ends=True).done())
+    # On its way: a card with a poster, two lines and a bar part full.
+    card: Box = (stops[2] - 78, 56, 156, 78)
+    layer.rect(*card, 10, SURFACE)
+    layer.paint(solid("#5f7d9b"), border_mask(*card, 10, 1.2))
+    poster: Box = (card[0] + 10, card[1] + 10, 34, 50)
+    layer.rect(*poster, 5, down(poster, ((0, "#4ac0d8", 1), (1, "#13315a", 1))))
+    layer.rect(card[0] + 54, card[1] + 14, 80, 7, 3.5, WHITE)
+    layer.rect(card[0] + 54, card[1] + 28, 54, 5, 2.5, MUTED)
+    layer.rect(card[0] + 54, card[1] + 46, 88, 7, 3.5, MUTED, opacity=0.3)
+    layer.rect(card[0] + 54, card[1] + 46, 52, 7, 3.5, STEEL)
+    layer.paint(solid(STEEL, 0.6), Mask().line(((stops[2], 134), (stops[2], 160)), 2.4, round_ends=True).done())
+    # Ready: the poster at the end, with its tick.
+    ready: Box = (stops[4] - 28, 70, 56, 82)
+    layer.rect(*ready, 7, down(ready, ((0, "#e0b44a", 1), (1, "#5a3a12", 1))))
+    _tick(layer, stops[4] + 26, 76)
+    layer.paint(solid(STEEL, 0.6), Mask().line(((stops[4], 152), (stops[4], 160)), 2.4, round_ends=True).done())
+    return layer.image
+
+
 def round_top_corners(image: Image.Image) -> Image.Image:
     """The top corners transparent: the card's own corners show there."""
     big = Image.new("L", (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE), 0)
@@ -1034,7 +1203,9 @@ def round_top_corners(image: Image.Image) -> Image.Image:
 
 # File name in app/assets/whats_new -> its drawing.
 PICTURES: dict[str, Callable[[], Image.Image]] = {
-    "new_app.png": draw_new_app,
+    "new_menu.png": draw_new_menu,
+    "rights.png": draw_rights,
+    "journey.png": draw_journey,
 }
 
 

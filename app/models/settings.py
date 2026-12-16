@@ -394,7 +394,14 @@ class PairedPhone(BaseModel):
     token_hash: str
     profile_id: int  # the person whose lists this phone follows
     paired_at: UtcDatetime
-    manager: bool = True  # a library manager's phone; one saved before there were roles was one
+    # The Settings right of its person, kept here for an older version that reads it (the
+    # server works it out at every request: PhoneService.rights_of).
+    manager: bool = True
+    # The desktop app on this PC, paired by its local code: always allowed everything.
+    this_pc: bool = False
+    # Nobody picked the person it follows (from before rights, or paired without one): at most
+    # what a viewer's phone could do (owner, 2026-12-12), until someone picks a person for it.
+    unpicked: bool = False
     # This device's own "Show my library as" (owner, 2026-12-11); None: the same as the PC
     # (`Settings.library_view`). A value a newer version stored is None too, never a lost phone.
     library_view: Annotated[
@@ -426,6 +433,7 @@ class ShortItem(BaseModel):
     # of the rows for the same film that were joined into this one (a ☆ on any of them is this ★).
     tmdb_id: int | None = None
     other_keys: tuple[str, ...] = ()
+    added_by_id: int | None = None  # the person who added it (None: a row from before, nobody's)
 
 
 class PhoneOrder(BaseModel):
@@ -546,6 +554,9 @@ class Settings(BaseModel):
     discover_hide_languages: Annotated[tuple[str, ...], BeforeValidator(_hidden_languages)] = ()
     discover_hide_film_genres: Annotated[tuple[int, ...], BeforeValidator(_hidden_genres)] = ()
     discover_hide_show_genres: Annotated[tuple[int, ...], BeforeValidator(_hidden_genres)] = ()
+    # The people whose calendar shows their watchlist films only, without the popular new releases
+    # (app/services/phone/calendar_films.py; each sets it on their own device).
+    calendar_only_watchlist: tuple[int, ...] = ()
     # The cards' size on every page, the calendar too (app/ui/card_scale.py). A stored size
     # stays as it is.
     card_size: CardSize = CardSize.M

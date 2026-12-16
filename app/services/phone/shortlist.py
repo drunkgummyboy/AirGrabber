@@ -5,6 +5,10 @@ each answers with the list as it now stands and its `version`, which moves only 
 changed. A phone that retries does no harm: adding what's there (the first one stays) and taking
 off what isn't change nothing.
 
+Adding takes the `tonight_add` right; a row remembers the person who added it (`added_by_id`; rows from
+before are nobody's), and taking off goes by `tonight_remove` (anything, only one's own, nothing): 403
+`not_allowed`, and each row says `can_remove`.
+
 It lives in `Settings.phone_shortlist` (this PC's own, never in a backup), so it survives a restart;
 one lock, because a change is worked out from the list as it stands. Open to every phone. Who added
 it is for the PC to say, not the phone. A picture is kept only if it can't hold a secret: a plain
@@ -34,7 +38,15 @@ from urllib.parse import urlsplit
 from app.i18n import t
 from app.models import ShortItem
 from app.services.phone.coming_up import person_gone, safe_poster
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
+from app.models.rights import Removal
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    not_allowed,
+)
 from app.services.phone.suggestions import Suggestions
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
@@ -69,6 +81,7 @@ def _joined(older: ShortItem, newer: ShortItem) -> ShortItem:
                 kept.suggestion_id if kept.suggestion_id is not None else other.suggestion_id
             ),
             "added_by": older.added_by,
+            "added_by_id": older.added_by_id,
             "added_at": older.added_at,
         }
     )
@@ -136,13 +149,16 @@ class Shortlist:
             ("DELETE", "/v1/shortlist"): self._clear,
         }
 
-    def _answer(self) -> Reply:
+    def _answer(self, request: Request) -> Reply:
         current = self._settings.current
         return Reply(
             200,
             {
                 "version": current.phone_shortlist_version,
-                "items": [_shown(item) for item in current.phone_shortlist],
+                "items": [
+                    _shown(item) | {"can_remove": _may_remove(request, item)}
+                    for item in current.phone_shortlist
+                ],
             },
         )
 
@@ -185,12 +201,14 @@ class Shortlist:
             return problem
         async with self._lock:
             await self._healed()
-        return self._answer()
+        return self._answer(request)
 
     async def _add(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:
             return problem
+        if not request.allowed.tonight_add:
+            return not_allowed()
         item = self._item_from(request)
         if item is None:
             return bad_request()
@@ -212,7 +230,7 @@ class Shortlist:
                 joined = merged((*items, item))
                 if joined != items:
                     await self._save(joined)
-        return self._answer()
+        return self._answer(request)
 
     async def _take_off(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
@@ -221,19 +239,28 @@ class Shortlist:
         key = request.query["key"]
         async with self._lock:
             items = self._settings.current.phone_shortlist
-            kept = tuple(row for row in items if key not in _keys(row))
+            gone = [row for row in items if key in _keys(row)]
+            if request.allowed.tonight_remove is Removal.NONE or not all(
+                _may_remove(request, row) for row in gone
+            ):
+                return not_allowed()
+            kept = tuple(row for row in items if row not in gone)
             if len(kept) != len(items):
                 await self._save(kept)
-        return self._answer()
+        return self._answer(request)
 
     async def _clear(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:
             return problem
+        if request.allowed.tonight_remove is Removal.NONE:
+            return not_allowed()
         async with self._lock:
-            if self._settings.current.phone_shortlist:
-                await self._save(())
-        return self._answer()
+            items = self._settings.current.phone_shortlist
+            kept = tuple(row for row in items if not _may_remove(request, row))
+            if len(kept) != len(items):
+                await self._save(kept)
+        return self._answer(request)
 
     def _item_from(self, request: Request) -> ShortItem | None:
         """The row the phone asks for, or None when it makes no sense."""
@@ -266,8 +293,17 @@ class Shortlist:
             suggestion_id=suggestion_id,
             tmdb_id=tmdb_id if kind == "movie" else None,
             added_by=(person.name if person is not None else None) or request.phone.name,
+            added_by_id=request.phone.profile_id,
             added_at=self._now(),
         )
+
+
+def _may_remove(request: Request, item: ShortItem) -> bool:
+    assert request.phone is not None  # the server lets only paired phones through
+    removal = request.allowed.tonight_remove
+    if removal is Removal.OWN:
+        return item.added_by_id == request.phone.profile_id
+    return removal is Removal.ALL
 
 
 def _shown(item: ShortItem) -> dict[str, object]:

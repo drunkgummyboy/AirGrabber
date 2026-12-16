@@ -1002,6 +1002,14 @@ class SearchServiceTests(unittest.IsolatedAsyncioTestCase):
         updates = [update async for update in service.search(EPISODE)]
         return updates[-1]
 
+    async def test_the_resting_sites_are_named(self) -> None:
+        indexer = fake("Down")
+        service = TorrentSearchService([indexer], settings_service())
+        self.assertEqual(service.resting(), ())
+        service._failed(indexer)
+        service._failed(indexer)
+        self.assertEqual(service.resting(), (indexer.label,))
+
     async def test_an_indexer_failing_twice_rests_for_fifteen_minutes(self) -> None:
         now = [1000.0]
         gave_up = IndexerUnavailable("BIT: /api/v1/search answered HTTP 520; gave up after 3 attempts")

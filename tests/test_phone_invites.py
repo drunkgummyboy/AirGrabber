@@ -31,6 +31,7 @@ from app.services.phone.invites import (
     normalised,
 )
 from app.services.phone.manage import LAST_MANAGER_TEXT
+from app.models import FAMILY, MANAGER, VIEWER_BEFORE, ProfileColour
 from app.services.phone.server import Handler
 from app.services.phone.service import CODE_REFUSED_TEXT, PAIRING_FILE, PhoneService
 from tests.test_phone_service import HOME, PLEX, ServiceCase
@@ -162,13 +163,14 @@ class DevicesCase(ServiceCase):
         first, _, rest = raw.partition(b"\r\n\r\n")
         return int(first.split(b" ")[1]), json.loads(rest) if rest else {}
 
-    async def pair_by_qr(self, name: str) -> dict[str, Any]:
-        status, body = await self.pair(name)
+    async def pair_by_qr(self, name: str, person: int | None = None) -> dict[str, Any]:
+        status, body = await self.pair(name, person)
         self.assertEqual(status, 200)
         return body
 
-    async def invite(self, token: str) -> dict[str, Any]:
-        status, body = await self.ask("POST", "/v1/devices/invite", {}, token=token)
+    async def invite(self, token: str, person: int | None = None) -> dict[str, Any]:
+        wanted = {} if person is None else {"profile_id": person}
+        status, body = await self.ask("POST", "/v1/devices/invite", wanted, token=token)
         self.assertEqual(status, 200)
         return body
 
@@ -185,13 +187,47 @@ class InviteRouteTests(DevicesCase):
         await super().asyncSetUp()
         await self.service.set_on(True)
         self.manager = await self.pair_by_qr("Sam's phone")
-        self.viewer = await self.pair_by_qr("Kim's phone")
+        self.viewer = await self.pair_by_qr("Kim's phone", await self.viewer_person())
 
     async def test_managers_only(self) -> None:
         status, body = await self.ask("POST", "/v1/devices/invite", {}, token=self.viewer["token"])
         self.assertEqual((status, body["error"]), (403, "not_manager"))
         status, _ = await self.ask("POST", "/v1/devices/invite", {})
         self.assertEqual(status, 401)
+
+    async def test_a_device_nobody_picked_a_person_for_is_a_viewer_until_someone_does(
+        self,
+    ) -> None:
+        old = await self.pair_by_qr("Old app")  # follows the selected person, who manages
+        self.assertEqual((old["manager"], old["rights"]), (False, VIEWER_BEFORE.model_dump(mode="json")))
+        phone = self.service.phones()[-1]
+        self.assertTrue(phone.unpicked)
+        status, refused = await self.ask("POST", "/v1/devices/invite", {}, token=old["token"])
+        self.assertEqual((status, refused["error"]), (403, "not_manager"))
+        # Picking a person, the same one too, gives that person's rights.
+        status, listed = await self.ask(
+            "PATCH", f"/v1/devices/{phone.id}", {"profile_id": phone.profile_id},
+            token=self.manager["token"],
+        )
+        self.assertEqual((status, listed["person_picked"], listed["manager"]), (200, True, True))
+        status, hello = await self.ask("GET", "/v1/hello", token=old["token"])
+        self.assertIs(hello["rights"]["settings"], True)
+
+    async def test_a_typed_code_for_nobody_pairs_a_viewer_too(self) -> None:
+        code = (await self.invite(self.manager["token"]))["code"]
+        status, body = await self.pair_invite(code)
+        self.assertEqual((status, body["manager"]), (200, False))
+        self.assertTrue(self.service.phones()[-1].unpicked)
+
+    async def test_such_a_device_never_may_more_than_the_person_it_follows(self) -> None:
+        kid = await self.profiles.add("Kid", ProfileColour.PINK)  # may only ask
+        await self.profiles.switch(kid.id)
+        body = await self.pair_by_qr("Old app")
+        self.assertEqual(body["rights"], FAMILY.model_dump(mode="json") | {"follow": "no"})
+        await self.profiles.set_rights(kid.id, MANAGER)  # nor more than a viewer
+        status, hello = await self.ask("GET", "/v1/hello", token=body["token"])
+        self.assertEqual((hello["manager"], hello["rights"]), (False, VIEWER_BEFORE.model_dump(mode="json")))
+        self.assertFalse(self.service.phones()[-1].manager)
 
     async def test_the_answer(self) -> None:
         body = await self.invite(self.manager["token"])
@@ -202,7 +238,8 @@ class InviteRouteTests(DevicesCase):
         self.assertRegex(body["fingerprint_short"], r"^[0-9A-F]{4}( [0-9A-F]{4}){3}$")
 
     async def test_pairing_by_invite_as_a_viewer_with_the_proof(self) -> None:
-        code = (await self.invite(self.manager["token"]))["code"]
+        person = await self.viewer_person()
+        code = (await self.invite(self.manager["token"], person))["code"]
         status, body = await self.pair_invite(f" {code.lower().replace('-', '')} ", "Desk\nPC")
         self.assertEqual(status, 200)
         self.assertIs(body["manager"], False)
@@ -210,7 +247,7 @@ class InviteRouteTests(DevicesCase):
         self.assertEqual(body["fingerprint_proof"], server_proof(code, self.fingerprint()))
         phone = self.service.phones()[-1]
         self.assertEqual((phone.name, phone.manager), ("Desk PC", False))
-        self.assertEqual(phone.profile_id, self.profiles.current_id)
+        self.assertEqual(phone.profile_id, person)
         status, hello = await self.ask("GET", "/v1/hello", token=body["token"])
         self.assertEqual((status, hello["devices"], hello["invites"]), (200, True, True))
         self.assertEqual(hello["api_version"], 1)
@@ -246,9 +283,31 @@ class InviteRouteTests(DevicesCase):
 
     async def test_the_other_pairings_still_work(self) -> None:
         await self.invite(self.manager["token"])  # an invite alive changes nothing for them
-        body = await self.pair_by_qr("Third phone")
+        body = await self.pair_by_qr("Third phone", await self.viewer_person())
         self.assertIs(body["manager"], False)
         self.assertNotIn("fingerprint_proof", body)
+
+    async def test_a_code_for_a_person_since_removed_pairs_nobody(self) -> None:
+        person = await self.profiles.add("Guest", ProfileColour.PINK)
+        code = (await self.invite(self.manager["token"], person.id))["code"]
+        await self.profiles.remove(person.id)
+        self.assertEqual(await self.pair_invite(code, "Guest's phone"), (401, REFUSED))
+        person = await self.profiles.add("Guest", ProfileColour.PINK)
+        payload = json.loads(self.service.new_pairing_payload(person.id))
+        await self.profiles.remove(person.id)
+        status, _ = await self.ask(
+            "POST", "/v1/pair", {"code": payload["code"], "name": "Guest's phone"}
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(len(self.service.phones()), 2)
+
+    async def test_an_invite_for_nobody_is_refused(self) -> None:
+        for person in (999, "1", True):
+            with self.subTest(person=person):
+                status, body = await self.ask(
+                    "POST", "/v1/devices/invite", {"profile_id": person}, token=self.manager["token"]
+                )
+                self.assertEqual((status, body["error"]), (400, "bad_request"))
 
     async def test_no_code_reaches_the_log(self) -> None:
         with self.assertLogs("app", logging.DEBUG) as logs:
@@ -353,14 +412,14 @@ class DeviceRouteTests(DevicesCase):
         await super().asyncSetUp()
         await self.service.set_on(True)
         self.manager = await self.pair_by_qr("Sam's phone")
-        self.viewer = await self.pair_by_qr("Kim's phone")
+        self.viewer = await self.pair_by_qr("Kim's phone", person=await self.viewer_person())
         self.token = self.manager["token"]
 
     async def test_managers_only(self) -> None:
         viewer = self.viewer["token"]
         for method, path, body in (
             ("GET", "/v1/devices", None),
-            ("PATCH", f"/v1/devices/{self.viewer['phone_id']}", {"manager": True}),
+            ("PATCH", f"/v1/devices/{self.viewer['phone_id']}", {"name": "x"}),
             ("DELETE", f"/v1/devices/{self.manager['phone_id']}", None),
         ):
             with self.subTest(method=method):
@@ -373,27 +432,28 @@ class DeviceRouteTests(DevicesCase):
         status, body = await self.ask("GET", "/v1/devices", token=self.token)
         self.assertEqual(status, 200)
         sam, kim = body["devices"]
-        keys = {"id", "name", "manager", "profile_id", "paired_at", "this_device"}
+        keys = {"id", "name", "manager", "this_pc", "profile_id", "person_picked", "paired_at", "this_device"}
         self.assertEqual((set(sam), set(kim)), (keys, keys))
         self.assertEqual(
             (sam["id"], sam["name"], sam["manager"], sam["this_device"]),
             (self.manager["phone_id"], "Sam's phone", True, True),
         )
         self.assertEqual((kim["manager"], kim["this_device"]), (False, False))
-        self.assertEqual(sam["profile_id"], self.profiles.current_id)
+        self.assertEqual((sam["profile_id"], sam["this_pc"]), (self.profiles.current_id, False))
         datetime.fromisoformat(sam["paired_at"])
         raw = json.dumps(body)
         for phone in self.service.phones():
             self.assertNotIn(phone.token_hash, raw)
         self.assertNotIn(self.token, raw)
 
-    async def test_patch_changes_name_role_and_person(self) -> None:
-        other = await self.profiles.add("Kim", self.profiles.current.colour)
+    async def test_patch_changes_name_and_person_and_the_rights_go_with_them(self) -> None:
+        other = await self.profiles.add("Bo", self.profiles.current.colour)
+        await self.profiles.set_rights(other.id, MANAGER)
         id = self.viewer["phone_id"]
         status, body = await self.ask(
             "PATCH",
             f"/v1/devices/{id}",
-            {"name": " Kim's\ttablet ", "manager": True, "profile_id": other.id},
+            {"name": " Kim's\ttablet ", "profile_id": other.id},
             token=self.token,
         )
         self.assertEqual(status, 200)
@@ -409,12 +469,11 @@ class DeviceRouteTests(DevicesCase):
     async def test_patch_is_all_or_nothing(self) -> None:
         id = self.viewer["phone_id"]
         for body in (
-            {"name": "New", "manager": "yes"},
             {"name": 5},
             {"name": "New", "profile_id": True},
             {"name": "New", "profile_id": "1"},
             {"name": "New", "colour": "red"},
-            {"name": "New", "manager": True, "profile_id": 999},  # nobody
+            {"name": "New", "profile_id": 999},  # nobody
         ):
             with self.subTest(body=body):
                 status, reply = await self.ask("PATCH", f"/v1/devices/{id}", body, token=self.token)
@@ -429,10 +488,20 @@ class DeviceRouteTests(DevicesCase):
                 self.assertEqual((status, reply["error"]), (404, "not_found"))
         self.assertEqual(len(self.service.phones()), 2)
 
-    async def test_the_last_manager_keeps_its_tick(self) -> None:
-        own = f"/v1/devices/{self.manager['phone_id']}"
+    async def test_a_tick_is_refused_the_rights_are_the_persons(self) -> None:
+        id = self.viewer["phone_id"]
         status, body = await self.ask(
-            "PATCH", own, {"name": "Renamed", "manager": False}, token=self.token
+            "PATCH", f"/v1/devices/{id}", {"manager": True}, token=self.token
+        )
+        self.assertEqual((status, body["error"]), (409, "rights_per_person"))
+        self.assertFalse(self.service.phones()[1].manager)
+
+    async def test_without_a_window_the_last_managers_device_stays(self) -> None:
+        self.service.run_mode = "server"
+        own = f"/v1/devices/{self.manager['phone_id']}"
+        other = await self.viewer_person()
+        status, body = await self.ask(
+            "PATCH", own, {"name": "Renamed", "profile_id": other}, token=self.token
         )
         self.assertEqual(
             (status, body), (409, {"error": "last_manager", "message": t(LAST_MANAGER_TEXT)})
@@ -441,10 +510,18 @@ class DeviceRouteTests(DevicesCase):
         self.assertEqual((status, body["error"]), (409, "last_manager"))
         sam = self.service.phones()[0]
         self.assertEqual((sam.name, sam.manager), ("Sam's phone", True))  # nothing changed
-        # With a second manager, it may step down.
-        await self.service.change_phone(self.viewer["phone_id"], manager=True)
-        status, body = await self.ask("PATCH", own, {"manager": False}, token=self.token)
+        # With a second manager's device, it may move to someone who can't manage.
+        await self.service.change_phone(
+            self.viewer["phone_id"], profile_id=self.profiles.current_id
+        )
+        status, body = await self.ask("PATCH", own, {"profile_id": other}, token=self.token)
         self.assertEqual((status, body["manager"]), (200, False))
+
+    async def test_with_a_window_the_last_managers_device_may_go(self) -> None:
+        status, _ = await self.ask(
+            "DELETE", f"/v1/devices/{self.manager['phone_id']}", token=self.token
+        )
+        self.assertEqual(status, 204)
 
     async def test_delete_unpairs(self) -> None:
         status, _ = await self.ask(
@@ -456,7 +533,10 @@ class DeviceRouteTests(DevicesCase):
         self.assertEqual(status, 401)
 
     async def test_a_device_may_unpair_itself_unless_it_is_the_last_manager(self) -> None:
-        await self.service.change_phone(self.viewer["phone_id"], manager=True)
+        self.service.run_mode = "server"
+        await self.service.change_phone(
+            self.viewer["phone_id"], profile_id=self.profiles.current_id
+        )
         status, _ = await self.ask(
             "DELETE", f"/v1/devices/{self.manager['phone_id']}", token=self.token
         )

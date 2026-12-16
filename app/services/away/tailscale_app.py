@@ -29,6 +29,7 @@ import sys
 from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
+from app import identity
 from app.i18n import N_, t
 from app.models import QBittorrentInstallResult as Result
 from app.services.phone.proxy_line import is_tailnet_address
@@ -47,7 +48,8 @@ WINGET_COMMAND = (
     "--accept-package-agreements",
     "--accept-source-agreements",
 )
-RULE_NAME = "AirGrabber phone connection (Tailscale only)"
+# Named after the edition: the test copy's rule is never the real AirGrabber's (app/identity.py).
+RULE_NAME = f"{identity.NAMES.folder} phone connection (Tailscale only)"
 TAILNET_RANGE = "100.64.0.0/10"
 TAILNET_RANGE_V6 = "fd7a:115c:a1e0::/48"
 ADAPTER = "Tailscale"  # the name Tailscale's app gives its network adapter

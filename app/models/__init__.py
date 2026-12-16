@@ -77,6 +77,17 @@ from app.models.downloads import (
     TaskEntry,
 )
 from app.models.profiles import FIRST_PROFILE_ID, Profile, ProfileColour
+from app.models.rights import (
+    unpicked_rights,
+    FAMILY,
+    MANAGER,
+    VIEWER_BEFORE,
+    Allow,
+    ApprovalRequest,
+    Removal,
+    Rights,
+    Subject,
+)
 from app.models.spotlight import Spotlight, SpotlightItem, SpotlightReason, SpotlightSide
 from app.models.settings import (
     SUBTITLE_LANGUAGES,
@@ -166,6 +177,15 @@ __all__ = [
     "FIRST_PROFILE_ID",
     "Profile",
     "ProfileColour",
+    "Allow",
+    "Removal",
+    "Rights",
+    "Subject",
+    "ApprovalRequest",
+    "MANAGER",
+    "FAMILY",
+    "VIEWER_BEFORE",
+    "unpicked_rights",
     "ProwlarrSetupResult",
     "QBittorrentInstallResult",
     "QBittorrentSetupResult",

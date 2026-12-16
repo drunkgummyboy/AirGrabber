@@ -18,6 +18,20 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   is green on `candidate`. Users install with `install.ps1` (one-liner in README.md) and update from Settings.
   Its notes (`app/whats_new.py`): a big feature = a `Feature` + a picture drawn in `tools/whats_new_art.py`, no
   words; smaller = a line. Only the newest release's pictures stay in `app/assets/whats_new`, older Features go with them.
+  Since 4.0.0 the Windows desktop app ships with the update: the Apps team builds it (release flavour, no
+  `-Pnightwatch`, packageVersion = the release) into `%LOCALAPPDATA%\AirGrabberCompanion-dev\releases\<version>\desktop`;
+  `python -m tools.desktop_release <that folder> <version> --out <dir>` packs `AirGrabber-desktop-<version>.zip` and
+  `desktop_release.json`. The zip goes to the `desktop-app` GitHub release (`gh release upload … --clobber`), the json
+  to `app/desktop_release.json` in the clone only: this folder keeps none, so test kits and the Nightwatch copy never
+  fetch an app. A zip that `main` names is never replaced (installed copies check its checksum): a changed app is a new
+  version. Uploads (the desktop zip, the phone APK + version.json on the `phone-app` release) only with the owner's OK.
+  Since 4.1 the phone app comes from its PC: the Apps team's release APK + version.json go through
+  `python -m tools.phone_release <folder> <version> --out <dir>` (writes `AirGrabber-Companion-<version>.apk` and
+  `phone_release.json`; refuses another or a Nightwatch version). With the owner's OK: the versioned APK to the
+  `phone-app` release (never replaced once `main` names it: a changed app is a new version), plus the plain
+  `AirGrabber-Companion.apk` + `version.json`, replaced (first installs and 4.0.0 phones). The json goes to
+  `app/phone_release.json` in the clone only. Upload before pushing `main`. `tools.sync_repo` replaces the clone's
+  `app/`: after it both json files (`desktop_release.json`, `phone_release.json`) go back in, changed or not.
 - Docker image: `docker/` (Dockerfile; requirements-server.txt = requirements.txt minus the window's packages, checked by
   tests/test_docker_files.py; compose.yaml) and `.dockerignore`, built from the root (`docker build -f docker/Dockerfile .`).
   `tools/sync_repo` publishes them, `APP_ENTRIES` doesn't (installed copies never see them). In the image
@@ -29,8 +43,16 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
 
 ## Rules
 - `main.py`'s top-level imports, `app/__init__.py`, `app/config.py`, `app/bootstrap.py`, `app/update_guard.py`,
-  `app/single_instance.py`, `app/identity.py`, `app/i18n.py`, `app/i18n_nl.py` and `app/i18n_nl_forge.py`
-  run before the package check, so they must stay stdlib-only. Import third-party packages from `main._run` onwards.
+  `app/single_instance.py`, `app/identity.py`, `app/i18n.py`, `app/i18n_nl.py`, `app/i18n_nl_forge.py` and
+  `app/desktop_install.py` run before the package check, so they must stay stdlib-only. Import third-party packages
+  from `main._run` onwards.
+- The Windows desktop app (4.0.0; Kotlin, the AirGrabber Companion repo's `desktop/`) replaces the window on Windows: a
+  client of the phone server on 127.0.0.1 (this-pc.json). `app/services/desktop_app.py` fetches the version
+  `app/desktop_release.json` names (size capped, sha256 checked, from `background.py`'s list) and writes HKCU\Software\
+  AirGrabber `DesktopApp` / `ServerStart`; `app/desktop_install.py` swaps it in only while the app's mutex is free,
+  keeps one version back, and puts that back after two starts that never reached hello. The way back to the old
+  window is `<install>\.use-window` (Settings › Updates & backup). Only on Windows, never in the image or a folder with
+  `tests/`; logs give versions only, never a URL, path or exception text.
 - All user-visible text goes through `t()` (`app/i18n.py`; `tn()` for one / more, `N_()` for a text kept in
   a constant, translated where it is shown; placeholders as `t("… {name} …", name=…)`, never an f-string
   inside `t()`): add the Dutch entry to `app/i18n_nl.py`, for `app/forge` to `app/i18n_nl_forge.py` (merged
@@ -212,7 +234,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   download or Prowlarr.
 - The TMDB v3 key travels as a URL parameter and Prowlarr's `TorrentRelease.download_url` embeds its
   API key: never log request URLs or release objects, never put `str(httpx_exc)` in messages, and keep
-  the `httpx`/`httpcore` loggers at WARNING (`app/config.py`). DSM passwords go in POST bodies only.
+  the `httpx`/`httpcore` loggers at WARNING (`app/config.py`). DSM passwords go in POST bodies only, and so does the sid, except
+  a `.torrent` upload, whose address carries it too (DSM 6.2 reads it nowhere else; `_Session.call`); no request address is logged.
   The remote programs' status calls (Downloads page) keep their sign-in (DSM sid, qBittorrent
   SID cookie, Transmission session id) in memory only, never logged or shown; a task's link
   (magnet / `uri`, may hold a tracker passkey) is read for its hash or file name and dropped.
@@ -349,5 +372,34 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   only); each GET runs MediaForge's ffmpeg (picture copied, sound to AAC, fragmented MP4 from `?t=`), at most MAX_STREAMS
   at once, killed and reaped when the TV goes away, a newer request comes or the server stops. `hello`'s `cast_sound` says
   whether this PC can. The link, token, address, path, title and ffmpeg's own words are never logged; a Plex ratingKey may be.
+
+- Rights belong to a person (`app/models/rights.py`, `person_rights`), checked on the PC at every route (`server.py`'s
+  decorators); `manager` = the Settings right; this PC is always allowed everything. A device with
+  `PairedPhone.unpicked` never gets more than a viewer's (owner, 2026-12-12). The last manager is never removed or
+  demoted (409 `last_manager`); old Companions see `manager` as the person's Settings right.
+- "Ask first" (`app/services/approvals.py`, `phone/asking.py`, `/v1/requests`): the call is stored without release
+  links and replayed on approval; a request is named after exactly what it will do. A person who may not download
+  follows with auto download off. A new request is a `request_created` notice for managers (kept in the bell; the
+  window and tray say it too). Logs give ids only.
+- The bell (`app/services/notice_store.py`): `services.notices` kinds in `KEPT_KINDS` are kept 7 days in airgrabber.db
+  with read marks per device; a new kind worth reading later goes into `KEPT_KINDS`. `GET /v1/search`'s text is never
+  logged, like `/v1/find`'s; it leaves out Settings' hidden languages and genres (what you already have is never
+  hidden) and gives folder hits a `folder_key`.
+- The download journey (`app/services/journey.py`, `GET /v1/downloads/journey`) is built from what AirGrabber has
+  anyway, nothing stored of its own, and logs nothing; a download standing still is watched in one place
+  (`services.stuck_watch`, used by the window, the server and the journey).
+- The calendar's films (`phone/calendar_films.py`: watchlist and TMDB's popular new releases; release dates the US
+  ones, owner 2026-11-21) and each title's scene picture (`phone/backdrops.py`: TMDB's w780 backdrop; the calendar waits
+  at most a second for them and says `backdrops_pending`; never logged) answer without a library.
+- The phone app (`<data>/phone-app`: version.json + the APK with its sha256) is offered to paired phones as hello's
+  `app_from_pc` and `GET /v1/phone-app/…`; `app_update` (GitHub) stays for 4.0.0 phones and when the PC holds none. The
+  real edition fetches what `app/phone_release.json` names (size capped, sha256 checked, `app/services/phone_app.py`);
+  the Nightwatch edition's folder is filled by hand; logs give version names only.
+- The owner's test copy (`nightwatch.edition` beside main.py, `app/identity.py`) has its own data folder, registry key,
+  mutex, ports (finder 58771 / 47771) and names; a new writer of anything two installs would share (registry,
+  shortcuts, another program's settings, firewall rule names) takes its name from `identity.NAMES` or calls
+  `identity.refuse_shared_write()`.
+- `owns_port`: a process that is gone holds no port, on Linux as on Windows. ctypes calls into shell32 / ole32 use
+  their own `WinDLL` handles, never the shared `windll` (two lookups at once broke the Downloads folder lookup).
 
 See `filemap.md` for where things live.

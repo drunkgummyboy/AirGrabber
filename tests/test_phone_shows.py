@@ -318,7 +318,7 @@ class ViewerTests(ShowsCase):
     def viewer(self) -> PairedPhone:
         return self.phone_of(self.person).model_copy(update={"manager": False})
 
-    async def test_changing_what_is_followed_is_for_managers(self) -> None:
+    async def test_changing_what_is_followed_is_for_who_may_follow(self) -> None:
         await self.follow_severance()
         for method, path, body in (
             ("PATCH", f"/v1/shows/{TMDB_SEVERANCE}", {"auto_download": True}),
@@ -327,7 +327,7 @@ class ViewerTests(ShowsCase):
         ):
             with self.subTest(method=method, path=path):
                 reply = await self.ask(method, path, body, self.viewer())
-                self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+                self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
         [entry] = await self.library.tracked(profile_id=self.person)
         self.assertFalse(entry.auto_download)
         self.assertEqual(len(await self.listed()), 1)

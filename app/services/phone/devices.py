@@ -14,7 +14,8 @@ import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from app.models import LibraryViewChoice, PairedPhone
+from app.models import MANAGER, LibraryViewChoice, PairedPhone, Rights, unpicked_rights
+from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
 
 log = logging.getLogger(__name__)
@@ -28,6 +29,15 @@ def _token_hash(token: str) -> str:
 
 def _same(left: str, right: str) -> bool:
     return hmac.compare_digest(left.encode(), right.encode())
+
+
+def rights_of(phone: PairedPhone, profiles: ProfileService) -> Rights:
+    """What a device may do: its person's rights; everything for this PC's desktop app; for one
+    nobody picked a person for, no more than a viewer's phone."""
+    if phone.this_pc:
+        return MANAGER
+    person = profiles.rights(phone.profile_id)
+    return unpicked_rights(person) if phone.unpicked else person
 
 
 class LastManager(Exception):
@@ -48,7 +58,8 @@ class DeviceStore:
         self._lock = asyncio.Lock()
 
     async def add(
-        self, name: str, profile_id: int, *, manager: bool = False
+        self, name: str, profile_id: int, *, manager: bool = False,
+        this_pc: bool = False, unpicked: bool = False
     ) -> tuple[PairedPhone, str]:
         """Pair a phone. The token comes back only here: it can't be read again later."""
         token = secrets.token_urlsafe(32)
@@ -59,6 +70,8 @@ class DeviceStore:
             profile_id=profile_id,
             paired_at=datetime.now(UTC),
             manager=manager,
+            this_pc=this_pc,
+            unpicked=unpicked,
         )
         async with self._lock:
             await self._settings.update(
@@ -115,6 +128,7 @@ class DeviceStore:
             changes["manager"] = manager
         if profile_id is not None:
             changes["profile_id"] = profile_id
+            changes["unpicked"] = False  # someone picked the person it follows
         if library_view is not None:
             changes["library_view"] = None if library_view == "pc" else LibraryViewChoice(library_view)
         async with self._lock:
@@ -143,8 +157,10 @@ class PairingCode:
     def __init__(self) -> None:
         self._code: str | None = None
         self._expires: datetime | None = None
+        self.person: int | None = None  # who the current (or just taken) code was made for
 
-    def new(self, now: datetime) -> str:
+    def new(self, now: datetime, person: int | None = None) -> str:
+        self.person = person
         self._code = secrets.token_urlsafe(16)
         self._expires = now + CODE_LIFETIME
         return self._code

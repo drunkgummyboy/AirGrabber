@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+from collections.abc import Sequence
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -18,6 +20,7 @@ from app.indexers import default_indexers
 from app.i18n import t
 from app.models import LibraryViewChoice, Movie, SearchRequest, Settings, Show
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
+from app.services.approvals import Approvals
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
 from app.services.desktop_app import DesktopAppService
@@ -40,13 +43,15 @@ from app.services.notices import Notices, folder_notices
 from app.services.away.service import AwayService
 from app.services.phone.accounts import PhoneAccounts
 from app.services.phone.away import PhoneAway
-from app.services.phone.setup import PhoneSetup
+from app.services.phone.setup import PhoneSetup, welcome_open
 from app.services.phone.setup_shows import PhoneSetupShows
 from app.services.phone.backup_page import PhoneBackup
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.now_playing import NowPlaying
+from app.services.phone.calendar_films import CalendarFilms
 from app.services.phone.collection import FilmSeries
-from app.services.library_source import folders_only
+from app.services.library_source import folders_on, folders_only
+from app.services.phone.backdrops import Backdrops
 from app.services.phone.coming_up import ComingUp, GrabbedFilms
 from app.services.phone.discover import PhoneDiscover
 from app.services.phone.upgrade import upgradable
@@ -58,10 +63,18 @@ from app.services.phone.pc_settings import (
     RealStartup,
     on_windows,
 )
+from app.services.phone.asking import Asking
 from app.services.phone.copies import FOLDER as COPIES_FOLDER
 from app.services.phone.copies import PhoneCopies, poster_finder
 from app.services.phone.download_program import PhoneDownloadProgram
 from app.services.phone.downloads_page import PhoneDownloadsPage, count_notices
+from app.services.journey import Journey
+from app.services.stuck_downloads import StuckWatch
+from app.services.notice_store import NoticeStore
+from app.services.phone.bell import PhoneBell
+from app.services.phone.journey import PhoneJourney, forge_sorting
+from app.services.phone.search_all import LibraryTitle, PhoneSearchAll
+from app.services.ready_watch import ReadyWatch
 from app.services.phone.downloads import PhoneDownloads
 from app.services.phone.find import PhoneFind
 from app.services.phone.firewall import check_network
@@ -72,6 +85,7 @@ from app.services.phone.looks import PhoneLooks, looks_notices
 from app.services.phone.overview import PhoneOverview
 from app.services.phone.pc_library import PhoneLibrarySetup
 from app.services.phone.report_send import PhoneReportSend
+from app.services.phone.requests_api import PhoneRequests
 from app.services.phone.play_keys import PlayKeys
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.forge_activity import PhoneForgeActivity
@@ -83,6 +97,8 @@ from app.services.phone.forge_pages import PhoneForgePages
 from app.services.phone.library import TIMED_OUT, PhoneLibrary, find_copy, reachable_copy
 from app.services.phone.pc_status import PhonePc
 from app.services.phone.people import PhonePeople
+from app.services.phone.phone_app import PhoneAppRoutes
+from app.services.phone_app import PhoneApp
 from app.services.phone.person import PhonePerson
 from app.services.phone.folder_setup import PhoneFolders
 from app.services.phone.play import PhonePlay
@@ -171,6 +187,8 @@ class Services:
         "airdates",
         "auto_download",
         "notices",
+        "notice_store",
+        "ready_watch",
         "backup",
         "discovery",
         "folder_library",
@@ -189,12 +207,15 @@ class Services:
         "_tools_notices",
         "_stop_tools_notice",
         "phone",
+        "phone_app",
         "phone_forge",
         "phone_plex",
         "phone_shows_tools",
+        "approvals",
         "away",
         "builtin_prowlarr",
         "server_control",
+        "stuck_watch",
         "desktop_app",
         "way_back",
         "phone_sends",
@@ -283,6 +304,11 @@ class Services:
         # What a window would have said (automatic downloads, MediaForge, updates), kept for
         # the phone connection's `GET /v1/events`; the window tells them its own way as well.
         self.notices = Notices()
+        # The bell: those worth reading later, kept 7 days with read marks (notice_store.py).
+        self.notice_store = NoticeStore(
+            db.notices, kept_one=lambda: self.notices.post("bell_changed")
+        )
+        self.notices.subscribe(self.notice_store.hear)
         self.auto_download.subscribe(self.notices.post_auto)
         # Followed, unfollowed, a show's switch flipped (a phone's or the PC's): `shows_changed`.
         library.on_follows_changed(self.notices.post_shows_changed)
@@ -429,6 +455,15 @@ class Services:
         )
         # ▶ Play's and Send to phone's keys for the info windows, found as the window finds them.
         play_keys = PlayKeys(self.playback, self.plex.titles)
+
+        async def library_titles() -> list[LibraryTitle]:
+            """What Plex has, then what the folders have (the one search's library group)."""
+            had = [LibraryTitle(title, "plex") for title in await self.plex.titles()]
+            if folders_on(settings.current):
+                had += [LibraryTitle(title, "folders") for title in await db.folders.titles()]
+            return had
+
+        search_all = PhoneSearchAll(find, discovery, settings, self.profiles, library_titles)
         find.episode_keys = play_keys
         # The video tools (ffmpeg, ffprobe, yt-dlp) come with AirGrabber: install.ps1 gets them,
         # and a copy without them fetches them in the background after its start (`run` from
@@ -513,11 +548,15 @@ class Services:
         # while it is closed (app/services/desktop_app.py); an update fetches its own first.
         self.desktop_app = DesktopAppService(http, INSTALL_DIR, paths.root, server_start=start_command)
         self.updates.before_staging = self.desktop_app.fetch_for_update
+        # The phone app this PC hands its phones: fetched as this release names it (the test
+        # copy's folder is filled by hand).
+        self.phone_app = PhoneApp(http, paths.phone_app, INSTALL_DIR)
         # Settings in the app, page 1: Plex's sign-in, server and libraries (closed in aclose()).
         self.phone_plex = PhonePlex(
             self.plex,
             changed=self.notices.post_plex_changed,
             known_folders=lambda: [*settings.current.series_folders, *settings.current.film_folders],
+            welcoming=lambda: welcome_open(settings.current),
         )
         # My shows' tools: check now, the gaps, importing (closed in aclose()).
         self.phone_shows_tools = PhoneShowsTools(
@@ -539,8 +578,63 @@ class Services:
             find.remembering(discovery.show_tmdb_id),
             runs_changed=self.notices.post_missing_run,
         )
+        phone_downloads = PhoneDownloads(
+            library,
+            self.watchlist,
+            search,
+            downloads,
+            self.quick_download,
+            settings,
+            self.profiles,
+            grabbed_films,
+            suggestions,
+            find=find,
+            # Library's Upgrade: a Plex film below 1080p (upgrade.py).
+            upgrades=upgradable(self.plex.titles),
+            # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
+            given_up=self.given_up.listing,
+        )
+        phone_watchlist = PhoneWatchlist(
+            self.watchlist,
+            find,
+            self.profiles,
+            # The window's card words: "Downloaded 17 Nov" only with a library, not under
+            # the cover's library mark (watchlist_words.py).
+            has_library=lambda: library.has_library,
+            films=library.plex_films,
+        )
+        phone_library_page = PhoneLibraryPage(self.plex_library, self.profiles)
+        # "Ask first" (approvals.py): what a person who may only ask would do waits on the PC
+        # until a manager approves it, from a device or the window.
+        self.approvals = Approvals(db.requests, self.profiles, self.notices.post)
+        asking = Asking(self.approvals, self.profiles)
+        asked_routes: dict[tuple[str, str], Route] = {
+            **phone_downloads.routes(),
+            **shows.routes(),
+            **self.phone_shows_tools.routes(),
+            **phone_watchlist.routes(),
+            **phone_library_page.routes(),
+            **find.routes(),
+        }
+        asking.guard(
+            asked_routes,
+            {
+                **phone_downloads.asks(),
+                **shows.asks(),
+                **self.phone_shows_tools.asks(),
+                **phone_watchlist.asks(),
+                **phone_library_page.asks(),
+                **find.asks(),
+            },
+        )
         # MediaForge's History › Activity for the desktop app; counts its lines once Forge runs.
         self._forge_activity = PhoneForgeActivity(forge)
+
+        def offer_films(films: Sequence[Movie]) -> None:
+            """The calendar's popular films, kept as found: for the watchlist's ★ and Download."""
+            find.offer_films(films)
+            suggestions.remember(films=films)
+
         # Browsing and downloading answer without a library too (2026-12-11), as the window's
         # calendar, search and title pages do; what is about what's had stays below.
         browse_routes: dict[tuple[str, str], Route] = {
@@ -555,23 +649,16 @@ class Services:
                 grabbed_films,
                 tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
                 folders_only=lambda: folders_only(settings.current),
+                backdrops=Backdrops(discovery),
+                calendar=CalendarFilms(
+                    self.watchlist,
+                    discovery,
+                    library,
+                    settings,
+                    offer=offer_films,
+                ),
             ).routes(),
-            **PhoneDownloads(
-                library,
-                self.watchlist,
-                search,
-                downloads,
-                self.quick_download,
-                settings,
-                self.profiles,
-                grabbed_films,
-                suggestions,
-                find=find,
-                # Library's Upgrade: a Plex film below 1080p (upgrade.py).
-                upgrades=upgradable(self.plex.titles),
-                # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
-                given_up=self.given_up.listing,
-            ).routes(),
+            **phone_downloads.routes(),
             # The actor page: a person's films and series, listed (and found) as find's results.
             **PhonePerson(find, discovery, self.profiles).routes(),
             # The title page: any TMDB film's or series' details, as find's result (and found).
@@ -589,7 +676,7 @@ class Services:
         phone_routes: dict[tuple[str, str], Route] = {
             **suggestions.routes(),
             # The window's Library page and Continue watching (library_page.py), for the desktop app.
-            **PhoneLibraryPage(self.plex_library, self.profiles).routes(),
+            **phone_library_page.routes(),
             **shortlist.routes(),
             **self.phone_sends.routes(),
             # Send to phone for another phone, and what's on it (a manager's device).
@@ -639,6 +726,44 @@ class Services:
             # A row's show's TMDB id (what opens its window), remembered for find's routes.
             tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
         )
+        # Downloads that stopped moving: the window or the server swaps them (stuck_downloads.py),
+        # and the journey shows what the same watch knows.
+        self.stuck_watch = StuckWatch()
+        # The download journey (journey.py): each title of the last days and where it is.
+        titles = Journey(
+            schedule=db.library,
+            had=library,
+            watchlist=db.watchlist,
+            given_up=self.given_up.listing,
+            queued=lambda: self.download_queue.running + self.download_queue.waiting,
+            sorting=forge_sorting(forge),
+            refused=functools.partial(self.notice_store.kept, "program_caught"),
+            auto_paused=lambda: self.auto_download.paused(),
+            wait=lambda: timedelta(hours=settings.current.auto_wait_hours),
+            now=lambda: datetime.now().astimezone(),
+            stuck=self.stuck_watch,
+            swap_hours=lambda: settings.current.stuck_swap_hours,
+        )
+        journey = PhoneJourney(
+            titles, downloads_page.overview, self.profiles, tmdb_ids=downloads_page.tmdb_ids
+        )
+        # "… is ready to watch" for the bell, after a check of the downloads or the library.
+        ready = ReadyWatch(
+            titles, lambda: self.download_status.latest, self.notice_store, self.notices.post
+        )
+        self.ready_watch = ready
+        self.download_status.subscribe(ready.heard)
+        self.notices.subscribe(
+            lambda notice: ready.heard() if notice.kind == "library_changed" else None
+        )
+        bell = PhoneBell(
+            self.notice_store,
+            waiting=self.approvals.waiting,
+            sorting=forge_sorting(forge),
+            resting=search.resting,
+            prowlarr=lambda: self.prowlarr_setup.status(),
+            post=self.notices.post,
+        )
         phone_away = PhoneAway(lambda: self.away)
         # The first-start conversation's place, what is found on this PC, sorting as one answer.
         phone_setup = PhoneSetup(
@@ -677,13 +802,14 @@ class Services:
             paths,
             self.profiles,
             plex_servers=lambda: self.plex.known_servers,
-            routes_factory=lambda: phone_routes,
+            routes_factory=lambda: asking.apply(phone_routes),
             # My shows and Settings' pages answer without a library too: the Plex page is how
             # a fresh server gets one. So do the first start's: Settings, following a show and
             # what AirGrabber says it did (`/v1/events`).
-            library_free_routes=lambda: {
+            library_free_routes=lambda: asking.apply({
                 **shows.library_free_routes(),
                 **find.routes(),
+                **search_all.routes(),
                 **browse_routes,
                 **settings_routes,
                 **self.notices.routes(),
@@ -692,18 +818,12 @@ class Services:
                 **phone_folders.routes(),
                 **download_program.routes(),
                 **downloads_page.routes(),
+                **journey.routes(),
+                **bell.routes(),
                 **self.server_control.routes(),
                 **self.way_back.routes(),
                 **PhonePeople(self.profiles).routes(),
-                **PhoneWatchlist(
-                    self.watchlist,
-                    find,
-                    self.profiles,
-                    # The window's card words: "Downloaded 17 Nov" only with a library, not under
-                    # the cover's library mark (watchlist_words.py).
-                    has_library=lambda: library.has_library,
-                    films=library.plex_films,
-                ).routes(),
+                **phone_watchlist.routes(),
                 # The rest of the PC's Settings for the desktop app (pc_settings.py): the torrent
                 # program, the phone connection's switch and code, Windows, the subtitle quota.
                 **torrent_app_routes.routes(),
@@ -755,7 +875,9 @@ class Services:
                     and bool(self.phone.phones()),
                     discovery.show_tmdb_id,
                 ).routes(),
-            },
+                **PhoneRequests(self.approvals).routes(),
+                **PhoneAppRoutes(self.phone_app).routes(),
+            }),
             sends=self.phone_sends,
             copies=copies,
             play_links=play_links,
@@ -763,6 +885,7 @@ class Services:
             # A Public network or a firewall rule blocking "Python": the page's hint.
             network_check=check_network,
         )
+        self.phone.phone_app = self.phone_app
         # The phone's Settings screen (/v1/settings): a few shared settings, through the store
         # the Settings window uses, and the phone's own name and person, as Settings changes
         # them (`change_phone`; added now the service is there: its routes are read at a start).
@@ -913,6 +1036,8 @@ class Services:
             await self.away.aclose()  # its helper stops before the door it comes in by
             await self.builtin_prowlarr.aclose()  # its Prowlarr ends with AirGrabber
             await self.phone.aclose()  # no phone is answered from here on
+            await self.ready_watch.aclose()
+            await self.notice_store.flush()  # what was posted is in the database before it closes
         finally:
             try:
                 await self.phone_forge.aclose()  # its background reads stop waiting, whatever failed

@@ -7,6 +7,9 @@ well, the last KEEP of this run, in memory only, for the phone connection's `GET
 something new). Without a window (`main.py --server`) they are the only way the user hears them.
 
 A notice carries a `kind` and plain values, not a sentence: the app words it in its own language.
+Most go to every device; "Ask first" (app/services/approvals.py) posts `request_created {request_id,
+person, label, what}` to managers' devices, `request_approved` / `request_declined {request_id,
+label, what}` to the asking person's, and `requests_changed` (no values) to all.
 Titles and labels go to the paired devices only, as the phone connection's other answers do; they
 are never logged.
 """
@@ -67,6 +70,14 @@ class Notice:
     at: datetime
     kind: str
     values: Mapping[str, NoticeValue] = field(default_factory=dict)
+    for_person: int | None = None  # only that person's devices hear it
+    for_managers: bool = False  # only devices whose person has the Settings right
+
+    def heard_by(self, request: Request) -> bool:
+        if self.for_person is not None:
+            if request.phone is None or request.phone.profile_id != self.for_person:
+                return False
+        return not self.for_managers or request.allowed.settings
 
     def as_json(self) -> dict[str, Any]:
         return {
@@ -101,6 +112,7 @@ class Notices:
         self._clock = clock
         self._last_id = 0
         self._changed = asyncio.Event()
+        self._listeners: list[Callable[[Notice], None]] = []
         # Tells this run's ids from the last run's: a phone holding another run's id gets all.
         self.run = secrets.token_hex(4)
 
@@ -108,30 +120,72 @@ class Notices:
     def last_id(self) -> int:
         return self._last_id
 
-    def post(self, kind: str, **values: NoticeValue) -> Notice:
+    def subscribe(self, listener: Callable[[Notice], None]) -> None:
+        """`listener` hears each new notice (the bell's store)."""
+        self._listeners.append(listener)
+
+    def post(
+        self,
+        kind: str,
+        *,
+        for_person: int | None = None,
+        for_managers: bool = False,
+        **values: NoticeValue,
+    ) -> Notice:
+        return self._add(kind, values, for_person, for_managers)
+
+    def _add(
+        self,
+        kind: str,
+        values: Mapping[str, NoticeValue],
+        for_person: int | None = None,
+        for_managers: bool = False,
+    ) -> Notice:
         self._last_id += 1
-        notice = Notice(self._last_id, self._clock(), kind, dict(values))
+        notice = Notice(
+            self._last_id, self._clock(), kind, dict(values), for_person, for_managers
+        )
         self._kept.append(notice)
+        for listener in self._listeners:
+            listener(notice)
         # Wakes every waiting request, then a fresh event for the next ones.
         self._changed.set()
         self._changed = asyncio.Event()
         return notice
 
+    def of_kind(self, kind: str) -> tuple[Notice, ...]:
+        """The kept notices of one kind, oldest first."""
+        return tuple(notice for notice in self._kept if notice.kind == kind)
+
     def post_auto(self, event: AutoEvent) -> None:
         """An automatic download's event (`AutoDownloadService.subscribe`)."""
-        kind, values = auto_values(event)
-        self.post(kind, **values)
+        self._add(*auto_values(event))
 
     def post_program_caught(self, caught: CaughtProgram) -> None:
         """A magnet's download held a program and was removed (app/services/program_guard.py).
         `file_name`: only while the file may still be there ("don't open it, delete it");
-        `again`: 1 when another release is fetched for it."""
-        self.post(
+        `again`: 1 when another release is fetched for it. With a grab also its title's
+        `media_type` / `media_id` / `season` / `episode` (the download journey's "Refused")."""
+        record = caught.entry.record if caught.entry is not None else None
+        media: dict[str, NoticeValue] = (
+            {}
+            if record is None
+            else {
+                "media_type": record.media_type.value,
+                "media_id": record.media_id,
+                "season": record.season,
+                "episode": record.episode,
+            }
+        )
+        self._add(
             "program_caught",
-            title=caught.title,
-            file_may_remain=caught.file_may_remain,
-            file_name=caught.file_name if caught.file_may_remain else None,
-            again=int(caught.entry is not None),
+            {
+                "title": caught.title,
+                "file_may_remain": caught.file_may_remain,
+                "file_name": caught.file_name if caught.file_may_remain else None,
+                "again": int(caught.entry is not None),
+                **media,
+            },
         )
 
     def post_went_back(self, went: WentBack) -> None:
@@ -291,6 +345,6 @@ class Notices:
             {
                 "run": self.run,
                 "last": self._last_id,
-                "events": [notice.as_json() for notice in found],
+                "events": [notice.as_json() for notice in found if notice.heard_by(request)],
             },
         )

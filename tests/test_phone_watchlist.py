@@ -7,7 +7,7 @@ import unittest
 from datetime import UTC, date, datetime
 from typing import Any, cast
 
-from app.models import Movie, PairedPhone, WatchlistEntry
+from app.models import FAMILY, MANAGER, Movie, PairedPhone, Rights, WatchlistEntry
 from app.models.plex import PlexFilms
 from app.services.phone.find import FoundFilm, PhoneFind
 from app.services.phone.server import Reply, Request
@@ -30,12 +30,16 @@ class FakeWatchlist:
             1: [WatchlistEntry(movie=DUNE, added_at=NOW, digital_release=date(2021, 10, 22))]
         }
         self.calls: list[Any] = []
+        self.switches: list[bool | None] = []  # what each added film's switch starts as
 
     async def by_release_of(self, person: int) -> tuple[WatchlistEntry, ...]:
         return tuple(self.lists.get(person, []))
 
-    async def add(self, movie: Movie, *, profile_id: int) -> None:
+    async def add(
+        self, movie: Movie, *, profile_id: int, auto_download: bool | None = None
+    ) -> None:
         self.calls.append(("add", movie.id, profile_id))
+        self.switches.append(auto_download)
         self.lists.setdefault(profile_id, []).append(WatchlistEntry(movie=movie, added_at=NOW))
 
     async def set_auto_download(self, movie_id: int, on: bool, *, profile_id: int) -> None:
@@ -72,10 +76,11 @@ class WatchlistCase(unittest.IsolatedAsyncioTestCase):
 
     async def ask(
         self, method: str, path: str, body: dict[str, Any] | None = None, *,
-        query: dict[str, str] | None = None, person: int = 1,
+        query: dict[str, str] | None = None, person: int = 1, rights: Rights | None = None,
     ) -> Reply:
         handler = self.routes[(method, path)]
-        return await handler(Request(method, path, query or {}, body or {}, phone(person)))
+        request = Request(method, path, query or {}, body or {}, phone(person), rights=rights)
+        return await handler(request)
 
 
 class WatchlistTests(WatchlistCase):
@@ -115,6 +120,26 @@ class WatchlistTests(WatchlistCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DownloadRightTests(WatchlistCase):
+    async def test_download_when_its_out_goes_by_the_download_right(self) -> None:
+        reply = await self.ask(
+            "PATCH", "/v1/watchlist/{id}", {"auto_download": True}, query={"id": "949"},
+            rights=FAMILY,
+        )
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
+        await self.ask(
+            "PATCH", "/v1/watchlist/{id}", {"auto_download": False}, query={"id": "949"},
+            rights=FAMILY,
+        )
+        await self.ask("POST", "/v1/watchlist", {"id": 949}, rights=FAMILY)
+        self.assertEqual(self.watchlist.calls, [("switch", 949, False, 1), ("add", 949, 1)])
+        self.assertIs(self.watchlist.switches[-1], False)
+
+    async def test_who_may_download_gets_settings_own_start(self) -> None:
+        await self.ask("POST", "/v1/watchlist", {"id": 949}, rights=MANAGER)
+        self.assertIsNone(self.watchlist.switches[-1])
 
 
 class CardWordsTests(unittest.IsolatedAsyncioTestCase):

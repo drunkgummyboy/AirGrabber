@@ -30,7 +30,7 @@ from app.services.phone.server import (
     Request,
     bad_request,
     error_reply,
-    manager_only,
+    forge_only,
 )
 
 if TYPE_CHECKING:
@@ -106,17 +106,17 @@ class PhoneForgeMore:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("GET", "/v1/forge/subtitles/offer"): manager_only(self._offer),
-            ("POST", "/v1/forge/history/{id}/subtitles"): manager_only(self._history_subtitles),
-            ("POST", "/v1/forge/queue/subtitles"): manager_only(self._queue_subtitles),
-            ("POST", "/v1/forge/leave-alone/choices"): manager_only(self._leave_choices),
-            ("POST", "/v1/forge/leave-alone"): manager_only(self._leave),
-            ("GET", "/v1/forge/queue/card-options"): manager_only(self._card_options),
-            ("PUT", "/v1/forge/queue/card"): manager_only(self._card),
-            ("POST", "/v1/forge/queue/use-for-all"): manager_only(self._use_for_all),
-            ("POST", "/v1/forge/queue/save-to-preset"): manager_only(self._save_to_preset),
-            ("POST", "/v1/forge/queue/save-as-preset"): manager_only(self._save_as_preset),
-            ("GET", "/v1/forge/queue/preview"): manager_only(self._preview),
+            ("GET", "/v1/forge/subtitles/offer"): forge_only(self._offer),
+            ("POST", "/v1/forge/history/{id}/subtitles"): forge_only(self._history_subtitles),
+            ("POST", "/v1/forge/queue/subtitles"): forge_only(self._queue_subtitles),
+            ("POST", "/v1/forge/leave-alone/choices"): forge_only(self._leave_choices),
+            ("POST", "/v1/forge/leave-alone"): forge_only(self._leave),
+            ("GET", "/v1/forge/queue/card-options"): forge_only(self._card_options),
+            ("PUT", "/v1/forge/queue/card"): forge_only(self._card),
+            ("POST", "/v1/forge/queue/use-for-all"): forge_only(self._use_for_all),
+            ("POST", "/v1/forge/queue/save-to-preset"): forge_only(self._save_to_preset),
+            ("POST", "/v1/forge/queue/save-as-preset"): forge_only(self._save_as_preset),
+            ("GET", "/v1/forge/queue/preview"): forge_only(self._preview),
         }
 
     def _services(self) -> ForgeServices | None:

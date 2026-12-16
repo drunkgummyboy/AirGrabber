@@ -1,6 +1,9 @@
 """The phone's Settings screen, the PC's side: `GET /v1/settings` and `PATCH /v1/settings`
 (docs/companion/2026-11-21-phone-settings-contract.md; `/v1/hello` says `"settings": true`).
 
+`phone.calendar_only_watchlist` is the choice of the phone's person (any phone, for the person it
+follows): their calendar shows their watchlist films only (calendar_films.py).
+
 `shared` is a few of AirGrabber's own `Settings` fields, by their own names: the subtitle
 languages, the two "download automatically" switches, the tray menu's pause and the two
 qualities, with every quality the Settings window offers (`quality_choices`, labelled in
@@ -59,7 +62,8 @@ from app.services.phone.server import (
     error_reply,
     not_manager,
 )
-from app.services.profiles import ProfileService
+from app.services.phone.devices import LastManager
+from app.services.profiles import LAST_MANAGER_DEVICE_TEXT, ProfileService
 from app.services.settings import SettingsService
 
 log = logging.getLogger(__name__)
@@ -129,7 +133,7 @@ _LIBRARY_VIEWS = frozenset(choice.value for choice in LibraryViewChoice)
 _CODE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz-_")
 _HIDDEN_GENRES = frozenset({"discover_hide_film_genres", "discover_hide_show_genres"})
 _MOST_HIDDEN = 100  # far more than there are to choose from
-_PHONE_FIELDS = frozenset({"name", "profile_id", "library_view"})
+_PHONE_FIELDS = frozenset({"name", "profile_id", "library_view", "calendar_only_watchlist"})
 _PHONE_SHOWN = frozenset({"profiles", "manager", "library_view_choices"})
 # A device's own "Show my library as": "pc" is the same as the PC.
 _OWN_VIEWS = ("pc", *(choice.value for choice in LibraryViewChoice))
@@ -157,6 +161,7 @@ class ChangePhone(Protocol):
         name: str | None = None,
         profile_id: int | None = None,
         library_view: str | None = None,
+        keep_a_manager: bool = False,
     ) -> Awaitable[None]: ...
 
 
@@ -321,6 +326,9 @@ class PhoneSettings:
             "manager": phone.manager,
             # Any phone sets its own (offered only while `shared.library_view_offered`).
             "library_view": phone.library_view.value if phone.library_view else "pc",
+            # The person's, not this phone's: their calendar without the popular new films.
+            "calendar_only_watchlist": phone.profile_id
+            in self._settings.current.calendar_only_watchlist,
             "library_view_choices": list(_OWN_VIEWS),
         }
 
@@ -350,6 +358,9 @@ class PhoneSettings:
                 raise _Refused(not_manager(), "not a manager's phone")
             changes = self._checked(shared, wanted)
             name, profile_id, view = self._own_changes(own)
+            only = own.get("calendar_only_watchlist")
+            if only is not None and not isinstance(only, bool):
+                raise _bad("calendar_only_watchlist not true or false")
         except _Refused as refused:
             log.info("A phone's settings change was refused (%s): phone %s", refused.kind, phone.id)
             return refused.reply
@@ -364,12 +375,37 @@ class PhoneSettings:
                 )
                 return error_reply(400, "bad_request", t(UNUSABLE_TEXT))
         if name is not None or profile_id is not None or view is not None:
-            await self._change_phone(phone.id, name=name, profile_id=profile_id, library_view=view)
+            try:
+                await self._change_phone(
+                    phone.id,
+                    name=name,
+                    profile_id=profile_id,
+                    library_view=view,
+                    keep_a_manager=True,
+                )
+            except LastManager:
+                log.info("A phone's person was refused (the last manager): phone %s", phone.id)
+                return error_reply(409, "last_manager", t(LAST_MANAGER_DEVICE_TEXT))
+        # For the person the phone followed as it asked: a body that also moves it to another
+        # person and echoes the old one's switch must not give it to the new one.
+        if only is not None and await self._choose_only_watchlist(phone.profile_id, only):
+            changes["calendar_only_watchlist"] = only
         mine = (("name", name), ("profile_id", profile_id), ("library_view", view))
         fields = sorted([*changes, *(key for key, value in mine if value is not None)])
         if fields:
             log.info("Phone %s changed settings: %s", phone.id, ", ".join(fields))
         return self._answer(self._as_stored(phone))
+
+    async def _choose_only_watchlist(self, person: int, on: bool) -> bool:
+        """Store a person's "Only my watchlist"; False when it was so already."""
+        chosen = self._settings.current.calendar_only_watchlist
+        if (person in chosen) is on or self._profiles.get(person) is None:
+            return False
+        others = [one for one in chosen if one != person]
+        await self._settings.update(
+            calendar_only_watchlist=tuple(sorted([*others, person] if on else others))
+        )
+        return True
 
     # -- checking --------------------------------------------------------------------------------
 

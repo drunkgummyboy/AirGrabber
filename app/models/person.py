@@ -13,6 +13,12 @@ class PersonMatch(DomainModel):
 
     id: int  # TMDB's person id
     name: str
+    department: str = ""  # TMDB's "known_for_department" ("Acting", "Directing")
+    profile_path: str | None = None
+    known_for: tuple[str, ...] = ()  # the titles TMDB names them by
+
+    def photo_url(self, size: str = "w185") -> str | None:
+        return f"{TMDB_IMAGE_BASE}{size}{self.profile_path}" if self.profile_path else None
 
 
 class PersonCredit(DomainModel):

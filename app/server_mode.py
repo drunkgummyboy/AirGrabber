@@ -135,6 +135,7 @@ class ServerMode:
             services.download_again,
             hours=lambda: services.settings.current.stuck_swap_hours,
             told=lambda title: services.notices.post("stuck_swapped", title=title),
+            watch=services.stuck_watch,
         )
         swaps.start()
         # The desktop app on this PC may stop or restart a Windows PC's hidden server (the

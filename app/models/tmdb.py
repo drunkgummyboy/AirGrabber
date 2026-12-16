@@ -489,9 +489,24 @@ class TMDBPersonResult(_Wire):
 
     id: int
     name: str
+    known_for_department: str | None = None
+    profile_path: str | None = None
+    known_for: list[Any] | None = None
 
     def to_match(self) -> PersonMatch:
-        return PersonMatch(id=self.id, name=self.name)
+        titles = []
+        for entry in self.known_for or []:
+            if isinstance(entry, dict):
+                name = entry.get("title") or entry.get("name")
+                if isinstance(name, str) and name:
+                    titles.append(name)
+        return PersonMatch(
+            id=self.id,
+            name=self.name,
+            department=self.known_for_department or "",
+            profile_path=self.profile_path,
+            known_for=tuple(titles),
+        )
 
 
 class TMDBPerson(_Wire):

@@ -41,16 +41,17 @@ from pathlib import Path
 from typing import Any, BinaryIO, Literal, NamedTuple, cast
 from urllib.parse import parse_qsl, unquote
 
+from app import identity
 from app.i18n import N_, t
-from app.models import PairedPhone
+from app.models import MANAGER, VIEWER_BEFORE, Allow, PairedPhone, Rights
 from app.health import RECORD
 from app.services.phone.devices import DeviceStore
 from app.services.phone.proxy_line import PROXY_ACK, parse_proxy_line
 
 log = logging.getLogger(__name__)
 
-PORT = 58760
-PORTS = (PORT, 47760, 0)  # tried in this order (0: a free port Windows picks)
+PORTS = identity.NAMES.phone_ports  # tried in this order (0: a free port Windows picks)
+PORT = PORTS[0]  # 58760 (the test copy's own: app/identity.py)
 LOOPBACK = "127.0.0.1"  # `start(host=LOOPBACK)`: reachable from this PC only
 READ_TIMEOUT = 10.0  # seconds for a whole request to arrive; also for its answer to leave
 TLS_TIMEOUT = 10.0  # seconds for the TLS greeting and goodbye, each
@@ -100,6 +101,8 @@ ErrorCode = Literal[
     "no_library",
     "plex_library",
     "not_manager",
+    "not_allowed",  # 403: the person doesn't have the right this takes (app/models/rights.py)
+    "rights_per_person",  # 409: a device's manager tick is gone; change the person (manage.py)
     "bad_request",
     "not_found",
     "forge_starting",
@@ -135,6 +138,15 @@ class Request:
     headers: Mapping[str, str] = field(default_factory=dict)  # lowercase names (Range)
     local_address: str = ""  # this PC's address the phone reached it on (the connection's own)
     peer_address: str = ""  # the TCP peer's address (the connection's own, never a header)
+    rights: Rights | None = None  # what the phone may do, as the server worked it out
+
+    @property
+    def allowed(self) -> Rights:
+        """What the asking phone may do (app/models/rights.py). Without `rights` (a request
+        made by hand): by its `manager` flag."""
+        if self.rights is not None:
+            return self.rights
+        return MANAGER if self.phone is not None and self.phone.manager else VIEWER_BEFORE
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,8 +376,8 @@ def _not_manager() -> Reply:
         403,
         "not_manager",
         t(
-            "Only a library manager's phone can do this, so ask the person who set up AirGrabber "
-            "to make this phone a library manager in AirGrabber's Settings."
+            "Only a library manager can do this, so ask the person who set up AirGrabber "
+            "to let you, under People."
         ),
     )
 
@@ -386,6 +398,46 @@ def manager_only(handler: Handler) -> Handler:
         return await handler(request)
 
     return for_a_manager
+
+
+def not_allowed() -> Reply:
+    """The asking person doesn't have the right this takes."""
+    return error_reply(
+        403,
+        "not_allowed",
+        t("You can't do this, so ask a library manager to change what you can do, under People."),
+    )
+
+
+def _needs(right: Callable[[Rights], bool]) -> Callable[[Handler], Handler]:
+    def only(handler: Handler) -> Handler:
+        @wraps(handler)
+        async def checked(request: Request) -> Reply:
+            if request.phone is None or not right(request.allowed):
+                return not_allowed()
+            return await handler(request)
+
+        return checked
+
+    return only
+
+
+# `handler` for a person with that right only (403 `not_allowed`). The follow one takes Yes: a
+# call that is to be asked for first never reaches the handler (asking.py answers it).
+forge_only = _needs(lambda rights: rights.forge)
+downloads_only = _needs(lambda rights: rights.downloads)
+follow_only = _needs(lambda rights: rights.follow is Allow.YES)
+download_only = _needs(lambda rights: rights.download is Allow.YES)
+# Stopping a "Download missing" run: one's own, asked for or approved.
+may_download = _needs(lambda rights: rights.download is not Allow.NO)
+# Stopping following, and taking that back: with "Ask first" too.
+may_unfollow = _needs(lambda rights: rights.follow is not Allow.NO)
+
+
+def auto_download_for(request: Request) -> bool | None:
+    """The automatic-download switch a follow or a watchlist add starts with: Settings' own
+    (None) for a person who may download, else off."""
+    return None if request.allowed.download is Allow.YES else False
 
 
 def _not_found() -> Reply:
@@ -522,9 +574,14 @@ class PhoneServer:
         devices: DeviceStore,
         cert: Path,
         key: Path,
+        *,
+        rights_of: Callable[[PairedPhone], Rights] | None = None,
     ) -> None:
+        """`rights_of`: what a paired phone may do, asked at every request; the phone's
+        `manager` flag is the Settings right from then on."""
         self._routes = routes
         self._devices = devices
+        self._rights_of = rights_of
         self._cert = cert
         self._key = key
         self._server: asyncio.Server | None = None
@@ -753,7 +810,13 @@ class PhoneServer:
         if body is None:
             return _Answer(_as_http(_bad_request(400)))
         query = dict(parse_qsl(query_text, keep_blank_values=True)) | path_values
-        request = Request(method, path, query, body, phone, headers, local_address, peer_address)
+        rights = None
+        if phone is not None and self._rights_of is not None:
+            rights = self._rights_of(phone)
+            phone = phone.model_copy(update={"manager": rights.settings})
+        request = Request(
+            method, path, query, body, phone, headers, local_address, peer_address, rights
+        )
         try:
             if (method, pattern) in _WAITING_ROUTES:
                 reply = await handler(request)

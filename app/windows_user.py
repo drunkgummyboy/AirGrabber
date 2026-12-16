@@ -45,7 +45,9 @@ def _known_downloads() -> str | None:
     guid = Guid(first, second, third, (ctypes.c_ubyte * 8)(*rest))
     path = ctypes.c_void_p()
     try:
-        shell32, ole32 = ctypes.windll.shell32, ctypes.windll.ole32
+        # This call's own handles: ctypes.windll's functions are shared by the whole program, so
+        # argtypes set elsewhere (or by a second lookup on another thread) broke the call.
+        shell32, ole32 = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
         shell32.SHGetKnownFolderPath.argtypes = [
             ctypes.POINTER(Guid),
             wintypes.DWORD,

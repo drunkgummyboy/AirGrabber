@@ -27,6 +27,7 @@ from app.models import (
     UpdateInfo,
 )
 from app.server_mode import End, ServerMode, seconds_until
+from app.services.stuck_downloads import StuckWatch
 from app.services.background import TASK_NAMES, background_work
 from app.services.phone.server_control import ServerControl
 from app.services.notices import Notices, auto_values
@@ -187,6 +188,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         images=SimpleNamespace(run_pruning=loop_for("poster-prune")),
         media_tools=SimpleNamespace(run=loop_for("media-tools")),
         desktop_app=SimpleNamespace(run=loop_for("desktop-app")),
+        phone_app=SimpleNamespace(run=loop_for("phone-app")),
         report_drop=SimpleNamespace(run=loop_for("report-drop")),
         forge=SimpleNamespace(when_ready=forge_ready.append, start=forge_start),
         forge_services=forge_services,
@@ -194,6 +196,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         builtin_prowlarr=SimpleNamespace(run=loop_for("prowlarr")),
         notices=Notices(),
         settings=SimpleNamespace(current=SimpleNamespace(auto_update=True, stuck_swap_hours=6)),
+        stuck_watch=StuckWatch(),
         updates=SimpleNamespace(take_went_back=lambda: None, register_install=_registered),
     )
 

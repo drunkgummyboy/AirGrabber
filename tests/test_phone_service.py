@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest import mock
 
 
@@ -25,13 +27,14 @@ from app import __version__
 from app.config import AppPaths
 from app.database import Database
 from app.i18n import t
-from app.models import ProfileColour
+from app.models import FAMILY, MANAGER, VIEWER_BEFORE, ProfileColour
 from app.services import SettingsService
 from app.services.backup import settings_for_backup
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.companion_app import PHONE_APP_URL
 from app.services.phone.server import PORTS, Handler, Reply, Request, is_home_address
+from app.services.phone.phone_app import PhoneAppRoutes
 from app.services.phone.service import (
     server_details,
     CERTIFICATE_REMADE_TEXT,
@@ -52,6 +55,7 @@ from app.services.phone.service import (
     home_only,
     ranked_addresses,
 )
+from app.services.phone_app import PhoneApp
 from app.services.profiles import ProfileService
 from tests import HAS_WINDOW
 
@@ -138,8 +142,18 @@ class ServiceCase(unittest.IsolatedAsyncioTestCase):
         first, _, rest = raw.partition(b"\r\n\r\n")
         return int(first.split(b" ")[1]), json.loads(rest)
 
-    async def pair(self, name: Any = "Living room phone") -> tuple[int, dict[str, Any]]:
-        code = json.loads(self.service.new_pairing_payload())["code"]
+    async def viewer_person(self) -> int:
+        """A second person with what a viewer's phone could do (rights are per person)."""
+        person = next((one for one in self.profiles.people if one.name == "Viewer"), None)
+        if person is None:
+            person = await self.profiles.add("Viewer", ProfileColour.GREEN)
+            await self.profiles.set_rights(person.id, VIEWER_BEFORE)
+        return person.id
+
+    async def pair(
+        self, name: Any = "Living room phone", person: int | None = None
+    ) -> tuple[int, dict[str, Any]]:
+        code = json.loads(self.service.new_pairing_payload(person))["code"]
         return await self.ask("POST", "/v1/pair", {"code": code, "name": name})
 
     async def port_is_open(self) -> bool:
@@ -206,6 +220,7 @@ class PairingTests(ServiceCase):
                 "token": body["token"],
                 "phone_id": phone.id,
                 "manager": True,
+                "rights": MANAGER.model_dump(mode="json"),
                 "api_version": 1,
                 "app_version": __version__,
                 "plex": {
@@ -223,6 +238,7 @@ class PairingTests(ServiceCase):
                 "library_view_device": "pc",  # no choice of its own yet
                 "phone_copies": False,  # no copy maker here
                 "find": True,  # this PC can search (`/v1/find`)
+                "search_all": True,  # `/v1/search` (search_all.py)
                 "person": True,  # and has the actor page (`/v1/person`) and `progress`
                 "title": True,  # and the title page (`/v1/title`)
                 "settings": True,  # and the phone's Settings screen (`/v1/settings`)
@@ -237,6 +253,7 @@ class PairingTests(ServiceCase):
                     "apk_url": PHONE_APP_URL,
                 },
                 "events": True,  # `GET /v1/events` (app/services/notices.py)
+                "requests": True,
                 "devices": True,  # `/v1/devices…` (manage.py)
                 "invites": True,  # typed invite codes (invites.py)
                 "finder_any": True,  # the finder answers `AGC? *` while an invite works
@@ -259,6 +276,9 @@ class PairingTests(ServiceCase):
                 "forge_pages": True,  # MediaForge's pages (forge_pages.py)
                 "forge_naming": True,  # its naming page and library tools (forge_pages.py)
                 "calendar_parity": True,  # Coming up's notes and suggestions (coming_up.py)
+                "calendar_films": True,  # the calendar's films (calendar_films.py)
+                "journey": True,  # `/v1/downloads/journey` (journey.py)
+                "bell": True,  # `/v1/bell…` (bell.py)
                 "downloads_page": True,  # the PC's Downloads page (downloads_page.py)
                 "downloads_count": True,  # the ⬇ badge's count (downloads_page.py)
                 "shows_undo": True,  # Undo after "Remove show" (shows.py)
@@ -375,11 +395,27 @@ class PairingTests(ServiceCase):
     async def test_phone_follows_the_current_profile(self) -> None:
         other = await self.profiles.add("Sam", ProfileColour.GREEN)
         first = self.profiles.current_id
+        await self.pair("First phone")
         await self.profiles.switch(other.id)
         await self.pair()
-        self.assertEqual(self.service.phones()[0].profile_id, other.id)
+        self.assertEqual(self.service.phones()[1].profile_id, other.id)
         await self.profiles.switch(first)  # the PC moves on; the phone stays with its person
+        self.assertEqual(self.service.phones()[1].profile_id, other.id)
+
+    async def test_the_very_first_device_is_the_first_managers(self) -> None:
+        other = await self.profiles.add("Sam", ProfileColour.GREEN)
+        first = self.profiles.current_id
+        await self.profiles.switch(other.id)  # a Family person is selected on the PC
+        _, body = await self.pair("First phone")
+        self.assertEqual(self.service.phones()[0].profile_id, first)
+        self.assertIs(body["manager"], True)
+
+    async def test_a_code_made_for_a_person(self) -> None:
+        other = await self.profiles.add("Sam", ProfileColour.GREEN)
+        _, body = await self.pair("Sam's phone", other.id)
         self.assertEqual(self.service.phones()[0].profile_id, other.id)
+        self.assertEqual(body["rights"], FAMILY.model_dump(mode="json"))
+        self.assertIs(body["manager"], False)
 
     async def test_hello_is_pairs_answer_without_the_token(self) -> None:
         _, paired = await self.pair()
@@ -517,6 +553,49 @@ class PairingTests(ServiceCase):
 
 
 CAN_FOLDERS = {"X-Companion-Can": "folder-library"}
+
+
+class PhoneAppHelloTests(ServiceCase):
+    async def test_hello_and_pair_say_which_phone_app_the_pc_has(self) -> None:
+        await self.settings.update(**PLEX)
+        await self.service.set_on(True)
+        app = SimpleNamespace(refresh=mock.AsyncMock(), version_code=1081)
+        self.service.phone_app = cast(PhoneApp, app)
+        _, paired = await self.pair()
+        self.assertEqual(paired["app_from_pc"], 1081)
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertEqual(hello["app_from_pc"], 1081)
+        self.assertGreaterEqual(app.refresh.await_count, 2)  # the folder is looked at each time
+        app.version_code = None  # nothing to hand out: no key, the phone does as before
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertNotIn("app_from_pc", hello)
+        self.assertIn("app_update", hello)
+
+    async def test_the_route_answers_over_the_connection_with_no_library(self) -> None:
+        folder = self.paths.phone_app
+        folder.mkdir()
+        (folder / "a.apk").write_bytes(b"apk")
+        sha = hashlib.sha256(b"apk").hexdigest()
+        (folder / "version.json").write_text(
+            json.dumps({"versionCode": 7, "versionName": "4.1.0", "sha256": sha}), encoding="utf-8"
+        )
+        app = PhoneApp(mock.MagicMock(), folder, self.root)
+        await self.settings.update(**PLEX)
+        self.service = PhoneService(
+            self.settings, self.paths, self.profiles,
+            routes_factory=lambda: {},
+            library_free_routes=PhoneAppRoutes(app).routes,
+            port=self.port, finder_port=self.finder_port, addresses=lambda: [HOME],
+            network_check=self.fake_network_check,
+        )
+        self.addAsyncCleanup(self.service.aclose)
+        await self.service.set_on(True)
+        _, paired = await self.pair()
+        await self.settings.update(plex_token="")
+        status, body = await self.ask("GET", "/v1/phone-app/version.json", token=paired["token"])
+        self.assertEqual((status, body), (200, {"versionCode": 7, "versionName": "4.1.0", "sha256": sha}))
+        status, _ = await self.ask("GET", "/v1/phone-app/version.json")
+        self.assertEqual(status, 401)
 
 
 class LibraryGateTests(ServiceCase):

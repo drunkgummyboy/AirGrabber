@@ -65,6 +65,8 @@ from app.models import (
 )
 from app.models.plex import PlexTitle
 from app.services import Services, UpdateError, open_with, server_move
+from app.services.approvals import asked_notice
+from app.services.notices import Notice
 from app.services.search import UPGRADE_KEY
 from app.services.updates import INSTALL_DIR
 from app.services.library_source import folders_on, library_source
@@ -75,7 +77,6 @@ from app.services.background import start_background
 from app.services.program_guard import CaughtProgram, caught_notice
 from app.services.media_tools import BLOCKED_TEXT
 from app.services import store_python
-from app.services.stuck_downloads import StuckWatch
 from app.services.missing import MAX_PER_RUN, queued_run_report
 from app.services.auto_download import GIVE_UP_AFTER
 from app.services.watchlist import GIVE_UP_AFTER as MOVIE_GIVE_UP_AFTER
@@ -272,6 +273,8 @@ _OFF_PAGE_SETTINGS = frozenset(
         "learned_groups",
         # Releases caught holding a program: read by the next grab (app/services/downloads.py).
         "refused_hashes",
+        # The apps' calendar only ("Only my watchlist", calendar_films.py).
+        "calendar_only_watchlist",
         # The phone connection: no page shows it, only its own part of Settings.
         "phone_connection_on",
         "phone_devices",
@@ -654,7 +657,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
         self._unsubscribe_tray = services.download_status.subscribe(self._tray_downloads_changed)
         self._gaps_window: GapsWindow | None = None  # My shows ⋯ → Find gaps in Plex…
         # Downloads that stopped moving: swapped for the next best release.
-        self._stuck = StuckWatch()
+        self._stuck = services.stuck_watch  # the download journey reads it too
         self._unsubscribe_stuck = services.download_status.subscribe(self._swap_stuck)
         # A magnet's download that held a program, removed by the magnet guard: told, and
         # downloaded again without that release.
@@ -669,6 +672,8 @@ class MainWindow(AsyncCTk, ctk.CTk):
         # The automatic downloads: a tray notification (or the status bar) per event.
         self._auto_throttle = AutoNoticeThrottle()
         self._unsubscribe_auto = services.auto_download.subscribe(self._on_auto_event)
+        # Someone asks to download or follow ("Ask first"): the tray and the status bar say so.
+        services.notices.subscribe(self._on_notice)
         # A loaded backup changed the library and the watchlist: reload the pages.
         self._unsubscribe_backup = services.backup.subscribe(self._on_library_changed)
         # People added, renamed or removed (the name button), or another person selected.
@@ -1083,8 +1088,10 @@ class MainWindow(AsyncCTk, ctk.CTk):
         avoid = await self._services.downloads.avoided(entry.record)
         problem = await self._services.download_status.remove(entry)
         if problem:
+            self._stuck.kept(entry)
             log.info("A stuck download (grab %s) couldn't be removed", entry.record.id)
             return
+        self._stuck.removed(entry)
         log.info("Swapping a stuck download (grab %s)", entry.record.id)
         self._report(t(STUCK_SWAP_TEXT, title=entry.title), _DOWNLOAD_STATUS_MS)
         self._download_entry_again(entry, True, avoid=avoid)
@@ -1548,6 +1555,22 @@ class MainWindow(AsyncCTk, ctk.CTk):
             await self._services.auto_download.run_once()
 
         spawn(check(), name="check-now")
+
+    def _on_notice(self, notice: Notice) -> None:
+        """A notice the apps keep in the bell that the window says too: someone asks (the
+        manager's devices get it as `request_created`)."""
+        if notice.kind != "request_created":
+            return
+        values = notice.values
+        person, label, what = values.get("person"), values.get("label"), values.get("what")
+        asked = asked_notice(
+            person if isinstance(person, str) else None,
+            label if isinstance(label, str) else "",
+            what if isinstance(what, str) else "",
+        )
+        if self.tray.running:
+            self.tray.notify(asked.title, asked.body)
+        self._report(asked.status, _AUTO_STATUS_MS)
 
     def _on_auto_event(self, event: AutoEvent) -> None:
         """Tell the user what the automatic downloads did: a tray notification, plus the status

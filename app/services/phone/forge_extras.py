@@ -31,6 +31,7 @@ from app.services.phone.server import (
     Request,
     bad_request,
     error_reply,
+    forge_only,
     manager_only,
 )
 
@@ -86,8 +87,8 @@ class PhoneForgeExtras:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("POST", "/v1/forge/scan"): manager_only(self._scan),
-            ("POST", "/v1/forge/rules/preview"): manager_only(self._preview),
+            ("POST", "/v1/forge/scan"): forge_only(self._scan),
+            ("POST", "/v1/forge/rules/preview"): forge_only(self._preview),
             ("GET", "/v1/video-tools"): manager_only(self._video_tools),
             ("POST", "/v1/video-tools/install"): here_only(self._install),
         }

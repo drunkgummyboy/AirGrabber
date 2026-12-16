@@ -24,22 +24,28 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import ipaddress
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from urllib.parse import urlsplit
 from typing import Any, Literal, Protocol
 
-from app.i18n import N_, t
+from app.i18n import N_, t, tn
 from app.models import CalendarEntry, GrabTarget, MediaType
+from app.services.approvals import Ask, Subject
 from app.services.download_queue import QueuedDownload
+from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.server import (
     Handler,
     Reply,
     Request,
+    auto_download_for,
     bad_request,
+    download_only,
     error_reply,
+    follow_only,
     is_home_address,
     manager_only,
 )
@@ -74,6 +80,7 @@ class Library(Protocol):
         progress: Callable[[int, int], None] | None = None,
         *,
         profile_id: int,
+        auto_download: bool | None = None,
     ) -> Any: ...
 
 
@@ -128,6 +135,18 @@ class _Job:
         }
 
 
+def _import_lines(request: Request) -> list[str] | None:
+    lines = request.body.get("lines")
+    if (
+        not isinstance(lines, list)
+        or not lines
+        or len(lines) > MAX_LINES
+        or not all(isinstance(line, str) and len(line) <= 300 for line in lines)
+    ):
+        return None
+    return lines
+
+
 class PhoneShowsTools:
     def __init__(
         self,
@@ -157,9 +176,9 @@ class PhoneShowsTools:
         return {
             ("POST", "/v1/check-now"): manager_only(self._check_now),
             ("GET", "/v1/shows/gaps"): self._gaps,
-            ("POST", "/v1/shows/gaps/download"): self._download_gaps,
+            ("POST", "/v1/shows/gaps/download"): download_only(self._download_gaps),
             ("GET", "/v1/shows/import"): self._import_state,
-            ("POST", "/v1/shows/import"): self._import,
+            ("POST", "/v1/shows/import"): follow_only(self._import),
             # The server asks the address typed: a manager's device only.
             ("POST", "/v1/shows/import/sonarr"): manager_only(self._sonarr_lines),
             ("POST", "/v1/shows/import/airdates"): self._airdates_match,
@@ -240,6 +259,44 @@ class PhoneShowsTools:
         body.sort(key=lambda one: str(one["name"]).casefold())
         return Reply(200, {"shows": body, "to_download": sum(one["to_download"] for one in body)})
 
+    # -- ask first (asking.py) ------------------------------------------------------------------
+
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {
+            ("POST", "/v1/shows/gaps/download"): AskRule("download", self._ask_gaps),
+            ("POST", "/v1/shows/import"): AskRule("follow", self._ask_import),
+        }
+
+    async def _ask_gaps(self, request: Request) -> Ask | Reply:
+        person = self._person(request)
+        if isinstance(person, Reply):
+            return person
+        if not self._library.has_library:
+            return error_reply(409, "no_library", t(NO_LIBRARY_TEXT))
+        wanted = request.body.get("show_id")
+        if wanted is not None and (not isinstance(wanted, int) or isinstance(wanted, bool)):
+            return bad_request()
+        if wanted is None:
+            label = t("Missing episodes of every show")
+        else:
+            entries = (await self._gaps_by_show(person)).get(wanted)
+            if not entries:
+                return Reply(200, {"queued": 0})
+            label = t("Missing episodes of {title}", title=entries[0].show.name)
+        subject = Subject(media="tv", show_id=wanted)
+        return Ask(f"gaps:{wanted or 'all'}", "missing", label, subject)
+
+    async def _ask_import(self, request: Request) -> Ask | Reply:
+        person = self._person(request)
+        if isinstance(person, Reply):
+            return person
+        lines = _import_lines(request)
+        if lines is None:
+            return bad_request()
+        label = tn("{n} show to follow", "{n} shows to follow", len(lines))
+        digest = hashlib.sha256("\n".join(sorted(lines)).encode("utf-8")).hexdigest()[:16]
+        return Ask(f"import:{digest}", "import", label)
+
     async def _download_gaps(self, request: Request) -> Reply:
         person = self._person(request)
         if isinstance(person, Reply):
@@ -271,21 +328,19 @@ class PhoneShowsTools:
         person = self._person(request)
         if isinstance(person, Reply):
             return person
-        lines = request.body.get("lines")
-        if (
-            not isinstance(lines, list)
-            or not lines
-            or len(lines) > MAX_LINES
-            or not all(isinstance(line, str) and len(line) <= 300 for line in lines)
-        ):
+        lines = _import_lines(request)
+        if lines is None:
             return bad_request()
         if self._busy():
             return error_reply(409, "failed", t(BUSY_TEXT))
         job = _Job("import")
+        switch = auto_download_for(request)
 
         async def run() -> None:
             try:
-                result = await self._library.import_shows(lines, job.progress, profile_id=person)
+                result = await self._library.import_shows(
+                    lines, job.progress, profile_id=person, auto_download=switch
+                )
                 job.result = {
                     "added": list(result.added),
                     "already_tracked": list(result.already_tracked),

@@ -40,7 +40,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.config import in_image
 from app.i18n import N_, t
-from app.models import PairedPhone
+from app.models import PairedPhone, Settings
 from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply, manager_only
 from app.services.phone.setup_found import FolderFinder, PlexHere
 from app.services.settings import SettingsService
@@ -109,6 +109,12 @@ class _Memory:
             separators=(",", ":"),
             ensure_ascii=False,
         )
+
+
+def welcome_open(settings: Settings) -> bool:
+    """The first-start conversation has a place kept and hasn't been finished."""
+    memory = _Memory(settings.setup_state)
+    return not settings.setup_done and bool(memory.step or memory.answers or memory.skipped)
 
 
 def _ids(value: object) -> list[str] | None:

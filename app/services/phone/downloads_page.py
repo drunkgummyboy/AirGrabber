@@ -75,8 +75,8 @@ from app.services.phone.server import (
     Reply,
     Request,
     bad_request,
+    downloads_only,
     error_reply,
-    manager_only,
 )
 from app.services.search import release_group
 
@@ -207,19 +207,20 @@ class PhoneDownloadsPage:
             ("POST", "/v1/downloads/{row}/open-folder"): here_only(
                 windows_only(self._open_folder, self._windows)
             ),
-            ("POST", "/v1/downloads/clear-finished"): manager_only(self._clear_finished),
-            ("POST", "/v1/downloads/{row}/pause"): manager_only(self._pause),
-            ("POST", "/v1/downloads/{row}/resume"): manager_only(self._resume),
-            ("POST", "/v1/downloads/{row}/remove"): manager_only(self._remove),
-            ("POST", "/v1/downloads/{row}/again"): manager_only(self._download_again),
-            ("POST", "/v1/downloads/{row}/block"): manager_only(self._block_group),
-            ("DELETE", "/v1/downloads/waiting/{key}"): manager_only(self._drop_waiting),
-            ("POST", "/v1/downloads/given-up/{key}/again"): manager_only(self._try_again),
+            ("POST", "/v1/downloads/clear-finished"): downloads_only(self._clear_finished),
+            ("POST", "/v1/downloads/{row}/pause"): downloads_only(self._pause),
+            ("POST", "/v1/downloads/{row}/resume"): downloads_only(self._resume),
+            ("POST", "/v1/downloads/{row}/remove"): downloads_only(self._remove),
+            ("POST", "/v1/downloads/{row}/again"): downloads_only(self._download_again),
+            ("POST", "/v1/downloads/{row}/block"): downloads_only(self._block_group),
+            ("DELETE", "/v1/downloads/waiting/{key}"): downloads_only(self._drop_waiting),
+            ("POST", "/v1/downloads/given-up/{key}/again"): downloads_only(self._try_again),
         }
 
     # -- the page --------------------------------------------------------------------------------
 
-    async def _overview(self) -> DownloadsOverview:
+    async def overview(self) -> DownloadsOverview:
+        """The last overview, asked again when it is older than FRESH_S."""
         latest = self._status.latest
         now = self._clock()
         if latest is None or self._asked_at is None or now - self._asked_at > FRESH_S:
@@ -232,7 +233,7 @@ class PhoneDownloadsPage:
         latest = self._status.latest
         return Reply(200, {"on_its_way": latest.in_progress if latest is not None else None})
 
-    async def _tmdb_ids(self, shows: Iterable[Show | None]) -> dict[int, int | None]:
+    async def tmdb_ids(self, shows: Iterable[Show | None]) -> dict[int, int | None]:
         """Each show's TMDB id (one lookup per show, LOOKUPS_AT_ONCE at a time); none without a
         lookup."""
         distinct = {show.id: show for show in shows if show is not None}
@@ -249,11 +250,11 @@ class PhoneDownloadsPage:
         return dict(zip(distinct, ids, strict=True))
 
     async def _page(self, request: Request) -> Reply:
-        overview = await self._overview()
+        overview = await self.overview()
         given = await self._given_up.listing()
         space = overview.space
         now = self._now()
-        tmdb = await self._tmdb_ids(
+        tmdb = await self.tmdb_ids(
             [
                 *(_row_show(item) for item in overview.rows),
                 *(item.episode.show for item in given if item.episode is not None),
@@ -431,7 +432,7 @@ class PhoneDownloadsPage:
         return await self._done(request, await self._status.remove(item), "removal")
 
     async def _clear_finished(self, request: Request) -> Reply:
-        overview = await self._overview()
+        overview = await self.overview()
         if not overview.synced:  # no program read: the finished grabs off the list only
             ids = [
                 entry.record.id

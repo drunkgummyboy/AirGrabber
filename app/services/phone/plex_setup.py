@@ -72,6 +72,8 @@ class PlexSetup(Protocol):
 
     async def set_library(self, key: str, on: bool) -> None: ...
 
+    async def count_all(self) -> None: ...
+
     async def disconnect(self) -> None: ...
 
     def subscribe(self, listener: Callable[[], None]) -> Callable[[], None]: ...
@@ -91,11 +93,13 @@ class PhonePlex:
         changed: Callable[[], None] = lambda: None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         known_folders: Callable[[], list[str]] = list,
+        welcoming: Callable[[], bool] = lambda: False,
     ) -> None:
         """`changed`: what this page started is done (`Notices.post_plex_changed`). `now`: for
         tests. `known_folders`: this PC's own folders, which teach how the server's paths map
         (a library's `locations`)."""
         self._known_folders = known_folders
+        self._welcoming = welcoming
         self._plex = plex
         self._changed = changed
         self._now = now
@@ -270,10 +274,23 @@ class PhonePlex:
             return _not_connected()
         if all(library.key != key for library in status.libraries):
             return error_reply(404, "not_found", t(UNKNOWN_LIBRARY_TEXT))
-        await self._start(self._plex.set_library(key, on), "phone-plex-library")
-        log.info(
-            "Plex setup: device %s ticked a library %s", _device(request), "on" if on else "off"
-        )
+        if not on and self._welcoming() and not any(
+            library.on and library.key != key for library in status.libraries
+        ):
+            # The welcome asks which libraries hold your films and series; "none" is no answer to
+            # that (4.0.0's welcome sent it for a list it had not been given yet).
+            await self._start(self._plex.count_all(), "phone-plex-library")
+            log.info(
+                "Plex setup: device %s: the welcome left no library on, so all stay on",
+                _device(request),
+            )
+        else:
+            await self._start(self._plex.set_library(key, on), "phone-plex-library")
+            log.info(
+                "Plex setup: device %s ticked a library %s",
+                _device(request),
+                "on" if on else "off",
+            )
         return await self._page()
 
     async def _check_now(self, request: Request) -> Reply:

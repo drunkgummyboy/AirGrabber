@@ -35,6 +35,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
+from app import identity
 from app.i18n import N_, t
 
 if TYPE_CHECKING:
@@ -132,9 +133,11 @@ class WindowsRegistry:
         return bool(_key_exists(hive, key))
 
     def write(self, key: str, values: Mapping[str, str]) -> None:
+        identity.refuse_shared_write()  # the test copy: the menu is the real AirGrabber's
         _write_key(key, values)
 
     def delete_tree(self, key: str) -> None:
+        identity.refuse_shared_write()
         _delete_tree(key)
 
 

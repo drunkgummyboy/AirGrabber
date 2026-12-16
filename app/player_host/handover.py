@@ -23,12 +23,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
+from app import identity
 from app.i18n import N_, t
 
 log = logging.getLogger(__name__)
 
-PIPE_PREFIX = "\\\\.\\pipe\\AirGrabber.Desktop."
-REGISTRY_KEY = r"Software\AirGrabber"  # under HKEY_CURRENT_USER
+PIPE_PREFIX = f"\\\\.\\pipe\\{identity.NAMES.folder}.Desktop."
+REGISTRY_KEY = rf"Software\{identity.NAMES.folder}"  # under HKEY_CURRENT_USER
 DESKTOP_APP_VALUE = "DesktopApp"
 BACKGROUND_FLAG = "--background"
 MAX_PATHS = 200

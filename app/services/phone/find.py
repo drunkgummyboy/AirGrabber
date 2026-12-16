@@ -58,8 +58,8 @@ import asyncio
 import logging
 import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeGuard, TypeVar
 
@@ -76,20 +76,23 @@ from app.models import (
 from app.database import LibraryFileRepository
 from app.models.folder_library import LibraryFile
 from app.models.plex import PlexFilms, PlexTitle
+from app.services.approvals import Ask, Subject
 from app.services.discovery import DiscoveryService, NoTVMazeMatch
 from app.services.download_status import DownloadStatusService
 from app.services.downloads import DownloadService
 from app.services.library import LibraryService
 from app.services.library_source import folders_on
+from app.services.phone.asking import CANT_TEXT, AskRule
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.progress import progress_now
 from app.services.phone.server import (
     Handler,
     Reply,
     Request,
+    auto_download_for,
     bad_request,
     error_reply,
-    manager_only,
+    follow_only,
 )
 from app.services.phone.shows import ID_DIGITS, show_status, tmdb_id_in
 from app.services.phone.suggestions import (
@@ -266,6 +269,13 @@ def _item(
     }
 
 
+def _apart(show: Show, other: Show) -> str:
+    """A show's name, with its year when the other has the same one."""
+    if show.name.casefold() == other.name.casefold() and show.premiered is not None:
+        return f"{show.name} ({show.premiered.year})"
+    return show.name
+
+
 class PhoneFind:
     def __init__(
         self,
@@ -323,8 +333,8 @@ class PhoneFind:
         return {
             ("GET", "/v1/find"): self._find,
             ("GET", "/v1/find/series/{id}"): self._episodes,
-            ("POST", "/v1/shows/{id}/fix-match"): manager_only(self._fix_match),
-            ("POST", "/v1/follow"): manager_only(self._follow),
+            ("POST", "/v1/shows/{id}/fix-match"): follow_only(self._fix_match),
+            ("POST", "/v1/follow"): follow_only(self._follow),
         }
 
     # -- searching -------------------------------------------------------------------------------
@@ -534,6 +544,31 @@ class PhoneFind:
         for movie in films:
             self._films.keep(movie.id, movie)
 
+    def remembered(self, tmdb_id: int) -> dict[str, Any]:
+        """What this run knows of a found or offered title, to keep with a request ("Ask first"),
+        so it can still be done after a restart."""
+        offered_film, offered_show = self._suggestions.remembered(tmdb_id)
+        movie = self._films.get(tmdb_id) or offered_film
+        show = self._shows.get(tmdb_id) or offered_show
+        return {
+            "film": movie.model_dump(mode="json") if movie is not None else None,
+            "show": show.model_dump(mode="json") if show is not None else None,
+            "handed": self._handed.get(tmdb_id),
+        }
+
+    def recall(self, tmdb_id: int, kept: Mapping[str, Any]) -> None:
+        """`remembered`, taken back."""
+        if kept.get("film"):
+            movie = Movie.model_validate(kept["film"])
+            self._films.keep(movie.id, movie)
+            self._suggestions.remember(films=[movie])
+        if kept.get("show"):
+            show = DiscoverShow.model_validate(kept["show"])
+            self._shows.keep(show.id, show)
+            self._suggestions.remember(shows=[show])
+        if kept.get("handed") is not None:
+            self._handed.keep(tmdb_id, kept["handed"])
+
     async def film(self, movie_id: int) -> FoundFilm | None:
         """A film found in this run (its release dates from TMDB, cached by Discovery); None
         when it wasn't found."""
@@ -674,6 +709,81 @@ class PhoneFind:
 
     # -- following -------------------------------------------------------------------------------
 
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {
+            ("POST", "/v1/follow"): AskRule("follow", self._ask_follow, self._do_follow),
+            ("POST", "/v1/shows/{id}/fix-match"): AskRule("follow", self._ask_fix, self._do_fix),
+        }
+
+    async def _ask_follow(self, request: Request) -> Ask | Reply | None:
+        """Only a show they don't follow yet is asked for."""
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        person = request.phone.profile_id
+        tmdb_id = request.body.get("id")
+        if not _whole_number(tmdb_id):
+            return bad_request()
+        show = await self._show(tmdb_id, person)
+        if isinstance(show, Reply):
+            handed = self._handed.get(tmdb_id)
+            if handed is None:
+                return show
+            cached = (await self._library.cached_shows([handed])).get(handed)
+            name, show_id = cached.name if cached is not None else "", handed
+        else:
+            match = await self._counterpart(show, _cant_follow)
+            if isinstance(match, Reply):
+                return match
+            name, show_id = show.name, match.id
+        if show_id in await self._library.tracked_ids(profile_id=person):
+            return None
+        return self._asked_follow(tmdb_id, show_id, name)
+
+    async def _ask_fix(self, request: Request) -> Ask | Reply | None:
+        """A new match is another show followed, so it is asked for like a follow, for a show
+        they follow too; the match they follow already changes nothing."""
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        assert request.phone is not None
+        person = request.phone.profile_id
+        tmdb_id = tmdb_id_in(request.query.get("id", ""))
+        new_id = request.body.get("tvmaze_id")
+        if tmdb_id is None or not _whole_number(new_id) or not 0 < new_id < 10**ID_DIGITS:
+            return bad_request()
+        old = await self._followed_show(tmdb_id, person)
+        if old is not None and old.id == new_id:
+            return None
+        if old is None and self._handed.get(tmdb_id) is None:
+            known = await self._show(tmdb_id, person)
+            if isinstance(known, Reply):
+                return known
+        # Named after the show it would follow, and a request of its own: it must never take the
+        # place of an open follow, which a manager reads by another name.
+        target = await self._library.find_show(show_id=new_id)
+        if target is None:
+            return error_reply(502, "failed", t(CANT_TEXT))
+        name = target.name
+        if old is not None:  # the manager reads that it takes the place of one
+            name = t("{new} instead of {old}", new=_apart(target, old), old=_apart(old, target))
+        ask = self._asked_follow(tmdb_id, new_id, name)
+        return replace(ask, thing=f"fix:{tmdb_id}:{new_id}")
+
+    def _asked_follow(self, tmdb_id: int, show_id: int, name: str) -> Ask:
+        subject = Subject(media="tv", tmdb_id=tmdb_id, show_id=show_id)
+        keep = {"id": tmdb_id, "memory": self.remembered(tmdb_id)}
+        return Ask(f"follow:{tmdb_id}", "follow", name, subject, keep)
+
+    async def _do_follow(self, request: Request, keep: Mapping[str, Any]) -> Reply:
+        self.recall(keep["id"], keep["memory"])
+        return await self._follow(request)
+
+    async def _do_fix(self, request: Request, keep: Mapping[str, Any]) -> Reply:
+        self.recall(keep["id"], keep["memory"])
+        return await self._fix_match(request)
+
     async def _follow(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:
@@ -688,7 +798,7 @@ class PhoneFind:
             handed = self._handed.get(tmdb_id)
             if handed is None:
                 return show
-            return await self._follow_handed(handed, person)
+            return await self._follow_handed(handed, person, auto_download_for(request))
         match = await self._counterpart(show, _cant_follow)
         if isinstance(match, Reply):
             return match
@@ -697,7 +807,9 @@ class PhoneFind:
             message = t("You already follow {title}.", title=show.name)
             return Reply(200, {"outcome": "already", "message": message})
         try:
-            await self._discovery.track(show, profile_id=person, match=match)
+            await self._discovery.track(
+                show, profile_id=person, match=match, auto_download=auto_download_for(request)
+            )
         except NoTVMazeMatch:
             return _cant_follow(show.name)
         except (TMDBError, TVMazeError) as exc:
@@ -725,7 +837,9 @@ class PhoneFind:
         if old is not None and old.id == new_id:  # that is the one followed already
             return _now_tracking(old, tmdb_id)
         try:
-            show = await self._library.track(new_id, profile_id=person)
+            show = await self._library.track(
+                new_id, profile_id=person, auto_download=auto_download_for(request)
+            )
         except TVMazeNotFound:
             return error_reply(
                 404, "no_such_show", t("TVMaze has no show with ID {id}.", id=new_id)
@@ -743,7 +857,7 @@ class PhoneFind:
             self._handed.keep(new_tmdb_id, show.id)
         return _now_tracking(show, new_tmdb_id)
 
-    async def _follow_handed(self, show_id: int, person: int) -> Reply:
+    async def _follow_handed(self, show_id: int, person: int, switch: bool | None) -> Reply:
         """Follow a series the tracking pages handed out this run, by its TVMaze id (the same
         answers as a found one's)."""
         cached = (await self._library.cached_shows([show_id])).get(show_id)
@@ -753,7 +867,7 @@ class PhoneFind:
             message = t("You already follow {title}.", title=name)
             return Reply(200, {"outcome": "already", "message": message})
         try:
-            show = await self._library.track(show_id, profile_id=person)
+            show = await self._library.track(show_id, profile_id=person, auto_download=switch)
         except TVMazeError as exc:
             log.info("Phone find: a series not followed: %s", type(exc).__name__)
             return no_lookup(name)

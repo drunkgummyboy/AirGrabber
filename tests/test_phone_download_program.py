@@ -12,8 +12,10 @@ from typing import Any
 
 from app.database import Database
 from app.models import DownloadMode, PairedPhone, RemoteKind, Settings
-from app.services.phone.download_program import PhoneDownloadProgram
+from app.services.phone.download_program import OWN_TEXT, PhoneDownloadProgram
 from app.services.phone.server import Reply, Request
+from app.services.qbittorrent_local import may_point_here, set_up_by_airgrabber
+from app.services.qbittorrent_webui import USERNAME
 from app.services.remote import RemoteError
 from app.services.settings import SettingsService
 
@@ -233,18 +235,6 @@ class TestTests(ProgramCase):
         reply = await self.change({"remote": {"url": "http://192.168.1.99:8080"}})
         self.assertIs(reply.body["remote"]["has_password"], False)
 
-    async def test_airgrabbers_own_qbittorrent_is_the_pcs(self) -> None:
-        from app.services.qbittorrent_webui import USERNAME
-
-        await self.settings.update(
-            remote_kind=RemoteKind.QBITTORRENT, remote_url="http://127.0.0.1:8090",
-            remote_username=USERNAME, remote_password=PASSWORD,
-        )
-        reply = await self.change({"remote": {"destination": "/x"}})
-        self.assertEqual(reply.status, 400)
-        self.assertIn("on the PC", reply.body["message"])
-        self.assertEqual((await self.change({"mode": "folder"})).status, 200)
-
     async def test_a_failure_is_its_sentence(self) -> None:
         self.remote.error = RemoteError("qBittorrent didn't answer")
         reply = await self.ask("POST", "/v1/download-program/test", {"remote": {"url": URL}})
@@ -254,6 +244,78 @@ class TestTests(ProgramCase):
         reply = await self.ask("POST", "/v1/download-program/test", {"remote": {"url": "nas"}})
         self.assertIs(reply.body["ok"], False)
         self.assertEqual(self.remote.tested, [])
+
+
+class OwnQBittorrentTests(ProgramCase):
+    """The qBittorrent AirGrabber set up on this PC: its settings are AirGrabber's, but a device
+    may always switch to another program (4.0.0: a new user with a NAS couldn't)."""
+
+    OWN_URL = "http://127.0.0.1:8090"
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        await self.settings.update(
+            download_mode=DownloadMode.REMOTE,
+            remote_kind=RemoteKind.QBITTORRENT,
+            remote_url=self.OWN_URL,
+            remote_username=USERNAME,
+            remote_password=PASSWORD,
+        )
+
+    def assert_left_it(self, reply: Reply) -> None:
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertIs(reply.body["remote"]["airgrabbers_own"], False)
+        current = self.settings.current
+        self.assertFalse(set_up_by_airgrabber(current))
+        # The setup never points AirGrabber back at it (qbittorrent_local).
+        self.assertFalse(may_point_here(current, fresh=False))
+        self.assertFalse(may_point_here(current, fresh=True))
+
+    async def test_to_download_station_on_a_nas(self) -> None:
+        reply = await self.change(
+            {"remote": {"kind": "synology", "url": "http://192.168.1.20:5000",
+                        "username": "beau", "password": "nas-password"}}
+        )
+        self.assert_left_it(reply)
+        current = self.settings.current
+        self.assertIs(current.remote_kind, RemoteKind.SYNOLOGY)
+        self.assertEqual(current.remote_url, "http://192.168.1.20:5000")
+        self.assertEqual(current.remote_password.get_secret_value(), "nas-password")
+
+    async def test_another_program_alone_leaves_the_password_behind(self) -> None:
+        reply = await self.change({"remote": {"kind": "transmission"}})
+        self.assert_left_it(reply)
+        self.assertIs(reply.body["remote"]["has_password"], False)
+
+    async def test_another_address_alone_leaves_the_password_behind(self) -> None:
+        reply = await self.change({"remote": {"url": "http://192.168.1.20:8080"}})
+        self.assert_left_it(reply)
+        self.assertIs(reply.body["remote"]["has_password"], False)
+
+    async def test_what_keeps_pointing_at_it_is_refused(self) -> None:
+        for change in (
+            {"url": "http://127.0.0.1:9999"},  # its port
+            {"url": "http://localhost:8090/"},  # still this PC
+            {"username": "someone"},
+            {"password": "another"},
+            {"password": ""},
+            {"destination": "/x"},
+            {"verify_tls": False},
+            {"kind": "qbittorrent", "username": "someone"},
+        ):
+            with self.subTest(fields=sorted(change)):
+                reply = await self.change({"remote": change})
+                self.assertEqual(reply.status, 400)
+                self.assertEqual(reply.body["message"], OWN_TEXT)
+                self.assertNotIn("on the PC", reply.body["message"])
+        current = self.settings.current
+        self.assertEqual(
+            (current.remote_url, current.remote_username), (self.OWN_URL, USERNAME)
+        )
+        self.assertEqual(current.remote_password.get_secret_value(), PASSWORD)
+
+    async def test_the_way_of_downloading_still_changes(self) -> None:
+        self.assertEqual((await self.change({"mode": "folder"})).status, 200)
 
 
 if __name__ == "__main__":

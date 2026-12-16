@@ -17,7 +17,13 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from app.services.phone.server import Handler, Reply, Request, bad_request, manager_only
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    forge_only,
+)
 
 if TYPE_CHECKING:
     from app.forge.core.activity import ActivityLine
@@ -55,7 +61,7 @@ class PhoneForgeActivity:
         started.activity.subscribe(heard)
 
     def routes(self) -> dict[tuple[str, str], Handler]:
-        return {("GET", "/v1/forge/activity"): manager_only(self._lines)}
+        return {("GET", "/v1/forge/activity"): forge_only(self._lines)}
 
     async def _lines(self, request: Request) -> Reply:
         raw = request.query.get("after", "")

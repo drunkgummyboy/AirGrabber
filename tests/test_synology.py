@@ -141,6 +141,49 @@ class SynologyTestCase(unittest.IsolatedAsyncioTestCase):
         return caught.exception
 
 
+class Dsm6UploadTests(SynologyTestCase):
+    """DSM 6.2 reads a multipart upload's sign-in from the address only: with it in the body
+    alone it answers 119 (the owner's NAS, 2026-12-13; magnets went through)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+
+        async def dsm6(request: httpx.Request) -> httpx.Response:
+            reply = await self.dsm(request)
+            multipart = request.headers.get("Content-Type", "").startswith("multipart/")
+            if multipart and request.url.params.get("_sid") != SID:
+                return failure(119)
+            return reply
+
+        self.client = self.make_client(dsm6)
+
+    async def test_a_torrent_file_goes_up(self) -> None:
+        await self.client.add_torrent(b"d4:infod4:name1:aee", "a.torrent")
+        self.assertIn((TASK2, "create"), self.dsm.methods())
+
+    async def test_a_torrent_file_goes_up_through_the_old_api_too(self) -> None:
+        del self.dsm.info["data"][TASK2]
+        await self.client.add_torrent(b"d4:infod4:name1:aee", "a.torrent")
+        self.assertIn((TASK, "create"), self.dsm.methods())
+
+    async def test_only_the_upload_carries_the_sign_in_in_its_address(self) -> None:
+        await self.client.add_torrent(b"d4:infod4:name1:aee", "a.torrent")
+        await self.client.add_magnet(MAGNET)
+        for request in self.dsm.requests:
+            if not request.headers.get("Content-Type", "").startswith("multipart/"):
+                self.assertNotIn(SID, str(request.url))
+            self.assertNotIn(PASSWORD, str(request.url))
+
+    async def test_a_refusal_is_logged_with_its_api_version_and_code(self) -> None:
+        self.dsm.overrides[(TASK2, "create")] = lambda: failure(119)
+        with self.assertLogs("app.services.synology", "INFO") as captured:
+            await self.error_of(self.client.add_magnet(MAGNET))
+        output = "\n".join(captured.output)
+        self.assertIn(f"{TASK2} v2 create answered error 119", output)
+        for secret in (SID, PASSWORD, MAGNET, "magnet:"):
+            self.assertNotIn(secret, output)
+
+
 class DiscoveryAndTaskTests(SynologyTestCase):
     async def test_dsm_with_downloadstation2_creates_a_json_encoded_task(self) -> None:
         await self.configure(remote_destination="video/tv")
@@ -346,7 +389,7 @@ class TorrentUploadTests(SynologyTestCase):
         self.assertEqual(files, {"torrent": ("Some Show S01E01.torrent", TORRENT)})
         request = next(r for r in self.dsm.requests if r.url.path == "/webapi/entry.cgi")
         self.assertTrue(request.headers["Content-Type"].startswith("multipart/form-data"))
-        self.assertEqual(request.url.query, b"")
+        self.assertEqual(dict(request.url.params), {"_sid": SID})  # for DSM 6 (Dsm6UploadTests)
         # api, version and method lead the body (DSM rejects them later on).
         body = request.content
         self.assertLess(body.index(b'name="api"'), body.index(b'name="type"'))

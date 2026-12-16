@@ -1141,13 +1141,34 @@ class WhoHoldsThePortTests(unittest.TestCase):
         self.assertIs(module._socket_held_by(net, mine, 80), False)  # 7002 isn't in its files
         self.assertIs(module._socket_held_by(net, mine, 9999), False)  # nothing listens there
 
+    def test_linux_says_no_for_a_process_that_is_gone(self) -> None:
+        net = (
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+            "   0: 0100007F:C822 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 7001 1 0\n"
+        )
+        gone = mock.patch.object(os, "listdir", side_effect=FileNotFoundError)
+        with mock.patch.object(sys, "platform", "linux"):
+            with gone, mock.patch.object(Path, "read_text", return_value=net):
+                self.assertIs(module.owns_port(4242, 0xC822), False)  # as Windows' table says
+            with gone, mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+                self.assertIs(module.owns_port(4242, 0xC822), None)  # no /proc: can't say
+            refused = mock.patch.object(os, "listdir", side_effect=PermissionError)
+            with refused, mock.patch.object(Path, "read_text", return_value=net):
+                self.assertIs(module.owns_port(4242, 0xC822), None)  # not ours to look into
+
     def test_a_real_listener_is_found_through_the_system(self) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
             self.assertIs(module.owns_port(os.getpid(), port), True)
-            self.assertIs(module.owns_port(os.getpid() + 7919, port), False)
+            # Another running program of ours, then the same one after it ended: neither holds it.
+            other = subprocess.Popen([sys.executable, "-I", "-c", "input()"], stdin=subprocess.PIPE)
+            try:
+                self.assertIs(module.owns_port(other.pid, port), False)
+            finally:
+                other.communicate(b"\n", timeout=30)
+            self.assertIs(module.owns_port(other.pid, port), False)
         self.assertIs(module.owns_port(os.getpid(), port), False)  # closed again
 
 

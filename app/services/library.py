@@ -610,14 +610,19 @@ class LibraryService:
             self._follows_changed()
         return removed
 
-    async def track(self, show_id: int, *, profile_id: int) -> Show:
+    async def track(
+        self, show_id: int, *, profile_id: int, auto_download: bool | None = None
+    ) -> Show:
         """Fetch a show with all its episodes from TVMaze and add it to a person's library.
 
         A newly followed show starts with automatic downloads on when the
-        `auto_download_new_shows` setting says so. Tracking a show the person follows already
+        `auto_download_new_shows` setting says so (`auto_download`: what it starts with
+        instead, for a follow by someone who may not download). Tracking a show the person follows already
         refreshes it (and keeps their switch). TVMaze errors propagate.
         """
-        show = await self._fetch_and_track(show_id, profile_id=profile_id)
+        show = await self._fetch_and_track(
+            show_id, profile_id=profile_id, auto_download=auto_download
+        )
         self._notify()
         self._followed()
         return show
@@ -628,6 +633,7 @@ class LibraryService:
         progress: Callable[[int, int], None] | None = None,
         *,
         profile_id: int,
+        auto_download: bool | None = None,
     ) -> ImportResult:
         """Add the shows listed in `entries` to a person's library: TVMaze ids, names (the
         best search hit wins), or "tvdb:<id> <name>" / "imdb:<id> <name>" (looked up by that id,
@@ -645,7 +651,9 @@ class LibraryService:
         try:
             for done, entry in enumerate(pending, start=1):
                 try:
-                    outcome = await self._import_entry(entry, tracked, profile_id=profile_id)
+                    outcome = await self._import_entry(
+                        entry, tracked, profile_id=profile_id, auto_download=auto_download
+                    )
                 except TVMazeNotFound:
                     not_found.append(entry_name(entry))
                 except TVMazeError as exc:
@@ -671,7 +679,12 @@ class LibraryService:
         )
 
     async def _import_entry(
-        self, entry: str, tracked: set[int], *, profile_id: int
+        self,
+        entry: str,
+        tracked: set[int],
+        *,
+        profile_id: int,
+        auto_download: bool | None = None,
     ) -> tuple[str, bool] | None:
         """Resolve and track one import line.
 
@@ -704,7 +717,9 @@ class LibraryService:
             show_id = hit.id
             if show_id in tracked:
                 return hit.name, False
-        show = await self._fetch_and_track(show_id, profile_id=profile_id)
+        show = await self._fetch_and_track(
+            show_id, profile_id=profile_id, auto_download=auto_download
+        )
         tracked.add(show.id)
         return show.name, True
 
@@ -776,10 +791,13 @@ class LibraryService:
                 break
         return fallback
 
-    async def _fetch_and_track(self, show_id: int, *, profile_id: int) -> Show:
+    async def _fetch_and_track(
+        self, show_id: int, *, profile_id: int, auto_download: bool | None = None
+    ) -> Show:
         show, episodes = await self._tvmaze.get_show_with_episodes(show_id)
         settings = self._settings
-        auto_download = settings is not None and settings.current.auto_download_new_shows
+        if auto_download is None:
+            auto_download = settings is not None and settings.current.auto_download_new_shows
         async with self._tracking:
             await self._library.save_show(show, episodes)
             await self._library.track(show.id, profile_id=profile_id, auto_download=auto_download)

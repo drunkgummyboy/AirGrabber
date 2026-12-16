@@ -175,6 +175,38 @@ class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.overviews.listeners, [])
 
 
+class StuckSwapsMemoryTests(unittest.IsolatedAsyncioTestCase):
+    """The download journey reads the same watch: it hears how each swap went."""
+
+    async def swap(self, problem: str | None) -> StuckWatch:
+        watch = StuckWatch(now=lambda: START)
+        overviews = FakeOverviews()
+        overviews.problem = problem
+        swaps = StuckSwaps(
+            overviews, FakeDownloads(), DownloadAgain(FakeQueue(), film_request_never),
+            hours=lambda: 6, watch=watch,
+        )
+        swaps.start()
+        for listener in list(overviews.listeners):
+            listener(overview(entry(1, 0.0, added=START - timedelta(hours=7))))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        await swaps.aclose()
+        return watch
+
+    async def test_removed(self) -> None:
+        watch = await self.swap(None)
+        self.assertEqual([one.removed for one in watch.unreplaced()], [True])
+
+    async def test_not_removed(self) -> None:
+        watch = await self.swap("The program says no.")
+        self.assertEqual(watch.unreplaced(), ())
+
+
+async def film_request_never(movie_id: int, label: str) -> SearchRequest:
+    raise AssertionError("an episode never asks for a film")
+
+
 class ServerWiringTests(unittest.TestCase):
     def test_the_server_starts_the_swaps(self) -> None:
         import inspect
@@ -184,6 +216,7 @@ class ServerWiringTests(unittest.TestCase):
         source = inspect.getsource(server_mode.ServerMode.run)
         self.assertIn("StuckSwaps(", source)
         self.assertIn("swaps.start()", source)
+        self.assertIn("watch=services.stuck_watch", source)
         self.assertIn("await swaps.aclose()", source)
 
 

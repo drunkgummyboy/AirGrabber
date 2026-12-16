@@ -33,7 +33,14 @@ from typing import TYPE_CHECKING, Any
 
 from app.i18n import N_, t
 from app.services.phone.pc_settings import here_only, on_windows, windows_only
-from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply, manager_only
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    bad_request,
+    error_reply,
+    forge_only,
+)
 
 if TYPE_CHECKING:
     from app.forge.runtime import ForgeRuntime
@@ -62,9 +69,9 @@ class PhoneForgeRows:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("GET", "/v1/forge/rows"): manager_only(self._rows),
-            ("GET", "/v1/forge/page-choices"): manager_only(self._choices),
-            ("PATCH", "/v1/forge/page-choices"): manager_only(self._change_choices),
+            ("GET", "/v1/forge/rows"): forge_only(self._rows),
+            ("GET", "/v1/forge/page-choices"): forge_only(self._choices),
+            ("PATCH", "/v1/forge/page-choices"): forge_only(self._change_choices),
             ("POST", "/v1/forge/rows/{id}/show-file"): here_only(
                 windows_only(self._show_file, self._windows)
             ),

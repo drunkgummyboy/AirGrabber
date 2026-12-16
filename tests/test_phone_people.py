@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from app.database import Database
-from app.models import PairedPhone
+from app.models import FAMILY, MANAGER, PairedPhone
 from app.services.phone.people import PhonePeople
 from app.services.phone.server import Reply, Request
 from app.services.profiles import ProfileService
@@ -50,9 +50,38 @@ class PeopleCase(unittest.IsolatedAsyncioTestCase):
 class PeopleTests(PeopleCase):
     async def test_the_list(self) -> None:
         body = (await self.ask("GET", "/v1/people", manager=False)).body
-        self.assertEqual(body["people"], [{"id": self.me, "name": "Me", "named": False, "colour": "blue"}])
+        me = {"id": self.me, "name": "Me", "named": False, "colour": "blue"}
+        self.assertEqual(body["people"], [me | {"rights": MANAGER.model_dump(mode="json")}])
+        self.assertEqual(
+            body["presets"],
+            {
+                "manager": MANAGER.model_dump(mode="json"),
+                "family": FAMILY.model_dump(mode="json"),
+            },
+        )
         self.assertEqual(body["colours"], ["blue", "pink", "green", "copper", "purple"])
         self.assertEqual(body["selected_on_pc"], self.me)
+
+    async def test_what_a_person_can_do(self) -> None:
+        body = (await self.ask("POST", "/v1/people", {"name": "Kim"})).body
+        kim = next(one for one in body["people"] if one["name"] == "Kim")
+        self.assertEqual(kim["rights"], FAMILY.model_dump(mode="json"))  # a new person's
+        query = {"id": str(kim["id"])}
+        for wrong in ({"download": "maybe"}, {"fly": True}, {}, "yes"):
+            with self.subTest(wrong=wrong):
+                reply = await self.ask("PATCH", "/v1/people/{id}", {"rights": wrong}, query=query)
+                self.assertEqual(reply.status, 400)
+        wanted = {"rights": {"download": "yes", "tonight_remove": "none"}}
+        body = (await self.ask("PATCH", "/v1/people/{id}", wanted, query=query)).body
+        rights = next(one for one in body["people"] if one["id"] == kim["id"])["rights"]
+        # What isn't named stays.
+        self.assertEqual(
+            rights, FAMILY.model_dump(mode="json") | {"download": "yes", "tonight_remove": "none"}
+        )
+        reply = await self.ask(
+            "PATCH", "/v1/people/{id}", {"rights": {"settings": False}}, query={"id": str(self.me)}
+        )
+        self.assertEqual((reply.status, reply.body["error"]), (409, "last_manager"))
 
     async def test_add_rename_recolour_remove(self) -> None:
         body = (await self.ask("POST", "/v1/people", {"name": "  Kim  ", "colour": "green"})).body
@@ -71,6 +100,11 @@ class PeopleTests(PeopleCase):
         reply = await self.ask("POST", "/v1/people", {"name": "kim"})
         self.assertEqual(reply.status, 400)
         self.assertTrue(reply.body["message"])
+        reply = await self.ask("DELETE", "/v1/people/{id}", query={"id": str(self.me)})
+        self.assertEqual((reply.status, reply.body["error"]), (409, "last_manager"))  # Kim can't
+        kim = next(one for one in self.profiles.people if one.name == "Kim")
+        rights = {"rights": MANAGER.model_dump(mode="json")}
+        await self.ask("PATCH", "/v1/people/{id}", rights, query={"id": str(kim.id)})
         reply = await self.ask("DELETE", "/v1/people/{id}", query={"id": str(self.me)})
         self.assertEqual(reply.status, 200)  # Kim is left
         only = (await self.ask("GET", "/v1/people")).body["people"][0]["id"]

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from app import APP_NAME
+from app import identity
 
 DATA_DIR_ENV = "AIRGRABBER_DATA_DIR"
 IN_IMAGE_ENV = "AIRGRABBER_IN_IMAGE"  # "1" in the Docker image (docker/Dockerfile)
@@ -38,7 +38,7 @@ class AppPaths:
             base = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         else:
             base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
-        return cls(base / APP_NAME)
+        return cls(base / identity.NAMES.folder)
 
     @property
     def database(self) -> Path:
@@ -62,6 +62,12 @@ class AppPaths:
         """AirGrabber's own Prowlarr (app/services/builtin_prowlarr.py): its release (`app`) and
         its own data (`data`: config.xml, databases, logs). A download, never in a backup."""
         return self.root / "prowlarr"
+
+    @property
+    def phone_app(self) -> Path:
+        """The phone app this PC hands its phones (app/services/phone_app.py): version.json and
+        the APK. A download (or, in the test copy, put there by hand), never in a backup."""
+        return self.root / "phone-app"
 
     @property
     def away(self) -> Path:

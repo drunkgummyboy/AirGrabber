@@ -21,6 +21,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
+from app import identity
 from app.i18n import t
 from app.identity import APP_USER_MODEL_ID
 from app.services.powershell import HELPER_TYPE, LOAD_HELPER, helper_env, run_powershell
@@ -105,7 +106,10 @@ def default_startup_dir() -> Path | None:
 
 
 def is_enabled(*, startup_dir: Path | None = None) -> bool:
-    """Whether AirGrabber's shortcut is in the Startup folder."""
+    """Whether AirGrabber's shortcut is in the Startup folder. Never in the test copy: the
+    shortcut there is the real AirGrabber's."""
+    if identity.TEST_COPY:
+        return False
     folder = startup_dir if startup_dir is not None else default_startup_dir()
     return folder is not None and (folder / SHORTCUT_NAME).is_file()
 
@@ -124,6 +128,10 @@ async def set_enabled(
 
     Without an injected `startup_dir`, does nothing outside Windows.
     """
+    if identity.TEST_COPY:
+        raise StartupError(
+            t("This is the test copy: starting with Windows is left to your normal AirGrabber.")
+        )
     folder = startup_dir if startup_dir is not None else default_startup_dir()
     if folder is None:
         return

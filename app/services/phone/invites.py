@@ -80,6 +80,7 @@ class InviteCode:
         self._code: str | None = None  # normalised; None: no invite works now
         self._expires: datetime | None = None  # None with a code: until used (`lasting`)
         self._wrong = 0
+        self.person: int | None = None  # who the invite alive (or just taken) was made for
 
     @property
     def alive(self) -> bool:
@@ -96,9 +97,10 @@ class InviteCode:
         """The invite alive is the first device's (no time limit)."""
         return self.alive and self._expires is None
 
-    def new(self, *, lasting: bool = False) -> str:
+    def new(self, *, lasting: bool = False, person: int | None = None) -> str:
         """A new invite, as shown (`XXXX-XXXX`); it cancels the one before. `lasting`: good
         until used or replaced, not LIFETIME."""
+        self.person = person
         self._code = "".join(secrets.choice(ALPHABET) for _ in range(LENGTH))
         self._expires = None if lasting else self._clock() + LIFETIME
         self._wrong = 0

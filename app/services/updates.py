@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from app import __version__, desktop_install
+from app import __version__, desktop_install, identity
 from app.bootstrap import version_tuple
 from app.config import in_image
 from app.i18n import t
@@ -119,9 +119,10 @@ class UpdateService:
 
     @property
     def installable(self) -> bool:
-        """It can update itself: not a development copy, and not the Docker image (a new image
-        is pulled instead: the server tells the phones, app/server_mode.py)."""
-        return not in_image() and not is_development_copy(self._dir)
+        """It can update itself: not a development copy, not the owner's test copy, and not the
+        Docker image (a new image is pulled instead: the server tells the phones,
+        app/server_mode.py)."""
+        return not identity.TEST_COPY and not in_image() and not is_development_copy(self._dir)
 
     @property
     def previous_version(self) -> str | None:
@@ -170,6 +171,8 @@ class UpdateService:
 
         The running process keeps the old code in memory: restart right after this returns.
         """
+        if identity.TEST_COPY:
+            raise UpdateError(t("This is the test copy; it doesn't update itself."))
         if not self.installable:
             raise UpdateError(t("This is a development copy; it is never overwritten by an update."))
         report = progress or (lambda _text: None)

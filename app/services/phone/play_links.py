@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote
 
+from app import identity
 from app.i18n import N_, t
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.folder_library.sidecars import VTT_TYPE, srt_to_vtt, subtitle_text
@@ -79,10 +80,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 
-PLAY_PORT = 58762
+PLAY_PORT = identity.NAMES.play_ports[0]  # 58762 (the test copy's own: app/identity.py)
 # Tried in this order (server.py's `listen`; 47762 is outside Windows' dynamic range, 0 a free
 # port Windows picks): the links name the port it got (`port`), hello says it (`play_port`).
-PLAY_PORTS = (PLAY_PORT, 47762, 0)
+PLAY_PORTS = identity.NAMES.play_ports
 PLAY_LINK_HOURS = 6
 TOKEN_BYTES = 24
 MAX_SUBTITLE_BYTES = 5 * 1024 * 1024  # a subtitle file bigger than this isn't one

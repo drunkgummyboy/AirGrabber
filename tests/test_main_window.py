@@ -35,6 +35,7 @@ from app.ui.forge_link import QuitGate, RequestPump, quits_after_forge
 from app.ui.settings_pages_registry import PAGE_LOOKS
 from app.i18n import t
 from app.update_guard import WentBack
+from app.services.notices import Notice
 from app.services.program_guard import CaughtProgram
 from app.ui.main_window import (
     AutoNotice,
@@ -176,6 +177,7 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
             paired_at=datetime(2026, 11, 6, tzinfo=UTC),
         ),
     ),
+    "calendar_only_watchlist": (1,),
 }
 
 PAGE_CHANGES: dict[str, Any] = {
@@ -430,6 +432,57 @@ class AutoNoticeThrottleTests(unittest.TestCase):
         for _ in range(3):
             self.assertTrue(self.throttle.allow(AutoDownloaded(label="A S01E01")))
             self.assertTrue(self.throttle.allow(AutoGaveUp(label="A S01E02")))
+
+
+class RequestNoticeTests(unittest.TestCase):
+    """What the window and the tray say when someone asks (Ask first): the same notice the bell keeps."""
+
+    def window(self, *, tray_running: bool) -> Any:
+        notes: list[tuple[str, str]] = []
+        status: list[tuple[str, int]] = []
+        tray = SimpleNamespace(
+            running=tray_running, notify=lambda title, body: notes.append((title, body))
+        )
+        return SimpleNamespace(
+            tray=tray, _report=lambda text, ms: status.append((text, ms)), notes=notes, status=status
+        )
+
+    @staticmethod
+    def notice(kind: str, **values: Any) -> Notice:
+        return Notice(1, datetime(2026, 12, 16, tzinfo=UTC), kind, values, None, True)
+
+    def test_a_download_ask_goes_to_the_tray_and_the_status_bar(self) -> None:
+        window = self.window(tray_running=True)
+        MainWindow._on_notice(
+            window,
+            self.notice("request_created", person="Kim", label="Heat (1995)", what="download"),
+        )
+        self.assertEqual(
+            window.notes,
+            [("Kim asks to download Heat (1995)", "Answer it on a manager's device.")],
+        )
+        self.assertEqual(window.status, [("Kim asks to download Heat (1995)", 10_000)])
+
+    def test_without_a_tray_only_the_status_bar(self) -> None:
+        window = self.window(tray_running=False)
+        MainWindow._on_notice(
+            window, self.notice("request_created", person="Kim", label="Severance", what="follow")
+        )
+        self.assertEqual(window.notes, [])
+        self.assertEqual(window.status, [("Kim asks to follow Severance", 10_000)])
+
+    def test_another_kind_of_ask_and_a_person_without_a_name(self) -> None:
+        window = self.window(tray_running=False)
+        MainWindow._on_notice(
+            window, self.notice("request_created", person=None, label="Swap Dune", what="swap")
+        )
+        self.assertEqual(window.status, [("Someone has a request: Swap Dune", 10_000)])
+
+    def test_other_notices_are_not_this_ones_to_say(self) -> None:
+        window = self.window(tray_running=True)
+        MainWindow._on_notice(window, self.notice("request_approved", label="Heat (1995)"))
+        MainWindow._on_notice(window, self.notice("requests_changed"))
+        self.assertEqual((window.notes, window.status), ([], []))
 
 
 class AutoEventRoutingTests(unittest.TestCase):

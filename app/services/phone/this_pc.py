@@ -44,7 +44,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from app import APP_NAME
+from app import identity
 from app.config import in_image, store_python
 
 log = logging.getLogger(__name__)
@@ -52,7 +52,8 @@ log = logging.getLogger(__name__)
 FILE_NAME = "this-pc.json"
 FORMAT_VERSION = 1
 MAX_WRONG = 5  # wrong codes before the code is replaced
-REGISTRY_KEY = r"Software\AirGrabber"  # under HKEY_CURRENT_USER
+FOLDER_NAME = identity.NAMES.folder  # under %LOCALAPPDATA%
+REGISTRY_KEY = rf"Software\{FOLDER_NAME}"  # under HKEY_CURRENT_USER
 DESKTOP_APP_VALUE = "DesktopApp"  # a non-empty string: this install has the desktop app
 
 
@@ -133,7 +134,7 @@ class ThisPcHandover:
             if base is None:
                 why = "no local app data folder"
             else:
-                return base / APP_NAME / FILE_NAME
+                return base / FOLDER_NAME / FILE_NAME
         if why is not None:
             if not self._told:
                 self._told = True

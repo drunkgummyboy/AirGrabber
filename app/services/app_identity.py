@@ -21,6 +21,7 @@ import sys
 from enum import Enum
 from pathlib import Path
 
+from app import identity
 from app.identity import APP_USER_MODEL_ID
 from app.services.install_info import same_path
 from app.services.powershell import (
@@ -76,6 +77,7 @@ class Outcome(Enum):
     NOT_THIS_INSTALL = "starts another copy"
     NO_SHORTCUT = "no Start-menu shortcut"
     DEVELOPMENT_COPY = "development copy"
+    TEST_COPY = "test copy"  # the Start menu is the real AirGrabber's
     NOT_WINDOWS = "not Windows"
     FAILED = "failed"
 
@@ -145,6 +147,8 @@ async def ensure_start_menu_app_id(
 
     Without an injected `programs_dir`, does nothing outside Windows.
     """
+    if identity.TEST_COPY:
+        return Outcome.TEST_COPY
     if is_development_copy(install_dir):
         return Outcome.DEVELOPMENT_COPY
     folder = programs_dir if programs_dir is not None else default_programs_dir()

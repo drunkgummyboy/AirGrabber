@@ -461,6 +461,7 @@ class AwayService:
         log.info("Away from home: the helper started")
 
     async def _read(self, process: Process) -> None:
+        closing = False
         try:
             assert process.stdout is not None
             while line := await process.stdout.readline():
@@ -471,10 +472,16 @@ class AwayService:
         except (OSError, ValueError, asyncio.LimitOverrunError):
             with contextlib.suppress(ProcessLookupError, OSError):
                 process.kill()
+        except asyncio.CancelledError:
+            closing = True
+            raise
         finally:
-            with contextlib.suppress(Exception):
-                await process.wait()
-            self._ended(process)
+            # Cancelled: AirGrabber is closing and the helper hasn't been told to end yet, so
+            # waiting for it here would never finish; `aclose` stops it.
+            if not closing:
+                with contextlib.suppress(Exception):
+                    await process.wait()
+                self._ended(process)
 
     def _ended(self, process: Process) -> None:
         if self._process is not process:

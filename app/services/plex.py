@@ -1181,6 +1181,7 @@ class PlexService:
         self._listeners: list[StatusListener] = []
         self._unreachable_at: datetime | None = None  # when Plex was last found away
         self._locations: list[tuple[str, str]] | None = None  # the libraries' folders, kept
+        self._listed: tuple[PlexLibrary, ...] = ()  # the server's, as the last check found them
         self._later: asyncio.Task[None] | None = None  # `check_later`'s
         self._behind: set[asyncio.Task[None]] = set()  # plex.tv's answer after a quick reach
 
@@ -1244,12 +1245,13 @@ class PlexService:
         return self._run is not None and not self._run.done()
 
     async def status(self) -> PlexStatus:
-        """What the Settings box shows."""
+        """What the Settings box shows. The libraries are the server's as soon as a check has
+        listed them, before it has read what is in them."""
         current = self._settings.current
         off = set(current.plex_sections_off)
+        found = self._listed or await self._repository.libraries()
         libraries = tuple(
-            library.model_copy(update={"on": library.key not in off})
-            for library in await self._repository.libraries()
+            library.model_copy(update={"on": library.key not in off}) for library in found
         )
         server = (
             PlexServer(machine_id=current.plex_server_id, name=current.plex_server_name)
@@ -1329,6 +1331,7 @@ class PlexService:
         self._problem = None
         self._unreachable_at = None
         self._locations = None
+        self._listed = ()  # another server's
         self._notify()
         await self.check(again=True)
 
@@ -1338,6 +1341,12 @@ class PlexService:
         if not on:
             off.append(key)
         await self._settings.update(plex_sections_off=tuple(off))
+        self._notify()
+        await self.check(again=True)
+
+    async def count_all(self) -> None:
+        """Every library counted again, then check."""
+        await self._settings.update(plex_sections_off=())
         self._notify()
         await self.check(again=True)
 
@@ -1363,6 +1372,7 @@ class PlexService:
         self._problem = None
         self._unreachable_at = None
         self._locations = None
+        self._listed = ()
         log.info("Plex: disconnected, its lists forgotten")
         self._notify()
         self._changed()
@@ -1988,6 +1998,8 @@ class PlexService:
     async def _read(self, uri: str, token: str) -> PlexScan:
         off = set(self._settings.current.plex_sections_off)
         found, self._locations = await self._client.libraries(uri, token)
+        self._listed = tuple(found)
+        self._notify()  # the tick boxes don't wait for what is in them
         libraries = [library.model_copy(update={"on": library.key not in off}) for library in found]
         shows: list[PlexItemReply] = []
         episodes: list[PlexItemReply] = []

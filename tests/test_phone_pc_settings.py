@@ -276,6 +276,8 @@ class FakePhone:
         self.switched: list[bool] = []
         self.checks = 0
         self.unavailable: str | None = None
+        self.people = (SimpleNamespace(id=1), SimpleNamespace(id=2))
+        self.made_for: list[int | None] = []
 
     async def set_on(self, on: bool) -> None:
         self.switched.append(on)
@@ -284,9 +286,10 @@ class FakePhone:
     async def check_network(self) -> None:
         self.checks += 1
 
-    def new_pairing_payload(self) -> str:
+    def new_pairing_payload(self, profile_id: int | None = None) -> str:
         if self.unavailable is not None:
             raise PairingUnavailable(self.unavailable)
+        self.made_for.append(profile_id)
         return '{"v":1,"code":"secret"}'
 
 
@@ -338,6 +341,12 @@ class PhoneConnectionTests(ServiceCase):
         self.phone.unavailable = "Turn the phone connection on first."
         reply = await call(self.routes, "POST", "/v1/phone-connection/code")
         self.assertEqual((reply.status, reply.body["message"]), (409, "Turn the phone connection on first."))
+
+    async def test_a_code_for_a_person(self) -> None:
+        reply = await call(self.routes, "POST", "/v1/phone-connection/code", {"profile_id": 2})
+        self.assertEqual((reply.status, self.phone.made_for), (200, [2]))
+        reply = await call(self.routes, "POST", "/v1/phone-connection/code", {"profile_id": 9})
+        self.assertEqual((reply.status, self.phone.made_for), (400, [2]))
 
     async def test_the_log_never_gets_the_code(self) -> None:
         with self.assertLogs("app.services.phone.pc_settings", "INFO") as logs:

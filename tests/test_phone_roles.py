@@ -18,7 +18,6 @@ from app.services.profiles import ProfileService
 from app.ui.phone_settings import (
     CONNECT_TEXT,
     CONTENTS_TEXT,
-    MANAGER_TEXT,
     RENAME_TEXT,
     SAVE_NAME_TEXT,
 )
@@ -62,8 +61,10 @@ class PairingTests(ServiceCase):
         await super().asyncSetUp()
         await self.service.set_on(True)
 
-    async def pair_one(self, name: str = "Sam's phone") -> dict[str, Any]:
-        code = json.loads(self.service.new_pairing_payload())["code"]
+    async def pair_one(
+        self, name: str = "Sam's phone", person: int | None = None
+    ) -> dict[str, Any]:
+        code = json.loads(self.service.new_pairing_payload(person))["code"]
         status, body = await self.ask("POST", "/v1/pair", {"code": code, "name": name})
         self.assertEqual(status, 200)
         return body
@@ -73,15 +74,15 @@ class PairingTests(ServiceCase):
         self.assertIs(body["manager"], True)
         self.assertTrue(self.service.phones()[0].manager)
 
-    async def test_later_phones_pair_as_viewers(self) -> None:
+    async def test_a_phone_paired_for_a_viewer_is_no_manager(self) -> None:
         await self.pair_one()
-        body = await self.pair_one("Kim's phone")
+        body = await self.pair_one("Kim's phone", await self.viewer_person())
         self.assertIs(body["manager"], False)
         self.assertFalse(self.service.phones()[1].manager)
 
     async def test_the_phone_cant_choose_its_own_role(self) -> None:
         await self.pair_one()
-        payload = json.loads(self.service.new_pairing_payload())
+        payload = json.loads(self.service.new_pairing_payload(await self.viewer_person()))
         self.assertNotIn("manager", payload)
         _, body = await self.ask(
             "POST", "/v1/pair", {"code": payload["code"], "name": "Sam", "manager": True}
@@ -90,12 +91,12 @@ class PairingTests(ServiceCase):
 
     async def test_hello_says_the_role_and_a_change_counts_at_once(self) -> None:
         manager = await self.pair_one()
-        viewer = await self.pair_one("Kim's phone")
+        viewer = await self.pair_one("Kim's phone", await self.viewer_person())
         status, body = await self.ask("GET", "/v1/hello", token=viewer["token"])
         self.assertEqual((status, body["manager"]), (200, False))
         status, body = await self.ask("GET", "/v1/hello", token=manager["token"])
         self.assertEqual((status, body["manager"]), (200, True))
-        await self.service.change_phone(viewer["phone_id"], manager=True)
+        await self.service.change_phone(viewer["phone_id"], profile_id=1)
         _, body = await self.ask("GET", "/v1/hello", token=viewer["token"])
         self.assertIs(body["manager"], True)
 
@@ -119,9 +120,9 @@ class ForgeRouteTests(ServiceCase):
         await self.service.set_on(True)
 
     async def pair_as(self, manager: bool) -> str:
-        code = json.loads(self.service.new_pairing_payload())["code"]
+        person = None if manager else await self.viewer_person()
+        code = json.loads(self.service.new_pairing_payload(person))["code"]
         _, body = await self.ask("POST", "/v1/pair", {"code": code, "name": "Sam's phone"})
-        await self.service.change_phone(body["phone_id"], manager=manager)
         return cast(str, body["token"])
 
     async def test_a_viewer_gets_403_on_every_forge_route(self) -> None:
@@ -133,7 +134,7 @@ class ForgeRouteTests(ServiceCase):
                 body = {"path_key": "k", "tmdb_id": 1} if method == "POST" else None
                 status, reply = await self.ask(method, path, body, token=token)
                 self.assertEqual(status, 403)
-                self.assertEqual(reply["error"], "not_manager")
+                self.assertEqual(reply["error"], "not_allowed")
                 self.assertTrue(reply["message"])
         self.assertEqual(runtime.mock_calls, [])  # the Forge never heard of it
         self.assertEqual(profiles.mock_calls, [])
@@ -189,27 +190,6 @@ class PhoneListTests(PageCase):
         code = json.loads(self.service.new_pairing_payload())["code"]
         _, body = await self.ask("POST", "/v1/pair", {"code": code, "name": name})
         return cast(str, body["phone_id"])
-
-    async def test_there_is_no_tick_before_connecting(self) -> None:
-        _box, page = self.box()
-        self.assertNotIn(MANAGER_TEXT, self.shown(page))
-        self.assertIn(CONNECT_TEXT, self.shown_buttons(page))
-
-    async def test_each_phone_has_its_own_tick(self) -> None:
-        first = await self.pair_one()
-        second = await self.pair_one("Kim's phone")
-        box, _ = self.box()
-        self.assertEqual(box.manager_ticks[first].get(), 1)
-        self.assertEqual(box.manager_ticks[second].get(), 0)
-        self.assertEqual(str(box.manager_ticks[first].cget("text")), MANAGER_TEXT)
-        box.manager_ticks[second].toggle()
-        await box.settled()
-        await self.settle()
-        self.assertTrue(self.service.phones()[1].manager)
-        self.assertEqual(box.manager_ticks[second].get(), 1)  # the list was redrawn as it is
-        box.manager_ticks[first].toggle()
-        await box.settled()
-        self.assertFalse(self.service.phones()[0].manager)
 
     async def test_rename_in_place(self) -> None:
         id = await self.pair_one()

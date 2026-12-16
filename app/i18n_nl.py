@@ -1448,10 +1448,24 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
-    # What's new in 4.0.0 (app/whats_new.py)
-    "A new Windows app": "Een nieuwe Windows-app",
-    "AirGrabber has a new Windows app: quicker, with help setting it up and a short tour.":
-        'AirGrabber heeft een nieuwe Windows-app: sneller, met hulp bij het instellen en een korte rondleiding.',
+    # What's new in 4.1.0 (app/whats_new.py)
+    "A new menu": "Een nieuw menu",
+    "Calendar with your films, Series, Movies and Library, each a click away.":
+        "Kalender met je films, Series, Films en Bibliotheek, allemaal een klik weg.",
+    "Who may do what": "Wie wat mag",
+    "Give each person their own rights, and let some ask first before they download or follow.":
+        "Geef elke persoon eigen rechten, en laat sommigen eerst vragen voordat ze iets downloaden of volgen.",
+    "Follow your downloads": "Volg je downloads",
+    "See where each download is on its way to your library, and why one stands still.":
+        "Zie waar elke download op weg is naar je bibliotheek, en waarom er één stilstaat.",
+    "One bell shows what needs you and what happened in the last week.":
+        "Eén bel toont wat jou nodig heeft en wat er de afgelopen week gebeurde.",
+    "Search finds your library, films, series and people in one go.":
+        "Zoeken vindt je bibliotheek, films, series en personen in één keer.",
+    "The new Windows app is quicker, helps you set up, and a short tour shows you around.":
+        "De nieuwe Windows-app is sneller, helpt je bij het instellen en een korte rondleiding laat je alles zien.",
+    "Adding a .torrent to Download Station on an older NAS (DSM 6) works again.":
+        "Een .torrent toevoegen aan Download Station op een oudere NAS (DSM 6) werkt weer.",
     "Your shows, films, library and MediaForge are all in it, and you can cast to your TV.":
         'Je series, films, bibliotheek en MediaForge zitten er allemaal in, en je kunt naar je tv casten.',
     "Prefer the old window? Settings › Updates & backup takes you back, and back again.":
@@ -1821,6 +1835,30 @@ NL: dict[str, str] = {
         "Het achtergrondwerk van deze pc staat uit: de server doet het (Instellingen → Updates en back-up).",
     # app/ui/welcome_dialog.py (Backup)
     "Moving from another PC? Load a backup": "Kom je van een andere pc? Laad een back-up",
+    # "Ask first" and what each person may do (app/services/approvals.py, app/services/phone)
+    "Only a library manager can do this, so ask the person who set up AirGrabber to let you, under People.":
+        "Alleen een bibliotheekbeheerder kan dit, dus vraag degene die AirGrabber heeft ingesteld om je dit toe te staan, onder Personen.",
+    "You can't do this, so ask a library manager to change what you can do, under People.":
+        "Dit kun je niet, dus vraag een bibliotheekbeheerder om te wijzigen wat je mag, onder Personen.",
+    "What someone can do is set for each person now, so change it under People.":
+        "Wat iemand mag, stel je nu per persoon in, dus wijzig het onder Personen.",
+    "Someone must be able to change Settings, people and devices, so give that right to another person first.":
+        "Iemand moet Instellingen, personen en apparaten kunnen wijzigen, dus geef dat recht eerst aan iemand anders.",
+    "This is the last device that can change Settings, people and devices, so give that right to another connected person first.":
+        "Dit is het laatste apparaat dat Instellingen, personen en apparaten kan wijzigen, dus geef dat recht eerst aan een andere persoon met een verbonden apparaat.",
+    "A library manager has to approve this first: {label}.":
+        "Een bibliotheekbeheerder moet dit eerst goedkeuren: {label}.",
+    "Approved.": "Goedgekeurd.",
+    "That can't be done just now, so try again later.": "Dat kan nu niet, dus probeer het later opnieuw.",
+    "That request has been answered already.": "Dat verzoek is al beantwoord.",
+    "That request is being approved just now.": "Dat verzoek wordt net goedgekeurd.",
+    "Download new episodes of {title} by themselves": "Nieuwe afleveringen van {title} vanzelf downloaden",
+    "{new} instead of {old}": "{new} in plaats van {old}",
+    "Download {title} when it's out": "{title} downloaden zodra hij uit is",
+    "Missing episodes of {title}": "Ontbrekende afleveringen van {title}",
+    "Missing episodes of every show": "Ontbrekende afleveringen van alle series",
+    "{n} show to follow": "{n} serie om te volgen",
+    "{n} shows to follow": "{n} series om te volgen",
     # app/services/profiles.py, app/ui/people.py, app/ui/people_dialogs.py (people)
     "Type a name": "Typ een naam",
     "Use at most {count} characters": "Gebruik hoogstens {count} tekens",
@@ -1828,6 +1866,11 @@ NL: dict[str, str] = {
     "That person isn't there any more": "Die persoon is er niet meer",
     "The last person can't be removed": "De laatste persoon kan niet weg",
     "Me": "Ik",
+    "Someone": "Iemand",
+    "{person} asks to download {title}": "{person} vraagt om {title} te downloaden",
+    "{person} asks to follow {title}": "{person} vraagt om {title} te volgen",
+    "{person} has a request: {label}": "{person} heeft een verzoek: {label}",
+    "Answer it on a manager's device.": "Beantwoord het op het apparaat van een beheerder.",
     "＋ Add a person…": "＋ Persoon toevoegen…",
     "✎ Rename or change colour…": "✎ Naam of kleur wijzigen…",
     "🗑 Remove a person…": "🗑 Persoon verwijderen…",
@@ -2288,22 +2331,17 @@ NL: dict[str, str] = {
     "Phone": "Telefoon",
     "This PC": "Deze pc",
     # app/services/phone/manage.py
-    "This is the last library manager's device, so make another device a library manager first.":
-        "Dit is het laatste apparaat van een bibliotheekbeheerder, dus maak eerst een ander apparaat bibliotheekbeheerder.",
     "That device isn't connected to AirGrabber any more.":
         "Dat apparaat is niet meer met AirGrabber verbonden.",
     "Phone connection": "Telefoonverbinding",
     "Windows may ask whether “Python” may use your network: that's AirGrabber, so choose Allow.":
         "Windows vraagt misschien of “Python” je netwerk mag gebruiken: dat is AirGrabber, dus kies Toestaan.",
-    "Library manager": "Bibliotheekbeheerder",
     "AirGrabber's library is Plex now, so pull down to refresh.":
         "De bibliotheek van AirGrabber is nu Plex, dus trek omlaag om te vernieuwen.",
     "That isn't in your folders any more, so refresh the list.":
         "Dat staat niet meer in je mappen, dus ververs de lijst.",
     "AirGrabber isn't connected to Plex, so connect Plex in AirGrabber on your PC.":
         "AirGrabber is niet met Plex verbonden, dus koppel Plex in AirGrabber op je pc.",
-    "Only a library manager's phone can do this, so ask the person who set up AirGrabber to make this phone a library manager in AirGrabber's Settings.":
-        "Alleen de telefoon van een bibliotheekbeheerder kan dit, dus vraag degene die AirGrabber heeft ingesteld om van deze telefoon een bibliotheekbeheerder te maken in de instellingen van AirGrabber.",
     "Connect a phone": "Telefoon verbinden",
     "On {phone}": "Op {phone}",
     "Last heard from this phone: {when}.": "Laatst gehoord van deze telefoon: {when}.",
@@ -2802,8 +2840,10 @@ NL: dict[str, str] = {
         "Dat is geen volledig adres zoals http://192.168.1.10:8080, dus controleer het.",
     "This AirGrabber can't download that way, so choose another one.":
         "Deze AirGrabber kan niet op die manier downloaden, dus kies een andere.",
-    "AirGrabber set this qBittorrent up itself, so change it on the PC.":
-        "AirGrabber heeft deze qBittorrent zelf ingesteld, dus wijzig hem op de pc.",
+    "AirGrabber set this qBittorrent up itself and looks after its settings. To use another one, "
+    "choose another program or address.":
+        "AirGrabber heeft deze qBittorrent zelf ingesteld en beheert de instellingen ervan. Wil "
+        "je een andere gebruiken, kies dan een ander programma of adres.",
     # Stage 4: playing through the server (app/services/phone/play.py).
     "AirGrabber can't find that video any more, so choose another one.":
         "AirGrabber kan die video niet meer vinden, dus kies een andere.",
@@ -2991,4 +3031,29 @@ NL: dict[str, str] = {
     "Soap": "Soap",
     "Talk": "Praatprogramma",
     "War & Politics": "Oorlog en politiek",
+    # The download journey (app/services/journey.py).
+    "No good release was found.": "Geen goede release gevonden.",
+    "The torrent program reports a problem.": "Het torrentprogramma meldt een probleem.",
+    "The download is paused.": "De download is gepauzeerd.",
+    "The torrent program never picked it up.": "Het torrentprogramma heeft hem nooit opgepakt.",
+    "It held a program · trying another.": "Er zat een programma in · een andere wordt geprobeerd.",
+    "It held a program and was removed.": "Er zat een programma in en hij is verwijderd.",
+    "Automatic downloads are paused.": "Automatisch downloaden staat op pauze.",
+    "No good release yet.": "Nog geen goede release.",
+    "MediaForge isn't sure what this is.": "MediaForge weet niet zeker wat dit is.",
+    "Sort it out in MediaForge.": "Los dit op in MediaForge.",
+    "{names} didn't answer": "{names} gaf geen antwoord",
+    "This AirGrabber has no phone app to hand out just now, so try again later.":
+        "Deze AirGrabber heeft nu geen telefoonapp om door te geven, probeer het later opnieuw.",
+    "It stopped · trying another.": "Gestopt · een andere wordt geprobeerd.",
+    "It stopped, and no other release was found.":
+        "Gestopt, en er is geen andere release gevonden.",
+    "This is the test copy; it doesn't update itself.":
+        "Dit is de testkopie; die werkt zichzelf niet bij.",
+    "This is the test copy: starting with Windows is left to your normal AirGrabber.":
+        "Dit is de testkopie: opstarten met Windows is aan je gewone AirGrabber.",
+    "This is the test copy: it leaves qBittorrent's settings alone.":
+        "Dit is de testkopie: die blijft van de instellingen van qBittorrent af.",
+    "TMDB can't be reached just now, so only your library is shown.":
+        "TMDB is even niet bereikbaar, dus je ziet alleen je bibliotheek.",
 }

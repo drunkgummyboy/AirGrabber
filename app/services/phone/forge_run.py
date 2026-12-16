@@ -21,7 +21,12 @@ import time
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from app.services.phone.server import Handler, Reply, Request, manager_only
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    forge_only,
+)
 
 if TYPE_CHECKING:
     from app.forge.core.run_progress import RunState
@@ -90,8 +95,8 @@ class PhoneForgeRun:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("GET", "/v1/forge/run"): manager_only(self._read),
-            ("POST", "/v1/forge/run/cancel"): manager_only(self._cancel),
+            ("GET", "/v1/forge/run"): forge_only(self._read),
+            ("POST", "/v1/forge/run/cancel"): forge_only(self._cancel),
         }
 
     def _state(self) -> RunState | None:

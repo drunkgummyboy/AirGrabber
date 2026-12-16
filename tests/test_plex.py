@@ -736,6 +736,53 @@ class CheckTests(PlexTestCase):
         _, films = await self.db.plex.contents()
         self.assertEqual(len(films), 3)
 
+    async def test_the_libraries_are_listed_before_their_contents_are_read(self) -> None:
+        await self.settings.update(plex_sections_off=("2",))
+        gate = asyncio.Event()
+
+        async def slow(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/all"):
+                await gate.wait()
+            return self.fake(request)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(slow)) as http:
+            plex = PlexService(
+                PlexClient(http, client_id=lambda: CLIENT_ID), self.db.plex, self.settings,
+                clock=self.clock, sleep=self.clock.sleep,
+            )
+            told = 0
+
+            def heard() -> None:
+                nonlocal told
+                told += 1
+
+            plex.subscribe(heard)
+            check = asyncio.create_task(plex.check())
+            for _ in range(500):
+                if (await plex.status()).libraries:
+                    break
+                await asyncio.sleep(0.01)
+            status = await plex.status()
+            self.assertTrue(status.checking)
+            self.assertGreaterEqual(told, 2)  # the start of the check, then the list
+            self.assertEqual(
+                {lib.key: lib.on for lib in status.libraries}, {"1": True, "2": False, "3": True}
+            )
+            gate.set()
+            await check
+            self.assertEqual(len((await plex.status()).libraries), 3)
+            with self.assertLogs("app.services.plex", logging.INFO):
+                await plex.disconnect()
+            self.assertEqual((await plex.status()).libraries, ())
+
+    async def test_every_library_counted_again(self) -> None:
+        await self.plex.check()
+        await self.plex.set_library("2", False)
+        await self.plex.count_all()
+        self.assertEqual(self.settings.current.plex_sections_off, ())
+        _, films = await self.db.plex.contents()
+        self.assertEqual(len(films), 3)
+
     async def test_unreachable_keeps_the_last_list(self) -> None:
         await self.plex.check()
         before = await self.db.plex.contents()

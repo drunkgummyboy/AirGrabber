@@ -3,7 +3,10 @@ Downloads folder where Windows has it, and qBittorrent's default save folder fol
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from app import windows_user
@@ -33,3 +36,21 @@ class DownloadsFolderTests(unittest.TestCase):
         # A save folder in qBittorrent's own settings still wins.
         text = "[BitTorrent]\nSession\\DefaultSavePath=F:/Torrents\n"
         self.assertEqual(qbittorrent_setup.save_path(text), r"F:\Torrents")
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows' own call")
+class SharedFunctionTests(unittest.TestCase):
+    def test_lookups_at_the_same_moment_dont_trip_over_each_other(self) -> None:
+        # ctypes.windll.shell32 is one object for the whole program: each lookup set argtypes on
+        # it with its own GUID type, so a second one at the same time (the settings overview asks
+        # on a worker thread) made the first raise ArgumentError (2026-12-13).
+        spec = importlib.util.spec_from_file_location("windows_user_copy", windows_user.__file__)
+        assert spec is not None and spec.loader is not None
+        copy = importlib.util.module_from_spec(spec)  # tests/__init__.py fakes the real one
+        spec.loader.exec_module(copy)
+        setattr(copy, "_DOWNLOADS_ID", (0, 0, 0, (0,) * 8))  # no such folder: reads nothing of this PC's
+        self.addCleanup(sys.setswitchinterval, sys.getswitchinterval())
+        sys.setswitchinterval(1e-6)  # hand the threads over as often as Python can
+        with ThreadPoolExecutor(8) as pool:
+            found = list(pool.map(lambda _: copy._known_downloads(), range(4000)))
+        self.assertEqual(set(found), {None})

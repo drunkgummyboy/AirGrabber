@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
 
+from app.config import AppPaths
 from app.models import (
     DownloadEntry,
     DownloadRecord,
@@ -14,7 +19,9 @@ from app.models import (
     RemoteTask,
     Settings,
 )
-from app.services.stuck_downloads import MAX_SWAPS, StuckWatch, avoided
+from app.services import Services
+from app.services.journey import Journey
+from app.services.stuck_downloads import MAX_SWAPS, STILL_AFTER, Outlook, StuckWatch, avoided
 
 START = datetime(2026, 11, 8, 12, tzinfo=UTC)
 
@@ -106,6 +113,96 @@ class StuckWatchTests(unittest.TestCase):
         self.assertEqual(swapped, MAX_SWAPS)
         other = entry(99, 0.0, added=added, episode=2)
         self.assertEqual(len(self.watch.stuck(overview(other), 6)), 1)
+
+
+class OutlookTests(unittest.TestCase):
+    """What the download journey shows of a download that stopped moving."""
+
+    def setUp(self) -> None:
+        self.now = START
+        self.watch = StuckWatch(now=lambda: self.now)
+
+    def seen(self, one: DownloadEntry, *, after: timedelta = timedelta(), hours: int = 6,
+             synced: bool = True) -> Outlook:
+        self.now += after
+        self.watch.stuck(overview(one, synced=synced), hours)
+        return self.watch.outlook(one, hours, synced=synced)
+
+    def test_a_download_that_moves_says_nothing(self) -> None:
+        self.assertEqual(self.seen(entry(1, 0.10)), Outlook())
+        self.assertEqual(self.seen(entry(1, 0.20), after=timedelta(hours=1)), Outlook())
+
+    def test_still_for_a_while_says_since_when_and_when_it_is_swapped(self) -> None:
+        self.seen(entry(1, 0.40))
+        # One slow minute isn't standing still yet.
+        self.assertEqual(self.seen(entry(1, 0.4005), after=timedelta(minutes=1)), Outlook())
+        self.assertEqual(
+            self.seen(entry(1, 0.4005), after=STILL_AFTER),
+            Outlook(still_since=START, swap_at=START + timedelta(hours=6)),
+        )
+
+    def test_nothing_yet_counts_from_when_the_program_got_it(self) -> None:
+        added = START - timedelta(hours=2)
+        self.assertEqual(
+            self.seen(entry(1, 0.0, added=added)),
+            Outlook(still_since=added, swap_at=added + timedelta(hours=6)),
+        )
+
+    def test_why_it_will_never_be_swapped(self) -> None:
+        added = START - timedelta(hours=2)
+        still = entry(1, 0.0, added=added)
+        self.assertEqual(
+            self.seen(still, hours=0), Outlook(still_since=added, swap_never="swaps_off")
+        )
+        self.assertEqual(
+            self.seen(still, synced=False), Outlook(still_since=added, swap_never="program_unread")
+        )
+        paused = entry(2, 0.0, added=added, state=DownloadState.STOPPED)
+        self.assertEqual(self.seen(paused), Outlook(swap_never="paused"))
+        queued = entry(3, 0.0, added=added, state=DownloadState.WAITING)
+        self.assertEqual(self.seen(queued), Outlook())
+
+    def test_tried_often_enough(self) -> None:
+        added = START - timedelta(hours=7)
+        for grab_id in range(1, MAX_SWAPS + 1):
+            self.seen(entry(grab_id, 0.0, added=added))
+        self.assertEqual(
+            self.seen(entry(50, 0.0, added=added)),
+            Outlook(still_since=added, swap_never="tried_enough"),
+        )
+
+    def test_a_swap_is_remembered_until_its_new_release_shows(self) -> None:
+        old = entry(1, 0.0, added=START - timedelta(hours=7))
+        self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 0)
+        [due] = self.watch.stuck(overview(old), 6)
+        [waiting] = self.watch.unreplaced()
+        self.assertEqual((waiting.entry, waiting.at, waiting.removed), (old, START, False))
+        self.watch.removed(due)
+        self.assertTrue(self.watch.unreplaced()[0].removed)
+        self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 1)
+        self.watch.stuck(overview(old), 6)  # still listed for a moment: not the new release
+        self.assertEqual(len(self.watch.unreplaced()), 1)
+        self.watch.stuck(overview(entry(2, 0.1)), 6)
+        self.assertEqual(self.watch.unreplaced(), ())
+        self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 1)
+
+    def test_a_swap_that_did_not_happen_is_not_counted(self) -> None:
+        [due] = self.watch.stuck(overview(entry(1, 0.0, added=START - timedelta(hours=7))), 6)
+        self.watch.kept(due)
+        self.assertEqual(self.watch.unreplaced(), ())
+        self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 0)
+
+
+class SharedWatchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_the_journey_reads_the_watch_the_swappers_feed(self) -> None:
+        asyncio.get_running_loop().slow_callback_duration = 1.0  # httpx loads its CA bundle
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            services = await Services.create(AppPaths(Path(folder)))
+            try:
+                journey = cast(Journey, services.ready_watch._journey)
+                self.assertIs(journey._stuck, services.stuck_watch)
+            finally:
+                await services.aclose()
 
 
 class AvoidedTests(unittest.TestCase):

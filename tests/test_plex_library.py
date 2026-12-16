@@ -219,7 +219,9 @@ class StoredTests(PlexTestCase):
         with mock.patch.object(self.plex, "check", mock.AsyncMock()) as check:
             self.assertTrue(await service.follow(unknown, profile_id=1))
         check.assert_awaited_once()
-        library.import_shows.assert_awaited_once_with([follow_line(unknown)], profile_id=1)
+        library.import_shows.assert_awaited_once_with(
+            [follow_line(unknown)], profile_id=1, auto_download=None
+        )
 
 
 class NoPlexTests(PlexTestCase):

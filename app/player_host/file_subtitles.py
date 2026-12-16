@@ -25,6 +25,7 @@ from typing import Any, Protocol
 
 import httpx
 
+from app import identity
 from app.player_host.client import (
     ANSWER_TIMEOUT_S,
     FoundSubtitle,
@@ -33,7 +34,7 @@ from app.player_host.client import (
     pinned_context,
 )
 
-THIS_PC_FILE = Path("AirGrabber") / "this-pc.json"  # under %LOCALAPPDATA%
+THIS_PC_FILE = Path(identity.NAMES.folder) / "this-pc.json"  # under %LOCALAPPDATA%
 ROUTE = "/v1/play/file/subtitles"
 SECRET_HEADER = "X-AirGrabber-File-Secret"
 

@@ -40,6 +40,7 @@ TASK_NAMES = (
     "media-tools",
     "prowlarr",
     "desktop-app",
+    "phone-app",
     "report-drop",
     "health",
 )
@@ -80,6 +81,9 @@ def background_work(
         # The desktop app (stage 5): the version this release names, fetched and put in place
         # while it is closed; its Restart; nothing until a release names one, nothing off Windows.
         ("desktop-app", services.desktop_app.run()),
+        # The phone app this release names, fetched so the phones can get it from this PC;
+        # nothing until a release names one, nothing in the test copy.
+        ("phone-app", services.phone_app.run()),
         # Reports sent to the developer, picked up on the developer's PC only (its private key
         # in the data folder); nothing anywhere else.
         ("report-drop", services.report_drop.run()),

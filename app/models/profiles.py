@@ -11,6 +11,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
 
+from app.models.rights import Rights
 from app.models.types import UtcDatetime
 
 FIRST_PROFILE_ID = 1  # the person the database's upgrade to v8 made; everything before is theirs
@@ -37,3 +38,5 @@ class Profile(BaseModel):
     name: str | None = None
     colour: ProfileColour = ProfileColour.BLUE
     created_at: UtcDatetime
+    # What they may do (rights.py). None: not decided yet (ProfileService.load decides).
+    rights: Rights | None = None

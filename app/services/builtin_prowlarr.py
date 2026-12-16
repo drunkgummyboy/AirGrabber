@@ -575,7 +575,11 @@ def _socket_held_by(net_tcp: str, inodes: set[str], port: int) -> bool:
 
 def _linux_owns(pid: int, port: int) -> bool:
     inodes: set[str] = set()
-    for entry in os.listdir(f"/proc/{pid}/fd"):
+    try:
+        entries = os.listdir(f"/proc/{pid}/fd")
+    except FileNotFoundError:  # no such process: it holds nothing (Windows' table says the same)
+        entries = []  # without /proc altogether, reading its table below fails: "couldn't say"
+    for entry in entries:
         with contextlib.suppress(OSError):  # a file that closed meanwhile
             target = os.readlink(f"/proc/{pid}/fd/{entry}")
             if target.startswith("socket:["):

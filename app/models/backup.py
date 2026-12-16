@@ -56,6 +56,7 @@ class BackupProfile(BackupModel):
     name: str | None = None
     colour: str = "blue"
     created_at: UtcDatetime | None = None
+    rights: dict[str, Any] | None = None  # app.models.Rights; None: a backup from before them
 
 
 class BackupShow(BackupModel):

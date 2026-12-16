@@ -43,14 +43,18 @@ from typing import Any
 from app.i18n import N_, t
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
+from app.services.approvals import Ask, Subject
 from app.services.folder_library.playing import film_item, is_folder_video
+from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone
 from app.services.phone.server import (
     Handler,
     Reply,
     Request,
+    auto_download_for,
     bad_request,
     error_reply,
+    follow_only,
     manager_only,
 )
 from app.services.plex import PlexError, poster_url
@@ -196,7 +200,7 @@ class PhoneLibraryPage:
         return {
             ("GET", "/v1/library-page"): self._page,
             ("GET", "/v1/library-page/continue"): self._continue,
-            ("POST", "/v1/library-page/follow"): self._follow,
+            ("POST", "/v1/library-page/follow"): follow_only(self._follow),
             ("POST", "/v1/library-page/continue/watched"): self._continue_watched,
             ("POST", "/v1/library-page/continue/remove"): self._continue_removed,
             ("POST", "/v1/library-page/fix-match"): manager_only(self._fix_match),
@@ -340,7 +344,8 @@ class PhoneLibraryPage:
             return error_reply(502, "failed", t(PLEX_SILENT_TEXT))
         return Reply(204, {})
 
-    async def _follow(self, request: Request) -> Reply:
+    async def _show_card(self, request: Request) -> LibraryShow | Reply:
+        """The show card `shelf` and `key` mean on the person's Library page."""
         problem = person_gone(request.phone, self._profiles)
         if problem is not None:
             return problem
@@ -353,9 +358,32 @@ class PhoneLibraryPage:
         contents = await self._library.contents(
             profile_id=person, shelf=shelf, one_list=request.phone.one_list
         )
-        card = next((one for one in contents.shows if one.title.key == key), None)
-        if card is None:
+        found = next((one for one in contents.shows if one.title.key == key), None)
+        if found is None:
             return error_reply(404, "no_longer_there", t(GONE_TEXT))
-        following = card.following or await self._library.follow(card.title, profile_id=person)
+        return found
+
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {("POST", "/v1/library-page/follow"): AskRule("follow", self._ask_follow)}
+
+    async def _ask_follow(self, request: Request) -> Ask | Reply | None:
+        card = await self._show_card(request)
+        if isinstance(card, Reply):
+            return card
+        if card.following:
+            return None
+        key = card.title.key
+        subject = Subject(media="tv", key=key, show_id=card.title.show_id)
+        return Ask(f"follow:card:{key}", "follow", card.title.title, subject)
+
+    async def _follow(self, request: Request) -> Reply:
+        card = await self._show_card(request)
+        if isinstance(card, Reply):
+            return card
+        assert request.phone is not None
+        person = request.phone.profile_id
+        following = card.following or await self._library.follow(
+            card.title, profile_id=person, auto_download=auto_download_for(request)
+        )
         log.info("Library page: a show %s", "followed" if following else "not followed")
         return Reply(200, {"following": following})

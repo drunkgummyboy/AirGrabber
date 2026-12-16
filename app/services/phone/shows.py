@@ -59,18 +59,24 @@ from app.models import (
     MediaType,
     Show,
 )
+from app.services.approvals import Ask, Subject
 from app.services.download_queue import DownloadQueue, QueuedDownload
 from app.services.library import LibraryService, next_episode
 from app.services.missing import MAX_PER_RUN
+from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.missing_runs import DONE_S, MissingRuns
+from app.models.rights import Allow
 from app.services.phone.server import (
     Handler,
     Reply,
     Request,
     bad_request,
+    download_only,
     error_reply,
-    manager_only,
+    may_download,
+    may_unfollow,
+    not_allowed,
 )
 from app.services.phone.service import NO_LIBRARY_TEXT
 from app.services.profiles import ProfileService
@@ -208,16 +214,16 @@ class PhoneShows:
         """The routes that answer with a library or without one."""
         return {
             ("GET", "/v1/shows"): self._list,
-            ("PATCH", "/v1/shows/{id}"): manager_only(self._switch),
-            ("DELETE", "/v1/shows/{id}"): manager_only(self._unfollow),
-            ("POST", "/v1/shows/{id}/undo"): manager_only(self._undo),
+            ("PATCH", "/v1/shows/{id}"): self._switch,
+            ("DELETE", "/v1/shows/{id}"): may_unfollow(self._unfollow),
+            ("POST", "/v1/shows/{id}/undo"): may_unfollow(self._undo),
             ("GET", "/v1/shows/missing-runs"): self._missing_run_list,
-            ("DELETE", "/v1/shows/{id}/missing"): self._stop_missing,
+            ("DELETE", "/v1/shows/{id}/missing"): may_download(self._stop_missing),
         }
 
     def missing_routes(self) -> dict[tuple[str, str], Handler]:
         """The route that needs a library (`_needs_library` guards it in the app)."""
-        return {("POST", "/v1/shows/{id}/missing"): self._download_missing}
+        return {("POST", "/v1/shows/{id}/missing"): download_only(self._download_missing)}
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {**self.library_free_routes(), **self.missing_routes()}
@@ -284,6 +290,46 @@ class PhoneShows:
         log.info("Phone shows: %d shows listed", len(items))
         return Reply(200, {"shows": items})
 
+    # -- ask first (asking.py) ------------------------------------------------------------------
+
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {
+            ("PATCH", "/v1/shows/{id}"): AskRule("download", self._ask_switch),
+            ("POST", "/v1/shows/{id}/missing"): AskRule("download", self._ask_missing),
+        }
+
+    async def _ask_switch(self, request: Request) -> Ask | Reply | None:
+        """Turning a followed show's automatic downloads on is asked for, once."""
+        found = await self._one(request)
+        if isinstance(found, Reply):
+            return found
+        _, tmdb_id, entry = found
+        on = request.body.get("auto_download")
+        if set(request.body) != {"auto_download"} or not isinstance(on, bool):
+            return bad_request()
+        if request.allowed.follow is Allow.NO:
+            return not_allowed()
+        if entry is None:
+            return _not_following()
+        if not on or entry.auto_download:
+            return None
+        label = t("Download new episodes of {title} by themselves", title=entry.show.name)
+        subject = Subject(media="tv", tmdb_id=tmdb_id, show_id=entry.show.id)
+        return Ask(f"switch:tv:{tmdb_id}", "auto_download", label, subject)
+
+    async def _ask_missing(self, request: Request) -> Ask | Reply:
+        found = await self._one(request)
+        if isinstance(found, Reply):
+            return found
+        _, tmdb_id, entry = found
+        if not self._library.has_library:
+            return error_reply(409, "no_library", t(NO_LIBRARY_TEXT))
+        if entry is None:
+            return _not_following()
+        label = t("Missing episodes of {title}", title=entry.show.name)
+        subject = Subject(media="tv", tmdb_id=tmdb_id, show_id=entry.show.id)
+        return Ask(f"missing:{tmdb_id}", "missing", label, subject)
+
     async def _switch(self, request: Request) -> Reply:
         found = await self._one(request)
         if isinstance(found, Reply):
@@ -292,6 +338,11 @@ class PhoneShows:
         on = request.body.get("auto_download")
         if set(request.body) != {"auto_download"} or not isinstance(on, bool):
             return bad_request()
+        # A followed show's switch: someone who can't follow has none of these, and turning
+        # it on goes by the Download right.
+        rights = request.allowed
+        if rights.follow is Allow.NO or (on and rights.download is not Allow.YES):
+            return not_allowed()
         if entry is None:
             return _not_following()
         await self._library.set_auto_download(entry.show.id, on, profile_id=person)

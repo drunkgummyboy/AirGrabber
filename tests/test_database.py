@@ -124,14 +124,14 @@ class FolderTablesMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.dir = Path(tmp.name)
 
     async def test_v13_adds_tables_only(self) -> None:
-        self.assertEqual(len(MIGRATIONS), 13)
         self.assertEqual(MIGRATIONS[12], FOLDER_TABLES_MIGRATION)
         self.assertNotIn("ALTER", FOLDER_TABLES_MIGRATION.upper())
         self.assertNotIn("DROP", FOLDER_TABLES_MIGRATION.upper())
         path = self.dir / "v12.db"
         make_version(path, 12)
         before = schema(path)
-        db = await Database.open(path)
+        with mock.patch.object(database, "MIGRATIONS", MIGRATIONS[:13]):  # v13 by itself
+            db = await Database.open(path)
         self.addAsyncCleanup(db.close)
         version = await db.fetch_one("PRAGMA user_version")
         assert version is not None

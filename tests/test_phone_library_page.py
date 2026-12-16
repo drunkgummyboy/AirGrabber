@@ -88,7 +88,9 @@ class FakeLibrary:
         return [PlexContinue(title=SEVERANCE, video=video),
                 PlexContinue(title=DUNE, video=PlexVideo(key="20", file="", view_offset_ms=0, duration_ms=0))]
 
-    async def follow(self, title: PlexTitle, *, profile_id: int) -> bool:
+    async def follow(
+        self, title: PlexTitle, *, profile_id: int, auto_download: bool | None = None
+    ) -> bool:
         self.followed.append(title.key)
         return True
 

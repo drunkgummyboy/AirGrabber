@@ -426,8 +426,11 @@ class PhonePhoneConnection:
     async def _code(self, request: Request) -> Reply:
         from app.services.phone.service import PairingUnavailable
 
+        person = request.body.get("profile_id")
+        if person is not None and person not in [one.id for one in self._phone().people]:
+            return bad_request()
         try:
-            payload = self._phone().new_pairing_payload()
+            payload = self._phone().new_pairing_payload(person)
         except PairingUnavailable as exc:
             return error_reply(409, "failed", str(exc))
         log.info("A device asked for a new pairing code")

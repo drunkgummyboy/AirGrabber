@@ -22,17 +22,31 @@ from collections.abc import Awaitable, Callable
 from datetime import date, datetime
 from typing import Any
 
+from app.i18n import N_, t
 from app.models import WatchlistEntry
 from app.models.plex import PlexFilms
 from app.models.domain import TMDB_IMAGE_BASE
+from app.services.approvals import Ask, Subject
+from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone
 from app.services.phone.find import PhoneFind, search_again
-from app.services.phone.server import Handler, Reply, Request, bad_request
+from app.models.rights import Allow
+from app.services.phone.server import (
+    Handler,
+    Reply,
+    Request,
+    auto_download_for,
+    bad_request,
+    error_reply,
+    not_allowed,
+)
 from app.services.profiles import ProfileService
 from app.services.watchlist import WatchlistService, available_on
 from app.services.watchlist_words import downloaded_line, watch_status
 
 log = logging.getLogger(__name__)
+
+GONE_TEXT = N_("That isn't on your list any more, so refresh the list.")
 
 POSTER_SIZE = "w342"
 
@@ -68,7 +82,7 @@ def card_words(
     }
 
 
-def _entry(entry: WatchlistEntry, today: date) -> dict[str, Any]:
+def entry_fields(entry: WatchlistEntry, today: date) -> dict[str, Any]:
     movie = entry.movie
     out_on = available_on(entry)
     return {
@@ -128,7 +142,7 @@ class PhoneWatchlist:
             {
                 "films": [
                     {
-                        **_entry(entry, today),
+                        **entry_fields(entry, today),
                         **card_words(entry, today, now, library=library, films=films),
                     }
                     for entry in entries
@@ -166,9 +180,35 @@ class PhoneWatchlist:
         found = await self._find.film(movie_id)
         if found is None:
             return search_again()
-        await self._watchlist.add(found.movie, profile_id=person)
+        await self._watchlist.add(
+            found.movie, profile_id=person, auto_download=auto_download_for(request)
+        )
         log.info("A device added a film to its person's watchlist")
         return await self._page(person)
+
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {("PATCH", "/v1/watchlist/{id}"): AskRule("download", self._ask_switch)}
+
+    async def _ask_switch(self, request: Request) -> Ask | Reply | None:
+        """Turning "Download when it's out" on is asked for, once."""
+        person = self._person(request)
+        if isinstance(person, Reply):
+            return person
+        movie_id = self._id(request.query.get("id"))
+        on = request.body.get("auto_download")
+        if movie_id is None or not isinstance(on, bool):
+            return bad_request()
+        if not on:
+            return None
+        entries = await self._watchlist.by_release_of(person)
+        entry = next((one for one in entries if one.movie_id == movie_id), None)
+        if entry is None:
+            return error_reply(410, "no_longer_there", t(GONE_TEXT))
+        if entry.auto_download:
+            return None
+        label = t("Download {title} when it's out", title=entry.movie.title)
+        subject = Subject(media="movie", tmdb_id=movie_id)
+        return Ask(f"switch:movie:{movie_id}", "auto_download", label, subject)
 
     async def _switch(self, request: Request) -> Reply:
         person = self._person(request)
@@ -178,6 +218,8 @@ class PhoneWatchlist:
         on = request.body.get("auto_download")
         if movie_id is None or not isinstance(on, bool):
             return bad_request()
+        if on and request.allowed.download is not Allow.YES:
+            return not_allowed()  # "Download when it's out" goes by the Download right
         await self._watchlist.set_auto_download(movie_id, on, profile_id=person)
         return await self._page(person)
 

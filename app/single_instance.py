@@ -38,12 +38,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from app import identity
+
 log = logging.getLogger(__name__)
 
-MUTEX_NAME = "Local\\AirGrabber"
-SHOW_EVENT_NAME = "Local\\AirGrabber-show"
-SHOWN_EVENT_NAME = "Local\\AirGrabber-shown"
-FORGE_EVENT_NAME = "Local\\AirGrabber-forge"
+MUTEX_NAME = f"Local\\{identity.NAMES.folder}"  # the test copy's own (app/identity.py)
+SHOW_EVENT_NAME = f"{MUTEX_NAME}-show"
+SHOWN_EVENT_NAME = f"{MUTEX_NAME}-shown"
+FORGE_EVENT_NAME = f"{MUTEX_NAME}-forge"
 
 HANDOVER_FOLDER = "handover"  # inside the data folder
 REQUEST_MAX_AGE_S = 120.0  # older requests are dropped: nothing pops up long after the right-click

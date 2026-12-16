@@ -14,6 +14,8 @@ import httpx
 
 from app.i18n import t
 from app.models import (
+    MANAGER,
+    Allow,
     DiscoverShow,
     DownloadRecord,
     DownloadState,
@@ -771,6 +773,18 @@ class FollowTests(FindCase):
         self.shows_found(tmdb_show())
         await self.found()
 
+    async def test_a_follow_by_who_may_not_download_starts_with_downloads_off(self) -> None:
+        await self.settings.update(auto_download_new_shows=True)
+        rights = MANAGER.model_copy(update={"download": Allow.ASK})
+        request = Request(
+            "POST", "/v1/follow", {}, {"id": TMDB_SEVERANCE}, self.phone, rights=rights
+        )
+        reply = await self.find.routes()[("POST", "/v1/follow")](request)
+        self.assertEqual(reply.status, 200, reply.body)
+        followed = await self.library.tracked(profile_id=self.person)
+        [entry] = [one for one in followed if one.show.id == TVMAZE_SEVERANCE]
+        self.assertFalse(entry.auto_download)
+
     async def test_following_a_found_series(self) -> None:
         reply = await self.follow_it({"id": TMDB_SEVERANCE})
         self.assertEqual(reply.status, 200, reply.body)
@@ -806,7 +820,7 @@ class FollowTests(FindCase):
         other = await self.profiles.add("Sam", self.profiles.current.colour)
         viewer = self.phone_of(other.id).model_copy(update={"manager": False})
         reply = await self.follow_it({"id": TMDB_SEVERANCE}, viewer)
-        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
         self.assertNotIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=other.id))
         self.assertNotIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=self.person))
 
@@ -922,7 +936,7 @@ class FixMatchTests(FindCase):
         await self.follow_it({"id": TMDB_SEVERANCE})
         viewer = self.phone.model_copy(update={"manager": False})
         reply = await self.fix(TMDB_SEVERANCE, None, viewer)
-        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
         self.assertEqual(await self.followed(), {TVMAZE_SEVERANCE})
 
     async def test_a_found_show_not_followed_just_follows_the_right_one(self) -> None:

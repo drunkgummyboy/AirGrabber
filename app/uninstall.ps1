@@ -240,6 +240,11 @@ function Uninstall-AirGrabber {
         $null = Show-Dialog "This does not look like an AirGrabber installation, so nothing was removed:`n$installDir" 'OK' 'Warning'
         return
     }
+    if (Test-Path -LiteralPath (Join-Path $installDir 'nightwatch.edition')) {
+        # The owner's test copy (app/identity.py): its shortcuts and data are not the real one's.
+        $null = Show-Dialog "This is the AirGrabber test copy, so nothing was removed. Delete its folder yourself:`n$installDir" 'OK' 'Warning'
+        return
+    }
     if (Test-Path -LiteralPath (Join-Path $installDir 'tests')) {
         $null = Show-Dialog "This is a development copy of AirGrabber, so nothing was removed:`n$installDir" 'OK' 'Warning'
         return

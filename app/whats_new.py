@@ -20,7 +20,13 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.1.0": (
+        N_("One bell shows what needs you and what happened in the last week."),
+        N_("Search finds your library, films, series and people in one go."),
+        N_("Adding a .torrent to Download Station on an older NAS (DSM 6) works again."),
+    ),
     "4.0.0": (
+        N_("The new Windows app is quicker, helps you set up, and a short tour shows you around."),
         N_("Your shows, films, library and MediaForge are all in it, and you can cast to your TV."),
         N_("Prefer the old window? Settings › Updates & backup takes you back, and back again."),
     ),
@@ -376,11 +382,21 @@ class Feature(NamedTuple):
 
 # Version -> its big features, at most 3.
 FEATURES: dict[str, tuple[Feature, ...]] = {
-    "4.0.0": (
+    "4.1.0": (
         Feature(
-            N_("A new Windows app"),
-            N_("AirGrabber has a new Windows app: quicker, with help setting it up and a short tour."),
-            "new_app.png",
+            N_("A new menu"),
+            N_("Calendar with your films, Series, Movies and Library, each a click away."),
+            "new_menu.png",
+        ),
+        Feature(
+            N_("Who may do what"),
+            N_("Give each person their own rights, and let some ask first before they download or follow."),
+            "rights.png",
+        ),
+        Feature(
+            N_("Follow your downloads"),
+            N_("See where each download is on its way to your library, and why one stands still."),
+            "journey.png",
         ),
     ),
 }

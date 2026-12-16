@@ -139,6 +139,14 @@ class FakePlex:
         self._notify()
         await self.check(again=True)
 
+    async def count_all(self) -> None:
+        self.calls.append(("all", None))
+        self.libraries = tuple(
+            library.model_copy(update={"on": True}) for library in self.libraries
+        )
+        self._notify()
+        await self.check(again=True)
+
     async def disconnect(self) -> None:
         self.calls.append(("disconnect", None))
         self.connected = False
@@ -152,8 +160,10 @@ class PageCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
         self.plex = FakePlex()
         self.notices = Notices()
+        self.welcoming = False
         self.page = PhonePlex(
-            self.plex, changed=self.notices.post_plex_changed, now=lambda: NOW
+            self.plex, changed=self.notices.post_plex_changed, now=lambda: NOW,
+            welcoming=lambda: self.welcoming,
         )
         self.addAsyncCleanup(self.page.aclose)
         self.routes = self.page.routes()
@@ -445,6 +455,36 @@ class ServerAndLibraryTests(PageCase):
                 self.assertEqual(reply.status, status)
         self.assertEqual(self.plex.calls, [])
 
+    async def switch_films_on_then(self, key: str) -> Reply:
+        """Both libraries on, then `key` switched off."""
+        for library, on in (("2", True), (key, False)):
+            reply = await self.ask(
+                "PUT", "/v1/plex/libraries/{key}", {"on": on}, query={"key": library}
+            )
+            self.plex.gate.set()
+            await self.settle()
+            self.plex.gate.clear()
+        return reply
+
+    async def test_the_welcome_never_switches_every_library_off(self) -> None:
+        self.welcoming = True
+        await self.switch_films_on_then("2")  # one stays on: as asked
+        self.assertEqual([lib.on for lib in self.plex.libraries], [True, False])
+        self.plex.calls.clear()
+        with self.assertLogs("app.services.phone.plex_setup", "INFO"):
+            reply = await self.ask(
+                "PUT", "/v1/plex/libraries/{key}", {"on": False}, query={"key": "1"}
+            )
+        self.assertEqual(reply.status, 200)
+        self.assertEqual([one["on"] for one in reply.body["libraries"]], [True, True])
+        self.assertEqual(self.plex.calls[0], ("all", None))
+        self.assertNotIn(("library", ("1", False)), self.plex.calls)
+
+    async def test_after_the_welcome_every_library_may_be_off(self) -> None:
+        await self.switch_films_on_then("2")
+        await self.ask("PUT", "/v1/plex/libraries/{key}", {"on": False}, query={"key": "1"})
+        self.assertEqual([lib.on for lib in self.plex.libraries], [False, False])
+
     async def test_check_now(self) -> None:
         reply = await self.ask("POST", "/v1/plex/check")
         self.assertEqual(reply.status, 200)
@@ -537,6 +577,9 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             try:
                 guarded = set(services.phone._routes_factory())
                 free = set(services.phone._library_free_routes())
+                self.assertFalse(services.phone_plex._welcoming())
+                await services.settings.update(setup_state='{"step":"plex_libs"}')
+                self.assertTrue(services.phone_plex._welcoming())
             finally:
                 await services.aclose()
         pages = set(PhonePlex(FakePlex()).routes()) | {  # and page 2, the search sites

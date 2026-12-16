@@ -138,14 +138,20 @@ class StuckSwaps:
             task.add_done_callback(self._swaps.discard)
 
     async def _swap(self, entry: DownloadEntry) -> None:
+        removed = False
         try:
             avoid = await self._downloads.avoided(entry.record)
             problem = await self._overviews.remove(entry)
             if problem:
+                self._watch.kept(entry)
                 log.info("A stuck download (grab %s) couldn't be removed", entry.record.id)
                 return
+            removed = True
+            self._watch.removed(entry)
             log.info("Swapping a stuck download (grab %s)", entry.record.id)
             self._told(entry.title)
             self._again.entry(entry, avoid=avoid)
         except Exception:
+            if not removed:
+                self._watch.kept(entry)
             log.exception("Swapping a stuck download (grab %s) failed", entry.record.id)

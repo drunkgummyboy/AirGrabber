@@ -30,7 +30,7 @@ from typing import Any, TextIO
 
 from app.config import DATA_DIR_ENV
 from app.i18n import N_, set_language, t
-from app.identity import PLAYER_FULL_NAME, PLAYER_NAME
+from app.identity import NAMES, PLAYER_FULL_NAME, PLAYER_NAME
 from app.local_files import PLACES_FILE, LocalPlaces
 from app.player_host import handover, running
 from app.player_host.file_subtitles import FileSubtitles
@@ -41,7 +41,7 @@ from app.vlc_lookup import find_engine
 
 log = logging.getLogger("app.player_host")
 
-DATA_FOLDER = "AirGrabber Player"
+DATA_FOLDER = f"{NAMES.folder} Player"
 LOG_FILE = "player.log"
 EXIT_DONE = 0
 EXIT_USAGE = 3

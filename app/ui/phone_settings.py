@@ -6,8 +6,7 @@ keeps phones out (`PhoneService.network_hint`, asked of Windows each time the pa
 on, and when it's turned on); "Connect a phone" with the code to scan (black on white in both looks: a scanner needs
 that); and a box listing the connected phones. Each phone (the owner's wish, 2026-11-08): its name
 with Rename (in place: Enter saves, Escape doesn't), the person it belongs to (a choice while there
-is more than one), its own Library manager tick (the first phone pairs as one, later ones don't),
-"What's on it…" (app/ui/phone_contents.py) and Disconnect. Under the phones, "Get the phone app…": the
+is more than one; what that person may do is the device's too), "What's on it…" (app/ui/phone_contents.py) and Disconnect. Under the phones, "Get the phone app…": the
 Companion app's download code (app/ui/phone_app.py).
 
 Without a library (Plex or the user's own folders) the page is one line, NEEDS_LIBRARY_TEXT: no
@@ -53,7 +52,6 @@ SWITCH_TEXT = N_("Phone connection")
 FIREWALL_TEXT = N_(
     "Windows may ask whether “Python” may use your network: that's AirGrabber, so choose Allow."
 )
-MANAGER_TEXT = N_("Library manager")
 CONNECT_TEXT = N_("Connect a phone")
 SCAN_TEXT = N_("Scan this with the AirGrabber app")
 CODE_EXPIRED_TEXT = N_("That code has expired, so click Connect a phone for a new one.")
@@ -114,7 +112,6 @@ class PhoneBox:
         # What the list shows per phone, by its id (tests reach in here).
         self.name_labels: dict[str, ctk.CTkLabel] = {}
         self.rename_buttons: dict[str, ctk.CTkButton] = {}
-        self.manager_ticks: dict[str, ctk.CTkCheckBox] = {}
         self.person_menus: dict[str, ctk.CTkOptionMenu] = {}
         self.contents_buttons: dict[str, ctk.CTkButton] = {}
         self.name_entry: ctk.CTkEntry | None = None  # while a phone is being renamed
@@ -242,7 +239,6 @@ class PhoneBox:
             child.destroy()
         self.name_labels.clear()
         self.rename_buttons.clear()
-        self.manager_ticks.clear()
         self.person_menus.clear()
         self.contents_buttons.clear()
         self.name_entry = None
@@ -310,35 +306,17 @@ class PhoneBox:
             menu.grid(row=0, column=column, padx=(0, 16))
             self.person_menus[phone.id] = menu
             column += 1
-        tick = ctk.CTkCheckBox(
-            line,
-            text=t(MANAGER_TEXT),
-            width=0,
-            height=BUTTON_HEIGHT,
-            checkbox_width=22,
-            checkbox_height=22,
-            corner_radius=6,
-            font=theme.font(DETAIL_SIZE),
-            fg_color=theme.ACCENT,
-            hover_color=theme.ACCENT_HOVER,
-            border_color=theme.EDGE,
-            command=partial(self._tick_changed, phone.id),
-        )
-        if phone.manager:
-            tick.select()
-        tick.grid(row=0, column=column, padx=(0, 16))
-        self.manager_ticks[phone.id] = tick
         contents = secondary_button(
             line, t(CONTENTS_TEXT), partial(self.show_contents, phone.id), width=CONTENTS_WIDTH
         )
-        contents.grid(row=0, column=column + 1)
+        contents.grid(row=0, column=column)
         self.contents_buttons[phone.id] = contents
         return block
 
     def _disconnect(self, id: str) -> None:
         self._start(self._phone.disconnect(id), "phone-disconnect")
 
-    # -- a phone's name, role and person ---------------------------------------------------------
+    # -- a phone's name and person ---------------------------------------------------------
 
     def rename(self, id: str) -> None:
         """The name becomes a field to type in, and the button saves it."""
@@ -393,11 +371,6 @@ class PhoneBox:
 
     def _shown_phone(self, id: str) -> PairedPhone | None:
         return next((one for one in self._phones_shown if one.id == id), None)
-
-    def _tick_changed(self, id: str) -> None:
-        tick = self.manager_ticks.get(id)
-        if tick is not None:
-            self._start(self._phone.change_phone(id, manager=bool(tick.get())), "phone-role")
 
     def _person_chosen(self, id: str, names: dict[str, int], chosen: str) -> None:
         if chosen in names:

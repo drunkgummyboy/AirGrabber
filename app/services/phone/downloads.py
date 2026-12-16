@@ -42,8 +42,8 @@ import contextlib
 import logging
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, TypeGuard
 from urllib.parse import parse_qsl, urlsplit
@@ -61,8 +61,10 @@ from app.models import (
     SearchRequest,
     TorrentRelease,
 )
+from app.services.approvals import Ask, Subject
 from app.services.downloads import DownloadService, GrabError
 from app.services.library import LibraryService
+from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import GrabbedFilms, person_gone
 from app.services.phone.find import PhoneFind, search_again
 from app.services.phone.server import (
@@ -70,6 +72,7 @@ from app.services.phone.server import (
     Reply,
     Request,
     bad_request,
+    download_only,
     error_reply,
     is_loopback,
 )
@@ -121,10 +124,19 @@ class _Kept:
     label: str
     until: float
     found_film: Movie | None
+    asked: Mapping[str, Any]  # what the releases were asked about, for "Ask first"
 
 
 def _whole_number(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _download_gone() -> Reply:
+    return error_reply(
+        410,
+        "no_longer_there",
+        t("That download isn't available any more, so look for downloads again."),
+    )
 
 
 def _gone() -> Reply:
@@ -185,10 +197,113 @@ class PhoneDownloads:
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
-            ("POST", "/v1/download"): self._download,
+            ("POST", "/v1/download"): download_only(self._download),
             ("POST", "/v1/releases"): self._releases,
-            ("POST", "/v1/grab"): self._grab,
+            ("POST", "/v1/grab"): download_only(self._grab),
         }
+
+    # -- ask first (asking.py) ------------------------------------------------------------------
+
+    def asks(self) -> dict[tuple[str, str], AskRule]:
+        return {
+            ("POST", "/v1/download"): AskRule("download", self._ask_download, self._do_download),
+            ("POST", "/v1/grab"): AskRule("download", self._ask_grab, self._do_grab),
+        }
+
+    async def _ask_download(self, request: Request) -> Ask | Reply:
+        title = await self._title(request)
+        if isinstance(title, Reply):
+            return title
+        again = request.body.get("again", False)
+        if not isinstance(again, bool) or title.upgrade:
+            return bad_request()
+        if not title.out:  # nothing to download yet, so nothing to approve
+            if title.found_film is not None:
+                assert request.phone is not None
+                await self._watchlist.add(
+                    title.found_film, profile_id=request.phone.profile_id, auto_download=False
+                )
+            return _outcome("nothing_found", _not_out(title.label))
+        return self._asked(request.body, title.target, title.label, {})
+
+    async def _ask_grab(self, request: Request) -> Ask | Reply:
+        problem = person_gone(request.phone, self._profiles)
+        if problem is not None:
+            return problem
+        ref = request.body.get("ref")
+        if not isinstance(ref, str):
+            return bad_request()
+        self._let_go_of_old_ones()
+        kept = self._kept.get(ref)
+        if kept is None:
+            return _download_gone()
+        # Its title and size, never its link: looked for again when it is approved.
+        chosen = {"title": kept.release.title, "size": kept.release.size_bytes}
+        return self._asked(kept.asked, kept.target, kept.label, chosen)
+
+    def _asked(
+        self,
+        asked: Mapping[str, Any],
+        target: GrabTarget,
+        label: str,
+        chosen: Mapping[str, Any],
+    ) -> Ask:
+        tv = target.media_type is MediaType.TV
+        number = asked.get("id")
+        number = number if _whole_number(number) else None
+        by_tmdb = asked.get("kind") in ("series", "season", "found_episode")
+        subject = Subject(
+            media="tv" if tv else "movie",
+            tmdb_id=(number if by_tmdb else None) if tv else target.media_id,
+            show_id=target.media_id if tv else None,
+            season=target.season,
+            episode=target.episode,
+        )
+        thing = f"download:{subject.media}:{target.media_id}:{target.season}:{target.episode}"
+        memory = {} if number is None else self._find.remembered(number)
+        keep = {"asked": dict(asked), "id": number, "memory": memory, **chosen}
+        return Ask(thing, "download", label, subject, keep)
+
+    def _recall(self, keep: Mapping[str, Any]) -> None:
+        if keep.get("id") is not None:
+            self._find.recall(keep["id"], keep.get("memory") or {})
+
+    async def _do_download(self, request: Request, keep: Mapping[str, Any]) -> Reply:
+        self._recall(keep)
+        return await self._download(request)
+
+    async def _do_grab(self, request: Request, keep: Mapping[str, Any]) -> Reply:
+        """The release that was chosen if it is still found, else the best one."""
+        self._recall(keep)
+        title = await self._title(replace(request, body=keep["asked"]))
+        if isinstance(title, Reply):
+            return title
+        releases, hidden, _ = await self._collect(title.request)
+        wanted = (keep.get("title"), keep.get("size"))
+        release = next(
+            (one for one in (*releases, *hidden) if (one.title, one.size_bytes) == wanted), None
+        )
+        if release is None and title.upgrade:  # an upgrade is never taken below 1080p
+            better = self._in_order(releases, title.request)
+            release = next((one for one in better if matches_quality(one, UPGRADE_KEY)), None)
+            if release is None:
+                message = t(
+                    "No downloads found for {label}, so try again later.", label=title.label
+                )
+                return _outcome("nothing_found", message)
+        assert request.phone is not None
+        try:
+            if release is None:
+                result = await self._quick.download(title.request, title.target, again=False)
+                reply = _tap_reply(title.label, result)
+            else:
+                grab = await self._downloads.grab(release, title.target)
+                reply = _outcome("grabbed", f"{title.label} · {grab.message}")
+        except (GrabError, RemoteError) as exc:
+            return _grab_failed(exc)
+        if title.found_film is not None:
+            await self._watchlist.add(title.found_film, profile_id=request.phone.profile_id)
+        return reply
 
     # -- a tap -----------------------------------------------------------------------------------
 
@@ -232,12 +347,14 @@ class PhoneDownloads:
         until = self._clock() + RELEASE_TTL_S
         items = []
         for release in found:
-            item = self._item(release, title, until)
+            item = self._item(release, title, until, request.body)
             if chosen is not None and release is best:
                 item["recommended"] = True
                 item["reason"] = recommendation_reason(chosen)  # "4K, lots of seeders, right size"
             items.append(item)
-        also = [self._item(release, title, until) for release in hidden[:HIDDEN_LIMIT]]
+        also = [
+            self._item(release, title, until, request.body) for release in hidden[:HIDDEN_LIMIT]
+        ]
         log.info(
             "Phone: %d downloads to choose from for %s (%d hidden)",
             len(items), title.label, len(also),
@@ -252,10 +369,14 @@ class PhoneDownloads:
             )
         return Reply(200, body)
 
-    def _item(self, release: TorrentRelease, title: _Title, until: float) -> dict[str, Any]:
+    def _item(
+        self, release: TorrentRelease, title: _Title, until: float, asked: Mapping[str, Any]
+    ) -> dict[str, Any]:
         """A release as the phone lists it, kept under a new `ref` until `until`."""
         ref = secrets.token_urlsafe(_REF_BYTES)
-        self._kept[ref] = _Kept(release, title.target, title.label, until, title.found_film)
+        self._kept[ref] = _Kept(
+            release, title.target, title.label, until, title.found_film, dict(asked)
+        )
         item: dict[str, Any] = {
             "ref": ref,
             "title": release.title,
@@ -285,11 +406,7 @@ class PhoneDownloads:
         self._let_go_of_old_ones()
         kept = self._kept.pop(ref, None)  # before the first wait: a double tap grabs once
         if kept is None:
-            return error_reply(
-                410,
-                "no_longer_there",
-                t("That download isn't available any more, so look for downloads again."),
-            )
+            return _download_gone()
         try:
             grab = await self._downloads.grab(kept.release, kept.target)
         except (GrabError, RemoteError) as exc:

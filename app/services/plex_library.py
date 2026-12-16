@@ -672,11 +672,15 @@ class PlexLibraryService:
             return
         self._page_changed()
 
-    async def follow(self, title: PlexTitle, *, profile_id: int) -> bool:
+    async def follow(
+        self, title: PlexTitle, *, profile_id: int, auto_download: bool | None = None
+    ) -> bool:
         """Follow a show from Plex; whether it was added. A show AirGrabber didn't know yet has
         Plex checked again, so its episodes count. A folder library title's show is read
         again by the folder library itself (`LibraryService.on_followed`), whatever its id."""
-        result = await self._library.import_shows([follow_line(title)], profile_id=profile_id)
+        result = await self._library.import_shows(
+            [follow_line(title)], profile_id=profile_id, auto_download=auto_download
+        )
         if result.added and title.show_id is None:
             await self._plex.check(again=True)
         return bool(result.added or result.already_tracked)

@@ -43,6 +43,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+from app import identity
 from app.config import store_python
 from app.update_guard import is_development_copy, remove_tree, rename
 
@@ -59,7 +60,7 @@ NEW_DIR = "new"
 RESTART_FILE = "desktop-restart"  # in the data folder
 STARTS_FILE = "desktop-starts"  # in the data folder
 WINDOW_FILE = ".use-window"  # in the install folder
-REGISTRY_KEY = r"Software\AirGrabber"  # under HKEY_CURRENT_USER
+REGISTRY_KEY = rf"Software\{identity.NAMES.folder}"  # under HKEY_CURRENT_USER
 DESKTOP_APP_VALUE = "DesktopApp"
 MUTEX_PREFIX = "Local\\AirGrabberDesktop-"
 MAX_FAILED_STARTS = 2  # the app's starts that never reached the server's hello

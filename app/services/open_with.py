@@ -35,6 +35,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+from app import identity
 from app.identity import PLAYER_FULL_NAME
 from app.services.local_files import VIDEO_SUFFIXES
 
@@ -94,12 +95,15 @@ class WindowsRegistry:
         return _read_value(key, name)
 
     def write(self, key: str, values: Mapping[str, str]) -> None:
+        identity.refuse_shared_write()
         _write_key(key, values)
 
     def delete_tree(self, key: str) -> None:
+        identity.refuse_shared_write()
         _delete_tree(key)
 
     def delete_value(self, key: str, name: str) -> None:
+        identity.refuse_shared_write()
         _delete_value(key, name)
 
     def associations_changed(self) -> None:
@@ -180,6 +184,8 @@ async def apply(on: bool) -> None:
     """`refresh` from the loop (in a thread: the registry blocks), in the app's language; a
     registry that refuses is logged, never raised. Nothing away from Windows (the Docker image:
     no Explorer, no registry)."""
+    if identity.TEST_COPY:  # "Open with" is the real AirGrabber's
+        return
     if not available() or not can_write():
         return
     try:

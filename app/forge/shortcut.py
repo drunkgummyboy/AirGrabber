@@ -30,6 +30,7 @@ import logging
 from enum import Enum
 from pathlib import Path, PureWindowsPath
 
+from app import identity
 from app.forge.context_menu import python_runner
 from app.services.app_identity import (
     SHORTCUT_NAME as APP_SHORTCUT_NAME,
@@ -83,6 +84,7 @@ class Outcome(Enum):
     OTHER_PROGRAM = "MediaForge.lnk starts another program"  # the old MediaForge's
     NO_APP_SHORTCUT = "no Start-menu AirGrabber.lnk of this install"
     DEVELOPMENT_COPY = "development copy"
+    TEST_COPY = "test copy"  # "MediaForge" in the Start menu is the real AirGrabber's
     NOT_WINDOWS = "not Windows"
     FAILED = "failed"
 
@@ -155,6 +157,8 @@ async def ensure_start_menu_shortcut(
 
     Without an injected `programs_dir`, does nothing outside Windows.
     """
+    if identity.TEST_COPY:
+        return Outcome.TEST_COPY
     if is_development_copy(install_dir):
         return Outcome.DEVELOPMENT_COPY
     folder = programs_dir if programs_dir is not None else default_programs_dir()

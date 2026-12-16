@@ -37,10 +37,11 @@ and nothing else. With the header, no library at all is `no_library`
 (docs/folder-library/2026-11-16-companion-contract.md). The page follows the library
 (`has_library`).
 
-A phone pairs by scanning a code (`new_pairing_payload`), and from then on follows the person who
-was selected at that moment. The first phone is a library manager's, later ones aren't; the code
-doesn't say and the phone has no say in it. Settings changes each phone's role, name and person
-afterward (`change_phone`); the server reads the phone at every request, so that counts at once.
+A phone pairs by scanning a code (`new_pairing_payload`) made for a person, or for nobody: then it
+follows the person selected at that moment with no more than a viewer's rights until someone picks
+a person for it (the very first device follows the first person who can manage); the phone has no
+say in it. Settings changes each phone's name and person afterward (`change_phone`), and with the
+person what it may do; the server reads the phone at every request, so that counts at once.
 The Plex token goes out only in `/v1/pair`'s and `/v1/hello`'s answers: never in the code, never
 in a log.
 
@@ -58,7 +59,7 @@ A device that can't scan (a desktop app on another PC, docs/docker/2026-11-22-se
 6) pairs with a typed invite code a library manager's device asked for (`POST
 /v1/devices/invite`, manage.py; invites.py): `/v1/pair` takes a proof of it bound to the
 certificate the device sees (`invite_proof`, never the code), and its answer adds
-`fingerprint_proof`. Such a device pairs as a viewer, except the first one: in the Docker
+`fingerprint_proof`. An invite for nobody pairs a viewer too, except the first device: in the Docker
 image, a start with no device paired writes a lasting invite (until used or the next start) to
 `pairing-code.txt` in the data folder, deleted once any device has paired (`_first_device_code`).
 Managers also list, change and unpair devices there (manage.py), never leaving none of them.
@@ -84,16 +85,16 @@ from pathlib import Path
 from typing import Any, cast
 
 from app.health import RECORD
-from app import __version__
+from app import __version__, identity
 from app.config import AppPaths, in_image
 from app.i18n import N_, t
-from app.models import PairedPhone, Profile
+from app.models import PairedPhone, Profile, Rights
 from app.models.plex import PlexServer
 from app.services.phone.cast_stream import CastStreams
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.companion_app import app_update
 from app.services.phone.copies import PhoneCopies
-from app.services.phone.devices import DeviceStore, PairingCode
+from app.services.phone.devices import DeviceStore, PairingCode, rights_of
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.invites import MAX_WRONG as MAX_WRONG_INVITES
 from app.services.phone.invites import InviteCode, fingerprint_short, server_proof
@@ -118,6 +119,7 @@ from app.services.phone.server import (
 from app.services.phone.server_control import ServerControl
 from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
 from app.services.library_source import LibrarySource, folders_on, library_shown, library_source
+from app.services.phone_app import PhoneApp
 from app.services.plex import plex_connected, server_token
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
@@ -141,8 +143,9 @@ def server_details(run_mode: str) -> dict[str, str | bool]:
         "in_image": in_image(),
         "version": __version__,
     }
-FINDER_PORT = 58761
-FINDER_PORTS = (FINDER_PORT, 47761)  # listened on each that can be bound (one is enough)
+# Listened on each that can be bound (one is enough): 58761 and 47761; the test copy's own are
+# 58771 and 47771, the real AirGrabber beside it holding the others (app/identity.py).
+FINDER_PORTS = identity.NAMES.finder_ports
 MAX_PHONE_NAME = 60  # what a phone calls itself; the request isn't signed in yet
 RETRY_S = 30.0  # between tries while it's on but not (all) running
 
@@ -395,6 +398,9 @@ class PhoneService:
         # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
         # of the desktop app waiting for its Restart.
         self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
+        # Hello's `app_from_pc` (app/services/phone_app.py; set by the wiring): the version code
+        # of the phone app this PC can hand out, looked at again at each hello and pairing.
+        self.phone_app: PhoneApp | None = None
         # Hello's `way_back` (app/services/phone/way_back.py; set by the wiring): {} where the
         # desktop app can go back to the old window.
         self.way_back: Callable[[], dict[str, Any] | None] | None = None
@@ -418,6 +424,8 @@ class PhoneService:
         # The hidden switch has something to switch while it isn't open to everyone.
         self.can_switch = not OPEN_TO_EVERYONE
         self._devices = DeviceStore(settings)
+        # Without a window the last person who can manage needs a device to do it with.
+        profiles.needs_device = lambda: self.run_mode == "server"
         self._code = PairingCode()
         # Typed invites (invites.py), the first device's in the image too: one at a time.
         self._invites = InviteCode(clock) if clock is not None else InviteCode()
@@ -696,7 +704,7 @@ class PhoneService:
             key: self._needs_library(handler) for key, handler in self._routes_factory().items()
         }
         routes = {**others, **self._library_free_routes(), **self._own_routes()}
-        server = PhoneServer(routes, self._devices, cert, key)
+        server = PhoneServer(routes, self._devices, cert, key, rights_of=self.rights_of)
         remembered = self._settings.current.phone_port
         ports = self._ports
         if remembered > 0:  # the one it got last time first: the phones know it
@@ -811,8 +819,9 @@ class PhoneService:
 
     # -- pairing ---------------------------------------------------------------------------------
 
-    def new_pairing_payload(self) -> str:
-        """What the code on the screen holds; it cancels the code before it. Raises
+    def new_pairing_payload(self, profile_id: int | None = None) -> str:
+        """What the code on the screen holds; it cancels the code before it. `profile_id`: the
+        person the device that scans it follows (none: the one selected on the PC). Raises
         PairingUnavailable when a phone couldn't connect anyway."""
         if not self.has_library:
             raise PairingUnavailable(t(NEEDS_LIBRARY_TEXT))
@@ -829,15 +838,20 @@ class PhoneService:
                 "hosts": hosts,
                 "port": self._server.port,  # the one it got (PORTS: 58760 unless that failed)
                 "fp": self._fingerprint,
-                "code": self._code.new(datetime.now(UTC)),
+                "code": self._code.new(datetime.now(UTC), profile_id),
             },
             separators=(",", ":"),
         )
 
+    def rights_of(self, phone: PairedPhone) -> Rights:
+        """What a paired device may do now (devices.py)."""
+        return rights_of(phone, self._profiles)
+
     async def disconnect(self, id: str, *, keep_a_manager: bool = False) -> None:
-        """This phone's token stops working at once. `keep_a_manager`: raise LastManager
-        (devices.py) instead when it is the last library manager's device."""
-        await self._devices.remove(id, keep_a_manager=keep_a_manager)
+        """This phone's token stops working at once. `keep_a_manager`: without a window, raise
+        LastManager (devices.py) instead when it is the last manager's device (with a window the
+        PC can always manage)."""
+        await self._devices.remove(id, keep_a_manager=keep_a_manager and self.run_mode == "server")
         self._notify()
 
     async def change_phone(
@@ -845,24 +859,27 @@ class PhoneService:
         id: str,
         *,
         name: str | None = None,
-        manager: bool | None = None,
         profile_id: int | None = None,
         library_view: str | None = None,
         keep_a_manager: bool = False,
     ) -> None:
-        """A phone's new name (cleaned up as a phone's own is), role, person or own library view
-        ("pc", "two", "one"); None leaves
-        that as it is. A person who isn't there any more changes nothing. `keep_a_manager`:
-        raise LastManager (devices.py) instead of taking the last manager's tick away."""
+        """A phone's new name (cleaned up as a phone's own is), person or own library view
+        ("pc", "two", "one"); None leaves that as it is. A person who isn't there any more
+        changes nothing. Its rights are the person's. `keep_a_manager`: without a window, raise
+        LastManager (devices.py) instead of leaving no manager's device."""
         if profile_id is not None and self._profiles.get(profile_id) is None:
             profile_id = None
+        manager: bool | None = None
+        if profile_id is not None:
+            this_pc = any(one.id == id and one.this_pc for one in self.phones())
+            manager = this_pc or self._profiles.rights(profile_id).settings
         await self._devices.change(
             id,
             name=_clean_name(name) if name is not None else None,
             manager=manager,
             profile_id=profile_id,
             library_view=library_view,
-            keep_a_manager=keep_a_manager,
+            keep_a_manager=keep_a_manager and self.run_mode == "server",
         )
         self._notify()
 
@@ -893,9 +910,10 @@ class PhoneService:
         devices = DeviceRoutes(self, self._profiles, self._new_invite).routes()
         return {("POST", "/v1/pair"): self._pair, ("GET", "/v1/hello"): self._hello, **devices}
 
-    def _new_invite(self) -> tuple[str, str]:
-        """A new typed invite (it cancels the one before) and the fingerprint's short form."""
-        return self._invites.new(), fingerprint_short(self._fingerprint)
+    def _new_invite(self, profile_id: int | None = None) -> tuple[str, str]:
+        """A new typed invite (it cancels the one before), for that person, and the
+        fingerprint's short form."""
+        return self._invites.new(person=profile_id), fingerprint_short(self._fingerprint)
 
     async def _first_device_code(self) -> None:
         """In the Docker image, with no device paired: a lasting invite in pairing-code.txt in
@@ -929,6 +947,28 @@ class PhoneService:
         except OSError as exc:
             log.warning("The pairing code file couldn't be deleted: %s", type(exc).__name__)
 
+    def _gone(self, chosen: int | None) -> bool:
+        """A code made for a person who has since been removed: it pairs nobody (the fallback
+        could be someone who may do more)."""
+        return chosen is not None and self._profiles.get(chosen) is None
+
+    async def _add_device(self, name: str, chosen: int | None) -> tuple[PairedPhone, str]:
+        """A new device, following the person its code was made for. Without one: the person
+        selected on the PC, as a viewer's phone until someone picks a person for it (`unpicked`);
+        the very first device follows the first person who can manage."""
+        unpicked = False
+        if chosen is not None:
+            profile_id = chosen
+        elif not self._settings.current.phone_devices:
+            managers = (one for one in self._profiles.people if self._profiles.rights(one.id).settings)
+            profile_id = next(managers, self._profiles.current).id
+        else:
+            profile_id, unpicked = self._profiles.current_id, True
+        manager = not unpicked and self._profiles.rights(profile_id).settings
+        return await self._devices.add(
+            _clean_name(name), profile_id, manager=manager, unpicked=unpicked
+        )
+
     async def _pair(self, request: Request) -> Reply:
         """By the key sent: `local_code` (the desktop app on this PC), `invite_proof` (a typed code),
         else `code` (the QR code a phone scanned)."""
@@ -940,16 +980,14 @@ class PhoneService:
         name = request.body.get("name")
         if not isinstance(code, str) or not isinstance(name, str):
             return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
-        if not self._code.take(code, datetime.now(UTC)):
+        if not self._code.take(code, datetime.now(UTC)) or self._gone(self._code.person):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
-        first = not self._settings.current.phone_devices
-        phone, token = await self._devices.add(
-            _clean_name(name), self._profiles.current_id, manager=first
-        )
+        phone, token = await self._add_device(name, self._code.person)
         # Someone is using this certificate now: the note about the earlier one has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
         self._notify()
+        await self._look_for_phone_app()
         return Reply(200, {"token": token, **self._about(phone)})
 
     async def _pair_invite(self, request: Request) -> Reply:
@@ -970,15 +1008,15 @@ class PhoneService:
                 )
                 await self._first_device_code()
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
-        first = not self._settings.current.phone_devices
-        phone, token = await self._devices.add(
-            _clean_name(name), self._profiles.current_id, manager=first
-        )
+        if self._gone(self._invites.person):
+            return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        phone, token = await self._add_device(name, self._invites.person)
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
         log.info("Device %s paired with an invite code", phone.id)
         self._notify()
         proof = server_proof(code, self._fingerprint)
+        await self._look_for_phone_app()
         return Reply(200, {"token": token, **self._about(phone), "fingerprint_proof": proof})
 
     async def _pair_this_pc(self, request: Request) -> Reply:
@@ -991,22 +1029,32 @@ class PhoneService:
         if not is_loopback(request.peer_address) or not await self._this_pc.take(code):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
         phone, token = await self._devices.add(
-            t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True
+            t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True, this_pc=True
         )
         # The desktop app pinned this certificate: as for a phone, the note has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
         self._notify()
+        await self._look_for_phone_app()
         return Reply(200, {"token": token, **self._about(phone)})
 
     async def _hello(self, request: Request) -> Reply:
         assert request.phone is not None  # the server lets only paired phones through
+        await self._look_for_phone_app()
         return Reply(200, self._about(request.phone))
 
+    async def _look_for_phone_app(self) -> None:
+        if self.phone_app is not None:
+            await self.phone_app.refresh()
+
     def _about(self, phone: PairedPhone) -> dict[str, Any]:
+        rights = self.rights_of(phone)
         about = {
             "phone_id": phone.id,
-            "manager": phone.manager,
+            # The Settings right, under the name an older app knows it by.
+            "manager": rights.settings,
+            # What the device's person may do (app/models/rights.py).
+            "rights": rights.model_dump(mode="json"),
             "api_version": API_VERSION,
             "app_version": __version__,
             "plex": self._plex_details(),
@@ -1025,6 +1073,7 @@ class PhoneService:
             "missing_runs": True,
             "fix_show_match": True,  # `POST /v1/shows/{id}/fix-match` (find.py)
             "find": True,  # `/v1/find` (find.py); an older PC has no such key
+            "search_all": True,  # `/v1/search` (search_all.py): library, films, series, people
             "person": True,  # `/v1/person` (person.py), and `progress` on what's downloading
             "title": True,  # `/v1/title` (title.py): any TMDB title's page
             "settings": True,  # `/v1/settings` (settings.py): the phone's Settings screen
@@ -1035,6 +1084,7 @@ class PhoneService:
             # Where the phone checks for and fetches a newer Companion (companion_app.py).
             "app_update": app_update(),
             "events": True,  # `GET /v1/events` (app/services/notices.py): what AirGrabber did
+            "requests": True,  # "Ask first" and `/v1/requests` (approvals.py)
             "devices": True,  # `/v1/devices…` (manage.py): managers list, change and unpair
             "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
             # The finder also answers `AGC? *` while a typed invite works (Type a code, design 6a)
@@ -1063,6 +1113,11 @@ class PhoneService:
             "forge_naming": True,  # `/v1/forge/naming|presets…|matches…|library…` (forge_pages.py)
             # Coming up's episodes carry `note` (the PC card's pill); `suggestions=1` (coming_up.py)
             "calendar_parity": True,
+            # `GET /v1/coming-up?films=1` has the calendar's films, and `/v1/settings` the person's
+            # "Only my watchlist" (calendar_films.py).
+            "calendar_films": True,
+            "journey": True,  # `/v1/downloads/journey` (journey.py): each title's road
+            "bell": True,  # `/v1/bell…` (bell.py): notices kept 7 days, "needs you"
             "downloads_page": True,  # `/v1/downloads…` (downloads_page.py): the PC's Downloads page
             # `GET /v1/downloads/count`, notice `downloads_count`: the ⬇ badge (downloads_page.py)
             "downloads_count": True,
@@ -1148,6 +1203,9 @@ class PhoneService:
             about["away"] = away
         if self.setup_hello is not None:
             about["setup"] = self.setup_hello(phone)
+        offered = self.phone_app.version_code if self.phone_app is not None else None
+        if offered is not None:  # the phone takes its update from this PC, not from GitHub
+            about["app_from_pc"] = offered
         waiting = self.desktop_update() if self.desktop_update is not None else None
         if waiting is not None:  # stage 5: a desktop app version waits for the app's Restart
             about["desktop_update"] = waiting

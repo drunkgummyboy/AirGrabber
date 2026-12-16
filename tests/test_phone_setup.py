@@ -16,10 +16,10 @@ from typing import Any
 from app.database import Database
 from app.forge.core.rules import rules_from_settings
 from app.forge.models.settings import ForgeSettings
-from app.models import PairedPhone
+from app.models import PairedPhone, Settings
 from app.services.notices import Notices
 from app.services.phone.server import Reply, Request
-from app.services.phone.setup import MAX_BYTES, PhoneSetup
+from app.services.phone.setup import MAX_BYTES, PhoneSetup, welcome_open
 from app.services.phone.setup_found import FolderFinder, FoundFolder, PlexHere, kind_of, scan_root
 from app.services.settings import SettingsService
 
@@ -383,3 +383,12 @@ class SortingTests(SetupCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WelcomeOpenTests(unittest.TestCase):
+    def test_open_while_a_place_is_kept_and_it_is_not_done(self) -> None:
+        kept = '{"step":"plex_libs","answers":{},"skipped":[]}'
+        self.assertFalse(welcome_open(Settings()))
+        self.assertTrue(welcome_open(Settings(setup_state=kept)))
+        self.assertTrue(welcome_open(Settings(setup_state='{"answers":{"lang":"nl"}}')))
+        self.assertFalse(welcome_open(Settings(setup_state=kept, setup_done=True)))
