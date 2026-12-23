@@ -583,12 +583,13 @@ class LibrarySection:
 
     def _ask_folder(self, title: str, start: str) -> str:
         # Native modal dialog: the event loop pauses until it closes (as Settings' Browse).
-        return filedialog.askdirectory(
+        picked = filedialog.askdirectory(
             title=title,
             parent=self._page.frame.winfo_toplevel(),
             initialdir=start or None,
             mustexist=True,
         )
+        return picked if isinstance(picked, str) else ""  # newer typeshed: () when cancelled
 
     # --- starting --------------------------------------------------------------------------------
 

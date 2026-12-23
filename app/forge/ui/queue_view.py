@@ -759,7 +759,8 @@ class QueueView(ctk.CTkFrame):
 
     def _ask_folder(self) -> str:
         """Where replaced copies go (native and modal: the loop waits, as Settings' Browse)."""
-        return filedialog.askdirectory(parent=self, title=t(WHERE_REPLACED_GO), mustexist=True)
+        picked = filedialog.askdirectory(parent=self, title=t(WHERE_REPLACED_GO), mustexist=True)
+        return picked if isinstance(picked, str) else ""  # newer typeshed: () when cancelled
 
     async def _ask_name(self, title: str, message: str, ok: str) -> str | None:
         return await ask_text(self, title, message, ok, look=self.look)

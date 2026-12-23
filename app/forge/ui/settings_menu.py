@@ -273,13 +273,14 @@ class MenuSection:
 
     def _ask_save(self, title: str, name: str) -> str:
         # Native modal dialog: the event loop pauses until it closes (as Settings' Browse).
-        return filedialog.asksaveasfilename(
+        picked = filedialog.asksaveasfilename(
             parent=self._page.frame.winfo_toplevel(),
             title=title,
             defaultextension=".reg",
             initialfile=name,
             filetypes=[(t(REG_FILE_KIND), "*.reg")],
         )
+        return picked if isinstance(picked, str) else ""  # newer typeshed: () when cancelled
 
     # --- starting --------------------------------------------------------------------------------
 

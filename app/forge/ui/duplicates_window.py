@@ -168,7 +168,8 @@ class DuplicatesWindow(ctk.CTkToplevel):
 
     def ask_folder(self) -> str:
         """The folder picker (native and modal: the loop waits, as Settings' Browse)."""
-        return filedialog.askdirectory(parent=self, title=t(WHERE_TEXT), mustexist=True)
+        picked = filedialog.askdirectory(parent=self, title=t(WHERE_TEXT), mustexist=True)
+        return picked if isinstance(picked, str) else ""  # newer typeshed: () when cancelled
 
     def move(self) -> None:
         button = self.move_button
