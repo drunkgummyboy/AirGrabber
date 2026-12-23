@@ -24,6 +24,7 @@ from app.models import (
     Episode,
     Movie,
     MovieDashboard,
+    Show,
     Spotlight,
     SpotlightItem,
     SpotlightReason,
@@ -189,18 +190,31 @@ class SpotlightService:
     async def backdrop_url(self, item: SpotlightItem, size: str) -> str | None:
         """The title's TMDB backdrop in TMDB's `size` ("w1280"); None without a key, when TMDB
         has none or can't be reached."""
-        if item.movie is not None and (url := item.movie.backdrop_url(size)) is not None:
+        if item.discover_show is not None:
+            return await self._backdrop(None, None, item.discover_show.id, size)
+        return await self.title_backdrop(show=item.show, movie=item.movie, size=size)
+
+    async def title_backdrop(
+        self, *, show: Show | None = None, movie: Movie | None = None, size: str
+    ) -> str | None:
+        """The backdrop of a followed show (TVMaze) or a film, as `backdrop_url`."""
+        return await self._backdrop(show, movie, None, size)
+
+    async def _backdrop(
+        self, show: Show | None, movie: Movie | None, tmdb_show_id: int | None, size: str
+    ) -> str | None:
+        if movie is not None and (url := movie.backdrop_url(size)) is not None:
             return url
         if not self._discovery.has_tmdb_key:
             return None
         extras: TitleExtras | None
         try:
-            if item.movie is not None:
-                extras = await self._discovery.movie_extras(item.movie.id)
-            elif item.discover_show is not None:
-                extras = await self._discovery.tv_extras(item.discover_show.id)
-            elif item.show is not None:
-                extras = await self._discovery.show_extras(item.show)
+            if movie is not None:
+                extras = await self._discovery.movie_extras(movie.id)
+            elif tmdb_show_id is not None:
+                extras = await self._discovery.tv_extras(tmdb_show_id)
+            elif show is not None:
+                extras = await self._discovery.show_extras(show)
             else:
                 return None
         except TMDBError as exc:

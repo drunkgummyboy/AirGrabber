@@ -133,6 +133,14 @@ class BaseIndexer(ABC):
     async def search(self, request: SearchRequest) -> list[TorrentRelease]:
         """Releases for `request` (never with 0 seeders); raises IndexerError on failure."""
 
+    async def search_streaming(
+        self, request: SearchRequest, report: Callable[[list[TorrentRelease]], None]
+    ) -> list[TorrentRelease]:
+        """`search`, but an indexer made of several sources may call `report` with what the ones
+        that have answered found so far (always part of what is returned, never empty) while the
+        slower ones are still running. The default has nothing to report."""
+        return await self.search(request)
+
     def web_search_url(self, query: str) -> str | None:
         """The indexer's own search page for `query`, for "open in browser"; None if it has none."""
         return None

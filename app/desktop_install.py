@@ -297,6 +297,11 @@ def _read_value(name: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def read_value(name: str) -> str | None:
+    """HKCU\\Software\\AirGrabber's string value `name`, or None (not Windows, or not there)."""
+    return _read_value(name)
+
+
 def _delete_value(name: str) -> None:
     if sys.platform != "win32":
         return

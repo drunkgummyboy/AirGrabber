@@ -8,6 +8,7 @@ import logging
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from app.forge.core.activity import ActivityFeed
 from app.forge.core.executor import Executor
@@ -16,6 +17,7 @@ from app.forge.core.file_check import (
     FileCheck,
     Probe,
     findings,
+    foreign_audio,
     promised_height,
     read_probe,
 )
@@ -87,6 +89,75 @@ class FindingTests(unittest.TestCase):
         )
         self.assertEqual(self.find(Probe(1036, ())), [])  # a little cropped is still 1080p
         self.assertEqual(self.find(Probe(720, ()), name="Show.S01E01.WEB.mkv"), [])
+
+
+class FirstSoundTests(unittest.TestCase):
+    def test_the_first_sound_that_nobody_asked_for(self) -> None:
+        italian = Probe(1080, (AudioTrack("it", True), AudioTrack("en", False)))
+        self.assertEqual(foreign_audio(italian, ("nl",)), ("it", True))
+        czech = Probe(1080, (AudioTrack("cs", False), AudioTrack("", False)))
+        self.assertEqual(foreign_audio(czech, ()), ("cs", False))
+        flagged_second = Probe(1080, (AudioTrack("en", False), AudioTrack("it", True)))
+        self.assertEqual(foreign_audio(flagged_second, ()), ("it", True))  # the default plays
+
+    def test_english_or_a_wanted_language_first_is_fine(self) -> None:
+        for audio in (
+            (AudioTrack("en", True), AudioTrack("it", False)),
+            (AudioTrack("nl", True),),  # a Settings › Subtitles language
+            (AudioTrack("", True),),  # no language tag: nothing to say
+            (),
+        ):
+            with self.subTest(audio=audio):
+                self.assertEqual(foreign_audio(Probe(1080, audio), ("nl",))[0], None)
+
+
+class ListenerTests(unittest.IsolatedAsyncioTestCase):
+    async def check(self, probe: Probe | None, listener: Any = None) -> list[tuple[Any, ...]]:
+        heard: list[tuple[Any, ...]] = []
+        check = FileCheck(Path("nowhere"), lambda: ())
+        check.subscribe(listener or (lambda *args: heard.append(args)))
+        with mock.patch.object(FileCheck, "probe", new=mock.AsyncMock(return_value=probe)):
+            await check.check(Path("a.mkv"), "a")
+        return heard
+
+    async def test_each_video_read_says_how_its_sound_starts(self) -> None:
+        italian = Probe(1080, (AudioTrack("it", True), AudioTrack("en", False)))
+        self.assertEqual(await self.check(italian), [(Path("a.mkv"), "it", True)])
+        fine = Probe(1080, (AudioTrack("en", True),))
+        self.assertEqual(await self.check(fine), [(Path("a.mkv"), None, True)])
+
+    async def test_a_video_that_cant_be_read_says_nothing(self) -> None:
+        self.assertEqual(await self.check(None), [])
+
+    async def test_a_listener_that_fails_never_fails_the_check(self) -> None:
+        def broken(*_args: Any) -> None:
+            raise OSError("disk")
+
+        italian = Probe(1080, (AudioTrack("it", True),))
+        with self.assertLogs("app.forge", logging.WARNING):
+            await self.check(italian, broken)
+
+
+class SoundTests(unittest.IsolatedAsyncioTestCase):
+    """`FileCheck.sound`: how a video's sound starts, asked without any listener hearing it."""
+
+    async def sound(self, probe: Probe | None) -> Any:
+        check = FileCheck(Path("nowhere"), lambda: ())
+        heard: list[Any] = []
+        check.subscribe(lambda *args: heard.append(args))
+        with mock.patch.object(FileCheck, "probe", new=mock.AsyncMock(return_value=probe)):
+            found = await check.sound(Path("new.mkv"))
+        self.assertEqual(heard, [])  # a download not in the library yet is nobody's flag
+        return found
+
+    async def test_it_says_the_first_language_and_whether_english_is_there(self) -> None:
+        italian = Probe(1080, (AudioTrack("it", True), AudioTrack("en", False)))
+        self.assertEqual(await self.sound(italian), ("it", True))
+        fine = Probe(1080, (AudioTrack("en", True),))
+        self.assertEqual(await self.sound(fine), (None, True))
+
+    async def test_a_video_that_cant_be_read_is_none(self) -> None:
+        self.assertIsNone(await self.sound(None))
 
 
 class FakeCheck:

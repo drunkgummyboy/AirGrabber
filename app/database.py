@@ -20,6 +20,7 @@ from typing import Any
 import aiosqlite
 from pydantic import BaseModel, ValidationError
 
+from app import db_guard, pack_seasons
 from app.models import (
     FAMILY,
     FIRST_PROFILE_ID,
@@ -606,11 +607,18 @@ _PACK_HOLDS = """
         OR (e.airstamp IS NULL AND e.air_date <= substr(h.downloaded_at, 1, 10))
     )"""
 
+# The grab `h` is a season pack of the episode `e`'s season: recorded under it, or a pack named for
+# a range of seasons that includes it (`pack_covers`, app/pack_seasons.py; 2026-12-19).
+_PACK_OF_SEASON = "(h.season = e.season OR pack_covers(h.release_title, h.season, e.season))"
+
 _IS_DOWNLOADED = f"""
     EXISTS (
         SELECT 1 FROM download_history AS h
-        WHERE h.media_type = 'tv' AND h.media_id = e.show_id AND h.season = e.season
-          AND (h.episode = e.number OR (h.episode IS NULL AND {_PACK_HOLDS}))
+        WHERE h.media_type = 'tv' AND h.media_id = e.show_id
+          AND (
+              (h.season = e.season AND h.episode = e.number)
+              OR (h.episode IS NULL AND {_PACK_OF_SEASON} AND {_PACK_HOLDS})
+          )
     )"""
 
 # How long an episode or film that left the folders still counts as had (`folder_gone`): a file
@@ -957,6 +965,7 @@ class Database:
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
         self._lock = asyncio.Lock()
+        self._name = ""  # the file's name: a damaged file is noted under it (app/db_guard.py)
         self.profiles = ProfileRepository(self)
         self.requests = RequestRepository(self)
         self.notices = NoticeRepository(self)
@@ -975,9 +984,16 @@ class Database:
         conn = await aiosqlite.connect(path, isolation_level=None)
         try:
             conn.row_factory = aiosqlite.Row
-            for pragma in ("foreign_keys = ON", "journal_mode = WAL", "synchronous = NORMAL"):
+            # A season pack named for a range holds every season in it (app/pack_seasons.py).
+            await conn.create_function("pack_covers", 3, pack_seasons.covers, deterministic=True)
+            for pragma in (
+                "foreign_keys = ON",
+                f"journal_mode = {db_guard.journal_mode()}",
+                "synchronous = NORMAL",
+            ):
                 await conn.execute(f"PRAGMA {pragma}")
             db = cls(conn)
+            db._name = Path(path).name
             await db._migrate()
             await db._check_columns()
         except BaseException:
@@ -993,7 +1009,11 @@ class Database:
         self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()
     ) -> list[sqlite3.Row]:
         async with self._lock:
-            return list(await self._conn.execute_fetchall(sql, params))
+            try:
+                return list(await self._conn.execute_fetchall(sql, params))
+            except sqlite3.DatabaseError as exc:
+                db_guard.found(self._name, exc)  # a damaged file: repaired at the next start
+                raise
 
     async def fetch_one(
         self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()
@@ -1010,7 +1030,9 @@ class Database:
                 # thread, and the ROLLBACK behind it closes what it opens.
                 await self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, sqlite3.DatabaseError):
+                    db_guard.found(self._name, exc)  # a damaged file: repaired at the next start
                 with contextlib.suppress(sqlite3.OperationalError):  # BEGIN itself failed
                     await self._conn.execute("ROLLBACK")
                 raise
@@ -1704,9 +1726,12 @@ class LibraryRepository:
             WHERE e.air_date BETWEEN ? AND ? AND e.air_date <= ?
               AND EXISTS (
                   SELECT 1 FROM download_history AS h
-                  WHERE h.media_type = 'tv' AND h.media_id = e.show_id AND h.season = e.season
+                  WHERE h.media_type = 'tv' AND h.media_id = e.show_id
                     AND julianday(h.downloaded_at) >= julianday(?)
-                    AND (h.episode = e.number OR (h.episode IS NULL AND {_PACK_HOLDS}))
+                    AND (
+                        (h.season = e.season AND h.episode = e.number)
+                        OR (h.episode IS NULL AND {_PACK_OF_SEASON} AND {_PACK_HOLDS})
+                    )
               )
               AND NOT {_IN_LIBRARY}
             """,
@@ -1719,6 +1744,19 @@ class LibraryRepository:
         `folder_ids`)."""
         rows = await self._db.fetch_all(
             f"SELECT e.id FROM episodes AS e WHERE e.show_id = ? AND {_IN_PLEX}", (show_id,)
+        )
+        return frozenset(row["id"] for row in rows)
+
+    async def gone_ids(self, show_id: int) -> frozenset[int]:
+        """Ids of the show's episodes that left the folders less than GONE_GRACE_DAYS ago and are
+        in none of them now (in `folder_ids` for that grace, but there is no file to play)."""
+        rows = await self._db.fetch_all(
+            "SELECT e.id FROM episodes AS e WHERE e.show_id = ? AND EXISTS ("
+            "SELECT 1 FROM folder_gone AS g WHERE g.kind = 'episode' AND g.show_id = e.show_id "
+            f"AND g.season = e.season AND g.episode = e.number AND {_GONE_RECENTLY}) "
+            "AND NOT EXISTS (SELECT 1 FROM folder_episodes AS f WHERE f.show_id = e.show_id "
+            "AND f.season = e.season AND f.episode = e.number)",
+            (show_id,),
         )
         return frozenset(row["id"] for row in rows)
 
@@ -1978,28 +2016,36 @@ class HistoryRepository:
                 )
             return row is None
 
-    async def has_episode(self, show_id: int, season: int, episode: int | None) -> bool:
+    async def has_episode(
+        self, show_id: int, season: int, episode: int | None, since: datetime | None = None
+    ) -> bool:
         """True if the episode was grabbed, or a pack of its whole season that can hold it: one
         grabbed after it aired. An episode the cache doesn't know gets the pack's benefit of the
-        doubt (better than fetching it twice). `episode` None: the season's pack itself."""
+        doubt (better than fetching it twice). `episode` None: the season's pack itself.
+        `since`: only grabs made at or after that instant count (a grab of the last moments)."""
         row = await self._db.fetch_one(
             f"""
             SELECT EXISTS (
                 SELECT 1 FROM download_history AS h
-                WHERE h.media_type = :tv AND h.media_id = :show AND h.season = :season
+                WHERE h.media_type = :tv AND h.media_id = :show
+                  AND (:since IS NULL OR julianday(h.downloaded_at) >= julianday(:since))
                   AND (
-                      h.episode IS :episode
+                      (h.season = :season AND h.episode IS :episode)
                       OR (
                           h.episode IS NULL
                           AND (
+                              h.season = :season
+                              OR pack_covers(h.release_title, h.season, :season)
+                          )
+                          AND (
                               EXISTS (
                                   SELECT 1 FROM episodes AS e
-                                  WHERE e.show_id = h.media_id AND e.season = h.season
+                                  WHERE e.show_id = h.media_id AND e.season = :season
                                     AND e.number = :episode AND {_PACK_HOLDS}
                               )
                               OR NOT EXISTS (
                                   SELECT 1 FROM episodes AS e
-                                  WHERE e.show_id = h.media_id AND e.season = h.season
+                                  WHERE e.show_id = h.media_id AND e.season = :season
                                     AND e.number = :episode
                               )
                           )
@@ -2007,7 +2053,13 @@ class HistoryRepository:
                   )
             )
             """,
-            {"tv": MediaType.TV, "show": show_id, "season": season, "episode": episode},
+            {
+                "tv": MediaType.TV,
+                "show": show_id,
+                "season": season,
+                "episode": episode,
+                "since": since.astimezone(UTC).isoformat() if since is not None else None,
+            },
         )
         return bool(row and row[0])
 
@@ -2015,14 +2067,33 @@ class HistoryRepository:
         """(season, episode, when: its latest) of every grab for a TV show; episode None = a
         season pack."""
         rows = await self._db.fetch_all(
-            "SELECT season, episode, MAX(downloaded_at) AS downloaded_at FROM download_history "
-            "WHERE media_type = ? AND media_id = ? GROUP BY season, episode",
+            "SELECT season, episode, release_title, downloaded_at FROM download_history "
+            "WHERE media_type = ? AND media_id = ?",
             (MediaType.TV, show_id),
         )
-        return frozenset(
-            (row["season"], row["episode"], datetime.fromisoformat(row["downloaded_at"]))
-            for row in rows
+        latest: dict[tuple[int, int | None], datetime] = {}
+        for row in rows:
+            when = datetime.fromisoformat(row["downloaded_at"])
+            # A pack named for a range of seasons is a pack of each (app/pack_seasons.py).
+            seasons = (
+                (row["season"],)
+                if row["episode"] is not None
+                else pack_seasons.seasons_of(row["release_title"], row["season"])
+            )
+            for season in seasons:
+                key = (season, row["episode"])
+                if key not in latest or when > latest[key]:
+                    latest[key] = when
+        return frozenset((season, number, when) for (season, number), when in latest.items())
+
+    async def movie_grabbed_since(self, movie_id: int, since: datetime) -> bool:
+        """Whether the film was grabbed at or after `since` (a grab of the last moments)."""
+        row = await self._db.fetch_one(
+            "SELECT EXISTS (SELECT 1 FROM download_history WHERE media_type = ? AND media_id = ? "
+            "AND julianday(downloaded_at) >= julianday(?))",
+            (MediaType.MOVIE, movie_id, since.astimezone(UTC).isoformat()),
         )
+        return bool(row and row[0])
 
     async def has_movie(self, movie_id: int) -> bool:
         row = await self._db.fetch_one(

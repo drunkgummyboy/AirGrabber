@@ -125,10 +125,16 @@ class FakeHistory:
 class FakeOwnerWaits:
     def __init__(self) -> None:
         self.moved: list[Any] = []
+        self.forged: list[Any] = []
+        self.forge_outcome = MoveOutcome()  # nothing of the downloads waiting for the owner
 
     async def move_now(self, wanted: Sequence[tuple[int, str]]) -> MoveOutcome:
         self.moved.append(list(wanted))
         return MoveOutcome(moved=len(wanted), message="Moved")
+
+    async def forge_now(self, ids: Sequence[int] | None) -> MoveOutcome:
+        self.forged.append(None if ids is None else list(ids))
+        return self.forge_outcome
 
 
 class FakeAdding:
@@ -163,6 +169,7 @@ class FakeHandQueue:
                                   poster_path="/heat.jpg"),),
         )
         self.choose_outcome = ChooseOutcome(chosen=True)
+        self.forge_outcome = ForgeOutcome(renamed=1, message="1 renamed")
 
     async def files(self) -> list[HandFile]:
         return [hand_file()]
@@ -173,7 +180,7 @@ class FakeHandQueue:
 
     async def forge(self, ids: Sequence[int] | None = None, *, top: bool = False) -> ForgeOutcome:
         self.calls.append(("forge top" if top else "forge", ids))
-        return ForgeOutcome(renamed=1, message="1 renamed")
+        return self.forge_outcome
 
     async def undo(self, ids: Sequence[int]) -> UndoneOutcome:
         self.calls.append(("undo", list(ids)))
@@ -303,6 +310,36 @@ class QueueTests(PagesCase):
                            ("/v1/forge/queue/clear", {"what": "some"})):
             with self.subTest(path=path):
                 self.assertEqual((await self.ask("POST", path, body)).status, 400)
+
+    async def test_forge_also_moves_the_downloads_that_wait_for_the_owner(self) -> None:
+        # The band's Forge this sends its queue ids; a watched download is not in the hand queue.
+        self.hand.forge_outcome = ForgeOutcome(message="Nothing is ready to rename.")
+        self.waits.forge_outcome = MoveOutcome(moved=2, message="Moved 2 files.")
+        body = (await self.ask("POST", "/v1/forge/queue/forge", {"ids": [7, 8]})).body
+        self.assertEqual((body["renamed"], body["failed"]), (2, 0))
+        self.assertEqual(body["message"], "Moved 2 files.")
+        self.assertEqual(self.waits.forged, [[7, 8]])
+        self.assertEqual(len(body["files"]), 1)  # the queue page comes with it, as before
+
+    async def test_the_forge_button_without_ids_asks_for_all_of_them(self) -> None:
+        self.waits.forge_outcome = MoveOutcome(moved=3, failed=1, message="Moved 3 files. 1 failed")
+        self.hand.forge_outcome = ForgeOutcome(renamed=1, message="1 renamed")
+        body = (await self.ask("POST", "/v1/forge/queue/forge", {})).body
+        self.assertEqual((body["renamed"], body["failed"]), (4, 1))
+        self.assertEqual(body["message"], "1 renamed Moved 3 files. 1 failed")
+        self.assertEqual(self.waits.forged, [None])
+
+    async def test_a_download_that_still_waits_says_so_and_nothing_else_is_added(self) -> None:
+        self.hand.forge_outcome = ForgeOutcome(message="Nothing is ready to rename.")
+        self.waits.forge_outcome = MoveOutcome(held=1, message="1 file still waits. The PC says why.")
+        body = (await self.ask("POST", "/v1/forge/queue/forge", {"ids": [7]})).body
+        self.assertEqual(body["renamed"], 0)
+        self.assertEqual(body["message"], "1 file still waits. The PC says why.")
+
+    async def test_nothing_anywhere_keeps_the_hand_queues_words(self) -> None:
+        self.hand.forge_outcome = ForgeOutcome(message="Nothing is ready to rename.")
+        body = (await self.ask("POST", "/v1/forge/queue/forge", {"ids": [7]})).body
+        self.assertEqual((body["renamed"], body["message"]), (0, "Nothing is ready to rename."))
 
     async def test_remove_some(self) -> None:
         body = (await self.ask("POST", "/v1/forge/queue/remove", {"ids": [4, 5]})).body

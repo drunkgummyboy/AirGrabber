@@ -24,7 +24,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   `desktop_release.json`. The zip goes to the `desktop-app` GitHub release (`gh release upload … --clobber`), the json
   to `app/desktop_release.json` in the clone only: this folder keeps none, so test kits and the Nightwatch copy never
   fetch an app. A zip that `main` names is never replaced (installed copies check its checksum): a changed app is a new
-  version. Uploads (the desktop zip, the phone APK + version.json on the `phone-app` release) only with the owner's OK.
+  version. Uploads (the desktop zip, the phone APK + version.json on the `phone-app` release, the away helpers on
+  `away-helper-1`, whose hashes and `ASSETS_PUBLISHED` go in only together with that upload) only with the owner's OK.
   Since 4.1 the phone app comes from its PC: the Apps team's release APK + version.json go through
   `python -m tools.phone_release <folder> <version> --out <dir>` (writes `AirGrabber-Companion-<version>.apk` and
   `phone_release.json`; refuses another or a Nightwatch version). With the owner's OK: the versioned APK to the
@@ -43,8 +44,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
 
 ## Rules
 - `main.py`'s top-level imports, `app/__init__.py`, `app/config.py`, `app/bootstrap.py`, `app/update_guard.py`,
-  `app/single_instance.py`, `app/identity.py`, `app/i18n.py`, `app/i18n_nl.py`, `app/i18n_nl_forge.py` and
-  `app/desktop_install.py` run before the package check, so they must stay stdlib-only. Import third-party packages
+  `app/single_instance.py`, `app/identity.py`, `app/i18n.py`, `app/i18n_nl.py`, `app/i18n_nl_forge.py`,
+  `app/db_guard.py`, `app/desktop_install.py` and `app/store_move.py` run before the package check, so they must stay stdlib-only. Import third-party packages
   from `main._run` onwards.
 - The Windows desktop app (4.0.0; Kotlin, the AirGrabber Companion repo's `desktop/`) replaces the window on Windows: a
   client of the phone server on 127.0.0.1 (this-pc.json). `app/services/desktop_app.py` fetches the version
@@ -65,10 +66,59 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   two starts that never got going, or Settings' "Go back to version …", put it back; that version is then
   skipped. So a migration must leave nothing an older version's start can't survive, beyond `user_version`
   (a newer `user_version` is what makes the database go back too, the newer file kept beside it).
+- The databases' safety (`app/db_guard.py`, stdlib only; its words and notices in `app/services/db_safety.py`; owner's
+  OK 2026-12-18): `main.py` calls `db_guard.at_start` right after `update_guard.before_start`, before anything opens a
+  database: one set of files each, `quick_check`, a damaged file set aside as `<name>.damaged-<date>` and rebuilt
+  (salvage, filled from the newest good backup, else that backup, else new), then told once (`database_repaired`,
+  `database_damaged`: both in `KEPT_KINDS`). `<data>/backups` (daily, last 7, each copy `integrity_check`ed) holds keys
+  and passwords: this PC only, never in an export or a server-move bundle. A copy of a live database goes through
+  SQLite's backup API (`db_guard.copy_database`) and is never kept damaged; on the Microsoft Store's Python the
+  databases use `journal_mode = DELETE`. Logs give names and counts, never a path or row.
 - `install.ps1` must run in Windows PowerShell 5.1 under `irm | iex`: no `&&`/ternaries/`??`, and no `exit`.
 - The Microsoft Store's Python (`app.config.store_python`) writes AppData into a private copy other programs
   can't see: a data-folder file handed to another program goes as its `os.path.realpath`. install.ps1 skips that
   Python and brings its library over once (`Copy-StoreData`).
+- Moving off the Store's Python (`app/store_move.py`, owner 2026-12-22 "Yes, move it itself"; wire and behaviour in
+  docs/companion/2026-12-22-store-python-move.md): at the first start of a version on the Store's Python (never a folder with
+  `tests/`, the test copy, the image, or a hand-over's start) after the instance lock and `update_guard.before_start` and
+  before any database opens, `main.moved` finds a normal Python 3.13 (`py -0p`, `%LOCALAPPDATA%\Programs\Python`,
+  `%ProgramFiles%`, the PATH; 64-bit, tkinter, not under windowsapps) or installs one (winget `Python.Python.3.13`, user scope,
+  silent), pip-installs `requirements.txt` into it (the required ones in one go, the optional ones apart), and runs
+  `main.py --moved-from-store <the Store's private folder>` on it: that process (a normal one, so it sees the real
+  `%LOCALAPPDATA%`) copies the library over — only what is missing, never over existing data, databases last through
+  `db_guard.copy_database`, the Store's folder never changed or deleted — and `app/services/store_move_links.py` points the
+  Start-menu / desktop / Startup shortcuts that start this install at the new pythonw (target only; PowerShell). Then the new
+  pythonw is started once with this start's arguments and the Store's process ends. Open with, the right-click menu and the
+  desktop app's `ServerStart` are not rewritten by the move: each writes itself at the new Python's first start.
+- Guard rails: the Store's Python is never uninstalled; one try per version; any failure leaves things as they were
+  (failure words: python / packages / data / data_exists / start / other, kept in `<data>/store-move.json` with `tried`,
+  `result`, `told`) and is said once (window status bar + tray, Settings › Updates & backup box, the phone's
+  `GET /v1/windows` `store_python` box: `failed`, `can_move`) with a "Try moving again" button (the window's, and
+  `POST /v1/windows/store-python/move`, `here_only`, 202 / 409 `failed`; hello `store_python_move`; the button writes
+  `store-move.retry` and restarts); a start that still comes in through the Store's Python after a move is forwarded
+  (`main.forwarded`); `update_guard`'s go-back still works (the start count is burnt, not hidden). Safe moment only: with
+  `data_exists` (a library already in the real folder, not one this move made — `moved-from-store.json` is its marker, and a
+  retry sets a library the marker lists aside as `<name>.replaced-<stamp>`, `-wal/-shm/-journal` with it) the move stops.
+- Lookups never trust the working folder (security review, 2026-12-23): `py` and `winget` are found over the *absolute* PATH
+  entries only (`NoDefaultCurrentDirectoryInExePath`, an absolute answer only), run with `cwd` = the system folder; the probe
+  runs `python -I`, pip `-P`; `Installer(cwd=…)` in `app/bootstrap.py` carries it. A long step ends after 20 minutes
+  (`bootstrap.run_commands(timeout_s=)`). Logs: steps and states only; pip's and winget's own words go to
+  `<data>\logs\store-move.log` and are deleted after a success. Tests fake winget, pip, the registry, the shortcuts and the
+  process (`tests/__init__.py` refuses `store_move.real_ports`): never a real install.
+- Install AirGrabber again (`app/services/reinstall.py`, owner 2026-12-23):
+  Settings › Updates & backup's "Install AirGrabber again…" (the old window; confirm first) and `POST /v1/windows/reinstall`
+  (this PC only — a loopback peer, never a remote or away phone — and the manager right; 202 `{"started": true}` or 409 `failed`
+  with one sentence; hello `reinstall`) open a *visible* Windows PowerShell 5.1 window (the system's own, started from the system
+  folder, `-NoProfile -Command`, one argument of fixed text: no folder or user data in it) that waits up to 180 s until no process
+  of this install's folder is left (server, window, desktop app, Beam's host), then runs the README's command against
+  `updates.BRANCH` — `irm …/install.ps1` through `[scriptblock]::Create` — with the switches that keep the person's choices
+  (`-NoQBittorrent` when downloads go to a program on a NAS / another PC, `-NoProwlarr` when `prowlarr_builtin` is off; never
+  `-NoVLC`, a missing 64-bit VLC is the point); install.ps1 starts AirGrabber again and never touches the data folder. AirGrabber
+  ends itself once the answer has left (`ServerControl.stop_soon`, or the window's `quit_app`). Python never downloads or runs
+  the installer itself. Offered only on Windows, never in the image, a folder with `tests/`, the Nightwatch copy or a copy that
+  can't update itself (`updates.installable`), and only for the installer's own folder `%LOCALAPPDATA%\Programs\AirGrabber`; not
+  while a standalone player runs from that folder (409). Logs: states only, never an address, folder or command line; tests fake
+  `reinstall.start_window` (`tests/__init__.py` refuses the real one): PowerShell and install.ps1 are never run for real.
 - One asyncio loop drives Tk (async-tkinter-loop). No threads, executors or UI queues for I/O:
   await httpx/aiosqlite directly, then update widgets. CPU-heavy Pillow work goes through `asyncio.to_thread`.
 - The one exception: the tray icon (`app/ui/tray.py`, pystray) runs its own Win32 message loop on a daemon
@@ -135,6 +185,13 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   imports Forge's types only under `TYPE_CHECKING`; these log ids and counts, never a file's path.
   The other bridge: `app/services/plex_scans.py` hears the same move records and has Plex scan
   the folders they went to (`PlexService.scan_folders`).
+- Another bridge, one way: MediaForge's matcher (`app/forge/core/matcher.py`, `GrabLookup`; wired in `app/forge/runtime.py`)
+  asks `app/services/grabbed_titles.py` which show or film AirGrabber grabbed a finished download for, from the download
+  history (AirGrabber's own repositories: still no SQL across `airgrabber.db` and `forge.db`; Forge imports AirGrabber's models
+  only under `TYPE_CHECKING`). A file named like a grabbed release, or carrying a grabbed show's or film's name in the grabbed
+  season / episode, is that title; less than that, or two titles that fit, is no answer and the file is looked up by its
+  name as before. So a download of AirGrabber's own no longer waits for the owner to say what it is. Logs nothing: titles and
+  file names stay private.
 - Where a watched download goes: the first on rule from the top that holds and fits it (`app/forge/core/rules.py`,
   forge.db's `rules`, v5; `RuleService`), by its preset + changed extras to its destination (a library folder, another
   folder, or sorted inside its watched folder); a file no rule fits is left alone. A rule's destination is never
@@ -161,7 +218,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   stays hidden and leaves when the player closes, D5's rule) is written only by `app/services/open_with.py`, under
   HKCU\Software\Classes only (ProgID `AirGrabber.Video` + each video extension's OpenWithProgids), never a default,
   UserChoice or another copy's; tests/__init__.py refuses the real writers. Such a file never reaches Plex; its
-  place is kept by a hash of its path only (`app/services/local_files.py`).
+  place is kept by a hash of its path only (`app/services/local_files.py`). The server writes it too
+  (`server_mode.run` spawns `open_with.apply`): with the desktop app no window starts.
 - Right-click hand-over: `main.py --forge [--confirm] …` hands its request to a running AirGrabber
   (`app/single_instance.py`) before logging and the package check, so that path stays stdlib-only. A plain
   request shows the main window on MediaForge's page; a confirm request only its confirm window, and a start for
@@ -201,9 +259,12 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   while it isn't running; its Clean start renames that folder and `%LOCALAPPDATA%\qBittorrent`
   aside (`set_aside`), never deletes them. install.ps1 installs qBittorrent only when Windows has no
   torrent program (`-NoQBittorrent` skips it) and sets it up through `main.py --setup-qbittorrent`; it also fetches the
-  video tools through `main.py --fetch-tools` (a failure is only a line). New settings start at qBittorrent
+  video tools through `main.py --fetch-tools` (a failure is only a line). It installs VLC (owner 2026-12-20) when
+  the player finds no 64-bit one (`Find-Vlc` mirrors `app/vlc_lookup.py`, a test compares them; a 32-bit-only VLC
+  counts as missing and is never forced over: a failed install is one yellow line): winget `VideoLAN.VLC` x64,
+  silent, after qBittorrent; `-NoVLC` skips it; success is what `Find-Vlc` sees after; uninstall.ps1 never removes VLC. New settings start at qBittorrent
   (`remote_kind`); stored settings without the key keep Synology (`stored_settings`). `app/windows_user.py` (stdlib only)
-  is what Windows says about the user: the Downloads folder (known folder) for new settings and qBittorrent's default
+  is what Windows says about the user: the Downloads folder (known folder) and the Desktop folder (`desktop_folder`, for the shortcuts the Store-Python move points) for new settings and qBittorrent's default
   save folder; tests never read this PC's (tests/__init__.py fakes it).
   AirGrabber may register qBittorrent for magnet links / .torrent files (`QBittorrentLinker`,
   app/services/torrent_app.py) under HKCU\Software\Classes only (never UserChoice or HKLM), and
@@ -232,6 +293,26 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   nothing); uninstall.ps1 always removes `<data>\prowlarr`. In the image the pinned Linux build is fetched into
   `/data/prowlarr` at runtime (`libsqlite3-0` is in the image). Tests fake the fetch, the process and HTTP: never a real
   download or Prowlarr.
+- AirGrabber's own FlareSolverr (`app/services/builtin_flaresolverr.py`, owner's OK 2026-12-18; behind a switch,
+  `Settings.flaresolverr_on`, off by default, this PC's own, never in a backup): the Windows x64 / Linux x64 builds
+  (MIT, `FLARESOLVERR_VERSION` + sha256 + exact size per `ASSETS`; no arm64: `not_available`) are fetched from
+  GitHub into `<data>\flaresolverr` only after the switch is turned on (~380 MB; never under `app/`,
+  checksum-verified, size-capped, one lock, retried hourly), run as a child of the loop (`background.py`'s
+  `flaresolverr` task, `HOST=127.0.0.1` and a free `PORT`, hidden, job object / pid file, ended with its Chrome:
+  `end_tree`), never when `client_only` or when the Prowlarr in use isn't AirGrabber's own. Once it runs,
+  `prowlarr_setup.attach_flaresolverr` gives AirGrabber's own Prowlarr (never another) a proxy of ours and a tag
+  of ours, and once the sites of `FLARE_CURATED` tagged with it; switching off ends it, `detach_flaresolverr`
+  takes out the proxy and the sites that still look as added (our tag alone, our priority, no address of
+  their own), and `<data>\flaresolverr` is deleted (`uninstall.ps1` too). `Settings.flaresolverr_seeded_set`
+  says what is in that Prowlarr (above 0 until it is taken out). The apps: `GET|PUT /v1/search-sites/flaresolverr`,
+  hello's `flaresolverr`, notice `flaresolverr_changed` (managers). Logs give states and counts, never a URL,
+  port, path or exception text; tests fake the fetch, the process and HTTP: never a real download or FlareSolverr.
+- FlareSolverr's browser runs with `LANG=en_US` (Cloudflare answered a Dutch one with a check FlareSolverr didn't recognise).
+  `Settings.flaresolverr_added` / `flaresolverr_failed` (this PC's, in `backup.MACHINE_FIELDS`: left out of a backup)
+  say which `FLARE_CURATED` sites Prowlarr has and which could not be added; the failed ones are asked again at each start of
+  FlareSolverr and once a day (never within 10 minutes of the last try); `GET /v1/search-sites/flaresolverr` lists both. Both
+  empty = nothing written down yet. Prowlarr's own test is waited for in full (200 s); a retry that isn't finished says so, and
+  the bell treats a slow Prowlarr as no warning.
 - The TMDB v3 key travels as a URL parameter and Prowlarr's `TorrentRelease.download_url` embeds its
   API key: never log request URLs or release objects, never put `str(httpx_exc)` in messages, and keep
   the `httpx`/`httpcore` loggers at WARNING (`app/config.py`). DSM passwords go in POST bodies only, and so does the sid, except
@@ -294,6 +375,30 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   users' processes can't read it); Windows only, 10 a minute, an absolute existing video file, and the server only writes
   `<stem>.<lang>.srt` beside it (MediaForge's rule). The path, name, language and secret are never logged. Without
   this-pc.json (the image, the Store's Python) file mode has no Find subtitles.
+- The standalone host (`app/player_host/`) never ends in one status line: with no VLC engine (no VLC, a 32-bit one, or no
+  python-vlc in that Python) `app/player_host/plain.py`'s host stays up and a ▶ Play opens the video in VLC / Windows' own
+  player (`fallback.open_elsewhere`, stdlib only: the same order as the window's) and says why; the same when Beam's window
+  doesn't come up. It opens only a video file of this PC the server named — an absolute Windows path (a drive or a share) with a
+  video suffix — never a link, never anything else: a server's answer must not be able to start a program. `problem` lines
+  carry an optional `why` word (`no_engine_` + `no_vlc` / `not_64bit` / `no_binding`); an unexpected crash is logged as kind and
+  place, never its message. Settings' Play in = VLC arrives as the `play` line's `play_in` ("vlc"; anything else = Beam): in VLC
+  when the file is on this PC and VLC is there, else Beam, saying so (`play_in_vlc_link`, `play_in_vlc_missing`). The Windows
+  app sends it (owner 2026-12-22). Logs: kinds only, never a path, link or title.
+- Beam round 5 (owner 2026-12-22; docs/player/2026-12-22-beam-round-5.md): a subtitle file dropped on it loads as the subtitle
+  track; it writes down what happened (`media_protocol.HAPPENED_KINDS`, kinds only, an unknown kind is "something else"); Sound
+  output (⋯; `sound_output` kept in the player's own settings file, never logged; `OutputLost` falls back to Windows'); Picture
+  shape, Repeat (R) and Screenshot (S, `<Pictures>\Beam\Beam <date time>.png`, Pictures as Windows has it
+  (`windows_user.pictures_folder`), the title never in the file name); in the desktop app it wears the app's accent: the host
+  asks the existing `GET /v1/looks` (2 s at most; no answer: Beam's own colours) and hands only the accent's *name* to the
+  player (`--accent-name`), which makes the colours itself; the host still imports no `app.ui`. Explorer's file mode keeps Beam's
+  own colours. Casting from the PC: not done (owner).
+- Problem reports hold the play trail (`app/services/problem_report.gather_extras`, used by the saved file, the phone's
+  `GET /v1/report` and the sent, locked report): the player's `player.log` (+ `.1`, `.2`) and the desktop app's `desktop.log`
+  (newest 200 KB each; the hosts log kinds and counts only, so no path, link or title is in them), and `play_facts` in about.txt
+  (`app/services/play_facts.py`: `Beam engine: ok | no_vlc | not_64bit | no_binding`, `Desktop app registered: yes | no`,
+  `Server start: ok | missing | unreadable | not_python | store_python | other_install`): each a word, never a path, address,
+  name or number of the person's. Windows only; the reads are seams (`tests/__init__.py` swaps in an empty `collect_extras`: no
+  test reads this PC's logs or registry).
 - Pairing without a QR code (docs/docker design 6 / 6a). The desktop app on this PC pairs without a code
   (`app/services/phone/this_pc.py`): on an install with the desktop app only, each start of the phone server writes `%LOCALAPPDATA%\AirGrabber\this-pc.json`
   (wherever AIRGRABBER_DATA_DIR points; never off Windows, in the image or under the Store's Python) with the PC id,
@@ -306,6 +411,20 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   invite to `<data>/pairing-code.txt` (0o600), deleted once a device has paired. `GET /v1/devices`, `PATCH` /
   `DELETE /v1/devices/{id}` (`manage.py`) are managers only; the last manager is never removed or demoted (409
   `last_manager`). hello gains `devices` / `invites`. No code, token, path or port is logged.
+- Use it away from home (`app/services/away/`, helper source `helpers/away`; owner 2026-12-09): AirGrabber's own helper
+  (Go, Tailscale's `tsnet`, userspace: no driver, service, admin right or firewall rule) is one more device on the person's
+  own Tailscale account, which their phone reaches this PC through. A subprocess of the loop speaking JSON lines
+  (`protocol.py`; an unknown line is dropped), run only while `Settings.away_on` and the phone connection run, never when
+  `client_only`. Each tailnet connection reaches the phone server's / play links' ingress door behind a PROXY v1 line
+  (`proxy_line.py`, 100.64.0.0/10 and fd7a:115c:a1e0::/48 only): that address is the peer, so a remote phone is never
+  loopback (no pairing code, file secret, PC-only action or cast). Sign-in is Tailscale's own page, never a password of
+  ours. The helper comes from the GitHub release `away-helper-1` into `<data>/tailscale/bin` (never under `app/`),
+  size-capped, kept only if it matches `ASSETS`' SHA-256 (reproducible: `helpers/away/build.sh`); a changed helper is a
+  new release name. `AIRGRABBER_AWAY_HELPER` names a ready-made one (the image's). When Windows' application control
+  blocks it, Tailscale's own app may be offered (`tailscale_app.py`: winget on the person's click, one firewall rule for
+  the phone port from 100.64.0.0/10 only, each behind a Windows prompt); AirGrabber never turns off or weakens any
+  protection. Routes `/v1/away…` (managers only), hello's `away`, notice `away_changed` (not kept). Logs give states and
+  counts only, never an address, link, account, key or exception text; tests fake the helper, process, HTTP and winget.
 - Tracking on the tablet (contract docs/companion/2026-11-23-tracking-contract.md): `GET /v1/shows`, `PATCH` / `DELETE
   /v1/shows/{id}`, `POST /v1/shows/{id}/missing` (`{queued, left}`; `app/services/phone/shows.py`), with TMDB ids only
   (shows without one left out). They answer without a library (`library_free_routes`), except …/missing (409
@@ -342,7 +461,9 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   what the phone may fetch, without what is had (Plex's or the folders'); its genres are always in English with compound names split
   (`_TWO_GENRES`), since the phone joins them to Plex's by name. `/v1/shortlist` is tonight's shared list, this PC's own;
   a tap fetches by the row's id only, never by its text. `/v1/find` (`find.py`) searches TMDB by name; only what it found
-  this run (TMDB ids, a film with `found: true`, a single episode as `found_episode`) can be fetched or followed (`/v1/follow` also follows a series the tracking pages handed out this run,
+  this run (TMDB ids, a film with `found: true`, a single episode as `found_episode`) can be fetched or followed; a TMDB
+  id it no longer remembers (a restart) is asked of TMDB by that id, never by text, an adult title counting as not found,
+  and kept as found (owner 2026-12-21; hello's `find_by_id`; TMDB out of reach is 502) (`/v1/follow` also follows a series the tracking pages handed out this run,
   `PhoneFind.remembering`, by its TVMaze id), and its log never gets the text, a
   title or a TMDB id; `/v1/person` (`person.py`) lists an actor's credits as find's results (found too, logged as counts only),
   and `downloading` items' `progress` reads only `DownloadStatusService.latest` (`progress.py`). No library, no phone app (owner, 2026-11-08; Plex or the
@@ -384,13 +505,77 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
 - The bell (`app/services/notice_store.py`): `services.notices` kinds in `KEPT_KINDS` are kept 7 days in airgrabber.db
   with read marks per device; a new kind worth reading later goes into `KEPT_KINDS`. `GET /v1/search`'s text is never
   logged, like `/v1/find`'s; it leaves out Settings' hidden languages and genres (what you already have is never
-  hidden) and gives folder hits a `folder_key`.
+  hidden) and gives folder hits a `folder_key`. `KEPT_KINDS` also keeps forge, update_ready and update_available.
 - The download journey (`app/services/journey.py`, `GET /v1/downloads/journey`) is built from what AirGrabber has
   anyway, nothing stored of its own, and logs nothing; a download standing still is watched in one place
-  (`services.stuck_watch`, used by the window, the server and the journey).
+  (`services.stuck_watch`, used by the window, the server and the journey). Its states: `needs_you`, `on_its_way`,
+  `queued`, and give-ups of any age (`given_up`: `episode:<id>` / `movie:<tmdb>`).
+- Live downloads: a device that shows them renews `POST /v1/downloads/watching` (lapses after 15 s); only then is the
+  torrent program asked every 2 s (5 s for a NAS, backing off to 10 s); notice `downloads_changed` (progress-only
+  changes replace the last such notice), page events `shortlist_changed` / `watchlist_changed`, hello's `live`.
+  Nothing polls when no device looks.
+- Choose another…: `POST /v1/grab`'s optional `replaces` (`grab:<id>`, Downloads right) sends the new release first,
+  then removes the old download like the automatic swap (`stuck_swapped`, kept); a failed send leaves the old one.
+  An Ask-first request says it replaces a download. `DELETE /v1/downloads/{row}` removes one grab; hello
+  `replace_download`.
+- English first (owner 2026-12-21; `app/services/picking.py`, `audio_flags.py`, `english_swap.py`): a release whose name puts
+  another language in the sound (ITA.ENG, CZ.EN, ENG.ITA …) ranks below every release without one, and is still taken when it
+  is the only one. MediaForge's file check (`app/forge/core/file_check.py`) says how each video it renames starts; a video that
+  starts in a language nobody asked for flags its download (`MovedTo.other_audio`): the journey shows it as `needs_you`, stuck
+  code `other_audio` (`language`, `english`, `count`), hello `other_audio`; "Choose another…" (`POST /v1/grab` `replaces`; it
+  sends the new release and removes nothing) or "Keep it" (`DELETE /v1/downloads/audio/{row}`, Downloads right, 404
+  `no_longer_there`). Flags live in `<data>/audio-flags.json` (this PC's, 30 days, at most 500, a hash of the path: no name or
+  path; no database, never in a backup).
+- English swap (owner's OK 2026-12-21 "Yes, replace it"): "Choose another…" on such a card marks the flagged video
+  (`AudioFlags.ask_swap`, 72 h, one try per tap); when MediaForge then holds the new download as "already in the library"
+  (`app/forge/core/auto.py`'s `SwapLike`), `english_swap.wanted` says yes only when a library file of that name carries the
+  mark and the new file's own sound (read now, the video tools' ffprobe) is fine; anything else, an unreadable file too, says
+  no and the download waits as before. The replacement is MediaForge's journaled "Use this one instead" run, so Undo brings
+  the old file back. This is the one place a file replaces another without a click on it; it never happens without the mark.
+  Logs: kinds only, never a path, name or language.
+- "Stop looking" (`stop_looking`, hello key; `DELETE /v1/downloads/looking/{key}`, Downloads right, 404 `no_longer_there`): the
+  card of a download given up on when no other release was found has no row and no `given_up`; it carries `stop_looking`
+  (its own key) and the route drops it from `StuckWatch`'s memory. The follow and the automatic downloads are untouched.
+- Stop endless swapping (`app/services/stuck_downloads.py`, `download_again.py`): a title fetched `GIVE_UP_AFTER` (4) times
+  within `GIVE_UP_DAYS` (7) is not swapped again — counted from the history, which outlives a restart — its task stays, a
+  `stuck_given_up` notice (kept) tells the person and the journey says it needs them. `GET /v1/find/series` says where each
+  episode really is.
+- `POST /v1/releases` takes `"early": true` (hello `releases_early`): it answers once at least one release is in and
+  `EARLY_GRACE_S` (2.5 s) has passed, with `searching: true` and a `search_id`; the same body plus `search_id` asks the same
+  search for the rest. Without them nothing changes. Underneath, `ProwlarrIndexer.search_streaming` hands on what the sites
+  that have answered found while the slow ones (LimeTorrents, ~20 s) still run; `TorrentSearchService` turns it into updates
+  (`done` stays False until the last). ColdFilm releases are always skipped beside LostFilm (owner 2026-12-20, `search.py`).
 - The calendar's films (`phone/calendar_films.py`: watchlist and TMDB's popular new releases; release dates the US
   ones, owner 2026-11-21) and each title's scene picture (`phone/backdrops.py`: TMDB's w780 backdrop; the calendar waits
   at most a second for them and says `backdrops_pending`; never logged) answer without a library.
+- The news band (`app/services/news.py`, owner 2026-12-18; `GET /v1/news`, hello's `news`, notice `news_changed`; the
+  old `GET /v1/spotlight` stays for the window and 4.x apps): about only what the device's person follows. The PC reads
+  the public feeds of Deadline, Variety, TVLine, The Hollywood Reporter and Collider every hour (`news_feeds.py`:
+  `FEEDS`, https and those hosts only, a redirect only to another of them, size capped, a document with a DOCTYPE or
+  entity refused, no article fetched, a link kept only as https on the five sites without query or fragment) and
+  matches whole feeds locally (`news_match.py`): what people follow never leaves the PC and no news site is
+  contacted by a phone (pictures are the title's own TMDB backdrop). Matching headlines, noticed changes (TMDB
+  status / season count, a film's dates; the first look only records) and their baselines are kept 14 days in
+  `<data>/news.json` (this PC's cache: no database, no migration, never in a backup). Logs give counts and kinds only,
+  never a headline, title, link or feed address; tests use `tests/fixtures/news/` and fakes, never a live feed.
+- Library genres (`app/services/phone/genre_book.py`, owner 2026-12-18; `/v1/library-page`'s `genre` / `genres`, hello's
+  `library_genres`; `/v1/title`'s `similar`, hello's `title_similar`): `<data>/genres.json` is this PC's cache of library
+  genres (Plex's own `Genre` tags from the section listing, TMDB's only for folder titles), mapped to /v1/suggestions'
+  English names; no database, no migration, never in a backup.
+- The "For you" rows (`app/services/phone/for_you.py`, owner 2026-12-22; `GET /v1/for-you`, hello's `for_you_waiting` / `_finish` /
+  `_coming_back` / `_hidden_gems`; contract docs/companion/2026-12-22-for-you-rows-contract.md) replace "Because you follow …" on the
+  apps' home (`/v1/discover`'s `because` shelf stays for older apps). Folder-library state is the device's own person's
+  (`FolderPlaying.watch_counts`); Plex's marks are the Plex account's (`WatchBook`, in memory, told by the Plex check:
+  `PlexService.subscribe_watched`), never claimed for a title Plex hasn't been asked about. Hidden gems: `DiscoveryService.gem_films`
+  / `gem_shows` (TMDB discover, `GEM_*` in tmdb.py, hidden languages / genres honoured). Logs: rows and item counts only.
+- "Downloading" (owner 2026-12-19): an episode or film is downloading only while the Downloads page lists its grab (on
+  its way or finished there) or the grab is under 2 minutes old; an older history entry alone is not. A season pack
+  named for a range of seasons counts for each season it names that includes the recorded one (`app/pack_seasons.py`,
+  read at read time, SQL function `pack_covers`; no migration); a film follows the same rule (`Progress.film_listed`),
+  a season `season_listed`. A person's own click (the window's queue, the apps' tap) passes `by_hand=True` to
+  `QuickDownloadService.download`: a history entry alone doesn't stop it; it says "already on the Downloads page"
+  only by the rule above, else searches and grabs again. Automatic downloads never pass it (a new caller decides). The player's install list (`app/player_host/install.py`)
+  must hold any new app/ module that `app/models` imports.
 - The phone app (`<data>/phone-app`: version.json + the APK with its sha256) is offered to paired phones as hello's
   `app_from_pc` and `GET /v1/phone-app/…`; `app_update` (GitHub) stays for 4.0.0 phones and when the PC holds none. The
   real edition fetches what `app/phone_release.json` names (size capped, sha256 checked, `app/services/phone_app.py`);

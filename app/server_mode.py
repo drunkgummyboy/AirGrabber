@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from app import update_guard
 from app.config import in_image
+from app.services import open_with
 from app.services.background import Spawn, start_background
 from app.services.download_again import StuckSwaps
 from app.services.updates import UpdateError
@@ -124,8 +125,15 @@ class ServerMode:
         went_back = services.updates.take_went_back()
         if went_back is not None:
             services.notices.post_went_back(went_back)
+        # What this start repaired in a damaged database (app/db_guard.py), once.
+        services.db_safety.post_repaired(services.db_safety.take_repair())
         # Windows' "Installed apps" shows this version, as after the window's start.
         self._spawn(services.updates.register_install(), name="installed-apps-entry")
+        # Explorer's "Open with" Beam, as Settings says: with the desktop app no window starts, so the server
+        # writes it (nothing away from Windows, nor in a test copy; a registration of another copy stays).
+        self._spawn(
+            open_with.apply(services.settings.current.open_with_player), name="open-with"
+        )
         start_background(services, self._spawn)
         unsubscribe_caught = services.program_guard.subscribe(self._program_caught)
         # Downloads that stopped moving: swapped for the next best release, as the window does.
@@ -135,6 +143,7 @@ class ServerMode:
             services.download_again,
             hours=lambda: services.settings.current.stuck_swap_hours,
             told=lambda title: services.notices.post("stuck_swapped", title=title),
+            gave_up=lambda title: services.notices.post("stuck_given_up", title=title),
             watch=services.stuck_watch,
         )
         swaps.start()

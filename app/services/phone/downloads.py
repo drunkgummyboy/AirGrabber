@@ -20,17 +20,36 @@ never one that could hold a secret, and this PC's own address only to a program 
 
 A `movie` without `"found": true` is what it was before the search came (the person's list, a
 grabbed film, a suggestion; never put on a list), whatever a search found: an older Companion sends
-no `found`. A found film goes on the phone's person's watchlist (Settings' switch, as every add):
-before a tap's search, whatever it then finds, and after a chosen download's grab worked (a list
-that can't be written then is only logged: the grab went through); looking at the downloads
-doesn't put it there. A film already on the list is left as it is.
+no `found`. A download never puts a film on the watchlist (owner's bug, 2026-12-18: "downloading a
+movie also follows it"): the grab is remembered by the download history, which is what its state
+("downloading", "downloaded already") and the Downloads page read. The one exception is a found film
+that isn't out yet: nothing can be downloaded, so the tap puts it on the phone's person's list with
+auto download off (the window's way: it is fetched once it is out, when they switch it on), so the
+tap isn't a no-op; a film already on the list is left as it is.
 
 `{"kind": "given_up", "key": "episode:<id>" | "movie:<tmdb>"}` (added 2026-11-30, hello's `downloads_more`):
 a title of the Downloads page's "Couldn't find automatically" (`GivenUp`, its key as `/v1/downloads`' `given_up`
 gives it), whoever's list it is on: the window's Choose… (its search window for that title).
 
+`/v1/grab` (also approved after "Ask first") may carry `"replaces": "grab:<id>"` (2026-12-18, hello's
+`replace_download`; the journey card's `row`): "Choose another…" on a download still in the torrent
+program. Once the chosen release was sent, the old task is taken out the way the automatic swap does
+(app/services/replace_download.py) and the answer says `replaced` (true, also when the old one was
+gone already), or false with `replace_problem` (its plain line) while the old one stays. Another
+title's grab, no grab row or a finished download is refused before anything is sent; a send that fails
+leaves the old one alone. Without `replaces` nothing changes.
+
 A `ref` is used up by its grab, so a double tap grabs once; a grab that failed can be tried again.
 A person since removed gets a plain answer (`person_gone`).
+
+Added 2026-12-21 (hello's `releases_early`): `/v1/releases` may carry `"early": true`. One slow source
+(LimeTorrents answers ~20 s after the others) then no longer holds the list back: once something is in, the
+slower sources get EARLY_GRACE_S more and the answer comes with `"searching": true` and a `"search_id"`; the
+`sites` still say which ones are searching. The rest is asked for by the same body plus `"search_id"`: the same
+search (never a second one) answered when it is done, or after MORE_WAIT_S with `searching` true again (ask
+once more). An answer without `searching` is whole. The refs of an early answer still grab. A `search_id` is
+good for its own device and title; any other (also an old one) just starts a search. Without `early` and
+`search_id` the answer is what it was: it waits for the sources.
 
 The log gets what a title is and the outcome only, never a release or a link.
 """
@@ -50,6 +69,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 from app.i18n import t
 from app.models import (
+    DownloadEntry,
     GivenUp,
     IndexerStatus,
     GrabTarget,
@@ -59,6 +79,7 @@ from app.models import (
     QuickDownloadResult,
     Resolution,
     SearchRequest,
+    SearchUpdate,
     TorrentRelease,
 )
 from app.services.approvals import Ask, Subject
@@ -75,14 +96,21 @@ from app.services.phone.server import (
     download_only,
     error_reply,
     is_loopback,
+    not_allowed,
 )
 from app.services.phone.suggestions import Suggestions
 from app.services.picking import is_likely_fake, rank_releases, recommend
 from app.services.profiles import ProfileService
-from app.services.quick_download import SEARCH_TIMEOUT, QuickDownloadService, request_label
+from app.services.quick_download import (
+    ON_THE_PAGE_TEXT,
+    SEARCH_TIMEOUT,
+    QuickDownloadService,
+    request_label,
+)
 from app.services.release_words import recommendation_reason
 from app.services.remote import RemoteError
 from app.services.phone.upgrade import UpgradableFilm
+from app.services.replace_download import DownloadReplacer, Refusal
 from app.services.search import (
     UPGRADE_KEY,
     TorrentSearchService,
@@ -96,6 +124,8 @@ from app.services.watchlist import WatchlistService, is_out
 log = logging.getLogger(__name__)
 
 RELEASE_TTL_S = 10 * 60.0
+EARLY_GRACE_S = 2.5  # an early answer: once releases are in, the sources still searching get this long
+MORE_WAIT_S = 20.0  # asking for the rest waits at most this long for the search to finish
 _REF_BYTES = 6  # 8 characters
 HIDDEN_LIMIT = 200  # hidden releases listed at most, the best seeded first
 # A query field named like one of these may hold a secret (`_web_url`).
@@ -109,7 +139,7 @@ class _Title:
     request: SearchRequest
     target: GrabTarget
     out: bool
-    found_film: Movie | None = None  # a film found by the phone's search: for the watchlist
+    found_film: Movie | None = None  # a film found by the phone's search: for the list, while not out
     upgrade: bool = False  # Library's Upgrade (upgrade.py): 1080p and 4K only, chosen by hand
 
     @property
@@ -123,8 +153,31 @@ class _Kept:
     target: GrabTarget
     label: str
     until: float
-    found_film: Movie | None
     asked: Mapping[str, Any]  # what the releases were asked about, for "Ask first"
+
+
+class _Running:
+    """A search an early answer left going, for the follow-up that asks for the rest."""
+
+    def __init__(self, request: SearchRequest, device: str, born: float) -> None:
+        self.request = request
+        self.device = device
+        self.born = born
+        self.update: SearchUpdate | None = None
+        self.finished = False
+        self.changed = asyncio.Event()  # replaced at every change: wait on the one you saw
+        self.task: asyncio.Task[None] | None = None
+
+    def wake(self) -> None:
+        old, self.changed = self.changed, asyncio.Event()
+        old.set()
+
+
+@dataclass(frozen=True, slots=True)
+class _Replacing:
+    """The download a chosen release replaces; None: it is gone already."""
+
+    entry: DownloadEntry | None
 
 
 def _whole_number(value: object) -> TypeGuard[int]:
@@ -145,6 +198,14 @@ def _gone() -> Reply:
         "no_longer_there",
         t("That isn't on your list any more, so refresh the list."),
     )
+
+
+def _cant_replace(refusal: Refusal) -> Reply:
+    if refusal is Refusal.FINISHED:
+        return error_reply(
+            409, "failed", t("That download has finished, so it can't be replaced.")
+        )
+    return bad_request()
 
 
 def _not_out(label: str) -> str:
@@ -172,12 +233,15 @@ class PhoneDownloads:
         find: PhoneFind,
         upgrades: Callable[[int], Awaitable[UpgradableFilm | None]] | None = None,
         given_up: Callable[[], Awaitable[Sequence[GivenUp]]] | None = None,
+        replacer: DownloadReplacer | None = None,
         timeout: float = SEARCH_TIMEOUT,
+        early_grace: float = EARLY_GRACE_S,
+        more_wait: float = MORE_WAIT_S,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`upgrades`: a film the library has only below 1080p, by its TMDB id (upgrade.py; None: no
-        Upgrade). `timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
+        Upgrade). `replacer`: "Choose another…" replacing a download (None: `replaces` isn't taken). `timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
         self._library = library
         self._watchlist = watchlist
         self._search = search
@@ -190,7 +254,11 @@ class PhoneDownloads:
         self._find = find
         self._upgrades = upgrades
         self._given_up = given_up
+        self._replacer = replacer
         self._timeout = timeout
+        self._early_grace = early_grace
+        self._more_wait = more_wait
+        self._running: dict[str, _Running] = {}
         self._now = now
         self._clock = clock
         self._kept: dict[str, _Kept] = {}
@@ -237,9 +305,20 @@ class PhoneDownloads:
         kept = self._kept.get(ref)
         if kept is None:
             return _download_gone()
+        replacing = self._replacing(request, kept.target)
+        if isinstance(replacing, Reply):
+            return replacing
         # Its title and size, never its link: looked for again when it is approved.
         chosen = {"title": kept.release.title, "size": kept.release.size_bytes}
-        return self._asked(kept.asked, kept.target, kept.label, chosen)
+        ask = self._asked(kept.asked, kept.target, kept.label, chosen)
+        if replacing is None:
+            return ask
+        # A request is named after exactly what it will do: this one also removes a download.
+        return replace(
+            ask,
+            label=t("{label} · replaces a stuck download", label=ask.label),
+            thing=f"{ask.thing}:replaces",
+        )
 
     def _asked(
         self,
@@ -278,6 +357,9 @@ class PhoneDownloads:
         title = await self._title(replace(request, body=keep["asked"]))
         if isinstance(title, Reply):
             return title
+        replacing = self._replacing(request, title.target)
+        if isinstance(replacing, Reply):
+            return replacing
         releases, hidden, _ = await self._collect(title.request)
         wanted = (keep.get("title"), keep.get("size"))
         release = next(
@@ -294,15 +376,17 @@ class PhoneDownloads:
         assert request.phone is not None
         try:
             if release is None:
-                result = await self._quick.download(title.request, title.target, again=False)
+                result = await self._quick.download(
+                    title.request, title.target, again=False, by_hand=True
+                )
                 reply = _tap_reply(title.label, result)
             else:
                 grab = await self._downloads.grab(release, title.target)
                 reply = _outcome("grabbed", f"{title.label} · {grab.message}")
         except (GrabError, RemoteError) as exc:
             return _grab_failed(exc)
-        if title.found_film is not None:
-            await self._watchlist.add(title.found_film, profile_id=request.phone.profile_id)
+        if reply.body.get("outcome") == "grabbed":
+            reply = await self._replaced(replacing, reply)
         return reply
 
     # -- a tap -----------------------------------------------------------------------------------
@@ -315,12 +399,16 @@ class PhoneDownloads:
         if not isinstance(again, bool) or title.upgrade:  # an upgrade is chosen by hand
             return bad_request()
         assert request.phone is not None
-        if title.found_film is not None:
-            await self._watchlist.add(title.found_film, profile_id=request.phone.profile_id)
-        if not title.out:
+        if not title.out:  # nothing to download yet: the tap puts it on the list instead
+            if title.found_film is not None:
+                await self._watchlist.add(
+                    title.found_film, profile_id=request.phone.profile_id, auto_download=False
+                )
             return _outcome("nothing_found", _not_out(title.label))
         try:
-            result = await self._quick.download(title.request, title.target, again=again)
+            result = await self._quick.download(
+                title.request, title.target, again=again, by_hand=True
+            )
         except (GrabError, RemoteError) as exc:
             return _grab_failed(exc)
         return _tap_reply(title.label, result)
@@ -333,7 +421,20 @@ class PhoneDownloads:
             return title
         if not title.out:
             return Reply(200, {"releases": [], "hidden": [], "message": _not_out(title.label)})
-        collected, left_out, statuses = await self._collect(title.request)
+        early, search_id = request.body.get("early"), request.body.get("search_id")
+        if (early is not None and not isinstance(early, bool)) or (
+            search_id is not None and not isinstance(search_id, str)
+        ):
+            return bad_request()
+        searching, new_id = False, ""
+        if early or search_id is not None:
+            assert request.phone is not None
+            collected, left_out, statuses, searching, new_id = await self._collect_early(
+                title.request, request.phone.id, search_id
+            )
+        else:
+            collected, left_out, statuses = await self._collect(title.request)
+        asked = {k: v for k, v in request.body.items() if k not in ("early", "search_id")}
         found = self._in_order(collected, title.request)
         hidden = [one for one in left_out if not is_likely_fake(one, title.request)]
         if title.upgrade:
@@ -347,13 +448,13 @@ class PhoneDownloads:
         until = self._clock() + RELEASE_TTL_S
         items = []
         for release in found:
-            item = self._item(release, title, until, request.body)
+            item = self._item(release, title, until, asked)
             if chosen is not None and release is best:
                 item["recommended"] = True
                 item["reason"] = recommendation_reason(chosen)  # "4K, lots of seeders, right size"
             items.append(item)
         also = [
-            self._item(release, title, until, request.body) for release in hidden[:HIDDEN_LIMIT]
+            self._item(release, title, until, asked) for release in hidden[:HIDDEN_LIMIT]
         ]
         log.info(
             "Phone: %d downloads to choose from for %s (%d hidden)",
@@ -363,7 +464,11 @@ class PhoneDownloads:
         held = (self._settings.current.prowlarr_api_key.get_secret_value(),)
         sites = [_site(status, _web_url(status.web_url, held, here)) for status in statuses]
         body: dict[str, Any] = {"releases": items, "hidden": also, "sites": sites}
-        if not items:
+        if early or search_id is not None:
+            body["searching"] = searching
+            if searching:
+                body["search_id"] = new_id
+        if not items and not searching:
             body["message"] = t(
                 "No downloads found for {label}, so try again later.", label=title.label
             )
@@ -374,9 +479,7 @@ class PhoneDownloads:
     ) -> dict[str, Any]:
         """A release as the phone lists it, kept under a new `ref` until `until`."""
         ref = secrets.token_urlsafe(_REF_BYTES)
-        self._kept[ref] = _Kept(
-            release, title.target, title.label, until, title.found_film, dict(asked)
-        )
+        self._kept[ref] = _Kept(release, title.target, title.label, until, dict(asked))
         item: dict[str, Any] = {
             "ref": ref,
             "title": release.title,
@@ -404,6 +507,10 @@ class PhoneDownloads:
         if not isinstance(ref, str):
             return bad_request()
         self._let_go_of_old_ones()
+        chosen = self._kept.get(ref)
+        replacing = None if chosen is None else self._replacing(request, chosen.target)
+        if isinstance(replacing, Reply):  # refused before anything is used up or sent
+            return replacing
         kept = self._kept.pop(ref, None)  # before the first wait: a double tap grabs once
         if kept is None:
             return _download_gone()
@@ -413,13 +520,38 @@ class PhoneDownloads:
             self._kept[ref] = kept
             return _grab_failed(exc)
         log.info("Phone: chosen download for %s: %s", kept.label, grab.outcome.value)
-        if kept.found_film is not None:
-            assert request.phone is not None
-            try:
-                await self._watchlist.add(kept.found_film, profile_id=request.phone.profile_id)
-            except Exception as exc:  # the grab went through: say so all the same
-                log.warning("Phone: a found film not put on the list: %s", type(exc).__name__)
-        return _outcome("grabbed", f"{kept.label} · {grab.message}")
+        return await self._replaced(
+            replacing, _outcome("grabbed", f"{kept.label} · {grab.message}")
+        )
+
+    def _replacing(self, request: Request, target: GrabTarget) -> _Replacing | Reply | None:
+        """What `replaces` asks (None: nothing), or the refusal; before anything is sent.
+        Taking a download out is the Downloads page's right (`downloads`), as DELETE
+        /v1/downloads/{row} asks; checked again when an approved request is replayed."""
+        body = request.body
+        if body.get("replaces") is None:
+            return None
+        if not request.allowed.downloads:
+            return not_allowed()
+        if self._replacer is None:
+            return bad_request()
+        found = self._replacer.lookup(body["replaces"], target)
+        if isinstance(found, Refusal):
+            return _cant_replace(found)
+        return _Replacing(found)
+
+    async def _replaced(self, replacing: _Replacing | None, reply: Reply) -> Reply:
+        """The new release is sent: take the old download out and say how that went."""
+        if replacing is None:
+            return reply
+        problem = None
+        if replacing.entry is not None:
+            assert self._replacer is not None
+            problem = await self._replacer.replace(replacing.entry)
+        body = {**reply.body, "replaced": problem is None}
+        if problem is not None:
+            body["replace_problem"] = problem
+        return Reply(reply.status, body)
 
     def _in_order(
         self, releases: tuple[TorrentRelease, ...], request: SearchRequest
@@ -454,8 +586,86 @@ class PhoneDownloads:
                 raise
         return releases, hidden, statuses
 
+    async def _collect_early(
+        self, request: SearchRequest, device: str, search_id: str | None
+    ) -> tuple[
+        tuple[TorrentRelease, ...],
+        tuple[TorrentRelease, ...],
+        tuple[IndexerStatus, ...],
+        bool,
+        str,
+    ]:
+        """`_collect`, but not waiting for the slow sources: (shown, hidden, where each source stood,
+        whether the search is still going, its id). A new search is answered once something is in and
+        EARLY_GRACE_S has passed (or it is done); with the id of a search of this device and title, that
+        same search is waited for up to MORE_WAIT_S. Nothing found yet waits on, as `_collect` does."""
+        loop = asyncio.get_running_loop()
+        running = self._running.get(search_id) if search_id is not None else None
+        follow_up = running is not None and running.device == device and running.request == request
+        if running is None or not follow_up:
+            running = self._start_search(request, device)
+        started = loop.time()
+        first_found: float | None = None
+        while not running.finished:
+            changed = running.changed
+            left: float | None = None
+            if follow_up:
+                left = started + self._more_wait - loop.time()
+            elif running.update is not None and running.update.releases:
+                first_found = loop.time() if first_found is None else first_found
+                left = first_found + self._early_grace - loop.time()
+            if left is not None and left <= 0:
+                break
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(changed.wait(), left)
+        update = running.update
+        searching = not running.finished
+        if not searching:
+            self._running = {k: v for k, v in self._running.items() if v is not running}
+        releases = update.releases if update is not None else ()
+        hidden = update.hidden if update is not None else ()
+        statuses = update.statuses if update is not None else ()
+        return releases, hidden, statuses, searching, self._id_of(running) if searching else ""
+
+    def _start_search(self, request: SearchRequest, device: str) -> _Running:
+        loop = asyncio.get_running_loop()
+        running = _Running(request, device, loop.time())
+        self._running[secrets.token_urlsafe(_REF_BYTES)] = running
+
+        async def feed() -> None:
+            deadline = asyncio.timeout(self._timeout)
+            try:
+                async with deadline:
+                    async with contextlib.aclosing(self._search.search(request)) as updates:
+                        async for update in updates:
+                            running.update = update
+                            running.wake()
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+            finally:
+                running.finished = True
+                running.wake()
+
+        running.task = asyncio.create_task(feed(), name="phone releases search")
+        return running
+
+    def _id_of(self, running: _Running) -> str:
+        return next(key for key, value in self._running.items() if value is running)
+
+    async def aclose(self) -> None:
+        """Stop the searches early answers left going."""
+        tasks = [r.task for r in self._running.values() if r.task is not None]
+        self._running.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
     def _let_go_of_old_ones(self) -> None:
         now = self._clock()
+        for key, running in list(self._running.items()):
+            if running.finished and asyncio.get_running_loop().time() - running.born > RELEASE_TTL_S:
+                del self._running[key]
         for ref, kept in list(self._kept.items()):
             if kept.until <= now:
                 del self._kept[ref]
@@ -640,10 +850,12 @@ class PhoneDownloads:
         )
 
     async def _found_film(self, movie_id: int) -> _Title | Reply:
-        """A film the phone's search found (`"found": true`): for the watchlist as well."""
+        """A film the phone's search found (`"found": true`): put on the list only while it isn't out."""
         found = await self._find.film(movie_id)
         if found is None:
             return search_again()
+        if isinstance(found, Reply):
+            return found
         return _Title(
             movie_request(found.movie, MovieDetails(id=movie_id, imdb_id=found.imdb_id)),
             GrabTarget(media_type=MediaType.MOVIE, media_id=movie_id),
@@ -719,6 +931,8 @@ def _outcome(outcome: str, message: str) -> Reply:
 
 def _tap_reply(label: str, result: QuickDownloadResult) -> Reply:
     if result.already_downloaded:
+        if result.on_the_page:
+            return _outcome("already", t(ON_THE_PAGE_TEXT, label=label))
         return _outcome("already", t("{label} was already downloaded", label=label))
     if result.grab is None:
         return _outcome(

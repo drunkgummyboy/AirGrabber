@@ -99,6 +99,7 @@ class FakeQuick:
         self.started: list[QueueKey] = []
         self.requests: list[SearchRequest] = []
         self.again: list[bool] = []
+        self.by_hand: list[bool] = []
         self.running = 0
         self.most = 0
 
@@ -112,9 +113,11 @@ class FakeQuick:
     async def download(
         self, request: SearchRequest, grab_target: GrabTarget, progress: object = None, *,
         again: bool = False,
+        by_hand: bool = False,
         avoid: object = (),  # a stuck download's swap
     ) -> QuickDownloadResult:
         one = target_key(grab_target)
+        self.by_hand.append(by_hand)
         self.started.append(one)
         self.requests.append(request)
         self.again.append(again)
@@ -265,6 +268,15 @@ class QueueTests(QueueTestCase):
             queue.add(item(n))
         await self.until(lambda: not queue.running and not queue.waiting)
         self.assertEqual(self.quick.most, 1)
+
+    async def test_a_queued_download_is_a_persons_own_click(self) -> None:
+        """Everything in the queue is asked for by a person (the automatic downloads don't use
+        it): its history check lets a click on a missing title through (2026-12-19)."""
+        queue = self.queue()
+        queue.add(item(1))
+        queue.add_batch([item(2), item(3)])
+        await self.until(lambda: len(self.quick.started) == 3)
+        self.assertEqual(self.quick.by_hand, [True, True, True])
 
     async def test_the_same_title_is_not_queued_twice(self) -> None:
         queue = self.queue()

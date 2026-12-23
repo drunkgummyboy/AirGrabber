@@ -50,6 +50,7 @@ from app.models import (
     Settings,
     Show,
 )
+from app.services.quick_download import ON_THE_PAGE_TEXT
 from app.ui import theme
 from app.ui.card_scale import FULL, TEXT_MIN, CardScale
 from app.ui.icons import cinema_icon, download_icon, icon_rgb
@@ -352,8 +353,11 @@ def nothing_found_text(label: str) -> str:
     return t("No good download found for {label}. Choose one yourself.", label=label)
 
 
-def already_downloaded_text(label: str) -> str:
-    """The status bar when a one-click download finds its title already downloaded."""
+def already_downloaded_text(label: str, *, on_the_page: bool = False) -> str:
+    """The status bar when a one-click download finds its title already downloaded;
+    `on_the_page`: its grab is still on the Downloads page, or only just made."""
+    if on_the_page:
+        return t(ON_THE_PAGE_TEXT, label=label)
     return t("{label} was already downloaded", label=label)
 
 

@@ -751,6 +751,7 @@ def _remote_task(raw: object) -> RemoteTask | None:
         added_at=epoch_time(detail.get("create_time")),
         speed_bps=speed,
         eta_s=time_left(size, downloaded, speed),
+        completed_at=epoch_time(detail.get("completed_time")),
     )
 
 

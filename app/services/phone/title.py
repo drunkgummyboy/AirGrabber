@@ -29,6 +29,11 @@ from the list's saved copy, as the window opens a list card from the card's own 
 page's keys, the TMDB-only parts empty, and `tmdb_gone: true` (the app can offer "Find it on TMDB…": `/v1/find`
 with its title). Anything else TMDB doesn't know stays 404 `not_found`.
 
+Added 2026-12-18 (hello's `title_similar`; contract in the Server notes): `similar`, at most SIMILAR_SHOWN
+find-shaped items (found as every result is) from TMDB's recommendations of the title, TMDB's similar ones when
+there are none; what Settings hides by language or genre and the title itself are left out. The key is absent when
+there is nothing to show or TMDB couldn't say: it never fails the page, and a deleted film's list copy has none.
+
 The log gets counts and kinds only: never a title, a TMDB id, a name or a character.
 """
 
@@ -40,8 +45,9 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 from app.i18n import t
-from app.models import MovieDetails, TVDetails, WatchlistEntry
+from app.models import DiscoverShow, Movie, MovieDetails, TVDetails, WatchlistEntry
 from app.models.domain import TitleExtras, TitleInfo, Video
+from app.services.discover_hide import hidden_from
 from app.services.discovery import ENGLISH, DiscoveryService
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.find import (
@@ -54,6 +60,7 @@ from app.services.phone.find import (
 from app.services.phone.server import Handler, Reply, Request, bad_request, error_reply
 from app.services.phone.suggestions import split_genres
 from app.services.profiles import ProfileService
+from app.services.settings import SettingsService
 from app.services.tmdb import (
     TMDBAuthError,
     TMDBClient,
@@ -65,6 +72,7 @@ from app.services.tmdb import (
 log = logging.getLogger(__name__)
 
 TITLE_CAST = 15
+SIMILAR_SHOWN = 12
 _ID_DIGITS = 10  # longer is no TMDB id
 _KINDS = ("movie", "series")
 
@@ -73,6 +81,7 @@ if TYPE_CHECKING:
 
 T = TypeVar("T")
 D = TypeVar("D", MovieDetails, TVDetails)
+M = TypeVar("M", Movie, DiscoverShow)
 
 
 def _not_found() -> Reply:
@@ -199,14 +208,17 @@ class PhoneTitle:
         profiles: ProfileService,
         play_keys: PlayKeys | None = None,
         stored_film: Callable[[int, int], Awaitable[WatchlistEntry | None]] | None = None,
+        settings: SettingsService | None = None,
     ) -> None:
-        """`tmdb`: only for the title's English info (its genres, as the library's route);
-        `play_keys`: a film's ▶ Play and Plex keys (None: none)."""
+        """`tmdb`: the title's English info (its genres, as the library's route) and its similar
+        titles; `play_keys`: a film's ▶ Play and Plex keys (None: none); `settings`: what is hidden
+        from `similar` (None: nothing)."""
         self._find = find
         self._discovery = discovery
         self._tmdb = tmdb
         self._profiles = profiles
         self._play_keys = play_keys
+        self._settings = settings
         # A film on the person's list by its TMDB id (tmdb id, person) -> its entry; None: not there.
         self._stored_film = stored_film
 
@@ -235,6 +247,7 @@ class PhoneTitle:
             self._discovery.movie_extras(tmdb_id),
             self._tmdb.movie_info(tmdb_id, language=ENGLISH),
             self._discovery.movie_details(tmdb_id),
+            self._similar("movie", tmdb_id, person),
         )
         if isinstance(got, Reply):
             if got.status == 404 and self._stored_film is not None:
@@ -242,7 +255,7 @@ class PhoneTitle:
                 if entry is not None:
                     return await self._gone_film(entry, person)
             return got
-        movie, extras, english, details = got
+        movie, extras, english, details, similar = got
         [item], _ = await self._find.items_of([movie], [], person, keep_gone=True)
         info = extras.info if extras is not None else english
         runtime = (info.runtime if info is not None else None) or (
@@ -269,6 +282,8 @@ class PhoneTitle:
             play_key=play_key,
             plex_key=plex_key,
         )
+        if similar:
+            page["similar"] = similar
         _log(page)
         return Reply(200, page)
 
@@ -301,10 +316,11 @@ class PhoneTitle:
             self._discovery.tv_extras(tmdb_id),
             self._tmdb.tv_info(tmdb_id, language=ENGLISH),
             self._discovery.tv_details(tmdb_id),
+            self._similar("series", tmdb_id, person),
         )
         if isinstance(got, Reply):
             return got
-        show, extras, english, details = got
+        show, extras, english, details, similar = got
         _, [item] = await self._find.items_of([], [show], person, keep_gone=True)
         info = extras.info if extras is not None else english
         seasons = (info.seasons if info is not None else None) or (
@@ -325,6 +341,8 @@ class PhoneTitle:
             status=(info.status if info is not None else None)
             or (details.status if details is not None else None),
         )
+        if similar:
+            page["similar"] = similar
         _log(page)
         return Reply(200, page)
 
@@ -334,18 +352,19 @@ class PhoneTitle:
         extras: Awaitable[TitleExtras],
         english: Awaitable[TitleInfo],
         details: Awaitable[D],
-    ) -> tuple[T, TitleExtras | None, TitleInfo | None, D | None] | Reply:
+        similar: Awaitable[list[dict[str, Any]]],
+    ) -> tuple[T, TitleExtras | None, TitleInfo | None, D | None, list[dict[str, Any]]] | Reply:
         """The title and its optional parts at once; a Reply when the title can't be had or
         TMDB can't be asked at all."""
-        got_title, got_extras, got_english, got_details = await asyncio.gather(
-            title, extras, english, details, return_exceptions=True
+        got_title, got_extras, got_english, got_details, got_similar = await asyncio.gather(
+            title, extras, english, details, similar, return_exceptions=True
         )
         if isinstance(got_title, TMDBNotFound):
             log.info("Phone title: not on TMDB")
             return _not_found()
         if isinstance(got_title, BaseException):
             return _not_asked(got_title)
-        for part in (got_extras, got_english, got_details):
+        for part in (got_extras, got_english, got_details, got_similar):
             if _fatal(part):
                 assert isinstance(part, BaseException)
                 return _not_asked(part)
@@ -354,11 +373,66 @@ class PhoneTitle:
             _told(got_extras, "extras"),
             _told(got_english, "English info"),
             _told(got_details, "details"),
+            _told(got_similar, "similar titles") or [],
         )
+
+    async def _similar(self, kind: str, tmdb_id: int, person: int) -> list[dict[str, Any]]:
+        """The title's `similar` items (see the module docstring); none when TMDB can't say."""
+        hidden = hidden_from(self._settings.current) if self._settings is not None else None
+        films: list[Movie] = []
+        shows: list[DiscoverShow] = []
+        try:
+            if kind == "movie":
+                films = await _first_given(
+                    self._tmdb.movie_recommendations, self._tmdb.movie_similar, tmdb_id
+                )
+                films = [
+                    one
+                    for one in films
+                    if one.id != tmdb_id and (hidden is None or not hidden.film(one))
+                ][:SIMILAR_SHOWN]
+            else:
+                shows = await _first_given(
+                    self._tmdb.tv_recommendations, self._tmdb.tv_similar, tmdb_id
+                )
+                shows = [
+                    one
+                    for one in shows
+                    if one.id != tmdb_id and (hidden is None or not hidden.show(one))
+                ][:SIMILAR_SHOWN]
+        except (TMDBNotConfigured, TMDBAuthError):
+            raise
+        except TMDBError as exc:
+            log.info("Phone title: no similar titles from TMDB: %s", type(exc).__name__)
+            return []
+        if not films and not shows:
+            return []
+        found_films, found_shows = await self._find.items_of(films, shows, person)
+        return found_films + found_shows
+
+
+async def _first_given(
+    first: Callable[[int], Awaitable[list[M]]],
+    fallback: Callable[[int], Awaitable[list[M]]],
+    tmdb_id: int,
+) -> list[M]:
+    """`first`'s list; `fallback`'s when it is empty or TMDB couldn't give it (no key and a
+    refused key are raised: they would fail the fallback too)."""
+    try:
+        picks = await first(tmdb_id)
+    except (TMDBNotConfigured, TMDBAuthError):
+        raise
+    except TMDBError as exc:
+        log.info("Phone title: no recommendations from TMDB: %s", type(exc).__name__)
+        picks = []
+    return picks or await fallback(tmdb_id)
 
 
 def _log(page: dict[str, Any]) -> None:
     log.info(
-        "Phone title: a %s page, %d cast, %s trailer",
-        page["kind"], len(page["cast"]), "a" if page["trailer"] is not None else "no",
+        "Phone title: a %s page, %d cast, %s trailer, %d similar",
+        page["kind"],
+        len(page["cast"]),
+        "a" if page["trailer"] is not None else "no",
+        len(page.get("similar", ())),
     )

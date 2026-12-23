@@ -188,6 +188,43 @@ class LibraryMissingBetweenTests(ServiceTestCase):
         self.assertTrue(await self.db.history.has_episode(1, 2, None))
         self.assertTrue(await self.db.history.has_episode(1, 2, 50))  # not known: not twice
 
+    async def test_a_pack_named_for_several_seasons_holds_each_of_them(self) -> None:
+        """"Show S01-S02" recorded under season 1 only (the owner's Tulsa King, 2026-12-19): SQL
+        and Python both read it as a pack of season 2 too."""
+        await self.severance()
+        start, end = NOW.date() - 7 * DAY, NOW.date() + 7 * DAY
+        when = NOW - 2 * DAY - timedelta(hours=1)
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.TV, media_id=1, season=1, episode=None,
+                release_title="Severance S01-S02 1080p", downloaded_at=when,
+            )
+        )
+        self.assertEqual(
+            await self.db.history.show_grabs(1), {(1, None, when), (2, None, when)}
+        )
+        self.assertTrue(await self.db.history.has_episode(1, 2, 1))
+        self.assertFalse(await self.db.history.has_episode(1, 2, 2))  # came out after the pack
+        self.assertTrue(await self.db.history.has_episode(1, 2, None))
+        self.assertFalse(await self.db.history.has_episode(1, 3, 1))  # not named
+        found = await self.library.downloaded_between(start, end, today=NOW.date())
+        self.assertEqual(found, {21})  # as the single season's pack: 22 and 23 came out later
+        missing = await self.library.missing_between(start, end, now=NOW, profile_id=1)
+        self.assertEqual(missing, {22, 23})
+        details = await self.library.show_details(1, now=NOW, profile_id=1)
+        self.assertEqual(details.missing, {22, 23})
+
+    async def test_a_pack_named_for_seasons_without_its_own_isnt_every_season(self) -> None:
+        await self.severance()
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.TV, media_id=1, season=5, episode=None,
+                release_title="Severance S01-S03 1080p", downloaded_at=NOW - DAY,
+            )
+        )
+        self.assertFalse(await self.db.history.has_episode(1, 2, 1))  # season 5 not in the range
+        self.assertTrue(await self.db.history.has_episode(1, 5, None))
+
     async def test_plex_between_lists_the_episodes_in_plex_of_the_range(self) -> None:
         await self.severance()  # season 1 long ago; season 2: 21-23 aired, 99 to come
         start, end = NOW.date() - 7 * DAY, NOW.date() + 7 * DAY

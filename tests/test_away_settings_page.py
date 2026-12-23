@@ -140,7 +140,8 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         self.away.move(
             AwayStatus("running", signed_in=True, connected=True, hosts=("100.64.0.1",))
         )
-        self.assertEqual([s[0] for s in self.shown() if s[:1] in "○✓"], ["✓", "✓", "○", "✓"])
+        # A phone came through: it signed in, so step 3 is ticked with step 4.
+        self.assertEqual([s[0] for s in self.shown() if s[:1] in "○✓"], ["✓", "✓", "✓", "✓"])
 
     async def test_the_link_is_opened_in_the_browser_and_signing_out_is_offered(self) -> None:
         self.away.move(AwayStatus("needs_login", login_url=URL))

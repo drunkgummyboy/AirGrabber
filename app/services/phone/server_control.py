@@ -111,6 +111,15 @@ class ServerControl:
         asyncio.get_running_loop().call_later(STOP_DELAY_S, stop, True)
         return True
 
+    def stop_soon(self) -> bool:
+        """End the hidden server once the answer has left (Install AirGrabber again: its installer's window is
+        open and waits for this); False where that isn't offered."""
+        stop = self._stop
+        if stop is None:
+            return False
+        asyncio.get_running_loop().call_later(STOP_DELAY_S, stop, False)
+        return True
+
     async def _after_the_player(self, stop: Callable[[bool], None]) -> None:
         while self._player_open():
             await asyncio.sleep(self._player_poll_s)

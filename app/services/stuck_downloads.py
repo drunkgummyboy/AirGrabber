@@ -6,7 +6,9 @@ stuck once its task in the torrent program has been downloading for `stuck_swap_
 gaining MOVED of its size (a task still at 0 % counts from when the program got it). The main
 window then removes the task from the program and downloads the same episode or film again,
 leaving out the releases fetched for it before (`avoided`). Each grab is swapped once, and a
-title at most MAX_SWAPS times a run, so a show nobody seeds doesn't swap forever.
+title at most MAX_SWAPS times a run, and no more once its history holds GIVE_UP_AFTER grabs of it within
+GIVE_UP_DAYS (`tried_enough`: the history outlives a restart, the run's count doesn't), so a show nobody
+seeds doesn't swap forever: the download stays where it is and the person is told (`gave_up`).
 
 The download journey (app/services/journey.py) reads the same watch (`services.stuck_watch`):
 `outlook` (still since when, when it is swapped or why never), `swaps_done`, and `unreplaced`: a
@@ -29,6 +31,8 @@ from app.models import DownloadEntry, DownloadRecord, DownloadsOverview, Downloa
 
 MOVED = 0.002  # progress (0.2 % of the size) that counts as moving
 MAX_SWAPS = 2  # swaps of one title per run
+GIVE_UP_AFTER = 4  # grabs of one title within GIVE_UP_DAYS (all of them failed to arrive): no more swaps for it
+GIVE_UP_DAYS = 7
 STILL_AFTER = timedelta(minutes=10)  # without gaining MOVED this long: shown as standing still
 
 _Item = tuple[MediaType, int, int | None, int | None]
@@ -49,6 +53,25 @@ def avoided(grabs: Iterable[DownloadRecord], record: DownloadRecord) -> tuple[st
             if grab.info_hash:
                 keys[grab.info_hash.casefold()] = None
     return tuple(keys)
+
+
+def tried_enough(grabs: Iterable[DownloadRecord], record: DownloadRecord, now: datetime) -> bool:
+    """Whether `record`'s episode, season pack or film was fetched GIVE_UP_AFTER times within the last
+    GIVE_UP_DAYS (`grabs`: the history; `record` counts even when it isn't in it yet): swapping it again
+    would only fetch one more release that never arrives."""
+    item = _item(record)
+    since = now - timedelta(days=GIVE_UP_DAYS)
+    seen: set[int] = set()
+    count = 0
+    for grab in (record, *grabs):
+        if _item(grab) != item or grab.downloaded_at < since:
+            continue
+        if grab.id is not None:
+            if grab.id in seen:
+                continue
+            seen.add(grab.id)
+        count += 1
+    return count >= GIVE_UP_AFTER
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +101,7 @@ class StuckWatch:
         self._swapped: set[int] = set()
         self._swaps: Counter[_Item] = Counter()
         self._kept: Counter[_Item] = Counter()  # swaps that didn't happen
+        self._given_up: set[_Item] = set()  # titles not swapped any more (`tried_enough`)
         self._swapping: dict[_Item, Swapping] = {}
         self._checked: datetime | None = None  # the last overview with the program's word
 
@@ -139,8 +163,26 @@ class StuckWatch:
         if self._swapping.pop(key, None) is not None:
             self._kept[key] += 1
 
+    def gave_up(self, entry: DownloadEntry) -> None:
+        """A due grab is left where it is: its title was swapped enough (`tried_enough`)."""
+        key = _item(entry.record)
+        self._swapping.pop(key, None)
+        self._swaps[key] -= 1  # nothing was swapped away
+        self._given_up.add(key)
+
     def unreplaced(self) -> tuple[Swapping, ...]:
         return tuple(self._swapping.values())
+
+    def stop_looking(self, entry: DownloadEntry) -> bool:
+        """The person stops looking for the release that replaces a download that is out of the
+        torrent program: its memory goes (the card with it). Only this run's note is dropped: the
+        title's follow, its automatic downloads and its swap counts stay as they are."""
+        key = _item(entry.record)
+        waiting = self._swapping.get(key)
+        if waiting is None or not waiting.removed:
+            return False
+        del self._swapping[key]
+        return True
 
     def swaps_done(
         self, media_type: MediaType, media_id: int, season: int | None, episode: int | None
@@ -165,6 +207,10 @@ class StuckWatch:
             return Outlook()
         if hours <= 0:
             return Outlook(since, swap_never="swaps_off")
-        if record.id in self._swapped or self._swaps[_item(record)] >= MAX_SWAPS:
+        if (
+            record.id in self._swapped
+            or self._swaps[_item(record)] >= MAX_SWAPS
+            or _item(record) in self._given_up
+        ):
             return Outlook(since, swap_never="tried_enough")
         return Outlook(since, swap_at=since + timedelta(hours=hours))

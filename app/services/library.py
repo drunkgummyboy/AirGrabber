@@ -91,6 +91,7 @@ SCHEDULE_RETENTION = timedelta(days=60)
 # kept in memory this long (at most DETAILS_CACHE_SIZE of them), so reopening one, or the window
 # reloading after a library change, needs no new request.
 DETAILS_TTL = timedelta(minutes=15)
+JUST_GRABBED = timedelta(minutes=2)  # the Downloads page looks again within a minute of a grab
 DETAILS_CACHE_SIZE = 20
 # The calendar always shows this many days before today (on a Monday, the weekend's episodes).
 RECENT_DAYS = 3
@@ -325,6 +326,19 @@ class LibraryService:
             return in_plex, in_folders
         return in_plex | in_folders, frozenset()
 
+    async def had_split(
+        self, show_id: int
+    ) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
+        """A show's episodes had, by where: (in Plex, in the user's folders now, left the folders
+        less than GONE_GRACE_DAYS ago and are in neither: counted as had elsewhere for those days,
+        but there is nothing to play). All empty without a library."""
+        if not self.has_library:
+            return frozenset(), frozenset(), frozenset()
+        in_plex = await self._library.plex_ids(show_id)
+        left = await self._library.gone_ids(show_id) - in_plex
+        in_folders = await self._library.folder_ids(show_id) - in_plex - left
+        return in_plex, in_folders, left
+
     async def had_episodes(self, show_id: int) -> frozenset[int]:
         """Ids of a show's episodes had, Plex's and the folders' together, whoever follows it or
         nobody (the phone's search); none without a library. ShowDetails holds them only for a
@@ -379,6 +393,9 @@ class LibraryService:
             show, episodes = await self._fetch_show(show_id)
         grabs = await self._history.show_grabs(show.id)
         downloaded = downloaded_ids(episodes, grabs)
+        just_grabbed = downloaded_ids(
+            episodes, [grab for grab in grabs if now - grab[2] < JUST_GRABBED]
+        )
         tracked = entry is not None
         library = self.has_library
         marked = tracked and library  # what you have and miss shows only with a library
@@ -402,6 +419,7 @@ class LibraryService:
             tracked=tracked,
             auto_download=entry is not None and entry.auto_download,
             downloaded=downloaded,
+            just_grabbed=just_grabbed,
             next_episode=next_episode(episodes, now),
             plex_connected=library,
             latest_season=latest_season(episodes, now) if marked else None,
@@ -519,6 +537,20 @@ class LibraryService:
             return in_plex | await self._library.folder_between(start, end)
         return in_plex
 
+    async def grabbed_between(
+        self, start: date, end: date, *, today: date | None = None
+    ) -> frozenset[int]:
+        """Ids of the episodes airing between `start` and `end` (inclusive) AirGrabber downloaded in
+        the last DOWNLOADED_MARK_DAYS and that aren't had yet (an older grab Plex doesn't have was
+        deleted there): "On its way" in the apps' calendar. None without a library. `today`: tests."""
+        if not self.has_library:
+            return frozenset()
+        day = today if today is not None else date.today()
+        since = datetime(day.year, day.month, day.day, tzinfo=UTC) - timedelta(
+            days=DOWNLOADED_MARK_DAYS
+        )
+        return await self._library.downloaded_between(start, end, day, since)
+
     async def downloaded_between(
         self, start: date, end: date, *, today: date | None = None
     ) -> frozenset[int]:
@@ -529,10 +561,7 @@ class LibraryService:
         if not self.has_library:
             return frozenset()
         day = today if today is not None else date.today()
-        since = datetime(day.year, day.month, day.day, tzinfo=UTC) - timedelta(
-            days=DOWNLOADED_MARK_DAYS
-        )
-        grabbed = await self._library.downloaded_between(start, end, day, since)
+        grabbed = await self.grabbed_between(start, end, today=day)
         if self._beside_plex:
             return grabbed | await self._library.folder_between(start, end)
         return grabbed

@@ -121,6 +121,7 @@ class FakeQuickDownload(QuickDownloadService):
         progress: Progress | None = None,
         *,
         again: bool = False,
+        by_hand: bool = False,
         avoid: object = (),  # a stuck download's swap
     ) -> QuickDownloadResult:
         self.calls.append((request, target))
@@ -896,13 +897,13 @@ class RunTests(DatabaseTestCase):
         calls = len(self.quick.calls)
         report = await self.service.run_once()
         self.assertEqual(report, AutoDownloadReport(gave_up=("Lost S01E01",)))
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01")])
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])
         self.assertEqual(len(self.quick.calls), calls)  # not searched again
         self.assertEqual(await self.attempt(11), (1, NOW.isoformat(), 1))
 
         self.now += timedelta(minutes=30)
         self.assertEqual(await self.service.run_once(), AutoDownloadReport())
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01")])
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])
 
     async def test_an_episode_missed_while_closed_is_searched_before_it_is_given_up(self) -> None:
         await self.add_show(1, [episode(11, 1, NOW - timedelta(days=4), number=1)], name="Lost")
@@ -915,7 +916,7 @@ class RunTests(DatabaseTestCase):
         self.now += timedelta(minutes=30)
         report = await self.service.run_once()
         self.assertEqual(report, AutoDownloadReport(gave_up=("Lost S01E01",)))
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01")])  # only the new give-up
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])  # only the new give-up
         self.assertEqual(len(self.quick.calls), 1)
 
     async def test_an_episode_missed_while_closed_can_still_be_downloaded(self) -> None:

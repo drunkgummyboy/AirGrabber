@@ -634,6 +634,30 @@ class HistoryTests(DownloadTestCase):
         self.assertIsNone(record.size_bytes)  # 0 = unknown
         self.assertTrue(await self.db.history.has_movie(557))
 
+    async def test_a_title_whose_grabs_keep_failing_is_tried_enough_across_restarts(self) -> None:
+        from datetime import UTC, datetime
+
+        def grab(number: int) -> DownloadRecord:
+            return DownloadRecord(
+                media_type=MediaType.TV,
+                media_id=42846,
+                season=1,
+                episode=2,
+                release_title=f"Some.Show.S01E02.release{number}",
+                info_hash=f"{number:040x}",
+                downloaded_at=datetime.now(UTC),
+            )
+
+        for number in range(1, 4):
+            await self.db.history.add(grab(number))
+        [*_, newest] = await self.history()
+        self.assertFalse(await self.service.tried_enough(newest))
+        await self.db.history.add(grab(4))
+        [*_, newest] = await self.history()
+        self.assertTrue(await self.service.tried_enough(newest))
+        other = newest.model_copy(update={"id": 999, "episode": 5})
+        self.assertFalse(await self.service.tried_enough(other))
+
     async def test_has_grabbed(self) -> None:
         movie = GrabTarget(media_type=MediaType.MOVIE, media_id=557)
         pack = GrabTarget(media_type=MediaType.TV, media_id=42846, season=3)
@@ -654,6 +678,44 @@ class HistoryTests(DownloadTestCase):
         )
         self.assertTrue(await self.service.has_grabbed(pack))
         self.assertTrue(await self.service.has_grabbed(in_pack))
+
+    async def test_grabbed_since_counts_only_the_last_moments(self) -> None:
+        """`grabbed_since` is `has_grabbed` for grabs made at or after an instant: an old pack, a
+        multi-season pack and an old film do not count against a person's own click."""
+        from datetime import UTC, datetime, timedelta
+
+        now = datetime(2026, 12, 19, 12, 0, tzinfo=UTC)
+        season = GrabTarget(media_type=MediaType.TV, media_id=42846, season=1)
+        episode = GrabTarget(media_type=MediaType.TV, media_id=42846, season=1, episode=3)
+        movie = GrabTarget(media_type=MediaType.MOVIE, media_id=557)
+        since = now - timedelta(minutes=2)
+        for target in (season, episode, movie):
+            self.assertFalse(await self.service.grabbed_since(target, since))
+        old = now - timedelta(days=1)
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.TV, media_id=42846, season=1, release_title="Pack S01",
+                downloaded_at=old,
+            )
+        )
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.MOVIE, media_id=557, release_title="Film 2002",
+                downloaded_at=old,
+            )
+        )
+        for target in (season, episode, movie):
+            self.assertTrue(await self.service.has_grabbed(target))
+            self.assertFalse(await self.service.grabbed_since(target, since), target)
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.TV, media_id=42846, season=1, release_title="Pack S01 b",
+                downloaded_at=now - timedelta(seconds=30),
+            )
+        )
+        self.assertTrue(await self.service.grabbed_since(season, since))
+        self.assertTrue(await self.service.grabbed_since(episode, since))
+        self.assertFalse(await self.service.grabbed_since(movie, since))
 
     async def test_a_release_grabbed_before_is_grabbed_again(self) -> None:
         # A pick by hand (☰ Choose…) is never refused (3.1.0): the history doesn't stop it.

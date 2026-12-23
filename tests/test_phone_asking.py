@@ -173,7 +173,7 @@ class AskDownloadTests(AskFindCase):
         self.build()
         await self.approve()
         self.assertEqual(self.grabs.grab.await_args.args[1], self.target)
-        self.assertEqual([id for id, _ in await self.listed()], [ARRIVAL])
+        self.assertEqual(await self.listed(), [])  # approved and fetched, never followed
 
     async def test_nothing_found_keeps_it_waiting(self) -> None:
         await self.call("/v1/download", self.body)

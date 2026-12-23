@@ -12,14 +12,18 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import logging
+import os
 import platform
 import sys
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from app.config import store_python
+from app import identity
+from app.config import DATA_DIR_ENV, store_python
+from app.services import play_facts
 
 log = logging.getLogger(__name__)
 
@@ -31,6 +35,13 @@ LOG_FILES = (
     "install.log",
 )
 ABOUT_FILE = "about.txt"
+# What playing needs to be told from a report (2026-12-22: a friend's ▶ Play "opened nothing" and no log said why): the
+# player's own log (app/player_host: logs give kinds and counts only, never a path, title or link), the desktop app's
+# (`<data>\desktop\desktop.log`: states and reasons only) and `play_facts`' few words, in about.txt.
+PLAYER_LOG_NAMES = ("player.log", "player.log.1", "player.log.2")
+DESKTOP_LOG_PATH = ("desktop", "desktop.log")
+TAIL_BYTES = 200_000  # a log longer than this gives its newest part
+INSTALL_DIR = Path(__file__).resolve().parents[2]
 _CSIDL_DESKTOPDIRECTORY = 0x0010
 _MAX_PATH = 260
 
@@ -53,28 +64,105 @@ def desktop_folder() -> Path | None:
     return fallback if fallback.is_dir() else None
 
 
-def about_text(version: str, now: datetime, *, store: bool | None = None) -> str:
+@dataclass(frozen=True)
+class Extras:
+    """What a report holds besides AirGrabber's own logs: `facts` (lines for about.txt) and `files` ((name in the zip,
+    text): the player's and the desktop app's logs)."""
+
+    facts: tuple[str, ...] = ()
+    files: tuple[tuple[str, str], ...] = ()
+
+
+def read_tail(path: Path, limit: int = TAIL_BYTES) -> str | None:
+    """The newest `limit` bytes of a text file (from its first whole line when it was cut); None when it isn't
+    there or doesn't read."""
+    try:
+        with path.open("rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            cut = size > limit
+            handle.seek(max(0, size - limit))
+            data = handle.read()
+    except OSError:
+        return None
+    text = data.decode("utf-8", errors="replace")
+    if cut:
+        text = text.partition("\n")[2]
+    return text
+
+
+def player_log_folders(logs: Path, environ: Mapping[str, str] = os.environ) -> list[Path]:
+    """Where the standalone player writes `player.log`: `<data>\\logs` when it was given AIRGRABBER_DATA_DIR (it uses
+    that as its data folder), else `%LOCALAPPDATA%\\<AirGrabber> Player\\logs` (app/player_host/__main__.py)."""
+    folders: list[Path] = []
+    override = environ.get(DATA_DIR_ENV)
+    if override:
+        folders.append(Path(override) / "logs")
+    base = environ.get("LOCALAPPDATA")
+    if base:
+        folders.append(Path(base) / f"{identity.NAMES.folder} Player" / "logs")
+    return [folder for folder in folders if folder.is_dir() and not _same(folder, logs)]
+
+
+def _same(one: Path, other: Path) -> bool:
+    try:
+        return os.path.samefile(one, other)
+    except OSError:
+        return False
+
+
+def gather_extras(
+    logs: Path,
+    *,
+    environ: Mapping[str, str] = os.environ,
+    install_dir: Path = INSTALL_DIR,
+    facts: Callable[[Path], tuple[str, ...]] = play_facts.facts,
+) -> Extras:
+    """The player's and the desktop app's logs (the newest part of each) and the play facts. Blocking (reads)."""
+    files: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for folder in player_log_folders(logs, environ):
+        for name in PLAYER_LOG_NAMES:
+            text = read_tail(folder / name)
+            if text is not None and name not in seen:
+                seen.add(name)
+                files.append((name, text))
+    desktop = read_tail(logs.parent.joinpath(*DESKTOP_LOG_PATH))
+    if desktop is not None:
+        files.append((DESKTOP_LOG_PATH[-1], desktop))
+    return Extras(facts=facts(install_dir), files=tuple(files))
+
+
+# What `make_report` and the sent report add when not given `extras`: tests/__init__.py swaps in an empty one, so no
+# test reads this PC's logs or registry.
+collect_extras: Callable[[Path], Extras] = gather_extras
+
+
+def about_text(version: str, now: datetime, *, store: bool | None = None, facts: tuple[str, ...] = ()) -> str:
     """`store`: whether this is the Microsoft Store's Python (`store_python()` when not given)."""
     if store is None:
         store = store_python()
-    return (
+    text = (
         f"AirGrabber {version}\n"
         f"Windows: {platform.platform()}\n"
         f"Python: {platform.python_version()}{' (Microsoft Store)' if store else ''}\n"
         f"Made: {now.isoformat(timespec='seconds')}\n"
     )
+    return text + "".join(f"{line}\n" for line in facts)
 
 
-def make_report(logs: Path, into: Path, *, version: str, now: datetime) -> Path:
+def make_report(logs: Path, into: Path, *, version: str, now: datetime, extras: Extras | None = None) -> Path:
     """Write the zip into `into` and return it (blocking: run it through a thread). The logs that
     aren't there are left out. Raises OSError when the zip can't be written."""
     target = into / report_name(now)
+    more = collect_extras(logs) if extras is None else extras
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(ABOUT_FILE, about_text(version, now))
+        archive.writestr(ABOUT_FILE, about_text(version, now, facts=more.facts))
         for name in LOG_FILES:
             source = logs / name
             if source.is_file():
                 archive.write(source, name)
+        for name, text in more.files:
+            archive.writestr(name, text)
     return target
 
 

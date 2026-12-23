@@ -8,7 +8,8 @@ and everything under `needs_you` (a new ask, `request_created`, only under `need
 `POST /v1/bell/read` `{"ids": [...]}` or `{"all": true}`: read, for this device only.
 Notice `bell_changed` (no values): something new was kept or something was read.
 
-Prowlarr is asked at most every PROWLARR_EVERY, and given PROWLARR_WAIT_S. Logs: counts only.
+Prowlarr is asked at most every PROWLARR_EVERY, and given PROWLARR_WAIT_S; one that doesn't answer in
+time (AirGrabber's own, still starting) is no warning and is asked again after PROWLARR_AGAIN. Logs: counts only.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ log = logging.getLogger(__name__)
 
 PROWLARR_EVERY = timedelta(minutes=5)
 PROWLARR_WAIT_S = 2.0
+PROWLARR_AGAIN = timedelta(seconds=30)  # after no answer in time
 MAX_IDS = 500
 COUNTED_ELSEWHERE = frozenset({"request_created"})  # `needs_you` counts it while it waits
 
@@ -62,7 +64,7 @@ class PhoneBell:
         self._prowlarr = prowlarr
         self._post = post
         self._now = now
-        self._sites: tuple[datetime, ProwlarrStatus | None] | None = None
+        self._sites: tuple[datetime, ProwlarrStatus | None, timedelta] | None = None  # asked at, answer, kept for
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -131,15 +133,19 @@ class PhoneBell:
 
     async def _prowlarr_status(self) -> ProwlarrStatus | None:
         now = self._now()
-        if self._sites is not None and now - self._sites[0] < PROWLARR_EVERY:
+        if self._sites is not None and now - self._sites[0] < self._sites[2]:
             return self._sites[1]
         status: ProwlarrStatus | None = None
+        kept = PROWLARR_EVERY
         try:
             async with asyncio.timeout(PROWLARR_WAIT_S):
                 status = await self._prowlarr()
+        except TimeoutError:  # most likely AirGrabber's own Prowlarr, still starting: the bell goes without it
+            log.info("Prowlarr didn't answer the bell in time")
+            kept = PROWLARR_AGAIN
         except Exception as exc:  # noqa: BLE001 - the bell answers without it; the type only
             log.warning("Asking Prowlarr for the bell failed (%s)", type(exc).__name__)
-        self._sites = (now, status)
+        self._sites = (now, status, kept)
         return status
 
     async def _get(self, request: Request) -> Reply:

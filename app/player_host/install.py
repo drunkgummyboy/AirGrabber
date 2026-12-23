@@ -28,6 +28,7 @@ PLAYER_ENTRIES: tuple[str, ...] = (
     "app/taskbar_buttons.py",
     "app/trailer_player.py",  # the work area under the pointer
     "app/models",  # the window's theme reads its enums
+    "app/pack_seasons.py",  # app.models.domain's DownloadRecord reads it
     "app/player_host",
     "app/forge/__init__.py",
     "app/forge/ui/__init__.py",

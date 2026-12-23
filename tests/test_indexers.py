@@ -812,6 +812,9 @@ class SiteServer:
             return self.listing
         self.requests.append(request)
         answer = self.answers[int(request.url.params["indexerIds"])]
+        if isinstance(answer, tuple):  # (seconds, response): a slow site that does answer
+            await asyncio.sleep(answer[0])
+            answer = answer[1]
         if answer == "hang":
             await asyncio.sleep(30)
         if isinstance(answer, Exception):
@@ -894,6 +897,59 @@ class ProwlarrSitesTests(IndexerTestCase):
         self.assertIn("Prowlarr: 2 of 3 sites answered, 1 too slow, 0 failed", text)
         for secret in (PROWLARR_KEY, PROWLARR_URL, "9696"):
             self.assertNotIn(secret, text)
+
+    async def test_the_sites_that_answered_are_handed_on_before_a_slow_one_has(self) -> None:
+        # LimeTorrents answered after ~20 s while the others took 0.3 s: the search waited for it.
+        server = SiteServer(
+            [site(1), site(2), site(3)],
+            {1: ok([release("fast 1")]), 2: (0.3, ok([release("late 2")])), 3: ok([release("fast 3")])},
+        )
+        events: list[str] = []
+        indexer = self.indexer(server)
+
+        def report(found: list[TorrentRelease]) -> None:
+            events.append("reported " + ", ".join(r.title for r in found))
+
+        releases = await indexer.search_streaming(EPISODE, report)
+        events.append("returned")
+        self.assertEqual(events[-1], "returned")
+        self.assertTrue(events[0].startswith("reported fast 1"), events)
+        self.assertEqual(events[-2], "reported fast 1, fast 3")  # the last word before the slow one
+        self.assertFalse(any("late 2" in event for event in events))
+        self.assertEqual([r.title for r in releases], ["fast 1", "late 2", "fast 3"])
+
+    async def test_nothing_is_handed_on_while_nothing_has_been_found(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: ok([]), 2: (0.2, ok([release("late 2")]))})
+        reports: list[int] = []
+        releases = await self.indexer(server).search_streaming(
+            EPISODE, lambda found: reports.append(len(found))
+        )
+        self.assertEqual(reports, [])
+        self.assertEqual([r.title for r in releases], ["late 2"])
+
+    async def test_nothing_is_handed_on_when_every_site_answers_at_once(self) -> None:
+        # The return value carries the whole answer: no report that only repeats it.
+        server = SiteServer([site(1), site(2)], {1: ok([release("A")]), 2: ok([release("B")])})
+        reports: list[int] = []
+        releases = await self.indexer(server).search_streaming(
+            EPISODE, lambda found: reports.append(len(found))
+        )
+        self.assertEqual(len(releases), 2)
+        self.assertNotIn(2, reports)
+
+    async def test_search_is_the_same_answer_without_the_reports(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: ok([release("A")]), 2: (0.1, ok([release("B")]))})
+        self.assertEqual([r.title for r in await self.indexer(server).search(EPISODE)], ["A", "B"])
+
+    async def test_a_site_that_never_answers_is_still_left_at_the_budget(self) -> None:
+        server = SiteServer([site(1), site(2)], {1: ok([release("A")]), 2: "hang"})
+        reports: list[list[str]] = []
+        with self.assertLogs(LOGGER, "INFO"):
+            releases = await self.indexer(server, budget=0.3).search_streaming(
+                EPISODE, lambda found: reports.append([r.title for r in found])
+            )
+        self.assertEqual([r.title for r in releases], ["A"])
+        self.assertEqual(reports, [["A"]])
 
     async def test_a_site_that_fails_does_not_cost_the_others_either(self) -> None:
         server = SiteServer(

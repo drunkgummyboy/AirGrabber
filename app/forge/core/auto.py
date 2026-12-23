@@ -15,6 +15,10 @@ queue band's "Use this one instead" (`AutoRenamer.replace`, `replace_runs`) move
 aside first, to the Duplicates folder by app/forge/core/duplicates.py's rule with the folder its
 rule sends it to as the root (a share or drive root: the place the owner chose), with its
 subtitles, in the same journaled run; so Undo puts both back. Nothing is deleted.
+One case needs no click (owner 2026-12-21, `RenamerParts.swap`, AirGrabber's app/services/english_swap.py):
+the library copy starts in another language and the person chose another release for it. After an
+automatic run (its lock free) `_swap_taken` asks, per download it held as already there, whether it
+may take the copy's place; a yes goes through the same `replace`.
 Everything runs on the one asyncio loop; only the disk work of a look happens in worker threads.
 
 A look goes by the rules (`RenamerParts.rules`; without it today's setup, `rules_from_settings`):
@@ -70,9 +74,11 @@ from __future__ import annotations
 import asyncio
 import builtins
 import contextlib
+import dataclasses
 import logging
 import math
 import os
+import re
 import time
 from collections import Counter
 from collections.abc import (
@@ -199,6 +205,9 @@ class LibraryRun(NamedTuple):
     in_library: frozenset[int] = frozenset()  # those of `held` already there (where it goes)
     unreplaced: tuple[int, ...] = ()  # replace mode: nothing there under their name
     rule_id: int = 0  # the rule it runs for (0: a rule not stored yet, or none)
+    # Per item held as already there (a taken name held it): the library files that hold its name
+    # (`library_copies`), for the swap (`SwapLike`).
+    copies: Mapping[int, tuple[Path, ...]] = {}
 
 
 class NamingChoice(NamedTuple):
@@ -245,6 +254,13 @@ def _same(a: Path, b: Path) -> bool:
     return os.path.normcase(str(a)) == os.path.normcase(str(b))
 
 
+# "www.UIndex.org    -    Show.S01E01...": the site a download came from, put in front of its
+# folder's name.
+_SITE_IN_FRONT = re.compile(
+    r"^\s*(?:www\.)?[a-z0-9-]+\.(?:com|org|net|to|re|se)\s+-\s+", re.IGNORECASE
+)
+
+
 def _leftovers(
     items: Sequence[QueueItem],
     plan: Plan,
@@ -268,7 +284,8 @@ def _leftovers(
             kept.add(key)
         elif item.watched is not None and inside(folder, item.watched):
             title = normalize_title(item.parsed.title)
-            named_for_it = f"{normalize_title(folder.name)} ".startswith(f"{title} ")
+            own_name = _SITE_IN_FRONT.sub("", folder.name)
+            named_for_it = f"{normalize_title(own_name)} ".startswith(f"{title} ")
             if named_for_it and not _same(folder, item.watched):
                 folders.setdefault(key, (folder, []))[1].append(item.id)
             else:
@@ -364,6 +381,7 @@ def _runs(
             groups.setdefault(key, []).append(item)
 
     there: set[int] = set()  # held as already there
+    copies: dict[int, tuple[Path, ...]] = {}  # of those, the library files that hold the name
     asides: dict[int, list[tuple[Path, Path]]] = {}
     unreplaced: list[int] = []
     aside_names: set[str] = set()  # names given to copies moved aside in this plan
@@ -437,6 +455,7 @@ def _runs(
                     if not _same(planned.target, target) or _other_copy(target, exists):
                         held[planned.item_id] = t(ALREADY_THERE)
                         there.add(planned.item_id)
+                        copies[planned.item_id] = tuple(library_copies(target, exists))
                 plan = plan.model_copy(
                     update={"files": tuple(f for f in plan.files if f.item_id not in held)}
                 )
@@ -457,6 +476,7 @@ def _runs(
                     frozenset(there & mine_held.keys()),
                     tuple(n for n in unreplaced if n in planned_ids),
                     rule_id,
+                    {i: found for i, found in copies.items() if i in mine_held},
                 )
             )
     return runs
@@ -644,6 +664,16 @@ class ExecutorLike(Protocol):
     ) -> RunResult: ...
 
 
+class SwapLike(Protocol):
+    """AirGrabber's English swap (app/services/english_swap.py): a download held as already in the
+    library may take the copy's place by itself, when the person asked for another release of a
+    video that starts in another language and this one's sound is fine."""
+
+    async def wanted(self, download: Path, copies: Sequence[Path]) -> bool: ...
+
+    def replaced(self, copies: Sequence[Path]) -> None: ...
+
+
 class TrailerToolsLike(Protocol):
     def tools_present(self) -> bool: ...
 
@@ -716,6 +746,7 @@ class RenamerParts:
     # stand-ins) and the move records (None: no memory of sorted files).
     rules: RulesLike | None = None
     outputs: OutputsLike | None = None
+    swap: SwapLike | None = None  # None: a taken name always waits for the owner
 
 
 # --- the renamer ---------------------------------------------------------------------------------
@@ -998,6 +1029,9 @@ class AutoRenamer:
         self._busy: dict[str, asyncio.Future[Any]] = {}  # steps past the limit, still going
         self._retry: set[int] = set()  # held for a passing reason (the NAS was away)
         self._undone: set[int] = set()  # put back by an undo: never moved on its own again
+        # Held as already there in an automatic run, to ask `RenamerParts.swap` about once the run's
+        # lock is free (item id → the library files that hold its name).
+        self._taken: dict[int, tuple[Path, ...]] = {}
         self._lost: dict[str, Path] = {}  # folders that couldn't be reached at the last look
         self._unreachable: list[Path] = []  # the last look's lost listed folders, destinations
         self._parsed: dict[str, ParsedMedia] = {}  # listed files' parsed names, by `_key`
@@ -1663,7 +1697,39 @@ class AutoRenamer:
         if not movers:
             return 0
         run = await self._run(movers, RunSource.AUTOMATIC, owner=False, generation=generation)
-        return run.renamed
+        return run.renamed + await self._swap_taken()
+
+    def use_swap(self, swap: SwapLike | None) -> None:
+        """Hand the renamer AirGrabber's swap once it exists (the renamer is built before it)."""
+        self._parts = dataclasses.replace(self._parts, swap=swap)
+
+    async def _swap_taken(self) -> int:
+        """The downloads the run held as already in the library: those `RenamerParts.swap` says
+        may take the copy's place do (`replace`: the copy moves aside, journaled, so Undo puts
+        both back), the others wait for the owner as before. Asked once per held download, with
+        the run's lock free. How many were renamed."""
+        taken, self._taken = self._taken, {}
+        swap, queue = self._parts.swap, self._parts.queue
+        if swap is None or not taken:
+            return 0
+        going: list[int] = []
+        for item_id, copies in taken.items():
+            item = queue.get(item_id)
+            if item is None or not held_in_library(item):
+                continue
+            try:
+                if await swap.wanted(item.path, copies):
+                    going.append(item_id)
+            except Exception as exc:  # noqa: BLE001 - a swap that breaks leaves the download held
+                log.warning("Asking about a swap failed: %s", type(exc).__name__)
+        if not going:
+            return 0
+        result = await self.replace(going, source=RunSource.AUTOMATIC)
+        for item_id in going:
+            item = queue.get(item_id)
+            if item is not None and item.status is ItemStatus.DONE:
+                swap.replaced(taken[item_id])
+        return result.renamed
 
     # --- a look's folder steps: each in a worker thread, each with a time limit ----------------
 
@@ -2037,6 +2103,8 @@ class AutoRenamer:
         for run in runs:
             for item_id, reason in run.held.items():
                 queue.hold(item_id, reason, in_library=item_id in run.in_library)
+                if not owner and parts.swap is not None and item_id in run.copies:
+                    self._taken[item_id] = run.copies[item_id]
             if run.unreplaced:
                 count = len(run.unreplaced)
                 log.info("Replace: nothing in the library under %d file(s)' name", count)

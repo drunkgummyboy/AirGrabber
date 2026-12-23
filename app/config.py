@@ -64,6 +64,12 @@ class AppPaths:
         return self.root / "prowlarr"
 
     @property
+    def flaresolverr(self) -> Path:
+        """AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py): its release (`app`).
+        A ~380 MB download, never in a backup; switching it off deletes it."""
+        return self.root / "flaresolverr"
+
+    @property
     def phone_app(self) -> Path:
         """The phone app this PC hands its phones (app/services/phone_app.py): version.json and
         the APK. A download (or, in the test copy, put there by hand), never in a backup."""

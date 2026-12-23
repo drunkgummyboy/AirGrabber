@@ -8,7 +8,8 @@ It removes the install folder it lives in (this file's parent's parent), this in
 (AirGrabber and MediaForge), desktop and Startup-folder (start with Windows) shortcuts, its Explorer right-click menu ("MediaForge",
 only when it starts this install), its place in Explorer's "Open with" (AirGrabber player, likewise) and its "Installed apps" entry, and, when the user agrees, the
 library and settings in %LOCALAPPDATA%\AirGrabber (or $env:AIRGRABBER_DATA_DIR). AirGrabber's own
-Prowlarr (the prowlarr folder in it, a program AirGrabber fetched, not your data) always goes.
+Prowlarr (the prowlarr folder in it, a program AirGrabber fetched, not your data) always goes, and so does
+its FlareSolverr (the flaresolverr folder, about 380 MB, only there when "More sites" was switched on).
 
 -Quiet: no dialogs, and the library and settings are kept (testing and QuietUninstallString).
 
@@ -116,6 +117,24 @@ function Remove-OwnProwlarr([string]$DataDir) {
     # <data>\prowlarr, so it goes whatever is chosen about the library and settings. It ends with
     # AirGrabber; one that is somehow still running is stopped first, or its files can't go.
     $folder = Join-Path $DataDir 'prowlarr'
+    if (-not (Test-Path -LiteralPath $folder)) { return }
+    $prefix = $folder.TrimEnd('\') + '\'
+    foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
+        $path = $null
+        try { $path = $process.Path } catch { $path = $null }
+        if ($path -and $path.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Start-Sleep -Milliseconds 500
+    Remove-Item -LiteralPath $folder -Recurse -Force -ErrorAction SilentlyContinue
+}
+
+function Remove-OwnFlareSolverr([string]$DataDir) {
+    # AirGrabber's own FlareSolverr (app\services\builtin_flaresolverr.py, only there once "More sites" was
+    # switched on): a program fetched into <data>\flaresolverr with its own Chrome, so it goes whatever is
+    # chosen about the library. It ends with AirGrabber; one still running (Chrome too) is stopped first.
+    $folder = Join-Path $DataDir 'flaresolverr'
     if (-not (Test-Path -LiteralPath $folder)) { return }
     $prefix = $folder.TrimEnd('\') + '\'
     foreach ($process in @(Get-Process -ErrorAction SilentlyContinue)) {
@@ -266,6 +285,7 @@ function Uninstall-AirGrabber {
     }
 
     Remove-OwnProwlarr $dataDir
+    Remove-OwnFlareSolverr $dataDir
 
     # Leave the folder before deleting it.
     Set-Location -LiteralPath ([IO.Path]::GetTempPath())

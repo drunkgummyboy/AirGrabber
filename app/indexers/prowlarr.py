@@ -63,6 +63,19 @@ def _lists_category(site: object, category: str) -> bool:
     return not ids or category in ids
 
 
+def _no_report(_found: list[TorrentRelease]) -> None:
+    """For a search that wants only its end."""
+
+
+def _answers(tasks: list[asyncio.Task[list[TorrentRelease]]]) -> list[TorrentRelease]:
+    """What the sites that have answered so far found, in the sites' order (a failed one: nothing)."""
+    found: list[TorrentRelease] = []
+    for task in tasks:
+        if task.done() and not task.cancelled() and task.exception() is None:
+            found.extend(task.result())
+    return found
+
+
 class _ProwlarrRelease(WireModel):
     title: str
     protocol: str = "torrent"  # "torrent" or "usenet"
@@ -109,6 +122,14 @@ class ProwlarrIndexer(BaseIndexer):
         return super().supports(request) and bool(self._base_url() and self._api_key().strip())
 
     async def search(self, request: SearchRequest) -> list[TorrentRelease]:
+        return await self.search_streaming(request, _no_report)
+
+    async def search_streaming(
+        self, request: SearchRequest, report: Callable[[list[TorrentRelease]], None]
+    ) -> list[TorrentRelease]:
+        """Every site of Prowlarr is asked at once; `report` gets what the sites that have answered
+        found, each time more of them have, while the slow ones are still running (one slow site,
+        LimeTorrents, took ~20 s to answer a search every time and held all of it back)."""
         if not self.supports(request):
             return []
         base, headers = self._connection()
@@ -124,7 +145,7 @@ class ProwlarrIndexer(BaseIndexer):
             if sites is None:
                 releases = await self._one_search(base, headers, params, left)
             else:
-                releases = await self._site_searches(base, headers, params, sites, left)
+                releases = await self._site_searches(base, headers, params, sites, left, report)
             if releases:
                 return releases
         return []
@@ -168,9 +189,12 @@ class ProwlarrIndexer(BaseIndexer):
         params: dict[str, str],
         sites: list[tuple[int, bool]],
         left: float,
+        report: Callable[[list[TorrentRelease]], None] = lambda _found: None,
     ) -> list[TorrentRelease]:
         """The same search asked of each site on its own, side by side, for at most `left` seconds:
-        what the sites that answered found, in the sites' order. Raises when none answered."""
+        what the sites that answered found, in the sites' order. Raises when none answered.
+        While some sites are still running, `report` gets what the others found (when that is
+        something new): the search itself ends only with the last site or the time."""
         if not sites:
             return []
         timeout = httpx.Timeout(left, connect=5.0)
@@ -190,8 +214,21 @@ class ProwlarrIndexer(BaseIndexer):
         tasks = [
             asyncio.create_task(ask(site, lists), name="prowlarr site") for site, lists in sites
         ]
+        loop = asyncio.get_running_loop()
+        end = loop.time() + left
+        reported = 0
         try:
-            await asyncio.wait(tasks, timeout=left)
+            pending = set(tasks)
+            while pending and (remaining := end - loop.time()) > 0:
+                _, pending = await asyncio.wait(
+                    pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not pending:
+                    break
+                so_far = _answers(tasks)
+                if len(so_far) > reported:
+                    reported = len(so_far)
+                    report(so_far)
         finally:
             for task in tasks:
                 if not task.done():

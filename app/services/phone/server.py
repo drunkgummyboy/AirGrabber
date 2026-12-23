@@ -114,6 +114,7 @@ ErrorCode = Literal[
     "no_ffmpeg",  # Cast sound streams: MediaForge's ffmpeg isn't on this PC (cast_stream.py)
     "folder_timeout",  # 504: a folder (a share asleep) didn't answer in time; try again
     "last_manager",  # 409: it would leave no library manager's device (manage.py)
+    "not_available",  # 409: FlareSolverr can't be switched on here; `message` says why (flaresolverr.py)
     "not_following",  # 404: the phone's person doesn't follow that show (shows.py)
     "no_such_show",  # 404: TVMaze has no show with that number (find.py's fix-match)
     "nothing_to_undo",  # 404: no removal of that show to undo now (shows.py)

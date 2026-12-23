@@ -6,7 +6,7 @@ call `start_background`, so they run the same loops: the calendar's sync, the do
 restore, the automatic downloads, Plex's and the folders' checks, the phone connection, the
 downloads' status, the magnet guard, the posters' pruning, the video tools' fetch, its own Prowlarr and the health numbers.
 On a laptop's battery the heavy ones wait and the checks slow down (app/power.py). What only a window has (the
-tray's lines, the welcome, the version notice, Explorer's "Open with", the drops) stays there.
+tray's lines, the welcome, the version notice, the drops) stays there; Explorer's "Open with" is written by both.
 
 `spawn` is `app.ui.tasks.spawn` (logs and reports a failure); services never import app.ui.
 """
@@ -39,10 +39,13 @@ TASK_NAMES = (
     "poster-prune",
     "media-tools",
     "prowlarr",
+    "flaresolverr",
+    "news",
     "desktop-app",
     "phone-app",
     "report-drop",
     "health",
+    "db-backup",
 )
 
 
@@ -78,6 +81,12 @@ def background_work(
         # AirGrabber's own Prowlarr (more torrent sites): fetched, started and watched while this
         # PC has none of its own; nothing while switched off, for a client or with another one.
         ("prowlarr", services.builtin_prowlarr.run()),
+        # AirGrabber's own FlareSolverr (more sites that need Cloudflare solved): nothing until Settings'
+        # "More sites" is switched on (then ~380 MB is fetched and it runs); off, what it added goes again.
+        ("flaresolverr", services.builtin_flaresolverr.run()),
+        # The news band's headlines (Deadline, Variety, TVLine, The Hollywood Reporter, Collider), read every
+        # hour and matched here against what the people on this PC follow; nothing of that leaves the PC.
+        ("news", services.news.run()),
         # The desktop app (stage 5): the version this release names, fetched and put in place
         # while it is closed; its Restart; nothing until a release names one, nothing off Windows.
         ("desktop-app", services.desktop_app.run()),
@@ -89,6 +98,9 @@ def background_work(
         ("report-drop", services.report_drop.run()),
         # AirGrabber's own numbers (memory), for a report sent to the developer (app/health.py).
         ("health", RECORD.run()),
+        # The databases, once a day through SQLite's backup, kept only when the copy passes its
+        # check (the last 7 in <data>/backups; app/db_guard.py).
+        ("db-backup", services.db_safety.run()),
     ]
 
 

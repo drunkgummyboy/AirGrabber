@@ -71,6 +71,12 @@ FILM_PAGE_PARTS = "credits,videos,release_dates,external_ids"
 # TMDB's lists: 20 results a page, and no page after 500 (a later one is refused).
 PAGE_SIZE = 20
 MAX_PAGE = 500
+# "Hidden gems for you" (discover's vote filters): rated at least GEM_RATING by at least GEM_VOTES people
+# and at most GEM_MOST_VOTES; what TMDB's popularity says above GEM_POPULARITY is no hidden gem.
+GEM_RATING = 7.5
+GEM_VOTES = 300
+GEM_MOST_VOTES = 6000
+GEM_POPULARITY = 40.0
 # The country whose release dates, certifications and digital shelves count: the US for
 # everyone (the owner, 2026-11-21: not Windows' region).
 DEFAULT_REGION = "US"
@@ -156,6 +162,18 @@ class TMDBClient:
         """TMDB's picks for people who like show `tv_id` (first page)."""
         return await self._list(f"/tv/{int(tv_id)}/recommendations", {}, _discover_show)
 
+    async def tv_similar(self, tv_id: int) -> list[DiscoverShow]:
+        """TMDB's shows like show `tv_id` (first page): the fallback of `tv_recommendations`."""
+        return await self._list(f"/tv/{int(tv_id)}/similar", {}, _discover_show)
+
+    async def movie_recommendations(self, movie_id: int) -> list[Movie]:
+        """TMDB's picks for people who like film `movie_id` (first page)."""
+        return await self._list(f"/movie/{int(movie_id)}/recommendations", {}, _movie)
+
+    async def movie_similar(self, movie_id: int) -> list[Movie]:
+        """TMDB's films like film `movie_id` (first page): the fallback of `movie_recommendations`."""
+        return await self._list(f"/movie/{int(movie_id)}/similar", {}, _movie)
+
     async def tv_on_the_air(self) -> list[DiscoverShow]:
         """Shows with an episode airing in the next seven days (first page)."""
         return await self._list("/tv/on_the_air", {}, _discover_show)
@@ -175,6 +193,20 @@ class TMDBClient:
         self, start: date, end: date, page: int
     ) -> ResultPage[DiscoverShow]:
         return await self._page("/discover/tv", _premiere_params(start, end), _discover_show, page)
+
+    async def hidden_gem_shows(self, genre_ids: Sequence[int]) -> list[DiscoverShow]:
+        """Highly rated, little-known shows in any of the TV genres `genre_ids` (first page, best rated
+        first); none are asked for without a genre."""
+        if not genre_ids:
+            return []
+        return await self._list("/discover/tv", _gem_params(genre_ids), _discover_show)
+
+    async def hidden_gem_movies(self, genre_ids: Sequence[int]) -> list[Movie]:
+        """Highly rated, little-known films in any of the film genres `genre_ids` (first page, best
+        rated first); none are asked for without a genre."""
+        if not genre_ids:
+            return []
+        return await self._list("/discover/movie", _gem_params(genre_ids), _movie)
 
     async def trending_movies(self) -> list[Movie]:
         """This week's trending films (first page, at most 20)."""
@@ -259,9 +291,11 @@ class TMDBClient:
 
     async def movie(self, movie_id: int) -> Movie:
         """A film as TMDB's lists describe it (title, release date, poster, overview, rating),
-        from its details: for a film known only by its id (a grab in the download history)."""
+        from its details: for a film known only by its id (a grab in the download history).
+        An adult title is TMDBNotFound, as the searches leave it out."""
         path = f"/movie/{movie_id}"
         payload = await self._get_json(path, {})
+        _refuse_adult(path, payload)
         return _parse_one(path, payload, _movie)
 
     async def collection_of(self, movie_id: int) -> list[Movie]:
@@ -292,9 +326,10 @@ class TMDBClient:
 
     async def tv(self, tv_id: int) -> DiscoverShow:
         """A show as TMDB's lists describe it, from its details: for a show known only by its id
-        (a row of the phones' shortlist)."""
+        (a row of the phones' shortlist). An adult title is TMDBNotFound, as the searches leave it out."""
         path = f"/tv/{tv_id}"
         payload = await self._get_json(path, {})
+        _refuse_adult(path, payload)
         return _parse_one(path, payload, _discover_show)
 
     @property
@@ -613,6 +648,12 @@ def _summarize(exc: ValidationError) -> str:
     )
 
 
+def _refuse_adult(path: str, payload: object) -> None:
+    """A title TMDB flags adult isn't one for an id lookup either (`include_adult=false` in each search)."""
+    if isinstance(payload, Mapping) and payload.get("adult") is True:
+        raise TMDBNotFound(t("TMDB {path}: not found (HTTP 404)", path=path))
+
+
 def _parse_one(path: str, payload: object, convert: Callable[[object], T]) -> T:
     try:
         return convert(payload)
@@ -668,6 +709,19 @@ def _logged(path: str) -> str:
 
 def _movie(raw: object) -> Movie:
     return TMDBMovieItem.model_validate(raw).to_movie()
+
+
+def _gem_params(genre_ids: Sequence[int]) -> dict[str, str]:
+    """Discover's hidden gems: well rated by enough people (`GEM_VOTES`) yet by few enough
+    (`GEM_MOST_VOTES`) to be little known; TMDB has no popularity filter, so the caller also
+    drops what is popular (`GEM_POPULARITY`). `|` is "any of these genres"."""
+    return {
+        "sort_by": "vote_average.desc",
+        "vote_average.gte": str(GEM_RATING),
+        "vote_count.gte": str(GEM_VOTES),
+        "vote_count.lte": str(GEM_MOST_VOTES),
+        "with_genres": "|".join(str(int(one)) for one in genre_ids),
+    }
 
 
 def _premiere_params(start: date, end: date) -> dict[str, str]:

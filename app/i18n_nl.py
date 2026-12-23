@@ -542,6 +542,7 @@ NL: dict[str, str] = {
     "No good download found for {label}. Choose one yourself.":
         "Geen goede download gevonden voor {label}. Kies er zelf een.",
     "{label} was already downloaded": "{label} was al gedownload",
+    "{label} is already on the Downloads page": "{label} staat al op de Downloads-pagina",
     "{n} seeder": "{n} seeder",
     "{n} seeders": "{n} seeders",
     # app/ui/missing_control.py
@@ -614,6 +615,8 @@ NL: dict[str, str] = {
     "Syncing with Plex…": "Synchroniseren met Plex…",
     "More options": "Meer opties",
     "{n} missing": "{n} ontbrekend",
+    "{n} in your folders": "{n} in je mappen",
+    "{n} left your folders": "{n} uit je mappen verdwenen",
     "Downloading {index} of {total}…": "{index} van {total} downloaden…",
     "Getting {index} of {total}…": "{index} van {total} halen…",
     "{index} of {total}…": "{index} van {total}…",
@@ -636,7 +639,7 @@ NL: dict[str, str] = {
     "{n} episode": "{n} aflevering",
     "{n} episodes": "{n} afleveringen",
     # app/ui/poster_card.py
-    "✓ Following": "✓ Volgend",
+    "✓ Following": "✓ Gevolgd",
     "+ Follow": "+ Volgen",
     "Not on TVMaze": "Niet op TVMaze",
     # app/ui/cards.py
@@ -1448,16 +1451,28 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.2.0 (app/whats_new.py)
+    "News for what you follow": "Nieuws over wat je volgt",
+    "Headlines about the shows and films you follow, read and matched on your own PC.":
+        "Koppen over de series en films die je volgt, op je eigen pc gelezen en gekoppeld.",
+    "Reach AirGrabber from anywhere, over a private connection that only your own devices can use.":
+        "Bereik AirGrabber overal, via een privéverbinding die alleen je eigen apparaten kunnen gebruiken.",
+    "People & devices": "Personen en apparaten",
+    "See who has which device and what each person may do, all in one place.":
+        "Zie wie welk apparaat heeft en wat elke persoon mag, allemaal op één plek.",
+    "Downloads are cards that show each step, and Choose another… swaps a download that stands still.":
+        "Downloads zijn kaarten die elke stap tonen, en Kies een andere… wisselt een download die stilstaat.",
+    "Tonight's picks and four For you rows on the Library page, and the calendar shows films too.":
+        "Tips voor vanavond en vier rijen Voor jou op de Bibliotheek-pagina, en de kalender toont ook films.",
+    "Film and show pages are new, with a trailer, More like this, and Upgrade… for films below 1080p.":
+        "Film- en seriepagina's zijn nieuw, met een trailer, Meer zoals dit, en Upgrade… voor films onder 1080p.",
+    "▶ Play can open in VLC (Settings › Play in) and always says why when something goes wrong.":
+        "▶ Afspelen kan in VLC openen (Instellingen › Afspelen in) en zegt altijd waarom als er iets misgaat.",
+    "Settings › Updates & backup › Install AirGrabber again… repairs AirGrabber in one click, VLC included.":
+        "Instellingen › Updates en back-up › AirGrabber opnieuw installeren… herstelt AirGrabber met één klik, VLC inbegrepen.",
+    "AirGrabber starts faster, uses less memory, and its databases repair themselves from a daily backup.":
+        "AirGrabber start sneller, gebruikt minder geheugen, en zijn databases herstellen zichzelf met een dagelijkse back-up.",
     # What's new in 4.1.0 (app/whats_new.py)
-    "A new menu": "Een nieuw menu",
-    "Calendar with your films, Series, Movies and Library, each a click away.":
-        "Kalender met je films, Series, Films en Bibliotheek, allemaal een klik weg.",
-    "Who may do what": "Wie wat mag",
-    "Give each person their own rights, and let some ask first before they download or follow.":
-        "Geef elke persoon eigen rechten, en laat sommigen eerst vragen voordat ze iets downloaden of volgen.",
-    "Follow your downloads": "Volg je downloads",
-    "See where each download is on its way to your library, and why one stands still.":
-        "Zie waar elke download op weg is naar je bibliotheek, en waarom er één stilstaat.",
     "One bell shows what needs you and what happened in the last week.":
         "Eén bel toont wat jou nodig heeft en wat er de afgelopen week gebeurde.",
     "Search finds your library, films, series and people in one go.":
@@ -1662,6 +1677,23 @@ NL: dict[str, str] = {
     "That video isn't there any more.": "Die video is er niet meer.",
     "Finding the file…": "Het bestand wordt gezocht…",
     "That isn't a video file.": "Dat is geen videobestand.",
+    "Subtitles added from the file.": "Ondertitels uit het bestand toegevoegd.",
+    "Sound output…": "Geluidsuitvoer…",
+    "Windows' choice": "De keuze van Windows",
+    "Sound: {output}": "Geluid: {output}",
+    "That sound output went away: back to Windows' choice":
+        "Die geluidsuitvoer is weg: terug naar de keuze van Windows",
+    "Picture shape: {shape}": "Beeldvorm: {shape}",
+    "Repeat this video (R)": "Deze video herhalen (R)",
+    "Repeating this video": "Deze video wordt herhaald",
+    "Not repeating": "Niet herhalen",
+    "Screenshot (S)": "Schermafbeelding (S)",
+    "Screenshot saved in your Pictures folder": "Schermafbeelding bewaard in je map Afbeeldingen",
+    "The screenshot couldn't be saved": "De schermafbeelding kon niet bewaard worden",
+    "Screenshot": "Schermafbeelding",
+    "Repeat this video": "Deze video herhalen",
+    "The video stopped part-way: the network or the share may have dropped. Press play to carry on.":
+        "De video stopte halverwege: het netwerk of de gedeelde map is mogelijk weggevallen. Druk op afspelen om verder te gaan.",
     # The player, round 3 (app/media_player.py's TEXTS)
     "Clearer voices (D)": "Duidelijkere stemmen (D)",
     "Clearer voices on": "Duidelijkere stemmen aan",
@@ -2450,7 +2482,7 @@ NL: dict[str, str] = {
     "Find a better copy: 1080p or 4K": "Zoek een betere versie: 1080p of 4K",
     # The Library page's follow mark and round ↻ (mockups/library-calmer.html).
     "Follow": "Volgen",
-    "Following": "Volgend",
+    "Following": "Gevolgd",
     "Check now": "Nu controleren",
     "Scan this with the AirGrabber app": "Scan dit met de AirGrabber-app",
     "That code has expired, so click Connect a phone for a new one.":
@@ -2651,6 +2683,13 @@ NL: dict[str, str] = {
         "Dat zijn veel zoekacties naar ondertitels tegelijk. Probeer het over een minuut nog eens.",
     "{player} needs VLC installed (64-bit).":
         "{player} heeft VLC (64-bit) nodig.",
+    "Opened in VLC.": "Geopend in VLC.",
+    "VLC isn't installed, so this plays in {player}.":
+        "VLC is niet geïnstalleerd, dus dit speelt af in {player}.",
+    "This video isn't on this PC, so it plays in {player}.":
+        "Deze video staat niet op deze pc, dus hij speelt af in {player}.",
+    "{player} needs VLC installed (64-bit), and this video isn't on this PC to open another way.":
+        "{player} heeft VLC (64-bit) nodig, en deze video staat niet op deze pc om op een andere manier te openen.",
     "The folder with this video didn't answer in time. Try again in a moment.":
         "De map met deze video antwoordde niet op tijd. Probeer het zo nog eens.",
     "AirGrabber has no library to play from: connect Plex or count your own folders.":
@@ -2998,6 +3037,32 @@ NL: dict[str, str] = {
         "Slimme app-beheer van Windows blokkeert Prowlarr, dus het kan niet starten.",
     "Prowlarr stopped. AirGrabber starts it again by itself.":
         "Prowlarr is gestopt. AirGrabber start het zelf opnieuw.",
+    "FlareSolverr is fetched once the laptop is plugged in.":
+        "FlareSolverr wordt opgehaald zodra de laptop aan de lader ligt.",
+    "AirGrabber couldn't get FlareSolverr. It tries again by itself.":
+        "AirGrabber kon FlareSolverr niet ophalen. Het probeert het zelf opnieuw.",
+    "Windows' Smart App Control blocks FlareSolverr, so it can't start.":
+        "Slimme app-beheer van Windows blokkeert FlareSolverr, dus het kan niet starten.",
+    "FlareSolverr stopped. AirGrabber starts it again by itself.":
+        "FlareSolverr is gestopt. AirGrabber start het zelf opnieuw.",
+    "FlareSolverr isn't available for this computer.":
+        "FlareSolverr is niet beschikbaar voor deze computer.",
+    "This computer leaves the background work to another one.":
+        "Deze computer laat het werk op de achtergrond aan een andere over.",
+    "More sites aren't available in the Docker image yet.":
+        "Meer sites zijn nog niet beschikbaar in het Docker-image.",
+    "{title}: several releases were tried and none arrived. AirGrabber leaves the last one in your download program.":
+        "{title}: er zijn meerdere releases geprobeerd en geen kwam binnen. AirGrabber laat de laatste in je downloadprogramma staan.",
+    "Several releases were tried and none arrived.":
+        "Er zijn meerdere releases geprobeerd en geen kwam binnen.",
+    "{names} can't be reached from this PC right now. AirGrabber tries again by itself.":
+        "{names} is vanaf deze pc nu niet te bereiken. AirGrabber probeert het zelf opnieuw.",
+    "These sites can't be reached from this PC right now: {names}. AirGrabber tries again by itself.":
+        "Deze sites zijn vanaf deze pc nu niet te bereiken: {names}. AirGrabber probeert het zelf opnieuw.",
+    "More sites work only with AirGrabber's own Prowlarr.":
+        "Meer sites werken alleen met de eigen Prowlarr van AirGrabber.",
+    "AirGrabber couldn't switch that. Try again.":
+        "AirGrabber kon dat niet omzetten. Probeer het opnieuw.",
     # Settings → Pages (app/ui/settings_hide.py)
     "Languages to hide": "Talen om te verbergen",
     "Films and series first made in a ticked language are left out of Movies and Discover. Search still finds them.":
@@ -3046,6 +3111,21 @@ NL: dict[str, str] = {
     "This AirGrabber has no phone app to hand out just now, so try again later.":
         "Deze AirGrabber heeft nu geen telefoonapp om door te geven, probeer het later opnieuw.",
     "It stopped · trying another.": "Gestopt · een andere wordt geprobeerd.",
+    "It starts in {language}. English is in the file too.": "Begint in het {language}. Engels zit ook in het bestand.",
+    "It's in {language}, with no English sound.": "Het is in het {language}, zonder Engels geluid.",
+    "{n} episodes start in {language}. English is in the files too.": "{n} afleveringen beginnen in het {language}. Engels zit ook in de bestanden.",
+    "{n} episodes are in {language}, with no English sound.": "{n} afleveringen zijn in het {language}, zonder Engels geluid.",
+    "AirGrabber's database": "De database van AirGrabber",
+    "AirGrabber found damage in its database. Restart it and it is repaired.": "AirGrabber vond schade in de database. Start het opnieuw op, dan wordt die hersteld.",
+    "AirGrabber found damage in its database and repaired it. Nothing you made was lost.": "AirGrabber vond schade in de database en heeft die hersteld. Er is niets van jou verloren gegaan.",
+    "AirGrabber found damage in its database and repaired it. Some episode lists are being fetched again.": "AirGrabber vond schade in de database en heeft die hersteld. Sommige afleveringslijsten worden opnieuw opgehaald.",
+    "AirGrabber found damage in its database and put back its newest backup. What changed since then may be missing.": "AirGrabber vond schade in de database en heeft de nieuwste back-up teruggezet. Wat sindsdien is veranderd, kan ontbreken.",
+    "AirGrabber found damage in its database that it couldn't repair, so it started a new one. The damaged file is kept beside it.": "AirGrabber vond schade in de database die niet te herstellen was, dus is er een nieuwe gemaakt. Het beschadigde bestand blijft ernaast bewaard.",
+    "The old download couldn't be removed, so remove it yourself.":
+        "De oude download kon niet worden verwijderd, verwijder hem zelf.",
+    "That download has finished, so it can't be replaced.":
+        "Die download is klaar en kan dus niet worden vervangen.",
+    "{label} · replaces a stuck download": "{label} · vervangt een vastgelopen download",
     "It stopped, and no other release was found.":
         "Gestopt, en er is geen andere release gevonden.",
     "This is the test copy; it doesn't update itself.":
@@ -3056,4 +3136,42 @@ NL: dict[str, str] = {
         "Dit is de testkopie: die blijft van de instellingen van qBittorrent af.",
     "TMDB can't be reached just now, so only your library is shown.":
         "TMDB is even niet bereikbaar, dus je ziet alleen je bibliotheek.",
+    "Waiting on your shelf": "Wacht op je plank",
+    "Finish what you started": "Maak af waar je mee begon",
+    "Coming back soon": "Komt snel terug",
+    "Hidden gems for you": "Verborgen parels voor jou",
+    "{n} episode left": "Nog {n} aflevering",
+    "{n} episodes left": "Nog {n} afleveringen",
+    # The move off the Microsoft Store's Python (app/store_move.py)
+    "AirGrabber couldn't move to the normal Python": "AirGrabber kon niet naar de gewone Python verhuizen",
+    "Try moving again": "Opnieuw proberen te verhuizen",
+    "AirGrabber restarts and tries to move to the normal Python again.":
+        "AirGrabber start opnieuw op en probeert nogmaals naar de gewone Python te verhuizen.",
+    "AirGrabber couldn't get the normal Python (it needs Windows' app installer for that), so it stays on the Microsoft Store's Python. Your library is untouched.":
+        "AirGrabber kon de gewone Python niet ophalen (daarvoor is het installatieprogramma voor apps van Windows nodig), dus het blijft op de Python van de Microsoft Store. Je bibliotheek is niet aangeraakt.",
+    "The parts AirGrabber needs couldn't be installed on the normal Python (is the internet connection working?), so it stays on the Microsoft Store's Python. Your library is untouched.":
+        "De onderdelen die AirGrabber nodig heeft konden niet op de gewone Python worden gezet (werkt de internetverbinding?), dus het blijft op de Python van de Microsoft Store. Je bibliotheek is niet aangeraakt.",
+    "Your library couldn't be copied to the normal Python, so AirGrabber stays on the Microsoft Store's Python. Nothing was lost.":
+        "Je bibliotheek kon niet naar de gewone Python worden gekopieerd, dus AirGrabber blijft op de Python van de Microsoft Store. Er is niets verloren gegaan.",
+    "This PC already has another AirGrabber library besides the one the Microsoft Store's Python uses, so nothing was moved. Install AirGrabber again with its installer to choose.":
+        "Deze pc heeft al een andere AirGrabber-bibliotheek naast die van de Python van de Microsoft Store, dus er is niets verhuisd. Installeer AirGrabber opnieuw met het installatieprogramma om te kiezen.",
+    "The normal Python is ready, but AirGrabber couldn't start on it, so it stays on the Microsoft Store's Python.":
+        "De gewone Python staat klaar, maar AirGrabber kon er niet op starten, dus het blijft op de Python van de Microsoft Store.",
+    "AirGrabber couldn't move to the normal Python, so it stays on the Microsoft Store's Python. Your library is untouched.":
+        "AirGrabber kon niet naar de gewone Python verhuizen, dus het blijft op de Python van de Microsoft Store. Je bibliotheek is niet aangeraakt.",
+    "There is no failed move to the normal Python to try again.":
+        "Er is geen mislukte verhuizing naar de gewone Python om opnieuw te proberen.",
+    # Install AirGrabber again (app/services/reinstall.py)
+    "Repair the install": "Installatie herstellen",
+    "Something doesn't work right, for instance the player can't start? Installing the latest version again often fixes it.":
+        "Werkt er iets niet goed, bijvoorbeeld omdat de speler niet start? Als je de nieuwste versie opnieuw installeert, is dat vaak opgelost.",
+    "Install AirGrabber again…": "AirGrabber opnieuw installeren…",
+    "Install AirGrabber again?": "AirGrabber opnieuw installeren?",
+    "AirGrabber closes, installs the latest version again (with VLC if it is missing), keeps your library and settings, and opens again.":
+        "AirGrabber sluit, installeert de nieuwste versie opnieuw (met VLC als dat ontbreekt), houdt je bibliotheek en instellingen en gaat weer open.",
+    "Install again": "Opnieuw installeren",
+    "This AirGrabber can't be installed again from here.": "Deze AirGrabber kan hier niet opnieuw worden geïnstalleerd.",
+    "Close the video player first, then install AirGrabber again.": "Sluit eerst de videospeler en installeer AirGrabber dan opnieuw.",
+    "The installer window couldn't be opened, so nothing was changed.":
+        "Het venster van het installatieprogramma kon niet worden geopend, dus er is niets veranderd.",
 }

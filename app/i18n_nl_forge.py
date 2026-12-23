@@ -998,6 +998,8 @@ NL: dict[str, str] = {
         "{n} bestand wacht: de naam is daar al bezet. Regel het op de pc.",
     "{n} files wait: their names are taken there already. Sort them out on the PC.":
         "{n} bestanden wachten: de namen zijn daar al bezet. Regel het op de pc.",
+    "{n} file still waits. The PC says why.": "{n} bestand wacht nog. De pc zegt waarom.",
+    "{n} files still wait. The PC says why.": "{n} bestanden wachten nog. De pc zegt waarom.",
     "{n} file couldn't be moved. The log has the details.":
         "{n} bestand kon niet worden verplaatst. Het logboek heeft de details.",
     "{n} files couldn't be moved. The log has the details.":

@@ -201,7 +201,7 @@ class AutoDownloadService:
                 GIVE_UP_AFTER.days,
             )
             gave_up.append(label)
-            self._emit(AutoGaveUp(label=label))
+            self._emit(AutoGaveUp(label=label, key=f"episode:{entry.episode.id}"))
 
         due = await self._library.auto_due(
             aired_from=now - GIVE_UP_AFTER,
@@ -452,7 +452,7 @@ class AutoDownloadService:
                         MOVIE_GIVE_UP_AFTER.days,
                     )
                     run.gave_up.append(title)
-                    self._emit(AutoMovieGaveUp(title=title))
+                    self._emit(AutoMovieGaveUp(title=title, key=f"movie:{movie.id}"))
                 else:
                     log.info("Auto-download %s: nothing suitable yet, trying again later", title)
                     run.not_found.append(title)

@@ -25,6 +25,10 @@ seen them. A film not seen on any list shows on every phone.
 - `can_download`: the rest. A grab known only from the download history gets no mark here either
   (the owner's decision for 3.1.0): a tap says it was downloaded already.
 
+An episode whose `note` is "downloaded" because AirGrabber grabbed it lately and the library
+doesn't have it yet also carries `on_its_way: true` (2026-12-18: the apps say "On its way"; what only
+the user's folders have stays "✓ Downloaded", `note` is the same for both for old Companions).
+
 It answers without a library too (2026-12-11), as the window's calendar lists the episodes then:
 nothing says what is had, so no `note`, and nothing is `downloaded`, not even a grab the Downloads
 page finished.
@@ -35,16 +39,24 @@ says `backdrops_pending` while some are still being looked up.
 `films=1` (hello's `calendar_films`) asks for the calendar's films instead: `items` then holds no
 films, and `films` has them on their digital day (calendar_films.py).
 
+An episode whose download needs the person (the download journey's "needs you": the automatic
+downloads gave up on it, its download is stuck, paused or reported as a problem by the torrent
+program, a season pack counts for its episodes) also carries `needs_you: true` (2026-12-18, hello's
+`needs_you_marks`; only when true): the same meaning as the Downloads page's "Needs you" chip. It is
+read from the journey's titles (`needs_you`, kept NEEDS_YOU_FRESH_S) and a journey that can't be
+built leaves the mark out; films keep their own `gave_up` on /v1/watchlist.
+
 A `downloading` item also says how far it is (`progress`, app/services/phone/progress.py: 0 to
 100, null when the Downloads page doesn't know); the others carry no `progress`.
 
-Nothing here logs. A `poster_url` that could hold a secret isn't sent.
+It logs only the exception type when what needs the person can't be worked out. A `poster_url` that could hold a secret isn't sent.
 """
 
 from __future__ import annotations
 
 import asyncio
 import functools
+import logging
 import re
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
@@ -81,9 +93,12 @@ if TYPE_CHECKING:  # calendar_films.py reads this module (through watchlist.py)
     from app.services.phone.backdrops import Backdrops
     from app.services.phone.calendar_films import CalendarFilms, FilmState
 
+log = logging.getLogger(__name__)
+
 DEFAULT_DAYS = 21
 MAX_DAYS = 366
 JUST_GRABBED_S = 60.0  # by then the Downloads page has looked again (AFTER_GRAB_S, and its checks)
+NEEDS_YOU_FRESH_S = 15.0  # what needs the person is worked out at most this often
 
 ItemState = Literal["not_out", "can_download", "downloading", "downloaded"]
 # An episode's pill (calendar_parity, 2026-11-29): the PC calendar card's note.
@@ -152,11 +167,12 @@ def _page_states(entries: Iterable[DownloadEntry]) -> dict[_TargetKey, ItemState
     states: dict[_TargetKey, ItemState] = {}
     for entry in entries:
         grab = entry.record
-        key = (grab.media_type, grab.media_id, grab.season, grab.episode)
-        if on_its_way(entry):
-            states[key] = "downloading"
-        elif entry.state is DownloadState.READY or entry.moved_to is not None:
-            states.setdefault(key, "downloaded")
+        for season in grab.seasons or (None,):  # a pack of several seasons is each one's
+            key = (grab.media_type, grab.media_id, season, grab.episode)
+            if on_its_way(entry):
+                states[key] = "downloading"
+            elif entry.state is DownloadState.READY or entry.moved_to is not None:
+                states.setdefault(key, "downloaded")
     return states
 
 
@@ -295,13 +311,18 @@ class ComingUp:
         folders_only: Callable[[], bool] = lambda: False,
         calendar: CalendarFilms | None = None,
         backdrops: Backdrops | None = None,
+        needs_you: Callable[[], Awaitable[frozenset[str]]] | None = None,
     ) -> None:
         """`now`: an aware instant, whose time zone decides which day "today" is; `clock`:
         seconds. Both for tests. `tmdb_id_of`: a (TVMaze) show's TMDB id
         (DiscoveryService.show_tmdb_id): an episode's `tmdb_id`, which the tablet opens the show's
         page by (the tracking contract, 2026-11-23); without it, or without one, null.
         `folders_only`: the folder library is the only source (a note's "in_library" words).
-        `calendar`: the calendar's films (`films=1`). `backdrops`: the cards' scene pictures."""
+        `calendar`: the calendar's films (`films=1`). `backdrops`: the cards' scene pictures.
+        `needs_you`: the journey's keys ("episode:<show>:<season>:<episode>", "season:<show>:<season>")
+        of the titles that need the person."""
+        self._needs_you = needs_you
+        self._needy: tuple[float, frozenset[str]] | None = None
         self._calendar = calendar
         self._backdrops = backdrops
         self._tmdb_id_of = tmdb_id_of
@@ -413,11 +434,15 @@ class ComingUp:
         # (a recent grab, or beside Plex what only the user's own folders have).
         in_plex = await self._library.plex_between(start, end)
         on_its_way = await self._library.downloaded_between(start, end, today=now.date())
+        # Of those, what AirGrabber grabbed lately: the apps say "On its way" for them, not
+        # "✓ Downloaded" (what only the user's folders have; `note` stays "downloaded" for both).
+        grabbed = await self._library.grabbed_between(start, end, today=now.date())
         page = self._page()
         progress = progress_now(self._status)
         # The PC card's pill (calendar_parity): missing, new, or what is had, by the PC's rules;
         # none without a library (the owner's 3.1.0 rule).
         notes = await self._notes(person, start, end, now, in_plex, on_its_way)
+        needy = await self._needy_keys() if entries else frozenset[str]()
         items = []
         tmdb_ids, pending = await self._tmdb_ids(entry.show for entry in entries)
         # `order`: the PC calendar's own order (airing time, then name; `library.calendar`), which
@@ -459,6 +484,13 @@ class ComingUp:
                 "network": entry.show.network or None,
                 "order": order,  # added 2026-11-30
             }
+            if item["note"] == "downloaded" and episode.id in grabbed:
+                item["on_its_way"] = True  # added 2026-12-18; only when true
+            if needy and (
+                f"episode:{entry.show.id}:{episode.season}:{episode.number}" in needy
+                or f"season:{entry.show.id}:{episode.season}" in needy
+            ):
+                item["needs_you"] = True  # added 2026-12-18; only when true
             if state == "downloading":
                 item["progress"] = progress.episode(entry.show.id, episode.season, episode.number)
             items.append(item)
@@ -584,6 +616,21 @@ class ComingUp:
             if not tasks:
                 return
             await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _needy_keys(self) -> frozenset[str]:
+        """The journey's keys that need the person, as of NEEDS_YOU_FRESH_S ago at most."""
+        if self._needs_you is None:
+            return frozenset()
+        now = self._clock()
+        if self._needy is not None and now - self._needy[0] < NEEDS_YOU_FRESH_S:
+            return self._needy[1]
+        try:
+            keys = await self._needs_you()
+        except Exception as exc:  # noqa: BLE001 - the calendar goes on without the mark
+            log.warning("Coming up: what needs you could not be worked out: %s", type(exc).__name__)
+            keys = frozenset()
+        self._needy = (now, keys)
+        return keys
 
     async def _notes(
         self,

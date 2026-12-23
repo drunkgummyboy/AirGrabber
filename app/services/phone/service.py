@@ -117,6 +117,7 @@ from app.services.phone.server import (
     knows_folders,
 )
 from app.services.phone.server_control import ServerControl
+from app.services.reinstall import ReinstallService
 from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
 from app.services.library_source import LibrarySource, folders_on, library_shown, library_source
 from app.services.phone_app import PhoneApp
@@ -395,6 +396,8 @@ class PhoneService:
         # The hidden server's stop / restart for the desktop app (server_control.py; set by the
         # wiring): hello's `server_control` where it is offered.
         self.server_control: ServerControl | None = None
+        # "Install AirGrabber again" (reinstall.py; set by the wiring): hello's `reinstall` says whether it is offered.
+        self.reinstall: ReinstallService | None = None
         # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
         # of the desktop app waiting for its Restart.
         self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
@@ -404,6 +407,9 @@ class PhoneService:
         # Hello's `way_back` (app/services/phone/way_back.py; set by the wiring): {} where the
         # desktop app can go back to the old window.
         self.way_back: Callable[[], dict[str, Any] | None] | None = None
+        # Hello's `flaresolverr` (app/services/phone/flaresolverr.py; set by the wiring): where AirGrabber's
+        # own FlareSolverr stands ("More sites"), present where this PC can offer it at all.
+        self.flaresolverr: Callable[[], dict[str, Any]] | None = None
         # Hello's `away` for a device and the tailnet addresses the pairing code adds
         # (app/services/phone/away.py, app/services/away; set by the wiring).
         self.away_hello: Callable[[PairedPhone], dict[str, Any]] | None = None
@@ -1116,10 +1122,26 @@ class PhoneService:
             # `GET /v1/coming-up?films=1` has the calendar's films, and `/v1/settings` the person's
             # "Only my watchlist" (calendar_films.py).
             "calendar_films": True,
+            # Coming up's episodes: `on_its_way: true` beside `note: "downloaded"` for a recent grab
+            # that isn't in the library yet (the apps say "On its way", not "✓ Downloaded")
+            "calendar_on_its_way": True,
             "journey": True,  # `/v1/downloads/journey` (journey.py): each title's road
+            # `POST /v1/grab`'s `replaces` (downloads.py), journey titles' `downloads` and
+            # `DELETE /v1/downloads/{row}` (downloads_page.py): replace a download, remove one of several
+            "replace_download": True,
+            # `DELETE /v1/downloads/looking/{key}` (journey.py) and a title's `stop_looking`: "Stop
+            # looking" on a card of a download given up on when no other release was found
+            "stop_looking": True,
+            # A title whose video starts in another language carries `other_audio`; `DELETE
+            # /v1/downloads/audio/{row}` keeps it (journey.py)
+            "other_audio": True,
+            # `POST /v1/releases` with `early: true` answers without waiting for a slow source, then
+            # `search_id` asks for the rest (downloads.py)
+            "releases_early": True,
             "bell": True,  # `/v1/bell…` (bell.py): notices kept 7 days, "needs you"
             "downloads_page": True,  # `/v1/downloads…` (downloads_page.py): the PC's Downloads page
             # `GET /v1/downloads/count`, notice `downloads_count`: the ⬇ badge (downloads_page.py)
+            "live": True,  # `POST /v1/downloads/watching`, notice `downloads_changed` (downloads_live.py)
             "downloads_count": True,
             # `POST /v1/shows/{id}/undo`: Undo after "Remove show" (shows.py)
             "shows_undo": True,
@@ -1136,6 +1158,8 @@ class PhoneService:
             # `GET /v1/spotlight`, `GET /v1/status-line` (frame.py): the window's band and status bar
             "spotlight": True,
             "status_line": True,
+            # `GET /v1/news`, notice `news_changed` (news.py): the band about what the person follows
+            "news": True,
             # `GET` / `PATCH /v1/looks`, notice `looks_changed` (looks.py): the window's looks
             "looks": True,
             # `/v1/watchlist` films carry the window's card words (watchlist_words.py)
@@ -1158,6 +1182,20 @@ class PhoneService:
             "video_tools": True,
             # `/v1/title`'s keys and dates, `/v1/releases`' sites and ★, episodes' play keys
             "title_more": True,
+            # `similar` in `GET /v1/title` (title.py): TMDB's recommendations, find-shaped items
+            "title_similar": True,
+            # `genre` and `genres` / `genres_complete` on `GET /v1/library-page` (library_page.py)
+            "library_genres": True,
+            # `have` on a series' episode, `counts` and `summary` on its seasons (find.py,
+            # 2026-12-20): where an episode is (Plex, the folders, or left them lately)
+            "episode_have": True,
+            # a title this run no longer remembers (a restart) is asked of TMDB by its id, so a page
+            # the app already had still opens, follows and downloads (find.py, 2026-12-21)
+            "find_by_id": True,
+            # `needs_you: true` on a Coming up episode (coming_up.py) and `POST /v1/releases`'
+            # `"kind": "upgrade"` for a film only the user's own folders have (upgrade.py)
+            "calendar_needs_you": True,
+            "upgrade_folders": True,
             # `GET` / `PATCH /v1/forge/page-choices` (forge_rows.py): Presets Auto | Manual, Scan subfolders
             "forge_page_choices": True,
             # `GET /v1/forge/activity`, notice `forge_activity` (forge_activity.py): History › Activity
@@ -1171,6 +1209,17 @@ class PhoneService:
             "watchlist": True,  # `/v1/watchlist…` (watchlist.py): the person's films and switches
             # `/v1/discover` and `/v1/discover/more` (discover.py): the window's Discover / Movies shelves
             "discover_shelves": True,
+            # `GET /v1/for-you` (for_you.py): the four rows that replace "Because you follow …" on the
+            # home: Waiting on your shelf, Finish what you started, Coming back soon, Hidden gems
+            "for_you_waiting": True,
+            "for_you_finish": True,
+            "for_you_coming_back": True,
+            "for_you_hidden_gems": True,
+            # `POST /v1/windows/store-python/move` ("Try moving again" when AirGrabber's move off the
+            # Microsoft Store's Python failed; the box's `failed` / `can_move`: app/store_move.py)
+            "store_python_move": True,
+            # `POST /v1/windows/reinstall` ("Install AirGrabber again", this PC only): true where this copy can
+            "reinstall": self.reinstall is not None and self.reinstall.available,
             # `/v1/settings`' `discover_hide_*`: languages and genres left out of the discovery lists
             "discover_hide": True,
             # `/v1/torrent-app`, `/v1/phone-connection`, `/v1/windows…`, `/v1/subtitles/quota`
@@ -1212,6 +1261,8 @@ class PhoneService:
         back = self.way_back() if self.way_back is not None else None
         if back is not None:
             about["way_back"] = back
+        if self.flaresolverr is not None:  # `GET /v1/search-sites/flaresolverr` says the same
+            about["flaresolverr"] = self.flaresolverr()
         # The port the play links and Cast streams are served on, while that server runs
         # (missing like on an older PC otherwise: 58762).
         play_port = self._play_links.port if self._play_links is not None else None

@@ -9,8 +9,10 @@ grabbed before) and with the releases fetched for it so far left out (`avoid`).
 
 `StuckSwaps` hears every Downloads overview (DownloadStatusService) and swaps what `StuckWatch`
 says has stopped moving (Settings › Automatic's `stuck_swap_hours`): the task out of the torrent
-program, then `DownloadAgain.entry`; a notice (`stuck_swapped`, the title) says so. Logs give the
-grab's id only, never a release or a title.
+program, then `DownloadAgain.entry`; a notice (`stuck_swapped`, the title) says so. A title already
+fetched GIVE_UP_AFTER times this week (`Avoided.tried_enough`) is not swapped again: its task stays in the
+program and a notice (`stuck_given_up`, the title) tells the person. Logs give the grab's id only,
+never a release or a title.
 """
 
 from __future__ import annotations
@@ -95,6 +97,8 @@ class Avoided(Protocol):
 
     async def avoided(self, record: DownloadRecord) -> tuple[str, ...]: ...
 
+    async def tried_enough(self, record: DownloadRecord) -> bool: ...
+
 
 class StuckSwaps:
     def __init__(
@@ -105,15 +109,17 @@ class StuckSwaps:
         hours: Callable[[], int],
         *,
         told: Callable[[str], object] = lambda _title: None,
+        gave_up: Callable[[str], object] = lambda _title: None,
         watch: StuckWatch | None = None,
     ) -> None:
         """`hours`: Settings' `stuck_swap_hours` (0: never). `told`: a swap's title, for the
-        notices."""
+        notices; `gave_up`: the title of a download that is left alone because it was swapped enough."""
         self._overviews = overviews
         self._downloads = downloads
         self._again = again
         self._hours = hours
         self._told = told
+        self._gave_up = gave_up
         self._watch = watch if watch is not None else StuckWatch()
         self._swaps: set[asyncio.Task[None]] = set()
         self._unsubscribe: Callable[[], None] | None = None
@@ -140,6 +146,11 @@ class StuckSwaps:
     async def _swap(self, entry: DownloadEntry) -> None:
         removed = False
         try:
+            if await self._downloads.tried_enough(entry.record):
+                self._watch.gave_up(entry)
+                log.info("A stuck download (grab %s) isn't swapped again: tried enough", entry.record.id)
+                self._gave_up(entry.title)
+                return
             avoid = await self._downloads.avoided(entry.record)
             problem = await self._overviews.remove(entry)
             if problem:

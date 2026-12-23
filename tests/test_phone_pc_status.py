@@ -107,7 +107,8 @@ class ReadTests(PcCase):
         self.assertEqual(notes["version"], "3.30.0")
         self.assertTrue(notes["lines"])
         self.assertEqual(whats_new_now("3.28.5")["version"], "3.28.1")
-        self.assertEqual(whats_new_now("4.1.0")["features"][0]["title"], "A new menu")
+        self.assertEqual(whats_new_now("4.2.0")["features"][0]["title"], "News for what you follow")
+        self.assertEqual(whats_new_now("4.1.0")["features"], [])  # only the newest release keeps its Features
         self.assertEqual(whats_new_now("3.28.0")["features"], [])  # older releases: lines only
 
 

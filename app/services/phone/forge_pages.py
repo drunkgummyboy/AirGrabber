@@ -15,7 +15,10 @@ this file only checks what a device sends and shapes the answers.
   /v1/forge/history/{run}/undo` {op_ids?}: History and its Undo.
 - The queue of files added by hand (`hand_queue`, app/forge/core/hand_queue.py): `GET
   /v1/forge/queue`, `PUT /v1/forge/queue/preset` {ids, preset}, `POST /v1/forge/queue/forge`
-  {ids?, top?} (`top`: TMDB's top result for the unsure ones first), `POST /v1/forge/queue/undo` {ids}, `POST /v1/forge/queue/clear` {what}, and a file's
+  {ids?, top?} (`top`: TMDB's top result for the unsure ones first; a band's Forge this sends its
+  files' queue ids and a watched download is one of them: those that wait for the owner go where
+  their rules send them, `OwnerWaits.forge_now`, and count in `renamed`), `POST /v1/forge/queue/undo`
+  {ids}, `POST /v1/forge/queue/clear` {what}, and a file's
   match: `GET /v1/forge/queue/{id}/search?path_key=&q=`, `POST /v1/forge/queue/{id}/choose`
   {path_key, tmdb_id}.
 - Naming (`naming_page`, app/forge/core/naming_page.py): `GET /v1/forge/naming`, `POST
@@ -51,7 +54,9 @@ from app.services.phone.server import (
 )
 
 if TYPE_CHECKING:
+    from app.forge.core.hand_queue import ForgeOutcome
     from app.forge.core.naming_page import NamingSaved
+    from app.forge.core.owner_waits import MoveOutcome
     from app.forge.core.rules_page import RulesPage, RulesSaved
     from app.forge.models.preset import Preset
     from app.forge.models.rules import RuleMode
@@ -418,11 +423,16 @@ class PhoneForgePages:
         if (raw is not None and ids is None) or not isinstance(top, bool):
             return bad_request()
         outcome = await services.hand_queue.forge(ids, top=top)
+        # The downloads that wait for the owner (a Manual rule, a first look) are in the app's
+        # bands too, and their Forge this sends the same ids: they go where their rules send them.
+        moved = await services.owner_waits.forge_now(ids)
         log.info(
-            "Device %s renamed %d file(s) (%d failed, %d without a library folder)",
+            "Device %s renamed %d file(s) (%d failed, %d without a library folder) and moved "
+            "%d waiting download(s) (%d still waiting, %d failed)",
             _device(request), outcome.renamed, outcome.failed, outcome.no_library,
+            moved.moved, moved.held, moved.failed,
         )
-        return Reply(200, {**outcome.model_dump(), **await self._queue_page(services)})
+        return Reply(200, {**_forged_together(outcome, moved), **await self._queue_page(services)})
 
     async def _queue_undo(self, request: Request) -> Reply:
         services = self._services()
@@ -662,6 +672,18 @@ def _run(run: Any) -> dict[str, Any]:
     body: dict[str, Any] = run.model_dump(mode="json")
     body["started_at"] = _local(run.started_at)
     body["finished_at"] = _local(run.finished_at)
+    return body
+
+
+def _forged_together(hand: ForgeOutcome, moved: MoveOutcome) -> dict[str, Any]:
+    """What `POST /v1/forge/queue/forge` answers: the files added by hand and the downloads
+    that waited for the owner, counted together; the words of whichever did something."""
+    body: dict[str, Any] = hand.model_dump()
+    body["renamed"] += moved.moved
+    body["failed"] += moved.failed
+    if moved.moved or moved.held or moved.failed:
+        did_something = hand.renamed or hand.skipped or hand.failed or hand.no_library
+        body["message"] = f"{hand.message} {moved.message}" if did_something else moved.message
     return body
 
 

@@ -27,9 +27,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from app import desktop_install, power, windows_user
+from app import desktop_install, power, store_move, windows_user
+from app.player_host import fallback as player_fallback
 from app.player_host import host as player_host
-from app.services import desktop_app, open_with, playback
+from app.services import desktop_app, open_with, playback, problem_report, reinstall
 from app.services.phone import this_pc
 
 
@@ -46,6 +47,13 @@ async def _refuse_media_player(*_args: Any, **_kwargs: Any) -> Any:
 
 
 player_host.start_player_process = _refuse_media_player  # the standalone host's: a fake `starter`
+# The standalone host's way when Beam can't run (app/player_host/fallback.py): a fake `opener`, never a real player.
+player_fallback._start_process = _refuse_player
+player_fallback._open_with_windows = _refuse_player
+
+# What a problem report adds from this PC (the player's and the desktop app's logs, the registry's play facts):
+# nothing in tests unless a test asks for `problem_report.gather_extras` with a folder of its own.
+problem_report.collect_extras = lambda logs: problem_report.Extras()
 
 
 def _refuse_open_with(*_args: Any, **_kwargs: Any) -> None:
@@ -70,6 +78,8 @@ open_with.apply = _no_open_with
 # What Windows says about the user (app/windows_user.py) never comes from this PC: the
 # Downloads folder is %USERPROFILE%\Downloads unless a test fakes it.
 windows_user._known_downloads = lambda: None
+windows_user._known_pictures = lambda: None
+windows_user._known_desktop = lambda: None
 
 # The desktop app's handover (app/services/phone/this_pc.py): never written to this PC's
 # %LOCALAPPDATA% (a test passes a folder of its own), and the registry's DesktopApp is never
@@ -109,3 +119,20 @@ desktop_app._write_registry = _refuse_desktop
 desktop_app._read_registry = lambda name: None
 desktop_install._read_value = lambda name: None
 desktop_install._delete_value = _refuse_desktop
+
+
+def _refuse_store_move(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("tests must never move AirGrabber off a Python or install one: give store_move Ports")
+
+
+# The move off the Microsoft Store's Python (app/store_move.py): no test runs winget or pip, starts a
+# Python, or looks through this PC's Pythons; a test hands `attempt` its own `Ports`.
+store_move.real_ports = _refuse_store_move
+
+
+def _refuse_installer_window(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("tests must never start PowerShell or install.ps1: patch reinstall.start_window")
+
+
+# "Install AirGrabber again" (app/services/reinstall.py): no test opens the installer's window.
+reinstall.start_window = _refuse_installer_window

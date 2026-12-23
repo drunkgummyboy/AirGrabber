@@ -14,6 +14,9 @@ from app.forge.core.watch import QUIET_S, TEMP_SUFFIXES, is_sample
 JUNK_NAMES = frozenset({"thumbs.db", ".ds_store", "desktop.ini"})
 # Notes a release ships beside its video; subtitles and pictures are not among them.
 DOWNLOAD_NOTES = frozenset({".nfo", ".txt", ".url", ".sfv"})
+# The screenshots some releases carry ("Screens/shot1.png", a cover): a leftover only when
+# they are all that a download's folder still holds (`download_leftovers`).
+SCREENSHOT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"})
 
 _POSTER = re.compile(r"^(?P<base>.+) - poster\.jpg$")
 _SERIES_POSTER = re.compile(r"^.+ - series poster\.jpg$")
@@ -58,18 +61,28 @@ def find_cleanup_targets(root: Path) -> list[Path]:
 
 
 def download_leftovers(folder: Path) -> list[Path]:
-    """Samples, release notes and junk in a download's folder (blocking: run it in a thread)."""
+    """Samples, release notes and junk in a download's folder (blocking: run it in a thread).
+    The screenshots a release ships ("Screens/…") go too, but only when nothing else is left
+    beside them (no video, subtitle, archive or any file that isn't clearly a leftover): they
+    are then the whole folder's content, and a folder holding anything else keeps them."""
     found: list[Path] = []
+    pictures: list[Path] = []
+    other = False
     for dirpath, files in fsops.walk(folder):
         for name in sorted(files):
             path = Path(dirpath) / name
             low = name.lower()
+            suffix = os.path.splitext(low)[1]
             video = _is_video_name(name)
             if (video and is_sample(path)) or low in JUNK_NAMES:
                 found.append(path)
-            elif not video and os.path.splitext(low)[1] in DOWNLOAD_NOTES:
+            elif not video and suffix in DOWNLOAD_NOTES:
                 found.append(path)
-    return found
+            elif not video and suffix in SCREENSHOT_SUFFIXES:
+                pictures.append(path)
+            else:
+                other = True
+    return found if other else found + pictures
 
 
 def videos_left(folder: Path) -> bool:

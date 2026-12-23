@@ -89,6 +89,31 @@ class _Parts:
         )
 
 
+# --- what AirGrabber downloaded --------------------------------------------------------------
+
+
+class GrabbedWiringTest(ForgeAsyncTestCase):
+    async def test_the_grab_lookup_reaches_the_matcher(self) -> None:
+        async def grabbed(parsed: ParsedMedia) -> int | None:
+            return 7
+
+        parts = _Parts(self.data_dir)
+        self.addAsyncCleanup(parts.http.aclose)
+        runtime = ForgeRuntime(
+            parts.paths,
+            parts.http,
+            parts.tmdb,
+            parts.images,
+            parts.settings,
+            parser_ready=lambda: True,
+            grabbed=grabbed,
+        )
+        self.addAsyncCleanup(runtime.aclose)
+        services = await runtime.start()
+        assert services is not None
+        self.assertIs(services.resolver._grabbed, grabbed)
+
+
 # --- the activity feed -------------------------------------------------------------------------
 
 

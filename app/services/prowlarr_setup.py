@@ -12,6 +12,16 @@ dropped (`RETIRED`: only one that still looks exactly as we added it); everythin
 app profiles, proxies and tags) is never changed or deleted. A run that could not finish (Prowlarr
 gone, key rejected, site definitions not downloaded yet) is tried again.
 
+FlareSolverr (app/services/builtin_flaresolverr.py, off until the person switches it on): once it runs,
+`attach_flaresolverr` gives AirGrabber's own Prowlarr (never another one) a proxy of ours pointing at it, a tag
+of ours, and a second list of public sites that need Cloudflare solved (`FLARE_CURATED`), tagged with it;
+`detach_flaresolverr` takes out the proxy and the sites that still look as we added them, and the tag once
+nothing uses it. Settings' `flaresolverr_seeded_set` says what is in that Prowlarr (`FLARE_PRESENT`: our tag and
+proxy, `FLARE_DONE`: and the sites of this list were tried once; a site the person took out stays out).
+`flaresolverr_added` / `flaresolverr_failed` write down which of them are in and which failed their test (blocked
+here, or Cloudflare's check not passed): the failed ones are asked again at each start of FlareSolverr and daily,
+never within FLARE_RETRY_GAP_S of the last try.
+
 For Settings: `status` tells where AirGrabber stands with Prowlarr, and `install` brings one: its
 own (app/services/builtin_prowlarr.py: switched on and waited for) when this system has a build,
 else winget's (no console window; Windows asks for permission once); then it connects as above.
@@ -82,6 +92,36 @@ RETIRED: tuple[tuple[str, int, bool], ...] = (
     ("torrentdownload", 20, False),
     ("showrss", 25, True),
 )
+# Public sites that answer with films and series only after FlareSolverr has solved Cloudflare's check
+# (their definitions carry Prowlarr's "needs FlareSolverr" notice), added to AirGrabber's own Prowlarr
+# with the proxy (`attach_flaresolverr`): (definitionName, priority 1-50), after the first list's own.
+# Chosen 2026-12-18 from Prowlarr's site definitions (public, English, TV and movie search, FlareSolverr
+# notice), not probed from a connection: the first list was, but a probe needs the real FlareSolverr.
+# A site Prowlarr no longer offers, or whose test fails, is left out and says so in the log.
+FLARE_CURATED: tuple[tuple[str, int], ...] = (
+    ("eztv", 11),
+    ("1337x", 13),
+    ("uindex", 17),
+    ("extratorrent-st", 24),
+)
+# Which list that was; raise it when FLARE_CURATED changes so a Prowlarr that got the old one gets the new
+# sites once. `Settings.flaresolverr_seeded_set` is 0 (nothing of ours is in that Prowlarr), FLARE_PRESENT
+# (our tag and proxy are), or FLARE_PRESENT + the list's number once its sites were added.
+FLARE_LIST = 1
+FLARE_PRESENT = 1
+FLARE_DONE = FLARE_PRESENT + FLARE_LIST
+# How the apps and the page name those sites (Prowlarr's own names for them), by definition name.
+FLARE_NAMES: dict[str, str] = {
+    "eztv": "EZTV",
+    "1337x": "1337x",
+    "uindex": "Uindex",
+    "extratorrent-st": "ExtraTorrent.st",
+}
+# A site whose test failed is asked again at each start of FlareSolverr and once a day, but not within this of the
+# last try (a program that keeps restarting must not hammer the sites; each try costs a few seconds per site).
+FLARE_RETRY_GAP_S = 600.0
+FLARE_TAG = "airgrabber-flaresolverr"  # the tag our proxy and our sites carry (Prowlarr: lower case, a-z, 0-9, -)
+FLARE_PROXY_NAME = "AirGrabber FlareSolverr"
 # Definitions whose first address is dead from here: the mirrors to try, in order, as `baseUrl`
 # (each must also be one the definition offers), then the definition's own first address.
 MIRRORS: dict[str, tuple[str, ...]] = {
@@ -106,12 +146,19 @@ _APP_PROFILE_PATH = "/api/v1/appprofile"
 _INDEXER_PATH = "/api/v1/indexer"
 _INDEXER_STATUS_PATH = "/api/v1/indexerstatus"
 _SCHEMA_PATH = "/api/v1/indexer/schema"
+_TAG_PATH = "/api/v1/tag"
+_PROXY_PATH = "/api/v1/indexerProxy"
+_PROXY_SCHEMA_PATH = "/api/v1/indexerProxy/schema"
 
 _PING_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
 _PING_INTERVAL_S = 1.0
 _PING_BUDGET_S = 60.0  # covers Prowlarr's first start right after it was installed
 _SCHEMA_TIMEOUT = httpx.Timeout(60.0, connect=5.0)  # ~660 definitions, ~6 MB
 _ADD_TIMEOUT = httpx.Timeout(90.0, connect=5.0)  # Prowlarr tests the site before saving it
+# A site that needs FlareSolverr is tested through it: Prowlarr asks for 60 s, tries twice when FlareSolverr
+# answers 500, so a test that fails takes over two minutes (seen 2026-12-21). Waiting for that answer makes it
+# a failed test (tried again tomorrow), not a stop (tried again within the hour).
+_FLARE_ADD_TIMEOUT = httpx.Timeout(200.0, connect=5.0)
 
 _INSTALL_BUDGET_S = 90.0  # after winget: Prowlarr's service writes config.xml, then starts
 _BUILTIN_BUDGET_S = 900.0  # AirGrabber's own Prowlarr: a ~100 MB download, then its first start
@@ -441,6 +488,32 @@ class _Indexer(_Wire):
         )
 
 
+class _Tag(_Wire):
+    id: int = Field(gt=0)
+    label: str = ""
+
+
+class _Proxy(_Wire):
+    """One proxy of the Prowlarr's own list (GET /api/v1/indexerProxy)."""
+
+    id: int = Field(gt=0)
+    name: str = ""
+    implementation: str = ""
+    tags: tuple[int, ...] = ()
+    settings: tuple[_Field, ...] = Field(default=(), alias="fields")
+
+    @property
+    def host(self) -> str:
+        for setting in self.settings:
+            if setting.name == "host" and isinstance(setting.value, str):
+                return setting.value
+        return ""
+
+    @property
+    def ours(self) -> bool:
+        return self.implementation == "FlareSolverr" and self.name == FLARE_PROXY_NAME
+
+
 class _SchemaEntry(_Wire):
     """One addable indexer from GET /api/v1/indexer/schema (only what adding one needs)."""
 
@@ -470,7 +543,11 @@ class _SchemaEntry(_Wire):
         )
 
     def payload(
-        self, profile_id: int, priority: int, base_url: str | None = None
+        self,
+        profile_id: int,
+        priority: int,
+        base_url: str | None = None,
+        tags: tuple[int, ...] = (),
     ) -> dict[str, JsonValue]:
         """The new indexer as the web UI would send it. Fields keep the definition's defaults
         (baseUrl stays empty, so the site follows future domain changes, unless `base_url` picks
@@ -484,7 +561,7 @@ class _SchemaEntry(_Wire):
             "enable": True,
             "appProfileId": profile_id,
             "priority": priority,
-            "tags": [],
+            "tags": list(tags),
             "fields": [
                 {
                     "name": setting.name,
@@ -502,6 +579,7 @@ class _Outcome(Enum):
     ADDED = "added"
     SKIPPED = "skipped"  # Prowlarr refused this one site; final
     TEST_FAILED = "test_failed"  # its test failed (blocked, unreachable): another mirror may work
+    PRESENT = "present"  # Prowlarr already had it (nothing to add)
     STOPPED = "stopped"  # Prowlarr itself failed; the run is incomplete
 
 
@@ -536,6 +614,7 @@ class ProwlarrSetupService:
         self._clock = clock
         self._winget = winget
         self._lock = asyncio.Lock()
+        self._flare_retry_at = 0.0  # the sites that failed are asked again at this time (self._clock())
         self._builtin: BuiltInSide | None = None
         self._unfinished = False  # the last run left sites to add: it is asked again
 
@@ -834,13 +913,39 @@ class ProwlarrSetupService:
         schema = await self._schema(base, key)
         if schema is None:
             return (), False
-        added: list[str] = []
         complete = await self._retire(base, key, sites, its_own=its_own)
-        for definition_name, priority in CURATED:
+        added, listed = await self._add_listed(
+            base, key, CURATED, schema, names, definitions, profile_id
+        )
+        log.info("Prowlarr setup: %d sites were there, %d added", len(names), len(added))
+        return added, complete and listed
+
+    async def _add_listed(
+        self,
+        base: str,
+        key: str,
+        listing: Sequence[tuple[str, int]],
+        schema: _Schema,
+        names: set[str],
+        definitions: set[str],
+        profile_id: int,
+        tags: tuple[int, ...] = (),
+        record: dict[str, _Outcome] | None = None,
+        timeout: httpx.Timeout = _ADD_TIMEOUT,
+    ) -> tuple[tuple[str, ...], bool]:
+        """Add the sites of `listing` Prowlarr lacks (with `tags`): (names added, whether the run was
+        complete: false when Prowlarr failed or its site definitions aren't downloaded yet). `record` gets
+        what became of each site by its definition name (a site Prowlarr doesn't offer is SKIPPED, and one the
+        run never reached is not in it)."""
+        outcomes = record if record is not None else {}
+        added: list[str] = []
+        complete = True
+        for definition_name, priority in listing:
             raw = schema.entries.get(definition_name.casefold())
             if raw is None:
                 if schema.has_definitions:
                     log.info("Prowlarr setup: %s is not offered by Prowlarr", definition_name)
+                    outcomes[definition_name.casefold()] = _Outcome.SKIPPED
                 else:  # downloaded daily; missing after an offline first start
                     log.info(
                         "Prowlarr setup: %s not offered yet (site definitions not downloaded)",
@@ -852,20 +957,23 @@ class ProwlarrSetupService:
                 entry = _SchemaEntry.model_validate(raw)
             except ValidationError:
                 log.warning("Prowlarr setup: odd definition for %s; skipped", definition_name)
+                outcomes[definition_name.casefold()] = _Outcome.SKIPPED
                 continue
             if definition_name.casefold() in definitions or entry.name.casefold() in names:
                 log.info("Prowlarr setup: %s is already in Prowlarr", entry.name)
+                outcomes[definition_name.casefold()] = _Outcome.PRESENT
                 continue
             if not entry.suitable:
                 log.info("Prowlarr setup: %s is no public TV/movie site; skipped", entry.name)
+                outcomes[definition_name.casefold()] = _Outcome.SKIPPED
                 continue
-            outcome = await self._add_on_a_mirror(base, key, entry, profile_id, priority)
+            outcome = await self._add_on_a_mirror(base, key, entry, profile_id, priority, tags, timeout)
+            outcomes[definition_name.casefold()] = outcome
             if outcome is _Outcome.ADDED:
                 added.append(entry.name)
             elif outcome is _Outcome.STOPPED:
                 complete = False
                 break
-        log.info("Prowlarr setup: %d sites were there, %d added", len(names), len(added))
         return tuple(added), complete
 
     async def _retire(
@@ -951,11 +1059,18 @@ class ProwlarrSetupService:
         return _Schema(entries, has_definitions)
 
     async def _add_on_a_mirror(
-        self, base: str, key: str, entry: _SchemaEntry, profile_id: int, priority: int
+        self,
+        base: str,
+        key: str,
+        entry: _SchemaEntry,
+        profile_id: int,
+        priority: int,
+        tags: tuple[int, ...] = (),
+        timeout: httpx.Timeout = _ADD_TIMEOUT,
     ) -> _Outcome:
         """Add a site; one whose first address is dead (`MIRRORS`) is tried on each mirror the
         definition offers, then on its own first address. The first that passes Prowlarr's test
-        stays."""
+        stays. TEST_FAILED when none of them passed."""
         offered = {url.casefold() for url in entry.indexer_urls}
         mirrors = [
             mirror
@@ -963,15 +1078,14 @@ class ProwlarrSetupService:
             if mirror.casefold() in offered
         ]
         if not mirrors:
-            outcome = await self._add(base, key, entry, profile_id, priority)
-            return _Outcome.SKIPPED if outcome is _Outcome.TEST_FAILED else outcome
-        outcome = await self._add(base, key, entry, profile_id, priority, mirrors[0])
+            return await self._add(base, key, entry, profile_id, priority, None, tags, timeout)
+        outcome = await self._add(base, key, entry, profile_id, priority, mirrors[0], tags, timeout)
         for index, mirror in enumerate([*mirrors[1:], None], start=2):
             if outcome is not _Outcome.TEST_FAILED:
                 break
             log.info("Prowlarr setup: %s tried on address %d", entry.name, index)
-            outcome = await self._add(base, key, entry, profile_id, priority, mirror)
-        return _Outcome.SKIPPED if outcome is _Outcome.TEST_FAILED else outcome
+            outcome = await self._add(base, key, entry, profile_id, priority, mirror, tags, timeout)
+        return outcome
 
     async def _add(
         self,
@@ -981,14 +1095,16 @@ class ProwlarrSetupService:
         profile_id: int,
         priority: int,
         mirror: str | None = None,
+        tags: tuple[int, ...] = (),
+        timeout: httpx.Timeout = _ADD_TIMEOUT,
     ) -> _Outcome:
         response = await self._request(
             "POST",
             base,
             _INDEXER_PATH,
             key,
-            body=entry.payload(profile_id, priority, mirror),
-            timeout=_ADD_TIMEOUT,
+            body=entry.payload(profile_id, priority, mirror, tags),
+            timeout=timeout,
         )
         if response is None:
             return _Outcome.STOPPED
@@ -1002,6 +1118,233 @@ class ProwlarrSetupService:
             return _Outcome.SKIPPED if reason.startswith("rejected") else _Outcome.TEST_FAILED
         log.warning("Prowlarr setup: %s answered HTTP %d", _INDEXER_PATH, status)
         return _Outcome.STOPPED
+
+    # -- FlareSolverr ------------------------------------------------------------------------
+
+    async def _own_connection(self) -> tuple[str, str] | None:
+        """(address, API key) of AirGrabber's own Prowlarr while AirGrabber is connected to it; None
+        when it has none, or Settings points at another one (that one is never touched)."""
+        if self._builtin is None:
+            return None
+        ours = await asyncio.to_thread(read_local_config, self._builtin.config_path)
+        url, key = self._connection()
+        if ours is None or not key or url.strip().rstrip("/") != ours.base_url:
+            return None
+        return ours.base_url, key
+
+    async def attach_flaresolverr(self, flare_url: str) -> bool:
+        """AirGrabber's own FlareSolverr answers at `flare_url`: its Prowlarr gets a proxy of ours
+        pointing there (the address is brought up to date at each start: its port changes) with a tag of
+        ours, and, once, the sites of `FLARE_CURATED` that need it, carrying that tag. False when this
+        isn't finished (the Prowlarr isn't ours, isn't up or confirmed yet, refused something): asked
+        again later."""
+        async with self._lock:
+            connection = await self._own_connection()
+            if connection is None:
+                return False
+            base, key = connection
+            tag = await self._flare_tag(base, key)
+            if tag is None:
+                return False
+            if self._settings.current.flaresolverr_seeded_set < FLARE_PRESENT:
+                await self._settings.update(flaresolverr_seeded_set=FLARE_PRESENT)  # a switch-off knows
+            if not await self._flare_proxy(base, key, tag, flare_url):
+                return False
+            if self._settings.current.flaresolverr_seeded_set >= FLARE_DONE:
+                # its sites were added once; a site the person took out stays out, one that failed is asked again
+                return await self._retry_flare_sites(base, key, tag)
+            profile_id = await self._app_profile(base, key)
+            existing = await self._existing(base, key) if profile_id is not None else None
+            schema = await self._schema(base, key) if existing is not None else None
+            if profile_id is None or existing is None or schema is None:
+                return False
+            names, definitions, _ = existing
+            record: dict[str, _Outcome] = {}
+            added, complete = await self._add_listed(
+                base, key, FLARE_CURATED, schema, names, definitions, profile_id, (tag,), record,
+                _FLARE_ADD_TIMEOUT,
+            )
+            log.info("FlareSolverr setup: %d sites added", len(added))
+            if complete:
+                await self._remember_flare_sites(record, tuple(name for name, _ in FLARE_CURATED))
+                self._flare_retry_at = self._clock() + FLARE_RETRY_GAP_S
+                await self._settings.update(flaresolverr_seeded_set=FLARE_DONE)
+            return complete
+
+    async def _retry_flare_sites(self, base: str, key: str, tag: int) -> bool:
+        """The sites whose test failed (`Settings.flaresolverr_failed`) are asked again, not within
+        FLARE_RETRY_GAP_S of the last try; a site the person took out is never among them. False when
+        Prowlarr couldn't be asked, or stopped answering during the try (a program just started may be slow):
+        the setup comes back after its short pauses (`builtin_flaresolverr.SETUP_RETRY_S`), not a day later."""
+        current = self._settings.current
+        pending = current.flaresolverr_failed
+        if not pending and not current.flaresolverr_added:  # added before this list was kept
+            pending = tuple(name for name, _ in FLARE_CURATED)
+        if not pending or self._clock() < self._flare_retry_at:
+            return True
+        profile_id = await self._app_profile(base, key)
+        existing = await self._existing(base, key) if profile_id is not None else None
+        schema = await self._schema(base, key) if existing is not None else None
+        if profile_id is None or existing is None or schema is None:
+            return False
+        names, definitions, _ = existing
+        listing = [(name, priority) for name, priority in FLARE_CURATED if name in pending]
+        record: dict[str, _Outcome] = {}
+        added, complete = await self._add_listed(
+            base, key, listing, schema, names, definitions, profile_id, (tag,), record, _FLARE_ADD_TIMEOUT
+        )
+        # a try that stopped may be asked again soon; one that finished waits out the gap
+        self._flare_retry_at = self._clock() + (FLARE_RETRY_GAP_S if complete else 0.0)
+        log.info("FlareSolverr setup: %d of %d sites added on another try", len(added), len(listing))
+        await self._remember_flare_sites(record, pending)
+        return complete
+
+    async def _remember_flare_sites(self, record: dict[str, _Outcome], tried: Sequence[str]) -> None:
+        """Write down what became of the sites in `tried`: in Prowlarr now (added, or it had them), or its test
+        failed (or the run stopped before it) and it is asked again. A site Prowlarr doesn't offer is dropped."""
+        current = self._settings.current
+        there = set(current.flaresolverr_added)
+        for name in tried:
+            if record.get(name) in (_Outcome.ADDED, _Outcome.PRESENT):
+                there.add(name)
+        unreachable = {
+            name for name in tried if record.get(name) in (None, _Outcome.TEST_FAILED, _Outcome.STOPPED)
+        }
+        order = [name for name, _ in FLARE_CURATED]
+        added = tuple(name for name in order if name in there)
+        failed = tuple(name for name in order if name in unreachable)
+        if (added, failed) != (current.flaresolverr_added, current.flaresolverr_failed):
+            await self._settings.update(flaresolverr_added=added, flaresolverr_failed=failed)
+        if failed:
+            log.info("FlareSolverr setup: %d sites couldn't be reached from here", len(failed))
+
+    async def _flare_tag(self, base: str, key: str) -> int | None:
+        """The id of our tag; made when Prowlarr lacks it. None on failure."""
+        payload = await self._get_list(base, _TAG_PATH, key)
+        if payload is None:
+            return None
+        for tag in _parse_each(_Tag, payload):
+            if tag.label == FLARE_TAG:
+                return tag.id
+        response = await self._request("POST", base, _TAG_PATH, key, body={"label": FLARE_TAG})
+        created = _parse_each(_Tag, [_json(response)]) if response is not None and response.is_success else []
+        if not created:
+            log.warning("FlareSolverr setup: Prowlarr didn't take the tag")
+            return None
+        return created[0].id
+
+    async def _flare_proxy(self, base: str, key: str, tag: int, flare_url: str) -> bool:
+        """Our proxy in Prowlarr, pointing at `flare_url`: made, or its address changed. False on failure."""
+        host = flare_url.rstrip("/") + "/"
+        payload = await self._get_list(base, _PROXY_PATH, key)
+        if payload is None:
+            return False
+        for raw in payload:
+            try:
+                proxy = _Proxy.model_validate(raw)
+            except ValidationError:
+                continue
+            if proxy.ours and tag in proxy.tags and isinstance(raw, dict):
+                if proxy.host == host:
+                    return True
+                response = await self._request(
+                    "PUT", base, f"{_PROXY_PATH}/{proxy.id}", key, body=_with_host(raw, host)
+                )
+                if response is not None and response.is_success:
+                    log.info("FlareSolverr setup: Prowlarr's proxy follows its new address")
+                    return True
+                log.warning("FlareSolverr setup: Prowlarr didn't take the new address")
+                return False
+        schemas = await self._get_list(base, _PROXY_SCHEMA_PATH, key)
+        template = next(
+            (
+                item
+                for item in schemas or []
+                if isinstance(item, dict) and item.get("implementation") == "FlareSolverr"
+            ),
+            None,
+        )
+        if template is None:
+            log.warning("FlareSolverr setup: this Prowlarr has no FlareSolverr proxy")
+            return False
+        fields = template.get("fields")
+        body: dict[str, JsonValue] = {
+            "name": FLARE_PROXY_NAME,
+            "implementation": "FlareSolverr",
+            "configContract": str(template.get("configContract") or "FlareSolverrSettings"),
+            "tags": [tag],
+            "fields": [
+                {"name": name, "value": host if name == "host" else field.get("value")}
+                for field in (fields if isinstance(fields, list) else [])
+                if isinstance(field, dict)
+                and isinstance(name := field.get("name"), str)
+                and field.get("type") != "info"
+            ],
+        }
+        response = await self._request("POST", base, _PROXY_PATH, key, body=body, timeout=_ADD_TIMEOUT)
+        if response is not None and response.is_success:
+            log.info("FlareSolverr setup: Prowlarr has its proxy")
+            return True
+        if response is not None:  # 400: Prowlarr tested it and it didn't answer
+            log.info("FlareSolverr setup: Prowlarr's proxy was refused (HTTP %d)", response.status_code)
+        return False
+
+    async def detach_flaresolverr(self) -> bool:
+        """FlareSolverr was switched off: take our proxy and the sites we added with it out of AirGrabber's
+        own Prowlarr: a site only while it still looks as we added it (our tag alone, its priority, no
+        address of its own; one the person changed stays), the tag once nothing uses it. True when done or
+        when there is nothing of ours to take out; False when the Prowlarr couldn't be asked (again later)."""
+        async with self._lock:
+            connection = await self._own_connection()
+            if connection is None:
+                return True  # no Prowlarr of ours is in use: nothing of ours in it
+            base, key = connection
+            payload = await self._get_list(base, _TAG_PATH, key)
+            if payload is None:
+                return False
+            tags = [tag.id for tag in _parse_each(_Tag, payload) if tag.label == FLARE_TAG]
+            existing = await self._existing(base, key) if tags else None
+            proxies = await self._get_list(base, _PROXY_PATH, key) if tags else None
+            if not tags:
+                return True
+            if existing is None or proxies is None:
+                return False
+            tag = tags[0]
+            complete = True
+            gone = 0
+            still_used = False
+            priorities = dict(FLARE_CURATED)
+            for site in existing[2]:
+                if tag not in {value for value in site.tags if isinstance(value, int)}:
+                    continue
+                as_added = (
+                    site.id is not None
+                    and (site.definition_name or "").casefold() in priorities
+                    and priorities[(site.definition_name or "").casefold()] == site.priority
+                    and tuple(site.tags) == (tag,)
+                    and not site.own_address
+                )
+                if as_added and await self._delete(base, key, f"{_INDEXER_PATH}/{site.id}"):
+                    gone += 1
+                else:
+                    still_used = still_used or not as_added
+                    complete = complete and not as_added
+            for proxy in _parse_each(_Proxy, proxies):
+                if proxy.ours and tag in proxy.tags:
+                    if await self._delete(base, key, f"{_PROXY_PATH}/{proxy.id}"):
+                        gone += 1
+                    else:
+                        complete = False
+                elif tag in proxy.tags:
+                    still_used = True
+            if complete and not still_used:
+                complete = await self._delete(base, key, f"{_TAG_PATH}/{tag}")
+            log.info("FlareSolverr setup: %d of ours taken out of Prowlarr", gone)
+            return complete
+
+    async def _delete(self, base: str, key: str, path: str) -> bool:
+        response = await self._request("DELETE", base, path, key)
+        return response is not None and (response.is_success or response.status_code == 404)
 
     # -- HTTP --------------------------------------------------------------------------------
 
@@ -1065,6 +1408,20 @@ def _json(response: httpx.Response) -> object:
     except ValueError:  # JSONDecodeError and UnicodeDecodeError
         return None
     return payload
+
+
+def flare_site_name(definition: str) -> str:
+    """How a site of `FLARE_CURATED` is named for a person (its definition name when the list has none)."""
+    return FLARE_NAMES.get(definition, definition)
+
+
+def _with_host(proxy: dict[object, object], host: str) -> dict[str, JsonValue]:
+    """A proxy as Prowlarr gave it, with its `host` field set to `host`."""
+    body: dict[str, JsonValue] = {str(name): value for name, value in proxy.items()}  # type: ignore[misc]
+    fields = body.get("fields")
+    kept = [f for f in (fields if isinstance(fields, list) else []) if isinstance(f, dict) and f.get("name") != "host"]
+    body["fields"] = [*kept, {"name": "host", "value": host}]
+    return body
 
 
 def _parse_each(model: type[WireT], items: list[object]) -> list[WireT]:

@@ -454,6 +454,23 @@ class LeftoversTest(HistoryTestCase):
         assert OpKind.REMOVE_DIR in kinds
         assert all(o.state is OpState.DONE for o in ops)
 
+    async def test_a_screenshot_only_leftover_goes_with_its_folder_journaled(self) -> None:
+        plan, release = download(self.tmp, extra=("Screens/shot1.png", "cover.jpg"))
+        result = await self.execute(plan)
+        assert result.renamed == 1
+        assert not release.exists()
+        ops = await self.history.operations(result.run_id or 0)
+        deleted = sorted(Path(o.src or "").name for o in ops if o.kind is OpKind.DELETE_FILE)
+        assert deleted == ["RARBG.txt", "cover.jpg", "heat-sample.mkv", "heat.nfo", "shot1.png"]
+        assert all(o.state is OpState.DONE for o in ops)
+
+    async def test_a_screenshot_stays_with_a_file_that_is_no_leftover(self) -> None:
+        plan, release = download(self.tmp, extra=("Screens/shot1.png", "heat.extras.rar"))
+        result = await self.execute(plan)
+        assert result.renamed == 1
+        assert (release / "Screens" / "shot1.png").exists()
+        assert (release / "heat.extras.rar").exists()
+
     async def test_leftovers_stay_when_a_move_failed(self) -> None:
         plan, release = download(self.tmp)
         target = plan.files[0].target

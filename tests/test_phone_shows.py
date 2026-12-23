@@ -444,7 +444,8 @@ class HeldDownloads:
         self.asked: dict[int, asyncio.Future[QuickDownloadResult]] = {}  # by episode number
 
     async def download(
-        self, request: SearchRequest, target: GrabTarget, *, again: bool = False
+        self, request: SearchRequest, target: GrabTarget, *, again: bool = False,
+        by_hand: bool = False,
     ) -> QuickDownloadResult:
         assert target.episode is not None
         answer: asyncio.Future[QuickDownloadResult] = asyncio.get_running_loop().create_future()
@@ -751,7 +752,11 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(refused.status, 403)
                 services.library.notify_changed()  # not a follow change
                 await services.library.set_auto_download(1, True, profile_id=1)
-                kinds = [notice.kind for notice in services.notices.after(0)]
+                # (the film watchlist's own first read says watchlist_changed: not this page's)
+                kinds = [
+                    notice.kind for notice in services.notices.after(0)
+                    if notice.kind != "watchlist_changed"
+                ]
             finally:
                 await services.aclose()
         self.assertLessEqual(  # beside the Plex page's (test_phone_plex_setup.py)

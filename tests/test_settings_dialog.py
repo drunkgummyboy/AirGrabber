@@ -339,7 +339,7 @@ class DialogCase(unittest.IsolatedAsyncioTestCase):
         self.root.destroy()
         gc.collect()  # collect the dialog's Tk variables on the main thread
 
-    def dialog(self, **values: Any) -> tuple[SettingsDialog, SettingsService]:
+    def dialog(self, reinstall: Any = None, **values: Any) -> tuple[SettingsDialog, SettingsService]:
         settings = SettingsService(
             FakeRepository(),  # type: ignore[arg-type]
             Settings(download_dir=self.folder, **values),
@@ -354,6 +354,7 @@ class DialogCase(unittest.IsolatedAsyncioTestCase):
             discovery=self.discovery,
             prowlarr=FakeProwlarr(),  # type: ignore[arg-type]
             startup_shortcut=FakeShortcut(),
+            reinstall=reinstall,
         )
         self.addCleanup(self._close, dialog)
         return dialog, settings
@@ -591,6 +592,105 @@ class DialogTests(DialogCase):
         click(find(dialog.page(PAGE_UPDATES), dialog._auto_update))
         await settle()
         self.assertFalse(settings.current.auto_update)
+
+
+class StorePythonMoveTests(DialogCase):
+    """The move off the Microsoft Store's Python failed (app/store_move.py): Settings says why and
+    offers another try."""
+
+    def report(self) -> Any:
+        from app.store_move import Failure, Report
+
+        return Report(Failure.PACKAGES, "Moving failed", "The parts couldn't be installed.", False)
+
+    async def test_the_box_says_why_and_the_button_asks_again_and_restarts(self) -> None:
+        from app.services import store_python
+
+        with (
+            mock.patch.object(store_python, "blocked", lambda: True),
+            mock.patch.object(store_python, "move_report", lambda root=None: self.report()),
+        ):
+            dialog, _settings = self.dialog()
+        page = dialog.page(PAGE_UPDATES)
+        self.assertIn("The parts couldn't be installed.", labels(page))
+        restart = mock.Mock()
+        dialog._on_restart = restart
+        with mock.patch.object(store_python, "ask_to_move_again", return_value=True) as asked:
+            assert dialog.move_again_button is not None
+            dialog.move_again_button.invoke()
+        asked.assert_called_once()
+        restart.assert_called_once()
+
+    async def test_no_restart_when_nothing_could_be_asked(self) -> None:
+        from app.services import store_python
+
+        with (
+            mock.patch.object(store_python, "blocked", lambda: True),
+            mock.patch.object(store_python, "move_report", lambda root=None: self.report()),
+        ):
+            dialog, _settings = self.dialog()
+        restart = mock.Mock()
+        dialog._on_restart = restart
+        with mock.patch.object(store_python, "ask_to_move_again", return_value=False):
+            assert dialog.move_again_button is not None
+            dialog.move_again_button.invoke()
+        restart.assert_not_called()
+
+    async def test_no_failure_no_box(self) -> None:
+        from app.services import store_python
+
+        with (
+            mock.patch.object(store_python, "blocked", lambda: True),
+            mock.patch.object(store_python, "move_report", lambda root=None: None),
+        ):
+            dialog, _settings = self.dialog()
+        self.assertIsNone(dialog.move_again_button)
+
+
+class ReinstallButtonTests(DialogCase):
+    """Settings › Updates & backup › Install AirGrabber again… (app/services/reinstall.py)."""
+
+    def service(self, begun: Any = None, *, available: bool = True) -> Any:
+        from app.services.reinstall import Begun
+
+        return SimpleNamespace(available=available, begin=mock.AsyncMock(return_value=begun or Begun.STARTED))
+
+    async def test_no_service_no_box(self) -> None:
+        dialog, _settings = self.dialog()
+        self.assertIsNone(dialog.reinstall_button)
+
+    async def test_a_copy_that_cannot_shows_nothing(self) -> None:
+        dialog, _settings = self.dialog(reinstall=self.service(available=False))
+        self.assertIsNone(dialog.reinstall_button)
+
+    async def test_the_button_asks_first_and_then_installs(self) -> None:
+        from app.ui.confirm_dialog import ConfirmDialog
+
+        service = self.service()
+        dialog, _settings = self.dialog(reinstall=service)
+        assert dialog.reinstall_button is not None
+        self.assertIn("Repair the install", labels(dialog.page(PAGE_UPDATES)))
+        self.assertEqual(dialog.reinstall_button.cget("text"), "Install AirGrabber again…")
+        with mock.patch("app.ui.settings_dialog.ConfirmDialog", wraps=ConfirmDialog) as confirm:
+            dialog.reinstall_button.invoke()
+        confirm.assert_called_once()
+        shown = confirm.call_args.kwargs
+        self.assertIn("keeps your library and settings", shown["text"])
+        self.assertIn("with VLC if it is missing", shown["text"])
+        service.begin.assert_not_awaited()  # nothing happens before the confirm
+        with mock.patch("app.ui.settings_dialog.spawn", lambda coro, name: asyncio.ensure_future(coro)):
+            shown["on_confirm"]()
+        await asyncio.sleep(0.05)
+        service.begin.assert_awaited_once()
+
+    async def test_a_refusal_is_said_in_the_box(self) -> None:
+        from app.services.reinstall import Begun
+
+        service = self.service(Begun.PLAYER_OPEN)
+        dialog, _settings = self.dialog(reinstall=service)
+        await dialog._install_again()
+        assert dialog.reinstall_result is not None
+        self.assertIn("Close the video player first", dialog.reinstall_result.cget("text"))
 
 
 if __name__ == "__main__":

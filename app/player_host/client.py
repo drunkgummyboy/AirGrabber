@@ -133,6 +133,10 @@ class PlayApi(Protocol):
 
     async def always(self, kind: Literal["audio", "subtitles"], language: str) -> None: ...
 
+    async def accent(self) -> str:
+        """The accent colour's name AirGrabber is set to (Settings › Looks: "slate", "ocean"…), for Beam's colours."""
+        ...
+
     async def aclose(self) -> None: ...
 
 
@@ -151,6 +155,9 @@ class NoServer:
         raise ServerProblem("unsupported")
 
     async def always(self, kind: Literal["audio", "subtitles"], language: str) -> None:
+        raise ServerProblem("unsupported")
+
+    async def accent(self) -> str:
         raise ServerProblem("unsupported")
 
     async def aclose(self) -> None:
@@ -257,6 +264,17 @@ class PlayServer:
         """Always pick `language` for `kind`: AirGrabber's own Settings (`PATCH /v1/settings`)."""
         field = "always_audio" if kind == "audio" else "always_subtitles"
         await self._call("PATCH", "/v1/settings", {"shared": {field: language}})
+
+    async def accent(self) -> str:
+        """`GET /v1/looks` (any paired device may read it): its `looks.accent`."""
+        data = await self._call("GET", "/v1/looks")
+        try:
+            accent = data["looks"]["accent"]
+        except (KeyError, TypeError):
+            raise ServerProblem("bad_answer") from None
+        if not isinstance(accent, str):
+            raise ServerProblem("bad_answer")
+        return accent
 
     async def _call(self, method: str, path: str, body: Mapping[str, Any] | None = None) -> Any:
         try:

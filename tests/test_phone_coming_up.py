@@ -7,7 +7,7 @@ import asyncio
 import json
 import tempfile
 import unittest
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -21,11 +21,13 @@ from app.models import (
     DownloadsOverview,
     DownloadState,
     Episode,
+    GivenUp,
     GrabTarget,
     MediaType,
     Movie,
     PairedPhone,
     ProfileColour,
+    RemoteTask,
     Show,
 )
 from app.models.plex import PlexFilms, PlexScan
@@ -41,6 +43,7 @@ from app.services.phone.coming_up import (
     GrabbedFilms,
     _NewestFirst,
 )
+from app.services.journey import Journey
 from app.services.phone.server import Reply, Request
 from app.services.profiles import ProfileService
 from app.services.quick_download import QuickDownloadService
@@ -643,6 +646,202 @@ class ComingUpTests(PhoneCase):
             items = await self.items(**{"from": "2026-11-01"})
         notes = {item["episode"]: item["note"] for item in items}
         self.assertEqual(notes, {1: "in_plex", 2: "downloaded", 3: "new", 4: "missing", 5: None})
+
+    async def test_a_grab_not_in_the_library_yet_says_it_is_on_its_way(self) -> None:
+        # E1 grabbed lately and not had anywhere, E2 only in the folders (beside Plex), E3 in
+        # Plex: all three used to say "downloaded"/"in_plex" alike; only E1 is `on_its_way`.
+        await self.follow(
+            episode(1, date(2026, 11, 1), number=1),
+            episode(2, date(2026, 11, 1), number=2),
+            episode(3, date(2026, 11, 1), number=3),
+        )
+        await self.db.history.add(record(MediaType.TV, SEVERANCE, 2, 1))
+        await self.db.plex.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 3)})), NOW)
+        await self.db.folders.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 2)})), NOW)
+        await self.settings.update(
+            plex_token="made-up-plex-token",
+            folder_library_on=True,
+            series_folders=(r"\\NAS\Series",),
+        )
+        with (
+            mock.patch.object(self.library, "missing_between", return_value=frozenset()),
+            mock.patch.object(self.library, "new_between", return_value=frozenset()),
+        ):
+            items = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(
+            {item["episode"]: (item["note"], item.get("on_its_way")) for item in items},
+            {1: ("downloaded", True), 2: ("downloaded", None), 3: ("in_plex", None)},
+        )
+
+    async def test_the_flag_is_only_for_what_the_pc_grabbed(self) -> None:
+        # The library service says which are grabs (`grabbed_between`); `note` stays as old
+        # Companions know it.
+        await self.follow(
+            episode(1, date(2026, 11, 1), number=1), episode(2, date(2026, 11, 1), number=2)
+        )
+        await self.db.plex.replace(PlexScan(episodes=frozenset({(SEVERANCE, 2, 9)})), NOW)
+        await self.settings.update(plex_token="made-up-plex-token")
+        with (
+            mock.patch.object(self.library, "downloaded_between", return_value=frozenset({1, 2})),
+            mock.patch.object(self.library, "grabbed_between", return_value=frozenset({2})),
+            mock.patch.object(self.library, "missing_between", return_value=frozenset()),
+            mock.patch.object(self.library, "new_between", return_value=frozenset()),
+        ):
+            items = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(
+            [(item["episode"], item["note"], item.get("on_its_way")) for item in items],
+            [(1, "downloaded", None), (2, "downloaded", True)],
+        )
+
+    async def test_without_a_library_there_is_no_flag(self) -> None:
+        await self.follow(episode(1, date(2026, 11, 1), number=1))
+        await self.db.history.add(record(MediaType.TV, SEVERANCE, 2, 1))
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertNotIn("on_its_way", item)
+
+    async def test_an_episode_whose_download_needs_you_says_so(self) -> None:
+        """`needs_you: true` (2026-12-18): the journey's "needs you" titles, an episode's own key or
+        its season pack's; only when true."""
+        from app.services.journey import title_key
+
+        wanted = [title_key(MediaType.TV, SEVERANCE, 2, 1), title_key(MediaType.TV, SEVERANCE, 3, None)]
+        asked: list[int] = []
+
+        async def needs_you() -> frozenset[str]:
+            asked.append(1)
+            return frozenset(wanted)
+
+        self.service._needs_you = needs_you
+        await self.follow(
+            episode(1, date(2026, 11, 1), number=1),
+            episode(2, date(2026, 11, 2), number=2),
+            Episode(id=3, show_id=SEVERANCE, season=3, number=1, air_date=date(2026, 11, 3)),
+        )
+        items = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(
+            {(item["season"], item["episode"]): item.get("needs_you") for item in items},
+            {(2, 1): True, (2, 2): None, (3, 1): True},
+        )
+        self.assertEqual(len(asked), 1)  # worked out once for the whole answer
+
+    async def test_the_mark_reads_the_keys_of_a_real_journey(self) -> None:
+        """The real `Journey` over fakes of what it reads (a given-up episode, a season pack the
+        program has a problem with, a download going well): the keys the mark compares with are
+        the journey's own, as `Services` builds them, not hand-made ones (2026-12-19)."""
+        from tests.test_journey import FakeHad, FakeSchedule, FakeWatchlist
+
+        gave_up = Episode(id=1, show_id=SEVERANCE, season=2, number=1, air_date=date(2026, 11, 1))
+        given = GivenUp(
+            label="Severance S02E01",
+            tried_at=NOW - timedelta(days=1),
+            episode=CalendarEntry(show=show(), episode=gave_up, is_tracked=True),
+        )
+
+        def grabbed(grab_id: int, season: int, number: int | None, state: DownloadState) -> DownloadEntry:
+            release = f"Severance.S{season:02d}.1080p"
+            return DownloadEntry(
+                record=DownloadRecord(
+                    id=grab_id, media_type=MediaType.TV, media_id=SEVERANCE, season=season,
+                    episode=number, release_title=release, downloaded_at=NOW - timedelta(hours=2),
+                ),
+                title="Severance",
+                show=show(),
+                state=state,
+                progress=0.4,
+                task=RemoteTask(name=release, state=state, progress=0.4, task_id=f"t{grab_id}"),
+            )
+
+        overview = DownloadsOverview(
+            entries=(
+                grabbed(10, 3, None, DownloadState.PROBLEM),  # the season pack: needs you
+                grabbed(11, 2, 2, DownloadState.DOWNLOADING),  # going well: doesn't
+            ),
+            synced=True,
+        )
+
+        async def given_up() -> tuple[GivenUp, ...]:
+            return (given,)
+
+        async def refused() -> tuple[()]:
+            return ()
+
+        journey = Journey(
+            schedule=FakeSchedule(),
+            had=FakeHad(),
+            watchlist=FakeWatchlist(),
+            given_up=given_up,
+            queued=lambda: (),
+            sorting=lambda: (),
+            refused=refused,
+            auto_paused=lambda: False,
+            wait=lambda: timedelta(hours=6),
+            now=lambda: NOW,
+        )
+
+        async def needs_you() -> frozenset[str]:  # as `Services.needs_you_keys` reads it
+            found = await journey.titles(overview)
+            return frozenset(one.key for one in found if one.group == "needs_you")
+
+        self.assertEqual(
+            await needs_you(), {f"episode:{SEVERANCE}:2:1", f"season:{SEVERANCE}:3"}
+        )
+        self.service._needs_you = needs_you
+        await self.follow(
+            episode(1, date(2026, 11, 1), number=1),
+            episode(2, date(2026, 11, 2), number=2),
+            Episode(id=3, show_id=SEVERANCE, season=3, number=1, air_date=date(2026, 11, 3)),
+        )
+        items = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(
+            {(item["season"], item["episode"]): item.get("needs_you") for item in items},
+            {(2, 1): True, (2, 2): None, (3, 1): True},
+        )
+
+    async def test_a_pack_named_for_several_seasons_is_on_its_way_for_each(self) -> None:
+        """"S01-S02" recorded under season 1 (2026-12-19): the Downloads page's pack is season 2's
+        too, so season 2's episode says downloading."""
+        await self.follow(episode(1, date(2026, 11, 1), number=1))  # season 2
+        pack = DownloadRecord(
+            media_type=MediaType.TV, media_id=SEVERANCE, season=1, episode=None,
+            release_title="Severance S01-S02 1080p",
+        )
+        self.downloads_page((pack, DownloadState.DOWNLOADING))
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertEqual(item["state"], "downloading")
+
+    async def test_nothing_needs_you_by_default(self) -> None:
+        await self.follow(episode(1, date(2026, 11, 1), number=1))
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertNotIn("needs_you", item)
+
+    async def test_what_needs_you_is_kept_for_a_moment_and_asked_again_later(self) -> None:
+        keys = [frozenset({"episode:%d:2:1" % SEVERANCE}), frozenset[str]()]
+
+        async def needs_you() -> frozenset[str]:
+            return keys.pop(0)
+
+        self.service._needs_you = needs_you
+        await self.follow(episode(1, date(2026, 11, 1), number=1))
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertTrue(item["needs_you"])
+        self.seconds += 5
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertTrue(item["needs_you"])  # still the same answer
+        self.seconds += 20
+        (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertNotIn("needs_you", item)  # asked again: it was dealt with
+
+    async def test_a_journey_that_cant_be_built_leaves_the_mark_out(self) -> None:
+        async def needs_you() -> frozenset[str]:
+            raise RuntimeError("secret detail")
+
+        self.service._needs_you = needs_you
+        await self.follow(episode(1, date(2026, 11, 1), number=1))
+        with self.assertLogs("app.services.phone.coming_up", "WARNING") as logged:
+            (item,) = await self.items(**{"from": "2026-11-01"})
+        self.assertNotIn("needs_you", item)
+        self.assertEqual(item["state"], "can_download")
+        self.assertNotIn("secret", "\n".join(logged.output))
 
     async def test_with_the_folders_alone_what_is_had_is_in_the_library(self) -> None:
         await self.follow(episode(2, date(2026, 11, 1), number=2))

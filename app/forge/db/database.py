@@ -22,6 +22,7 @@ from typing import Any
 
 import aiosqlite
 
+from app import db_guard
 from app.config import AppPaths
 
 log = logging.getLogger(__name__)
@@ -173,6 +174,7 @@ class Database:
     def __init__(self, conn: aiosqlite.Connection) -> None:
         self._conn = conn
         self._lock = asyncio.Lock()
+        self._name = ""  # the file's name: a damaged file is noted under it (app/db_guard.py)
 
     @classmethod
     async def open(cls, path: Path) -> Database:
@@ -182,9 +184,14 @@ class Database:
         conn = await aiosqlite.connect(path, isolation_level=None)
         try:
             conn.row_factory = aiosqlite.Row
-            for pragma in ("journal_mode = WAL", "foreign_keys = ON", "synchronous = NORMAL"):
+            for pragma in (
+                f"journal_mode = {db_guard.journal_mode()}",
+                "foreign_keys = ON",
+                "synchronous = NORMAL",
+            ):
                 await conn.execute(f"PRAGMA {pragma}")
             db = cls(conn)
+            db._name = path.name
             await db._migrate()
         except BaseException:
             await conn.close()
@@ -199,7 +206,11 @@ class Database:
         self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()
     ) -> list[sqlite3.Row]:
         async with self._lock:
-            return list(await self._conn.execute_fetchall(sql, params))
+            try:
+                return list(await self._conn.execute_fetchall(sql, params))
+            except sqlite3.DatabaseError as exc:
+                db_guard.found(self._name, exc)  # a damaged file: repaired at the next start
+                raise
 
     async def fetch_one(
         self, sql: str, params: Sequence[Any] | Mapping[str, Any] = ()
@@ -216,7 +227,9 @@ class Database:
                 # thread, and the ROLLBACK behind it closes what it opens.
                 await self._conn.execute("BEGIN IMMEDIATE")
                 yield self._conn
-            except BaseException:
+            except BaseException as exc:
+                if isinstance(exc, sqlite3.DatabaseError):
+                    db_guard.found(self._name, exc)  # a damaged file: repaired at the next start
                 with contextlib.suppress(sqlite3.OperationalError):  # BEGIN itself failed
                     await self._conn.execute("ROLLBACK")
                 raise

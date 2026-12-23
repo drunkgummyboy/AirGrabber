@@ -10,7 +10,8 @@ counting for it; several grabs of one title: the newest that is on its way (as C
 it `downloading` when any is, `coming_up._page_states`), else the newest. Unfinished (downloading, waiting,
 paused, a problem): the share done, rounded down, at most 99. Finished, or moved into the library
 by MediaForge: 100. A grab the program never had or no longer has (or whose state can't be told
-just now): null. Nothing here logs.
+just now): null. `listed` says whether the page holds an episode's grab worth the word
+`downloading`. Nothing here logs.
 """
 
 from __future__ import annotations
@@ -45,6 +46,12 @@ class _Status(Protocol):
     def latest(self) -> DownloadsOverview | None: ...
 
 
+def _worth_the_word(entry: DownloadEntry) -> bool:
+    """On its way or finished (in the program, or moved into the library): a grab the phone may
+    call `downloading`; a problem or a grab the program never had says nothing."""
+    return on_its_way(entry) or entry.state is DownloadState.READY or entry.moved_to is not None
+
+
 def percent(entry: DownloadEntry) -> int | None:
     """A grab's progress as the phone shows it."""
     if entry.moved_to is not None or entry.state is DownloadState.READY:
@@ -61,16 +68,39 @@ class Progress:
         self._grabs: dict[_Key, list[DownloadEntry]] = {}
         for entry in overview.entries if overview is not None else ():
             grab = entry.record
-            key = (grab.media_type, grab.media_id, grab.season, grab.episode)
-            self._grabs.setdefault(key, []).append(entry)
+            for season in grab.seasons or (None,):  # a pack of several seasons is each one's
+                key = (grab.media_type, grab.media_id, season, grab.episode)
+                self._grabs.setdefault(key, []).append(entry)
 
     def film(self, movie_id: int) -> int | None:
         return self._of((MediaType.MOVIE, movie_id, None, None))
+
+    def film_listed(self, movie_id: int) -> bool:
+        """The Downloads page lists a grab of the film that is on its way or finished (as
+        `listed` says of an episode)."""
+        return any(
+            _worth_the_word(entry) for entry in self._grabs.get((MediaType.MOVIE, movie_id, None, None), ())
+        )
 
     def episode(self, show_id: int, season: int, number: int) -> int | None:
         """An episode of a TVMaze show: its own grabs and its season's packs."""
         return self._of(
             (MediaType.TV, show_id, season, number), (MediaType.TV, show_id, season, None)
+        )
+
+    def listed(self, show_id: int, season: int, number: int) -> bool:
+        """The Downloads page lists a grab of the episode or of its season's pack that is on its
+        way or finished (in the program or moved into the library). A problem, a grab the program
+        never had and what was taken off the page say nothing."""
+        keys = ((MediaType.TV, show_id, season, number), (MediaType.TV, show_id, season, None))
+        return any(_worth_the_word(entry) for key in keys for entry in self._grabs.get(key, ()))
+
+    def season_listed(self, show_id: int, season: int) -> bool:
+        """The Downloads page lists a grab of the season's pack (one named for a range counts for
+        each season it names) that is on its way or finished."""
+        return any(
+            _worth_the_word(entry)
+            for entry in self._grabs.get((MediaType.TV, show_id, season, None), ())
         )
 
     def _of(self, *keys: _Key) -> int | None:

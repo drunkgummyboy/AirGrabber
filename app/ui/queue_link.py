@@ -117,7 +117,11 @@ class QueueLink:
             self._report(download_status_text(event.label, result))
         elif state is QueueState.DONE:  # downloaded already, e.g. meanwhile from elsewhere
             states.set(key, None)
-            self._report(already_downloaded_text(event.label))
+            self._report(
+                already_downloaded_text(
+                    event.label, on_the_page=result is not None and result.on_the_page
+                )
+            )
         elif state is QueueState.NOTHING and event.fallback:
             states.set(key, None)  # the season's control follows its episodes' batch now
             self._follow(event.fallback, event.fallback)

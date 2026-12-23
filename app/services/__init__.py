@@ -12,15 +12,18 @@ from typing import TYPE_CHECKING, Literal
 
 import httpx
 
-from app import APP_NAME, __version__
+from app import APP_NAME, __version__, db_guard
 from app.config import AppPaths
 from app.database import BackupRepository, Database
 from app.forge.runtime import ForgeRuntime
 from app.indexers import default_indexers
 from app.i18n import t
 from app.models import LibraryViewChoice, Movie, SearchRequest, Settings, Show
+from app.models.plex import PlexTitle
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
 from app.services.approvals import Approvals
+from app.services.audio_flags import AUDIO_FLAGS_FILE, AudioFlags
+from app.services.english_swap import EnglishSwap
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
 from app.services.desktop_app import DesktopAppService
@@ -33,13 +36,16 @@ from app.services.given_up import GivenUpService
 from app.services.downloads import DownloadService, GrabError
 from app.services.folder_library.playing import FolderPlaying
 from app.services.folder_library.service import FolderLibraryService
+from app.services.grabbed_titles import GrabbedTitles
 from app.services.images import LIBRARY_FOLDER, ImageCache
 from app.services.library import LibraryService
 from app.services.library_setup import LibrarySetup
 from app.services.report_drop import ReportDrop
+from app.services.builtin_flaresolverr import BuiltInFlareSolverr
 from app.services.builtin_prowlarr import BuiltInProwlarr
 from app.services.media_tools import MediaTools, tools_folder
-from app.services.notices import Notices, folder_notices
+from app.services.news import NewsService
+from app.services.notices import Notices, folder_notices, version_notices
 from app.services.away.service import AwayService
 from app.services.phone.accounts import PhoneAccounts
 from app.services.phone.away import PhoneAway
@@ -54,6 +60,7 @@ from app.services.library_source import folders_on, folders_only
 from app.services.phone.backdrops import Backdrops
 from app.services.phone.coming_up import ComingUp, GrabbedFilms
 from app.services.phone.discover import PhoneDiscover
+from app.services.phone.for_you import PhoneForYou
 from app.services.phone.upgrade import upgradable
 from app.services.phone.pc_settings import (
     PhonePhoneConnection,
@@ -67,7 +74,9 @@ from app.services.phone.asking import Asking
 from app.services.phone.copies import FOLDER as COPIES_FOLDER
 from app.services.phone.copies import PhoneCopies, poster_finder
 from app.services.phone.download_program import PhoneDownloadProgram
+from app.services.phone.downloads_live import live_downloads
 from app.services.phone.downloads_page import PhoneDownloadsPage, count_notices
+from app.services.phone.flaresolverr import PhoneFlareSolverr, state_notices
 from app.services.journey import Journey
 from app.services.stuck_downloads import StuckWatch
 from app.services.notice_store import NoticeStore
@@ -82,6 +91,7 @@ from app.services.phone.forge import PhoneForge
 from app.services.phone.forge_more import PhoneForgeMore
 from app.services.phone.frame import PhoneFrame
 from app.services.phone.looks import PhoneLooks, looks_notices
+from app.services.phone.news import PhoneNews
 from app.services.phone.overview import PhoneOverview
 from app.services.phone.pc_library import PhoneLibrarySetup
 from app.services.phone.report_send import PhoneReportSend
@@ -94,6 +104,7 @@ from app.services.phone.forge_rows import PhoneForgeRows
 from app.services.phone.forge_sorting import PhoneForgeSorting
 from app.services.phone.forge_run import NoticeThrottle, PhoneForgeRun
 from app.services.phone.forge_pages import PhoneForgePages
+from app.services.phone.genre_book import GENRES_FILE, GenreBook
 from app.services.phone.library import TIMED_OUT, PhoneLibrary, find_copy, reachable_copy
 from app.services.phone.pc_status import PhonePc
 from app.services.phone.people import PhonePeople
@@ -140,10 +151,13 @@ from app.services.qbittorrent_local import QBittorrentStarter, restore_web_ui
 from app.services.qbittorrent_setup import QBittorrentSetup
 from app.services.qbittorrent_theme import ThemeFolder
 from app.services.quick_download import QuickDownloadService
+from app.services.reinstall import ReinstallService
 from app.services.release_dates import RELEASE_DATES_FILE
 from app.services.remote import RemoteError
 from app.services.release_groups import block_group
 from app.services.remote_downloads import RemoteDownloads
+from app.services.db_safety import DatabaseSafety
+from app.services.replace_download import DownloadReplacer
 from app.services.search import TorrentSearchService, movie_request
 from app.services.settings import SettingsService
 from app.services.spotlight import SpotlightService
@@ -156,6 +170,7 @@ from app.services.torrent_app import (
 )
 from app.services.tvmaze import TVMazeClient
 from app.services.updates import INSTALL_DIR, UpdateError, UpdateService
+from app.services.watch_book import WatchBook
 from app.services.watchlist import WatchlistService
 
 if TYPE_CHECKING:
@@ -171,8 +186,11 @@ class Services:
     """
 
     __slots__ = (
+        "db_safety",
         "_forge_activity",
         "_phone_library",
+        "_genre_book",
+        "_watch_book",
         "playback",
         "local_places",
         "problem_reports",
@@ -197,6 +215,7 @@ class Services:
         "download_again",
         "download_queue",
         "download_status",
+        "audio_flags",
         "downloads",
         "forge",
         "given_up",
@@ -214,8 +233,11 @@ class Services:
         "approvals",
         "away",
         "builtin_prowlarr",
+        "builtin_flaresolverr",
         "server_control",
+        "reinstall",
         "stuck_watch",
+        "news",
         "desktop_app",
         "way_back",
         "phone_sends",
@@ -285,6 +307,16 @@ class Services:
         # The people sharing AirGrabber and who is selected (Services.create `load`s them):
         # each has their own followed series, watchlist and calendar.
         self.profiles = ProfileService(db.profiles, settings, self.watchlist)
+        # The news band: the five sites' headlines about what the people here follow, and what changed
+        # in it (hourly; app/services/news.py).
+        self.news = NewsService(
+            paths,
+            http,
+            library,
+            self.watchlist,
+            lambda: [person.id for person in self.profiles.people],
+            discovery,
+        )
         # The Downloads page's "Couldn't find automatically": what the automatic downloads
         # gave up on, and its Try again (the give-up cleared, a download queued now).
         self.given_up = GivenUpService(
@@ -304,6 +336,10 @@ class Services:
         # What a window would have said (automatic downloads, MediaForge, updates), kept for
         # the phone connection's `GET /v1/events`; the window tells them its own way as well.
         self.notices = Notices()
+        # The databases' daily backup, and telling what a start repaired or a run found damaged
+        # (app/db_guard.py); a damaged file met while running is noted from now on.
+        self.db_safety = DatabaseSafety(paths.root, paths.databases, self.notices)
+        db_guard.watch(paths.root, self.db_safety.found)
         # The bell: those worth reading later, kept 7 days with read marks (notice_store.py).
         self.notice_store = NoticeStore(
             db.notices, kept_one=lambda: self.notices.post("bell_changed")
@@ -326,6 +362,18 @@ class Services:
         # Where Forge moved a finished download, once Forge runs (`forge_moves`).
         # In sync with the torrent program: its tasks added there are recognised by anyone's
         # followed shows and watchlist films (`known`).
+        # Videos MediaForge read that start in another language (the download journey's flag).
+        self.audio_flags = AudioFlags(paths.root / AUDIO_FLAGS_FILE)
+        self.audio_flags.subscribe(
+            lambda: self.notices.post_downloads_changed((), changed=True)
+        )
+        forge.when_ready(lambda started: started.file_check.subscribe(self.audio_flags.heard))
+        # "Choose another…" on such a video: the new copy takes its place by itself (english_swap.py).
+        forge.when_ready(
+            lambda started: started.auto.use_swap(
+                EnglishSwap(self.audio_flags, started.file_check.sound)
+            )
+        )
         self.download_status = DownloadStatusService(
             db.history,
             settings,
@@ -335,8 +383,20 @@ class Services:
             known=functools.partial(_known_titles, db),
         )
         downloads.subscribe(self.download_status.after_grab)
+        # A person's own click is stopped only by a grab still on that page (quick_download).
+        self.quick_download.attach_page(self.download_status)
         # The window's ⬇ badge for the apps: a `downloads_count` notice when it changes.
         self.download_status.subscribe(count_notices(self.notices.post_downloads_count))
+        # What moved in a check (progress, a new or finished download): `downloads_changed`.
+        self.download_status.subscribe(live_downloads(self.notices.post_downloads_changed))
+        # Tonight's picks and the film watchlist changed (a device's or the PC's): their notices.
+        settings.subscribe(
+            version_notices(
+                self.notices.post_shortlist_changed, settings.current, "phone_shortlist_version"
+            )
+        )
+        self.watchlist.subscribe(self.notices.post_watchlist_changed)
+        self.news.subscribe(self.notices.post_news_changed)
         # The magnet guard: every magnet sent to the torrent program is watched until its files
         # are known; one holding a program is removed and refused (`run` from the UI, which
         # also tells the user and downloads it again: `subscribe`).
@@ -476,6 +536,20 @@ class Services:
             paths, settings, http, ready=self._builtin_prowlarr_ready
         )
         prowlarr_setup.attach_builtin(self.builtin_prowlarr)
+        # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): nothing
+        # is fetched until Settings' "More sites" is switched on; then it runs beside the Prowlarr above, which
+        # gets a proxy to it and the sites that need it (prowlarr_setup.attach_flaresolverr). Off takes them out.
+        self.builtin_flaresolverr = BuiltInFlareSolverr(
+            paths,
+            settings,
+            http,
+            ready=prowlarr_setup.attach_flaresolverr,
+            removed=prowlarr_setup.detach_flaresolverr,
+            own_prowlarr=self._own_prowlarr,
+        )
+        self.builtin_flaresolverr.subscribe(
+            state_notices(self.builtin_flaresolverr, self.notices.post_flaresolverr_changed)
+        )
         search.prowlarr_starting(self._builtin_prowlarr_starting)
         search.prowlarr_trusts(self.builtin_prowlarr.trusts)
         # Windows' Smart App Control refusing them: one `video_tools_blocked` notice (the window
@@ -544,6 +618,11 @@ class Services:
         self.server_control = ServerControl()
         # The desktop app's way back to the old window (app/services/phone/way_back.py).
         self.way_back = WayBack(INSTALL_DIR, self.server_control)
+        # "Install AirGrabber again" (Settings › Updates & backup, `POST /v1/windows/reinstall`): the installer's
+        # own window, then AirGrabber ends (the hidden server's stop, or the window's quit it attaches).
+        self.reinstall = ReinstallService(
+            settings, self.updates, self.server_control.stop_soon, lambda: self.server_control.offered
+        )
         # The desktop app (stage 5): fetched for the version this release names, put in place
         # while it is closed (app/services/desktop_app.py); an update fetches its own first.
         self.desktop_app = DesktopAppService(http, INSTALL_DIR, paths.root, server_start=start_command)
@@ -578,6 +657,9 @@ class Services:
             find.remembering(discovery.show_tmdb_id),
             runs_changed=self.notices.post_missing_run,
         )
+        # Downloads that stopped moving: the window or the server swaps them (stuck_downloads.py),
+        # and the journey shows what the same watch knows.
+        self.stuck_watch = StuckWatch()
         phone_downloads = PhoneDownloads(
             library,
             self.watchlist,
@@ -589,10 +671,21 @@ class Services:
             grabbed_films,
             suggestions,
             find=find,
-            # Library's Upgrade: a Plex film below 1080p (upgrade.py).
-            upgrades=upgradable(self.plex.titles),
+            # Library's Upgrade: a Plex film below 1080p, or a folder-only one (upgrade.py).
+            upgrades=upgradable(self.plex.titles, self._folder_films),
             # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
             given_up=self.given_up.listing,
+            # "Choose another…" on a download still in the program: the old one goes once the new
+            # is sent (replace_download.py), told as a swap (`stuck_swapped`, the bell).
+            replacer=DownloadReplacer(
+                self.download_status,
+                self.stuck_watch,
+                lambda title: self.notices.post("stuck_swapped", title=title),
+                flagged=lambda entry: journey_titles.flagged(entry),
+                swap=lambda entry: self.audio_flags.ask_swap(entry.moved_to.videos)
+                if entry.moved_to is not None
+                else None,
+            ),
         )
         phone_watchlist = PhoneWatchlist(
             self.watchlist,
@@ -603,7 +696,15 @@ class Services:
             has_library=lambda: library.has_library,
             films=library.plex_films,
         )
-        phone_library_page = PhoneLibraryPage(self.plex_library, self.profiles)
+        # The Library page's genre filter: TMDB's genres of the titles (closed in aclose()).
+        self._genre_book = GenreBook(
+            tmdb, lambda: discovery.has_tmdb_key, path=paths.root / GENRES_FILE
+        )
+        self.plex.subscribe_genres(self._genre_book.use_plex)  # Plex's own tags, as it is checked
+        # What Plex says was watched of each title, for the "For you" rows (in memory only).
+        self._watch_book = WatchBook()
+        self.plex.subscribe_watched(self._watch_book.use_plex)
+        phone_library_page = PhoneLibraryPage(self.plex_library, self.profiles, self._genre_book)
         # "Ask first" (approvals.py): what a person who may only ask would do waits on the PC
         # until a manager approves it, from a device or the window.
         self.approvals = Approvals(db.requests, self.profiles, self.notices.post)
@@ -635,6 +736,13 @@ class Services:
             find.offer_films(films)
             suggestions.remember(films=films)
 
+        async def needs_you_keys() -> frozenset[str]:
+            """The journey's titles that need the person (Coming up's `needs_you`); `journey_titles`
+            and `downloads_page` are made below, before the first ask."""
+            overview = await downloads_page.overview()
+            found = await journey_titles.titles(overview)
+            return frozenset(one.key for one in found if one.group == "needs_you")
+
         # Browsing and downloading answer without a library too (2026-12-11), as the window's
         # calendar, search and title pages do; what is about what's had stays below.
         browse_routes: dict[tuple[str, str], Route] = {
@@ -649,6 +757,7 @@ class Services:
                 grabbed_films,
                 tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
                 folders_only=lambda: folders_only(settings.current),
+                needs_you=needs_you_keys,
                 backdrops=Backdrops(discovery),
                 calendar=CalendarFilms(
                     self.watchlist,
@@ -670,6 +779,7 @@ class Services:
                 play_keys,
                 # A film TMDB deleted that is on the person's list: its saved copy (title.py).
                 stored_film=on_list(self.watchlist),
+                settings=settings,  # `similar` leaves out what Settings hides
             ).routes(),
             **FilmSeries(discovery.film_series).routes(),
         }
@@ -726,11 +836,12 @@ class Services:
             # A row's show's TMDB id (what opens its window), remembered for find's routes.
             tmdb_id_of=find.remembering(self.discovery.show_tmdb_id),
         )
-        # Downloads that stopped moving: the window or the server swaps them (stuck_downloads.py),
-        # and the journey shows what the same watch knows.
-        self.stuck_watch = StuckWatch()
+        # Settings › Sources' "More sites": AirGrabber's own FlareSolverr (flaresolverr.py).
+        phone_flare = PhoneFlareSolverr(
+            self.builtin_flaresolverr, lambda: settings.current.flaresolverr_on
+        )
         # The download journey (journey.py): each title of the last days and where it is.
-        titles = Journey(
+        titles = journey_titles = Journey(
             schedule=db.library,
             had=library,
             watchlist=db.watchlist,
@@ -743,6 +854,7 @@ class Services:
             now=lambda: datetime.now().astimezone(),
             stuck=self.stuck_watch,
             swap_hours=lambda: settings.current.stuck_swap_hours,
+            audio=self.audio_flags,
         )
         journey = PhoneJourney(
             titles, downloads_page.overview, self.profiles, tmdb_ids=downloads_page.tmdb_ids
@@ -822,17 +934,33 @@ class Services:
                 **bell.routes(),
                 **self.server_control.routes(),
                 **self.way_back.routes(),
+                **phone_flare.routes(),
                 **PhonePeople(self.profiles).routes(),
                 **phone_watchlist.routes(),
                 # The rest of the PC's Settings for the desktop app (pc_settings.py): the torrent
                 # program, the phone connection's switch and code, Windows, the subtitle quota.
                 **torrent_app_routes.routes(),
                 **PhonePhoneConnection(lambda: self.phone).routes(),
-                **PhoneWindows(settings, forge).routes(),
+                **PhoneWindows(
+                    settings, forge, restart=self.server_control.restart_soon, reinstall=self.reinstall
+                ).routes(),
                 **PhoneSubtitleQuota(forge).routes(),
                 # The window's Discover and Movies shelves (discover.py), for the desktop app.
                 **PhoneDiscover(
                     discovery, library, self.watchlist, self.profiles, suggestions, find, settings
+                ).routes(),
+                # The four "For you" rows that replace "Because you follow …" (for_you.py).
+                **PhoneForYou(
+                    self.plex_library,
+                    self.folder_playing,
+                    self._watch_book,
+                    self._genre_book,
+                    library,
+                    lambda: self.news.store,
+                    discovery,
+                    find,
+                    self.profiles,
+                    tmdb_id_of=find.remembering(discovery.show_tmdb_id),
                 ).routes(),
                 **PhonePc(
                     self.updates, settings, self.server_control, lambda: self.phone.run_mode
@@ -875,6 +1003,8 @@ class Services:
                     and bool(self.phone.phones()),
                     discovery.show_tmdb_id,
                 ).routes(),
+                # The news band (news.py): what is new about what the device's person follows.
+                **PhoneNews(self.news, self.spotlight, self.profiles, discovery.show_tmdb_id).routes(),
                 **PhoneRequests(self.approvals).routes(),
                 **PhoneAppRoutes(self.phone_app).routes(),
             }),
@@ -890,11 +1020,13 @@ class Services:
         # the Settings window uses, and the phone's own name and person, as Settings changes
         # them (`change_phone`; added now the service is there: its routes are read at a start).
         self.phone.server_control = self.server_control
+        self.phone.reinstall = self.reinstall
         # `DesktopApp` set during this run (a first start): the phone server answers the desktop app
         # at once (127.0.0.1, this-pc.json), no restart needed.
         self.desktop_app.on_marked = self.phone.desktop_app_marked
         self.phone.desktop_update = self.desktop_app.hello
         self.phone.way_back = self.way_back.hello
+        self.phone.flaresolverr = phone_flare.body
         phone_settings = PhoneSettings(settings, self.profiles, self.phone.change_phone)
         settings_routes.update(phone_settings.routes())
         # "Use it away from home" (app/services/away): the helper on the person's own Tailscale
@@ -981,7 +1113,18 @@ class Services:
                 ),
                 # Forge shares the HTTP client, the TMDB client (its own names language) and
                 # the poster cache; nothing of it is imported or opened until it starts.
-                forge=ForgeRuntime(paths, http, tmdb, images, settings, fetch_tools=True),
+                # What AirGrabber downloaded itself, MediaForge names without asking.
+                forge=ForgeRuntime(
+                    paths,
+                    http,
+                    tmdb,
+                    images,
+                    settings,
+                    fetch_tools=True,
+                    grabbed=GrabbedTitles(
+                        db.history, db.library.get_show, discovery.show_tmdb_id
+                    ).tmdb_id,
+                ),
                 paths=paths,
                 tmdb=tmdb,
             )
@@ -990,6 +1133,12 @@ class Services:
             await services.torrent_app.refresh_qbittorrent_theme()  # after an update: new files
             cleanup.pop_all()
         return services
+
+    async def _folder_films(self) -> list[PlexTitle]:
+        """The folder library's films of its last check; none while the folders are off (upgrade.py)."""
+        if not self.folder_playing.on:
+            return []
+        return [one for one in await self.folder_playing.titles() if one.kind == "movie"]
 
     async def _plex_film(self, key: str) -> int | None:
         """A Plex film's TMDB id by its ratingKey, as Plex's last check stored it (the
@@ -1011,6 +1160,8 @@ class Services:
         # A band's library facts arrived: `forge_rows`, at most one a second (forge_rows.py).
         bands = NoticeThrottle(self.notices.post_forge_rows)
         started.queue_bands.subscribe(bands.changed)
+        # Files added to the queue, taken off, renamed, answered: the same `forge_rows` notice.
+        started.queue_events.subscribe(bands.changed)
         # Settings › Sorting's boxes changed: `forge_sorting`, at most one a second (forge_sorting.py).
         boxes = NoticeThrottle(self.notices.post_forge_sorting)
         started.sorting_boxes.subscribe(boxes.changed)
@@ -1034,6 +1185,7 @@ class Services:
             # What still waits (or runs) is written down for the next start.
             await self.download_queue.aclose()
             await self.away.aclose()  # its helper stops before the door it comes in by
+            await self.builtin_flaresolverr.aclose()  # its Chrome too
             await self.builtin_prowlarr.aclose()  # its Prowlarr ends with AirGrabber
             await self.phone.aclose()  # no phone is answered from here on
             await self.ready_watch.aclose()
@@ -1044,10 +1196,16 @@ class Services:
             finally:
                 try:
                     await self._phone_library.aclose()  # the one list's genre lookups
+                    await self._genre_book.aclose()  # the Library page's genre lookups
                     await self.phone_plex.aclose()  # a code waited for, a check it started
                     await self.phone_shows_tools.aclose()  # a check now, an import
                 finally:
                     await self._close_the_rest()
+
+    def _own_prowlarr(self) -> bool:
+        """The Prowlarr AirGrabber uses is its own (a copy that brings its own, with no installed one and no
+        address typed in): only then FlareSolverr has anything to help."""
+        return self.settings.current.prowlarr_builtin and not self.builtin_prowlarr.foreign()
 
     def _builtin_prowlarr_starting(self) -> bool:
         """The connected Prowlarr is AirGrabber's own and isn't confirmed to be there (starting, stopped,

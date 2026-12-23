@@ -267,6 +267,12 @@ class StatusTextTests(unittest.TestCase):
             already_downloaded_text("Severance S02E01"), "Severance S02E01 was already downloaded"
         )
 
+    def test_already_on_the_downloads_page(self) -> None:
+        self.assertEqual(
+            already_downloaded_text("Tulsa King S01", on_the_page=True),
+            "Tulsa King S01 is already on the Downloads page",
+        )
+
     def test_movie_one_seeder_no_quality(self) -> None:
         result = QuickDownloadResult(found=True, release_title="x", seeders=1, grab=self.GRAB)
         self.assertEqual(

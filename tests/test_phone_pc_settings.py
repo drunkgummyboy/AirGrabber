@@ -417,6 +417,14 @@ class WindowsTests(ServiceCase):
 
         self.registry = FakeRegistry()
         self.forge = forge_runtime(["TV Show", "Movie", "Anime"], [])
+        self.restarts = 0
+        self.restart_result = True
+
+        def restart() -> bool:
+            self.restarts += 1
+            return self.restart_result
+
+        self.restart = restart
         self.routes = PhoneWindows(
             self.settings,
             self.forge,
@@ -425,6 +433,7 @@ class WindowsTests(ServiceCase):
             open_with_available=lambda: True,
             registry=self.registry,
             windows=lambda: True,
+            restart=self.restart,
         ).routes()
 
     async def test_start_with_windows_and_open_with(self) -> None:
@@ -459,8 +468,47 @@ class WindowsTests(ServiceCase):
                 "text": t(store_python.STORE_PYTHON_TEXT),
                 "how": t(store_python.INSTALL_HOW),
                 "line": store_python.INSTALL_LINE,
+                "failed": None,
+                "can_move": False,
             },
         )
+
+    async def test_a_failed_move_says_why_and_offers_another_try(self) -> None:
+        """2026-12-22: the move off the Store's Python failed (app/store_move.py)."""
+        from app.store_move import Failure, Report
+
+        report = Report(Failure.PACKAGES, "title", "The parts couldn't be installed.", False)
+        with (
+            mock.patch.object(store_python, "blocked", lambda: True),
+            mock.patch.object(store_python, "move_report", lambda root=None: report),
+        ):
+            reply = await call(self.routes, "GET", "/v1/windows")
+        box = reply.body["store_python"]
+        self.assertEqual((box["failed"], box["can_move"]), ("The parts couldn't be installed.", True))
+
+    async def test_the_move_is_asked_for_again_and_the_server_restarts(self) -> None:
+        asked: list[str] = []
+
+        def ask(root: object = None) -> bool:
+            asked.append("asked")
+            return True
+
+        with mock.patch.object(store_python, "ask_to_move_again", ask):
+            reply = await call(self.routes, "POST", "/v1/windows/store-python/move")
+        self.assertEqual((reply.status, reply.body), (202, {"asked": True, "restarts": True}))
+        self.assertEqual((asked, self.restarts), (["asked"], 1))
+
+    async def test_nothing_to_move_again_is_a_plain_sentence(self) -> None:
+        with mock.patch.object(store_python, "ask_to_move_again", lambda root=None: False):
+            reply = await call(self.routes, "POST", "/v1/windows/store-python/move")
+        self.assertEqual((reply.status, reply.body["error"]), (409, "failed"))
+        self.assertEqual(self.restarts, 0)
+
+    async def test_without_a_hidden_server_the_next_start_does_it(self) -> None:
+        self.restart_result = False
+        with mock.patch.object(store_python, "ask_to_move_again", lambda root=None: True):
+            reply = await call(self.routes, "POST", "/v1/windows/store-python/move")
+        self.assertEqual(reply.body, {"asked": True, "restarts": False})
 
     async def test_a_shortcut_that_cant_be_changed(self) -> None:
         self.startup.fails = True

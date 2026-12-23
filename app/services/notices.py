@@ -19,7 +19,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -43,7 +43,40 @@ if TYPE_CHECKING:
 KEEP = 200  # notices kept (this run only)
 WAIT_MAX_S = 25.0  # the longest `GET /v1/events?wait=` waits for a new one
 
-NoticeValue = str | int | None
+Row = dict[str, str | int | float | None]  # one download row's numbers (`downloads_changed`)
+NoticeValue = str | int | float | None | list[Row]
+
+# What each page of the apps reads again by itself, and the notice that says so (the contract
+# 2026-12-18-live-updates-contract.md lists them with what each carries).
+PAGE_EVENTS: dict[str, str] = {
+    "downloads_changed": "Downloads, the journey, a title's live download: numbers or a change",
+    "downloads_count": "the ⬇ badge",
+    "shows_changed": "followed shows (Shows, Coming up)",
+    "library_changed": "the ✓ marks (Plex or the folders changed)",
+    "shortlist_changed": "Tonight's picks",
+    "watchlist_changed": "the film watchlist",
+    "news_changed": "the news band (new headlines or a change in a followed title)",
+    "requests_changed": "Ask first requests, waiting and answered",
+    "flaresolverr_changed": "Settings › Sources' More sites: FlareSolverr's state (not its download's progress)",
+    "forge_rows": "MediaForge's queue",
+    "forge_run": "MediaForge's run",
+}
+
+
+def version_notices(
+    post: Callable[[], object], initial: Settings, name: str
+) -> Callable[[Settings], None]:
+    """A SettingsService listener that `post`s when the settings field `name` (a counter that moves
+    with each change, such as `phone_shortlist_version`) moved, from `initial` on."""
+    last = [getattr(initial, name)]
+
+    def heard(settings: Settings) -> None:
+        now = getattr(settings, name)
+        if now != last[0]:
+            last[0] = now
+            post()
+
+    return heard
 
 
 def folder_notices(post: Callable[[str], object], initial: Settings) -> Callable[[Settings], None]:
@@ -77,6 +110,8 @@ class Notice:
         if self.for_person is not None:
             if request.phone is None or request.phone.profile_id != self.for_person:
                 return False
+        if self.kind == "forge" and not request.allowed.forge:
+            return False  # MediaForge's words (file names, what needs you) go to its right only
         return not self.for_managers or request.allowed.settings
 
     def as_json(self) -> dict[str, Any]:
@@ -88,16 +123,22 @@ class Notice:
         }
 
 
+def _with_key(values: dict[str, NoticeValue], key: str | None) -> dict[str, NoticeValue]:
+    return values if key is None else {**values, "given_key": key}
+
+
 def auto_values(event: AutoEvent) -> tuple[str, dict[str, NoticeValue]]:
     """An automatic download's event as a notice's kind and values."""
     if isinstance(event, AutoDownloaded):
         return "auto_downloaded", {"label": event.label, "quality": event.quality}
     if isinstance(event, AutoGaveUp):
-        return "auto_gave_up", {"label": event.label}
+        # `given_key`: what `/v1/releases` takes as `{"kind": "given_up", "key": …}` (the apps'
+        # "Choose yourself…"); beside the label, omitted when the event has none.
+        return "auto_gave_up", _with_key({"label": event.label}, event.key)
     if isinstance(event, AutoMovieDownloaded):
         return "auto_movie_downloaded", {"title": event.title, "quality": event.quality}
     if isinstance(event, AutoMovieGaveUp):
-        return "auto_movie_gave_up", {"title": event.title}
+        return "auto_movie_gave_up", _with_key({"title": event.title}, event.key)
     assert isinstance(event, AutoError)
     return "auto_error", {"message": event.message}
 
@@ -201,6 +242,46 @@ class Notices:
                 connected=int(result.connected),
                 added=", ".join(result.added),
             )
+
+    def post_downloads_changed(self, rows: Sequence[Row], *, changed: bool) -> Notice:
+        """What a check of the torrent program found moved (app/services/phone/downloads_live.py).
+        `changed` 0: only numbers, `rows` = those rows' `row`, `state`, `progress`, `speed_bps`,
+        `eta_s`, and the notice replaces the last such one (the newest numbers are all that
+        matter). `changed` 1: a new, finished, sorted, stuck or gone download, or the program's own
+        state: `rows` is empty and each device reads the page or the journey again; never replaced.
+        Never a title, a link or a path."""
+        values: dict[str, NoticeValue] = {"changed": int(changed), "rows": [dict(row) for row in rows]}
+        if not changed:
+            self._kept = deque(
+                (
+                    notice
+                    for notice in self._kept
+                    if not (notice.kind == "downloads_changed" and notice.values.get("changed") == 0)
+                ),
+                maxlen=self._kept.maxlen,
+            )
+        return self._add("downloads_changed", values)
+
+    def post_flaresolverr_changed(self, state: str) -> None:
+        """AirGrabber's own FlareSolverr went to another state (`off`, `downloading`, `starting`, `running`,
+        `failed`, `not_available`; app/services/phone/flaresolverr.py). Each device reads
+        `GET /v1/search-sites/flaresolverr` for the rest."""
+        self.post("flaresolverr_changed", for_managers=True, state=state)
+
+    def post_shortlist_changed(self) -> None:
+        """Tonight's picks changed (`Settings.phone_shortlist_version` moved: a device starred or
+        un-starred, the list was cleared). No values: each device reads `/v1/shortlist` again."""
+        self.post("shortlist_changed")
+
+    def post_watchlist_changed(self) -> None:
+        """A film was put on or taken off someone's watchlist, or its switch flipped
+        (`WatchlistService.subscribe`). No values: each device reads `/v1/watchlist` again."""
+        self.post("watchlist_changed")
+
+    def post_news_changed(self) -> None:
+        """The news band's kept news moved (a new headline, a show renewed or ended, a film's date). No
+        values: each device reads `/v1/news` again."""
+        self.post("news_changed")
 
     def post_shows_changed(self) -> None:
         """Someone's followed shows changed: followed, unfollowed, the switch flipped

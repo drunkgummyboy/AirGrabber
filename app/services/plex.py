@@ -312,6 +312,15 @@ def plex_title(
     )
 
 
+def _genre_tags(item: PlexItemReply) -> tuple[str, ...]:
+    """An item's genre tags as Plex writes them, each once."""
+    return tuple(dict.fromkeys(tag.tag.strip() for tag in item.genres if tag.tag.strip()))
+
+
+def _last_viewed(item: PlexItemReply) -> int | None:
+    return item.last_viewed_at if item.last_viewed_at is not None and item.last_viewed_at > 0 else None
+
+
 def match_scan(
     *,
     shows: Iterable[PlexItemReply],
@@ -334,6 +343,8 @@ def match_scan(
             by_imdb.setdefault(imdb_id, known_id)
     show_of: dict[str, int] = {}  # Plex ratingKey → TVMaze id
     titles: list[PlexTitle] = []
+    genres: dict[str, tuple[str, ...]] = {}
+    watched: dict[str, tuple[int, int, int | None]] = {}
     read = unmatched = 0
     for item in shows:
         read += 1
@@ -343,6 +354,9 @@ def match_scan(
             match = next((by_imdb[v] for v in ids.get("imdb", ()) if v in by_imdb), None)
         if (title := plex_title(item, "show", match)) is not None:
             titles.append(title)
+            genres[title.key] = _genre_tags(item)
+            if item.leaf_count is not None:  # Plex told how many episodes: how many were watched
+                watched[title.key] = (item.viewed_leaf_count or 0, item.leaf_count, _last_viewed(item))
         if match is None or item.rating_key is None:
             unmatched += 1
             continue
@@ -359,6 +373,8 @@ def match_scan(
     for film in films:
         if (title := plex_title(film, "movie")) is not None:
             titles.append(title)
+            genres[title.key] = _genre_tags(film)
+            watched[title.key] = (1 if (film.view_count or 0) > 0 else 0, 1, _last_viewed(film))
         ids = external_ids(film)
         tmdb_id = _first_int(ids.get("tmdb", []))
         imdb_id = ids["imdb"][0] if ids.get("imdb") else None
@@ -374,6 +390,8 @@ def match_scan(
         unmatched_films=no_ids,
         libraries=tuple(libraries),
         titles=tuple(titles),
+        genres=genres,
+        watched=watched,
     )
 
 
@@ -1137,6 +1155,9 @@ class _NoServer(PlexError):
 
 
 StatusListener = Callable[[], None]
+GenreListener = Callable[[Mapping[str, tuple[str, ...]]], None]  # every title's genre tags by key
+# every title's (watched, of, last watched) by key: Plex's account's, for the WatchBook
+WatchedListener = Callable[[Mapping[str, tuple[int, int, int | None]]], None]
 
 
 class PlexPlayItem(NamedTuple):
@@ -1179,6 +1200,8 @@ class PlexService:
         self._problem: PlexProblem | None = None
         self._run: asyncio.Task[None] | None = None
         self._listeners: list[StatusListener] = []
+        self._genre_listeners: list[GenreListener] = []
+        self._watched_listeners: list[WatchedListener] = []
         self._unreachable_at: datetime | None = None  # when Plex was last found away
         self._locations: list[tuple[str, str]] | None = None  # the libraries' folders, kept
         self._listed: tuple[PlexLibrary, ...] = ()  # the server's, as the last check found them
@@ -1197,6 +1220,42 @@ class PlexService:
                 self._listeners.remove(listener)
 
         return unsubscribe
+
+    def subscribe_genres(self, listener: GenreListener) -> Callable[[], None]:
+        """Call `listener` with every title's Plex genre tags (by its key) after each check
+        that read the libraries, and with nothing after Disconnect. Returns its unsubscribe."""
+        self._genre_listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._genre_listeners.remove(listener)
+
+        return unsubscribe
+
+    def subscribe_watched(self, listener: WatchedListener) -> Callable[[], None]:
+        """Call `listener` with every title's watched count (by its key) after each check that read the
+        libraries, and with nothing after Disconnect. Returns its unsubscribe."""
+        self._watched_listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._watched_listeners.remove(listener)
+
+        return unsubscribe
+
+    def _tell_watched(self, watched: Mapping[str, tuple[int, int, int | None]]) -> None:
+        for listener in list(self._watched_listeners):
+            try:
+                listener(watched)
+            except Exception:
+                log.exception("Plex watched listener failed")
+
+    def _tell_genres(self, genres: Mapping[str, tuple[str, ...]]) -> None:
+        for listener in list(self._genre_listeners):
+            try:
+                listener(genres)
+            except Exception:
+                log.exception("Plex genre listener failed")
 
     def _notify(self) -> None:
         for listener in list(self._listeners):
@@ -1367,6 +1426,8 @@ class PlexService:
             plex_sections_off=(),
         )
         await self._repository.clear()
+        self._tell_genres({})
+        self._tell_watched({})
         self._servers = ()
         self._server_tokens = {}
         self._problem = None
@@ -1433,6 +1494,8 @@ class PlexService:
             scan = await self._read(uri, self._server_token())
             before = await self._repository.contents()
             await self._repository.replace(scan, self._clock())
+            self._tell_genres(scan.genres)
+            self._tell_watched(scan.watched)
         except _NoServer as exc:
             self._problem = exc.problem
             log.info("Plex check: %s", exc.problem.value)

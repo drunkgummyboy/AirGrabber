@@ -21,6 +21,7 @@ from app.media_protocol import (
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -1006,6 +1007,35 @@ class LocalFileTests(HostTestCase):
             await self.settle()
         self.assertEqual(process.sent()[-1], Notice(text="That isn't a video file."))
         self.assertEqual(len(process.plays()), 1)
+        self.assert_private(logs.output)
+
+    async def test_a_subtitle_file_dropped_on_the_player_is_loaded(self) -> None:
+        process = await self.open(self.holiday)
+        sub = str(self.folder / "Holiday.en.srt")
+        with self.assertLogs("app.ui.media_player", "INFO") as logs:
+            await self.tell(process, OpenFile(file=sub))
+            await self.settle()
+        self.assertEqual(process.sent()[-2:], [LoadSubtitle(path=sub), Notice(text="Subtitles added from the file.")])
+        self.assertEqual(len(process.plays()), 1)  # the video goes on
+        self.assertEqual(self.plex_asked(), [])
+        self.assert_private(logs.output)
+        self.assertFalse([line for line in logs.output if "Holiday" in line or ".srt" in line])
+
+    async def test_what_the_player_says_happened_is_logged_by_kind_and_count(self) -> None:
+        process = await self.open(self.holiday)
+        with self.assertLogs("app.ui.media_player", "INFO") as logs:
+            await self.tell(
+                process,
+                Happened(kind="read_failed"),
+                Happened(kind="read_failed"),
+                Happened(kind=str(self.folder / "Holiday.mkv")),  # not a kind: never written down
+            )
+            await self.settle()
+        lines = [line for line in logs.output if "Player: " in line]
+        self.assertTrue(any("a read failed part-way" in line and "(1 so far)" in line for line in lines))
+        self.assertTrue(any("a read failed part-way" in line and "(2 so far)" in line for line in lines))
+        self.assertTrue(any("something else (1 so far)" in line for line in lines))
+        self.assertFalse([line for line in logs.output if "Holiday" in line])
         self.assert_private(logs.output)
 
     async def test_a_file_that_isnt_there(self) -> None:

@@ -21,7 +21,16 @@ from app.models import (
 )
 from app.services import Services
 from app.services.journey import Journey
-from app.services.stuck_downloads import MAX_SWAPS, STILL_AFTER, Outlook, StuckWatch, avoided
+from app.services.stuck_downloads import (
+    GIVE_UP_AFTER,
+    GIVE_UP_DAYS,
+    MAX_SWAPS,
+    STILL_AFTER,
+    Outlook,
+    StuckWatch,
+    avoided,
+    tried_enough,
+)
 
 START = datetime(2026, 11, 8, 12, tzinfo=UTC)
 
@@ -186,6 +195,16 @@ class OutlookTests(unittest.TestCase):
         self.assertEqual(self.watch.unreplaced(), ())
         self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 1)
 
+    def test_stopping_the_look_for_a_new_release_drops_only_the_memory(self) -> None:
+        [due] = self.watch.stuck(overview(entry(1, 0.0, added=START - timedelta(hours=7))), 6)
+        self.assertFalse(self.watch.stop_looking(due))  # still in the program: nothing to stop
+        self.assertEqual(len(self.watch.unreplaced()), 1)
+        self.watch.removed(due)
+        self.assertTrue(self.watch.stop_looking(due))
+        self.assertEqual(self.watch.unreplaced(), ())
+        self.assertFalse(self.watch.stop_looking(due))
+        self.assertEqual(self.watch.swaps_done(MediaType.TV, 7, 1, 1), 1)  # what was tried stays
+
     def test_a_swap_that_did_not_happen_is_not_counted(self) -> None:
         [due] = self.watch.stuck(overview(entry(1, 0.0, added=START - timedelta(hours=7))), 6)
         self.watch.kept(due)
@@ -218,6 +237,60 @@ class AvoidedTests(unittest.TestCase):
         self.assertIn("show.s01e01.720p-old", keys)
         self.assertIn(f"{3:040x}", keys)
         self.assertNotIn("show.s01e02.1080p-grp", keys)
+
+
+class TriedEnoughTests(unittest.TestCase):
+    """A title whose grabs keep dying is given up on, also across restarts (the history remembers)."""
+
+    def grabs(self, count: int, *, episode: int = 1, days_ago: float = 0.0) -> list[DownloadRecord]:
+        return [
+            record(100 + number, episode, f"Show.S01E{episode:02d}.release{number}").model_copy(
+                update={"downloaded_at": START - timedelta(days=days_ago, hours=number)}
+            )
+            for number in range(count)
+        ]
+
+    def test_the_limit_is_a_handful_of_grabs_within_a_week(self) -> None:
+        self.assertEqual((GIVE_UP_AFTER, GIVE_UP_DAYS), (4, 7))
+
+    def test_enough_grabs_of_the_same_episode_in_the_week(self) -> None:
+        history = self.grabs(GIVE_UP_AFTER)
+        self.assertTrue(tried_enough(history, history[0], START))
+
+    def test_one_less_is_still_tried(self) -> None:
+        history = self.grabs(GIVE_UP_AFTER - 1)
+        self.assertFalse(tried_enough(history, history[0], START))
+
+    def test_old_grabs_dont_count(self) -> None:
+        history = self.grabs(GIVE_UP_AFTER, days_ago=GIVE_UP_DAYS + 1)
+        self.assertFalse(tried_enough(history, history[0], START))
+
+    def test_other_episodes_dont_count(self) -> None:
+        history = [*self.grabs(GIVE_UP_AFTER - 1), *self.grabs(5, episode=2)]
+        self.assertFalse(tried_enough(history, history[0], START))
+
+    def test_a_season_pack_counts_for_itself_only(self) -> None:
+        pack = record(900, title="Show.S01.1080p").model_copy(update={"episode": None})
+        self.assertFalse(tried_enough([*self.grabs(5), pack], pack, START))
+
+    def test_the_record_counts_even_when_the_history_doesnt_hold_it_yet(self) -> None:
+        history = self.grabs(GIVE_UP_AFTER - 1)
+        stuck = record(999, title="Show.S01E01.new")
+        self.assertTrue(tried_enough(history, stuck, START))
+
+
+class GivenUpWatchTests(unittest.TestCase):
+    def test_a_given_up_download_shows_it_was_tried_enough_and_is_not_due_again(self) -> None:
+        now = START
+        watch = StuckWatch(now=lambda: now)
+        one = entry(1, 0.4)
+        watch.stuck(overview(one), 6)
+        now += timedelta(hours=7)
+        [due] = watch.stuck(overview(one), 6)
+        watch.gave_up(due)
+        self.assertEqual(watch.outlook(one, 6, synced=True).swap_never, "tried_enough")
+        self.assertEqual(watch.swaps_done(MediaType.TV, 7, 1, 1), 0)  # nothing was swapped away
+        self.assertEqual(watch.unreplaced(), ())  # and none waits for a new release
 
 
 class SettingTests(unittest.TestCase):

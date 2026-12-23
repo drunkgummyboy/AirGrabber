@@ -470,9 +470,9 @@ class DownloadQueue:
         request = source if isinstance(source, SearchRequest) else await source()
         if item.avoid:
             return await self._quick.download(
-                request, item.target, again=item.again, avoid=item.avoid
+                request, item.target, again=item.again, by_hand=True, avoid=item.avoid
             )
-        return await self._quick.download(request, item.target, again=item.again)
+        return await self._quick.download(request, item.target, again=item.again, by_hand=True)
 
     def _fail(self, entry: _Entry, message: str) -> None:
         item = entry.item

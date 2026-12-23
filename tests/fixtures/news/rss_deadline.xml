@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/" xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel>
+  <title>Example Entertainment News</title>
+  <link>https://deadline.com</link>
+  <item>
+    <title>&#8216;Severance&#8217; Season 3 Starts Filming Next Week</title>
+    <link>https://deadline.com/2026/12/severance-season-3-filming-0001/?utm_source=feed#respond</link>
+    <pubDate>Fri, 18 Dec 2026 14:50:06 +0000</pubDate>
+    <description><![CDATA[<p>The Apple TV+ series returns to the cameras. <a href="https://example.com/x">Read more</a></p>]]></description>
+  </item>
+  <item>
+    <title>Netflix Orders Second Season Of Stranger Things Spinoff</title>
+    <link>https://deadline.com/2026/12/stranger-things-spinoff-0002/</link>
+    <pubDate>Fri, 18 Dec 2026 10:00:00 +0000</pubDate>
+    <description>Stranger Things fans get more.</description>
+  </item>
+  <item>
+    <title>Why The Bear Market Is Scaring Hollywood</title>
+    <link>https://deadline.com/2026/12/bear-market-0003/</link>
+    <pubDate>Thu, 17 Dec 2026 09:00:00 +0000</pubDate>
+    <description>Studios worry as the bear market bites; no TV news here.</description>
+  </item>
+  <item>
+    <title>An Item On The Wrong Host</title>
+    <link>https://evil.example.com/2026/12/sneaky-0004/</link>
+    <pubDate>Thu, 17 Dec 2026 08:00:00 +0000</pubDate>
+    <description>Not one of the five.</description>
+  </item>
+  <item>
+    <title>An Item Over Plain Http</title>
+    <link>http://deadline.com/2026/12/plain-0005/</link>
+    <pubDate>Thu, 17 Dec 2026 07:00:00 +0000</pubDate>
+    <description>Not https.</description>
+  </item>
+  <item>
+    <title>An Item With No Date</title>
+    <link>https://deadline.com/2026/12/no-date-0006/</link>
+    <description>Dated when read.</description>
+  </item>
+</channel>
+</rss>

@@ -89,9 +89,11 @@ from app.i18n import N_, t
 from app.identity import PLAYER_NAME
 from app.media_player import EXIT_CODES, text_arguments
 from app.media_protocol import (
+    HAPPENED_KINDS,
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -106,20 +108,21 @@ from app.media_protocol import (
     WantPrevious,
     decode,
     encode,
+    happened_text,
 )
 from app.models import FIRST_PROFILE_ID, PlayIn, Settings
 from app.models.plex import PlexTitle, PlexVideo
 from app.services.folder_library.playing import WATCHED_SHARE as WATCHED_SHARE
 from app.services.folder_library.playing import is_folder_video, logged_key
 from app.services.local_files import episode_code as file_code
-from app.services.local_files import VIDEO_SUFFIXES, next_file, video_names
+from app.services.local_files import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, next_file, video_names
 from app.services.playback import Located, PlayOutcome, episode_name
 from app.services.plex import Markers, PlayState, PlexError
 from app.services.vlc_engine import Engine, EngineProblem, engine_problem, find_engine
 # A file from Explorer's identity, shared with the server's file Find subtitles (app/services/subtitle_identity.py).
 from app.services.subtitle_identity import PARSE_TIMEOUT_S as PARSE_TIMEOUT_S
 from app.services.subtitle_identity import file_identity as _file_identity
-from app.ui import palettes, theme
+from app.ui import theme
 from app.ui.tasks import spawn
 
 if TYPE_CHECKING:  # Forge's types only: nothing of Forge is imported at the start
@@ -142,7 +145,6 @@ REPORT_EVERY_S = 10.0  # a position to Plex this often while nothing else change
 REPORT_SLACK_S = 0.5  # the player's own 10 s, measured by its clock, still counts
 SEEK_SLACK_MS = 3000  # a position this far from where it would be is a seek
 # WATCHED_SHARE (0.9, playing.py's): marked watched in Plex, or for the person, from there.
-SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".sub", ".vtt"})
 _NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PLAYING_TEXT = N_("▶ Playing {name}.")
@@ -164,6 +166,7 @@ SUBTITLES_FAILED_TEXT = N_("The subtitles couldn't be fetched.")
 FILE_GONE_TEXT = N_("That video isn't there any more.")
 FINDING_FILE_TEXT = N_("Finding the file…")
 NOT_A_VIDEO_TEXT = N_("That isn't a video file.")
+SUBTITLE_FILE_TEXT = N_("Subtitles added from the file.")
 FOLDER_TIMEOUT_S = 10.0  # a file from Explorer: its folder's listing (the next file) by then
 
 Fallback = Literal["no_engine", "not_started"]
@@ -307,21 +310,7 @@ def player_look() -> list[str]:
     """The player's options for its look: theme.py's dark halves as #rrggbb (a colour that
     can't be written so keeps the player's own default), its title and every text in the app's
     language."""
-    tokens: dict[str, theme.Color] = {
-        "--background": theme.BG,
-        "--surface": theme.SURFACE,
-        "--accent": theme.ACCENT,
-        "--accent-hover": theme.ACCENT_HOVER,
-        "--foreground": theme.TEXT,
-        "--muted": theme.TEXT_MUTED,
-    }
-    options: list[str] = []
-    for option, token in tokens.items():
-        try:
-            options += [option, palettes.to_hex(theme.pick(token, dark=True))]
-        except ValueError:
-            continue
-    return [*options, "--title", PLAYER_NAME, *text_arguments(t)]
+    return [*theme.player_colour_options(), "--title", PLAYER_NAME, *text_arguments(t)]
 
 
 def exit_text(code: int | None) -> str:
@@ -480,6 +469,7 @@ class MediaPlayerHost:
         self._start_failures = 0  # starts in a row that didn't come up
         self._failed_at: float | None = None  # the last one's time (`clock`)
         self._jobs: set[asyncio.Task[Any]] = set()
+        self._happenings: dict[str, int] = {}  # what the player said happened, by kind: counts for the log
         self._plex_lock = asyncio.Lock()
         self._closed = False
 
@@ -972,6 +962,9 @@ class MediaPlayerHost:
         if isinstance(message, OpenFile):
             self._dropped(window, message.file)
             return
+        if isinstance(message, Happened):
+            self._happened(message)
+            return
         if head is None:
             return
         if isinstance(message, Position):
@@ -1006,10 +999,22 @@ class MediaPlayerHost:
             if head.carry_key is not None:
                 window.carry = (head.carry_key, message.audio, message.subtitles)
 
+    def _happened(self, message: Happened) -> None:
+        """Something the player wants written down: its kind's words and how often this run, nothing else."""
+        kind = message.kind if message.kind in HAPPENED_KINDS else ""
+        self._happenings[kind] = self._happenings.get(kind, 0) + 1
+        log.info("Player: %s (%d so far)", happened_text(message.kind), self._happenings[kind])
+
     def _dropped(self, window: _Window, path: str) -> None:
         """A file dropped on the player: played as one from Explorer's "Open with" (in the open
         window), or a Notice when it isn't a video (a folder, a picture)."""
-        if ntpath.splitext(path)[1].casefold() not in VIDEO_SUFFIXES:
+        suffix = ntpath.splitext(path)[1].casefold()
+        if suffix in SUBTITLE_SUFFIXES:
+            log.info("Player: a subtitle file was dropped on it")
+            _send_now(window.process, LoadSubtitle(path=path))
+            _send_now(window.process, Notice(text=t(SUBTITLE_FILE_TEXT)))
+            return
+        if suffix not in VIDEO_SUFFIXES:
             log.info("Player: something that isn't a video was dropped on it")
             _send_now(window.process, Notice(text=t(NOT_A_VIDEO_TEXT)))
             return

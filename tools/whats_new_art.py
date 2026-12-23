@@ -1186,6 +1186,172 @@ def draw_journey() -> Image.Image:
     return layer.image
 
 
+def draw_news() -> Image.Image:
+    """The news bar: the window with a band across its top (a still, a headline, a small
+    newspaper and a dot for the new) over a row of posters, the followed ones ticked."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.5), 0.6, 0.2))
+    layer.rect(60, 22, 600, 198, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(60, 22, 600, 198, 14, 1.5))
+    # The band.
+    band: Box = (76, 36, 568, 62)
+    layer.rect(*band, 10, SURFACE)
+    layer.rect(*band, 10, across(band, ((0, STEEL, 0.28), (0.6, STEEL, 0.05), (1, STEEL, 0), )))
+    layer.paint(solid("#5f7d9b"), border_mask(*band, 10, 1.2))
+    _scene(layer, (86, 44, 74, 46), 1)
+    layer.rect(176, 51, 214, 8, 4, WHITE)
+    layer.rect(176, 66, 160, 6, 3, MUTED)
+    layer.rect(176, 78, 112, 6, 3, MUTED, opacity=0.6)
+    # A small newspaper: a folded sheet with columns of lines.
+    layer.rect(438, 50, 54, 36, 6, ON_ACCENT)
+    layer.rect(444, 56, 18, 14, 2, SKY_BOTTOM)
+    for row in range(3):
+        layer.rect(468, 56 + row * 8, 18, 3.5, 1.75, SKY_BOTTOM)
+    layer.rect(444, 75, 42, 3.5, 1.75, SKY_BOTTOM, opacity=0.7)
+    layer.rect(444, 81, 30, 3.5, 1.75, SKY_BOTTOM, opacity=0.7)
+    # A dot for what is new.
+    layer.paint(solid("#e0b44a"), Mask().add(circle(520, 67, 7)).done())
+    layer.paint(glow("#e0b44a", (520 / VIEW_WIDTH, 67 / 240), 0.05, 0.5))
+    # The posters of what you follow, each with its tick.
+    for index in range(5):
+        x = 86 + index * 110
+        box: Box = (x, 112, 90, 98)
+        _tinted_poster(layer, box, index, 8)
+        if index != 3:
+            _tick(layer, x + 78, 124)
+    return layer.image
+
+
+def _house(layer: Layer, x: float, y: float) -> None:
+    """A house: a roof, a wall and a lit window with a screen in it."""
+    layer.paint(solid(STEEL), Mask().add(((x - 4, y + 36), (x + 50, y), (x + 104, y + 36), (x + 94, y + 36), (x + 50, y + 9), (x + 14, y + 36))).done())
+    layer.rect(x + 8, y + 36, 84, 66, 6, "#1b2733")
+    layer.paint(solid("#5f7d9b"), border_mask(x + 8, y + 36, 84, 66, 6, 1.5))
+    screen: Box = (x + 22, y + 50, 56, 36)
+    layer.rect(*screen, 5, down(screen, ((0, "#4ac0d8", 1), (1, "#13315a", 1))))
+    layer.paint(solid("#ffe2b0", 0.9), Mask().add(circle(x + 62, y + 62, 5)).done())
+    layer.rect(x + 40, y + 88, 20, 4, 2, STEEL)
+
+
+def _pin(layer: Layer, x: float, y: float) -> None:
+    """A place marker: a drop with a hole."""
+    layer.paint(solid("#e0b44a"), Mask().add(circle(x, y, 17)).add(((x - 15, y + 7), (x, y + 38), (x + 15, y + 7))).done())
+    layer.paint(solid(WINDOW), Mask().add(circle(x, y, 7)).done())
+
+
+def draw_away() -> Image.Image:
+    """Away from home: the house with its screen at the left, a globe in the middle and a place
+    marker far at the right, joined by a dotted way over the globe."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.5), 0.6, 0.22))
+    _house(layer, 52, 74)
+    # The globe: a circle with a few lines of longitude and latitude.
+    centre = (360.0, 120.0)
+    layer.paint(solid("#1b2733"), Mask().add(circle(*centre, 66)).done())
+    layer.paint(solid("#5f7d9b"), Mask().add(circle(*centre, 66)).take(circle(*centre, 64.5)).done())
+    for half in (24, 46):
+        ring = [(centre[0] + half * math.cos(math.radians(a)), centre[1] + 64 * math.sin(math.radians(a))) for a in range(0, 360, 4)]
+        layer.paint(solid("#5f7d9b", 0.7), Mask().line([*ring, ring[0]], 1.3).done())
+    layer.paint(solid("#5f7d9b", 0.7), Mask().line(((centre[0] - 64, centre[1]), (centre[0] + 64, centre[1])), 1.3).done())
+    for offset in (-34, 34):
+        half_width = math.sqrt(max(0.0, 64**2 - offset**2))
+        layer.paint(solid("#5f7d9b", 0.7), Mask().line(((centre[0] - half_width, centre[1] + offset), (centre[0] + half_width, centre[1] + offset)), 1.3).done())
+    # The way: dots from the house's door, over the globe, to the marker.
+    way = [
+        (150 + (590 - 150) * step / 30, 112 - 74 * math.sin(math.pi * step / 30))
+        for step in range(31)
+    ]
+    for step, (x, y) in enumerate(way):
+        layer.paint(solid(STEEL, 0.45 + 0.55 * step / 30), Mask().add(circle(x, y, 3.2)).done())
+    _pin(layer, 612, 128)
+    shadow = [(612 + 22 * math.cos(math.radians(a)), 176 + 6 * math.sin(math.radians(a))) for a in range(0, 360, 6)]
+    layer.paint(solid(MUTED, 0.5), Mask().add(shadow).done())
+    return layer.image
+
+
+def _device(layer: Layer, x: float, y: float, kind: int) -> None:
+    """A screen: a monitor, a tablet or a television, each with a small still."""
+    if kind == 0:
+        layer.rect(x - 34, y, 68, 44, 5, "#1b2733")
+        layer.paint(solid("#5f7d9b"), border_mask(x - 34, y, 68, 44, 5, 1.4))
+        _scene(layer, (x - 29, y + 5, 58, 34), 1)
+        layer.rect(x - 4, y + 44, 8, 7, 0, "#5f7d9b")
+        layer.rect(x - 16, y + 51, 32, 4, 2, "#5f7d9b")
+    elif kind == 1:
+        layer.rect(x - 24, y - 4, 48, 62, 7, "#1b2733")
+        layer.paint(solid("#5f7d9b"), border_mask(x - 24, y - 4, 48, 62, 7, 1.4))
+        _scene(layer, (x - 19, y + 1, 38, 46), 2)
+        layer.paint(solid("#5f7d9b"), Mask().add(circle(x, y + 52, 2.2)).done())
+    else:
+        layer.rect(x - 38, y, 76, 44, 4, "#1b2733")
+        layer.paint(solid("#5f7d9b"), border_mask(x - 38, y, 76, 44, 4, 1.4))
+        _scene(layer, (x - 33, y + 5, 66, 34), 3)
+        layer.rect(x - 14, y + 46, 5, 8, 0, "#5f7d9b")
+        layer.rect(x + 9, y + 46, 5, 8, 0, "#5f7d9b")
+
+
+def draw_people() -> Image.Image:
+    """People and their devices: three people in a row, each with a line down to their own
+    screen (a monitor, a tablet, a television), a little crown over the first."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.5, 0.5), 0.6, 0.22))
+    for index, x in enumerate((140, 360, 580)):
+        _person(layer, x, index)
+        layer.paint(solid(STEEL, 0.6), Mask().line(((x, 124), (x, 144)), 2.4, round_ends=True).done())
+        layer.paint(solid(STEEL), Mask().add(circle(x, 146, 4)).done())
+        _device(layer, x, 160, index)
+    # The first person is the one who decides: a small crown.
+    layer.paint(
+        solid("#e0b44a"),
+        Mask().add(((122, 42), (126, 26), (134, 36), (140, 22), (146, 36), (154, 26), (158, 42))).done(),
+    )
+    return layer.image
+
+
+def _bell(layer: Layer, x: float, y: float, colour: str) -> None:
+    """A bell: a dome that flares at the bottom, a rim and a clapper."""
+    top = [
+        (x + 17 * math.cos(math.radians(angle)), y - 4 + 17 * math.sin(math.radians(angle)))
+        for angle in range(180, 361, 6)
+    ]
+    dome = [*top, (x + 18, y + 8), (x + 25, y + 18), (x + 25, y + 21), (x - 25, y + 21), (x - 25, y + 18), (x - 18, y + 8)]
+    layer.paint(solid(colour), Mask().add(dome).done())
+    layer.paint(solid(colour), Mask().add(circle(x, y + 27, 6)).done())
+
+
+def draw_downloads() -> Image.Image:
+    """One Downloads page and the bell: a list of downloads (a poster, a line, a bar), a tick
+    on the finished one and a stop sign on the stuck one, the bell with its dot in the corner."""
+    layer = _background()
+    layer.paint(glow(STEEL, (0.4, 0.5), 0.6, 0.22))
+    layer.rect(36, 22, 560, 198, 14, WINDOW)
+    layer.paint(solid("#5f7d9b"), border_mask(36, 22, 560, 198, 14, 1.5))
+    fills = (1.0, 0.62, 0.35, 0.0)
+    for row, fill in enumerate(fills):
+        y = 34 + row * 46
+        card: Box = (52, y, 528, 40)
+        layer.rect(*card, 8, "#262c33")
+        _tinted_poster(layer, (60, y + 5, 22, 30), row, 4)
+        layer.rect(96, y + 10, 120, 7, 3.5, WHITE)
+        layer.rect(96, y + 24, 78, 5, 2.5, MUTED)
+        layer.rect(262, y + 16, 190, 8, 4, MUTED, opacity=0.3)
+        if fill:
+            layer.rect(262, y + 16, 190 * fill, 8, 4, STEEL)
+        if row == 0:
+            _tick(layer, 494, y + 20)
+        elif row == 3:
+            layer.paint(solid("#e0b44a"), Mask().add(circle(494, y + 20, 9)).done())
+            layer.paint(solid(WINDOW), Mask().line(((494, y + 15), (494, y + 21)), 2.4, round_ends=True).done())
+            layer.paint(solid(WINDOW), Mask().add(circle(494, y + 25, 1.6)).done())
+    # The bell, over the window's corner, with its dot and what it rings.
+    layer.paint(solid(SKY_TOP, 0.9), Mask().add(circle(640, 110, 56)).done())
+    layer.paint(solid("#5f7d9b"), Mask().add(circle(640, 110, 56)).take(circle(640, 110, 54.5)).done())
+    _bell(layer, 640, 104, ON_ACCENT)
+    layer.paint(glow("#e0b44a", (664 / VIEW_WIDTH, 80 / 240), 0.06, 0.5))
+    layer.paint(solid("#e0b44a"), Mask().add(circle(664, 80, 9)).done())
+    return layer.image
+
+
 def round_top_corners(image: Image.Image) -> Image.Image:
     """The top corners transparent: the card's own corners show there."""
     big = Image.new("L", (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE), 0)
@@ -1203,9 +1369,9 @@ def round_top_corners(image: Image.Image) -> Image.Image:
 
 # File name in app/assets/whats_new -> its drawing.
 PICTURES: dict[str, Callable[[], Image.Image]] = {
-    "new_menu.png": draw_new_menu,
-    "rights.png": draw_rights,
-    "journey.png": draw_journey,
+    "news.png": draw_news,
+    "away.png": draw_away,
+    "people.png": draw_people,
 }
 
 

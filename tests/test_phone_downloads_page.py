@@ -80,6 +80,11 @@ class FakeStatus:
         self.checks = 0
         self.calls: list[Any] = []
         self.problem: str | None = None
+        self.watchers: list[str] = []
+
+    def watch(self, who: str) -> int:
+        self.watchers.append(who)
+        return 15
 
     async def check(self) -> DownloadsOverview:
         self.checks += 1
@@ -385,7 +390,7 @@ class ActionTests(PageCase):
 
     async def test_actions_are_for_a_manager(self) -> None:
         for method, path in self.routes:
-            if method == "GET":  # the page and the ⬇ count are for everyone
+            if method == "GET" or path == "/v1/downloads/watching":  # the page, the ⬇ count and "I am looking" are for everyone
                 continue
             with self.subTest(path=path):
                 reply = await self.ask(method, path, query={"row": "grab:1", "key": "x"}, manager=False)

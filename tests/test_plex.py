@@ -289,6 +289,20 @@ class MatchTests(unittest.TestCase):
         )
         self.assertEqual(scan.episodes, {(1, 1, 1)})
 
+    def test_a_titles_genre_tags_are_kept_by_its_key(self) -> None:
+        show = PlexItemReply.model_validate(
+            {"ratingKey": "1", "title": "Severance", "Guid": [{"id": "tvdb://5"}],
+             "Genre": [{"tag": "Drama"}, {"tag": " Science Fiction "}, {"tag": "Drama"}, {"tag": ""}]}
+        )
+        film = PlexItemReply.model_validate(
+            {"ratingKey": "2", "title": "Heat", "Guid": [{"id": "tmdb://949"}], "Genre": [{"tag": "Crime"}]}
+        )
+        untagged = PlexItemReply.model_validate({"ratingKey": "3", "title": "Home", "Genre": []})
+        scan = match_scan(shows=[show], episodes=[], films=[film, untagged], known=[(1, 5, None)])
+        self.assertEqual(
+            scan.genres, {"1": ("Drama", "Science Fiction"), "2": ("Crime",), "3": ()}
+        )  # an untagged title is there with none: Plex answered
+
     def test_films_by_tmdb_and_imdb(self) -> None:
         scan = match_scan(shows=[], episodes=[], films=items("movies.json"), known=[])
         self.assertEqual(
@@ -922,6 +936,21 @@ class CheckTests(PlexTestCase):
         await asyncio.gather(self.plex.check(), self.plex.check(), self.plex.check())
         sections = [r for r in self.fake.requests if r.url.path == "/library/sections"]
         self.assertEqual(len(sections), 1)
+
+    async def test_every_titles_genre_tags_are_handed_on_after_a_check_and_dropped_at_disconnect(
+        self,
+    ) -> None:
+        heard: list[dict[str, tuple[str, ...]]] = []
+        unsubscribe = self.plex.subscribe_genres(lambda tags: heard.append(dict(tags)))
+        await self.plex.check()
+        [tags] = heard
+        self.assertEqual(len(tags), len(await self.db.plex.titles()))
+        self.assertTrue(tags and all(names == () for names in tags.values()))  # the fixtures have none
+        await self.plex.disconnect()
+        self.assertEqual(heard[-1], {})
+        unsubscribe()
+        await self.plex.disconnect()
+        self.assertEqual(len(heard), 2)
 
     async def test_disconnect_forgets_everything(self) -> None:
         await self.plex.check()

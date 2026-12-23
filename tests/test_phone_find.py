@@ -97,6 +97,22 @@ class FindCase(SuggestionsCase):
         await super().asyncSetUp()
         self.tmdb.search_movies = mock.AsyncMock(return_value=[])
         self.tmdb.search_tv = mock.AsyncMock(return_value=[])
+        # What TMDB knows by id alone (a title the run forgot is asked for): nothing, until a test says.
+        self.known_shows: dict[int, DiscoverShow] = {}
+        self.known_films: dict[int, Movie] = {}
+
+        def tv_by_id(id: int) -> DiscoverShow:
+            if id not in self.known_shows:
+                raise TMDBNotFound("not found")
+            return self.known_shows[id]
+
+        def movie_by_id(id: int) -> Movie:
+            if id not in self.known_films:
+                raise TMDBNotFound("not found")
+            return self.known_films[id]
+
+        self.tmdb.tv.side_effect = tv_by_id  # the mocks Discovery already holds
+        self.tmdb.movie.side_effect = movie_by_id
         self.tvmaze.get_show_with_episodes.return_value = (tvmaze_show(), list(EPISODES))
         # A watchlist that reads release dates through Discovery, as the app's does.
         self.watchlist = WatchlistService(
@@ -442,6 +458,30 @@ class FilmStateTests(FindCase):
             GrabTarget(media_type=MediaType.MOVIE, media_id=2),
         )
 
+    async def test_an_old_film_grab_gone_from_the_downloads_page_is_not_downloading(self) -> None:
+        """As the episodes' (2026-12-19): a film in the history only, long gone from the
+        Downloads page, is not on its way; on the page (even finished) or grabbed a moment ago it is."""
+        for id in (1, 2, 3):
+            await self.want(film(id), digital=OUT_LAST_YEAR)
+        self.grabs.has_grabbed.side_effect = lambda target: target.media_id in {1, 2, 3}
+        self.grabs.film_grabbed_since.side_effect = lambda movie_id, since: movie_id == 3
+        self.downloads_page(
+            (
+                DownloadRecord(
+                    media_type=MediaType.MOVIE, media_id=1, release_title="x",
+                    downloaded_at=NOW - timedelta(days=1),
+                ),
+                DownloadState.READY,
+            )
+        )
+        self.films_found(film(1), film(2), film(3))
+        self.assertEqual(
+            [item["state"] for item in await self.found()],
+            ["downloading", "on_list", "downloading"],
+        )
+        asked = self.grabs.film_grabbed_since.await_args_list[0].args
+        self.assertEqual(asked[1], NOW - timedelta(minutes=2))  # since: the last two minutes
+
     async def test_had_by_its_imdb_id(self) -> None:
         self.tmdb.movie_details.side_effect = lambda id: MovieDetails(
             id=id, digital_release=OUT_LAST_YEAR, imdb_id="tt0000004" if id == 4 else None
@@ -545,6 +585,12 @@ class EpisodeListTests(FindCase):
         reply = await self.episodes(TMDB_SEVERANCE)
         self.assertEqual(reply.status, 200, reply.body)
 
+        def counts(**some: int) -> dict[str, int]:
+            return {
+                **{key: 0 for key in ("plex", "folders", "downloading", "left", "missing", "later")},
+                **some,
+            }
+
         def new(number: int, name: str, out: bool, days: int) -> dict[str, Any]:
             day = (TODAY + timedelta(days=days)).isoformat()
             return {"number": number, "name": name, "out": out, "state": "new", "date": day,
@@ -568,6 +614,8 @@ class EpisodeListTests(FindCase):
                     {
                         "number": 1,
                         "out": True,
+                        "counts": counts(missing=2),
+                        "summary": "2 missing",
                         "episodes": [
                             new(1, "Good News About Hell", True, -400),
                             new(2, "Half Loop", True, -393),
@@ -576,15 +624,87 @@ class EpisodeListTests(FindCase):
                     {
                         "number": 2,
                         "out": True,
+                        "counts": counts(missing=1, later=1),
+                        "summary": "1 missing",
                         "episodes": [
                             new(1, "Hello, Ms. Cobel", True, -3),
                             new(2, "Goodbye, Mrs. Selvig", False, 4),
                         ],
                     },
-                    {"number": 3, "out": False, "episodes": [new(1, "Unwritten", False, 300)]},
+                    {
+                        "number": 3,
+                        "out": False,
+                        "counts": counts(later=1),
+                        "summary": "",
+                        "episodes": [new(1, "Unwritten", False, 300)],
+                    },
                 ],
             },
         )
+
+    async def folders_scanned(self, episodes: set[tuple[int, int]]) -> None:
+        """The folder library's last check found these (season, episode) of the show."""
+        from datetime import UTC
+        from datetime import datetime as moment
+
+        from app.models.plex import PlexScan
+
+        await self.settings.update(folder_library_on=True, series_folders=(SERIES_FOLDER,))
+        scan = PlexScan(episodes=frozenset((TVMAZE_SEVERANCE, s, n) for s, n in episodes))
+        await self.db.folders.replace(scan, moment.now(UTC))
+
+    async def test_what_left_the_folders_is_not_in_the_library_but_says_so(self) -> None:
+        """2026-12-20: files that vanished from the share were still counted as had for three days
+        ("moved by hand, Plex hasn't scanned yet"), so a season said "9 of 10" with only 5 to play."""
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        await self.folders_scanned({(1, 1), (1, 2), (2, 1)})
+        await self.folders_scanned({(1, 1)})  # the other two left the share
+        reply = await self.episodes(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        first, second, *_ = reply.body["seasons"]
+        self.assertEqual(
+            [(one["number"], one["state"], one.get("have")) for one in first["episodes"]],
+            [(1, "in_library", "folders"), (2, "new", "left")],
+        )
+        self.assertEqual(
+            [(one["number"], one["state"], one.get("have")) for one in second["episodes"]],
+            [(1, "new", "left"), (2, "new", None)],
+        )
+        self.assertEqual(
+            first["counts"],
+            {"plex": 0, "folders": 1, "downloading": 0, "left": 1, "missing": 0, "later": 0},
+        )
+        self.assertEqual(
+            second["counts"],
+            {"plex": 0, "folders": 0, "downloading": 0, "left": 1, "missing": 0, "later": 1},
+        )
+        self.assertEqual(first["summary"], "1 in your folders · 1 left your folders")
+
+    async def test_plex_marks_its_own_and_a_grab_on_its_way_beats_left(self) -> None:
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        await self.folders_scanned({(1, 2)})
+        await self.folders_scanned(set())  # it left the share
+        await self.plex_has(episodes=frozenset({(TVMAZE_SEVERANCE, 1, 1)}))
+        await self.db.history.add(
+            DownloadRecord(
+                media_type=MediaType.TV,
+                media_id=TVMAZE_SEVERANCE,
+                season=1,
+                episode=2,
+                release_title="x",
+                downloaded_at=NOW,
+            )
+        )
+        first = (await self.episodes(TMDB_SEVERANCE)).body["seasons"][0]
+        self.assertEqual(
+            [(one["number"], one["state"], one.get("have")) for one in first["episodes"]],
+            [(1, "in_library", "plex"), (2, "downloading", "left")],
+        )
+        self.assertEqual(
+            first["counts"],
+            {"plex": 1, "folders": 0, "downloading": 1, "left": 0, "missing": 0, "later": 0},
+        )
+        self.assertEqual(first["summary"], "1 in Plex · 1 on its way")
 
     async def test_the_shows_own_keys_while_it_is_followed(self) -> None:
         self.shows_found(tmdb_show(overview="Mark leads a team."))
@@ -662,6 +782,101 @@ class EpisodeListTests(FindCase):
                 (2, 2, "new"),  # aired after the pack was grabbed
                 (3, 1, "new"),
             ],
+        )
+
+    async def grabbed_before(self, season: int, number: int | None, ago: timedelta) -> DownloadRecord:
+        record = DownloadRecord(
+            media_type=MediaType.TV,
+            media_id=TVMAZE_SEVERANCE,
+            season=season,
+            episode=number,
+            release_title="x",
+            downloaded_at=NOW - ago,
+        )
+        await self.db.history.add(record)
+        return record
+
+    async def episode_states(self) -> list[tuple[int, int, str]]:
+        reply = await self.episodes(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        return [
+            (season["number"], one["number"], one["state"])
+            for season in reply.body["seasons"]
+            for one in season["episodes"]
+        ]
+
+    async def test_an_old_grab_gone_from_the_downloads_page_is_not_downloading(self) -> None:
+        """The owner's Tulsa King (2026-12-19): season packs grabbed yesterday, cleared from the
+        Downloads page, in no library: the history alone is no "downloading"."""
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        await self.grabbed_before(1, None, timedelta(days=1))  # a pack
+        await self.grabbed_before(2, 1, timedelta(days=1))
+        self.assertEqual(
+            await self.episode_states(),
+            [(1, 1, "new"), (1, 2, "new"), (2, 1, "new"), (2, 2, "new"), (3, 1, "new")],
+        )
+
+    async def test_what_the_downloads_page_lists_is_downloading(self) -> None:
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        pack = await self.grabbed_before(1, None, timedelta(days=1))
+        single = await self.grabbed_before(2, 1, timedelta(days=1))
+        self.downloads_page((pack, DownloadState.DOWNLOADING), (single, DownloadState.READY))
+        self.assertEqual(
+            await self.episode_states(),
+            [
+                (1, 1, "downloading"),
+                (1, 2, "downloading"),
+                (2, 1, "downloading"),  # finished in the program, on the page still
+                (2, 2, "new"),
+                (3, 1, "new"),
+            ],
+        )
+
+    async def test_a_problem_or_a_grab_the_program_never_had_says_nothing(self) -> None:
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        first = await self.grabbed_before(1, 1, timedelta(hours=3))
+        second = await self.grabbed_before(1, 2, timedelta(hours=3))
+        self.downloads_page((first, DownloadState.PROBLEM), (second, DownloadState.NOT_FOUND))
+        self.assertEqual(
+            {state for _, _, state in await self.episode_states()}, {"new"}
+        )
+
+    async def test_a_pack_named_for_several_seasons_covers_each_of_them(self) -> None:
+        """"S01-S03" recorded under season 1 (the owner's Tulsa King, 2026-12-19): the page lists
+        it, so each season it names is on its way; gone from the page, none is."""
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        record = DownloadRecord(
+            media_type=MediaType.TV,
+            media_id=TVMAZE_SEVERANCE,
+            season=1,
+            episode=None,
+            release_title="Severance S01-S02_1080p",
+            downloaded_at=NOW - timedelta(days=1),
+        )
+        await self.db.history.add(record)
+        self.assertEqual(
+            await self.episode_states(),
+            [(1, 1, "new"), (1, 2, "new"), (2, 1, "new"), (2, 2, "new"), (3, 1, "new")],
+        )
+        self.downloads_page((record, DownloadState.DOWNLOADING))
+        self.assertEqual(
+            await self.episode_states(),
+            [
+                (1, 1, "downloading"),
+                (1, 2, "downloading"),
+                (2, 1, "downloading"),  # season 2 is named too
+                (2, 2, "new"),  # it came out after the pack was grabbed
+                (3, 1, "new"),  # not named
+            ],
+        )
+
+    async def test_a_grab_of_the_last_minute_is_downloading_before_the_page_looks(self) -> None:
+        await self.db.library.save_show(tvmaze_show(), EPISODES)
+        await self.grabbed_before(1, 2, timedelta(seconds=20))
+        await self.grabbed_before(2, 1, timedelta(minutes=10))
+        self.assertEqual(
+            await self.episode_states(),
+            [(1, 1, "new"), (1, 2, "downloading"), (2, 1, "new"), (2, 2, "new"), (3, 1, "new")],
         )
 
     async def test_a_show_nobody_follows_and_the_cache_doesnt_know_is_had_from_plex(self) -> None:
@@ -1026,7 +1241,7 @@ class FoundFilmTests(FindCase):
     async def listed(self) -> list[int]:
         return [entry.movie_id for entry in await self.watchlist.by_release_of(self.person)]
 
-    async def test_a_tap_downloads_it_and_puts_it_on_the_list(self) -> None:
+    async def test_a_tap_downloads_it_and_does_not_put_it_on_the_list(self) -> None:
         await self.settings.update(auto_download_new_films=True)
         reply = await self.post("/v1/download", self.body)
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
@@ -1034,26 +1249,32 @@ class FoundFilmTests(FindCase):
             self.grabs.grab.await_args.args[1],
             GrabTarget(media_type=MediaType.MOVIE, media_id=ARRIVAL),
         )
-        self.assertEqual(await self.listed(), [ARRIVAL])
-        entry = (await self.watchlist.by_release_of(self.person))[0]
-        self.assertTrue(entry.auto_download)  # Settings' switch, as every add
-        self.assertEqual(entry.digital_release, OUT_LAST_YEAR)  # its dates read on adding
+        self.assertEqual(await self.listed(), [])  # owner's bug 2026-12-18
 
-    async def test_it_goes_on_the_list_whatever_the_tap_finds(self) -> None:
+    async def test_a_tap_that_finds_nothing_puts_nothing_on_the_list_either(self) -> None:
         self.use_sources()
         reply = await self.post("/v1/download", self.body)
         self.assertEqual(reply.body["outcome"], "nothing_found")
-        self.assertEqual(await self.listed(), [ARRIVAL])
+        self.assertEqual(await self.listed(), [])
+
+    async def test_a_film_not_out_yet_goes_on_the_list_with_its_switch_off(self) -> None:
         self.tmdb.movie_details.side_effect = lambda id: MovieDetails(
             id=id, digital_release=TODAY + timedelta(days=5)
         )
         self.discovery.clear_cache()
-        await self.watchlist.remove(ARRIVAL, profile_id=self.person)
+        await self.settings.update(auto_download_new_films=True)
         reply = await self.post("/v1/download", self.body)
         self.assertEqual(reply.body["message"], t(NOT_OUT, label="Arrival (2025)"))
+        self.grabs.grab.assert_not_awaited()
         self.assertEqual(await self.listed(), [ARRIVAL])
+        entry = (await self.watchlist.by_release_of(self.person))[0]
+        self.assertFalse(entry.auto_download)  # not Settings' switch: nothing is fetched on its own
 
-    async def test_on_the_phones_persons_list_only(self) -> None:
+    async def test_a_film_not_out_goes_on_the_phones_persons_list_only(self) -> None:
+        self.tmdb.movie_details.side_effect = lambda id: MovieDetails(
+            id=id, digital_release=TODAY + timedelta(days=5)
+        )
+        self.discovery.clear_cache()
         other = await self.profiles.add("Sam", self.profiles.current.colour)
         await self.post("/v1/download", self.body, self.phone_of(other.id))
         self.assertEqual(await self.listed(), [])
@@ -1068,12 +1289,22 @@ class FoundFilmTests(FindCase):
         self.assertTrue(entry.auto_download)
         self.assertEqual(entry.added_at, NOW)
 
+    async def test_a_downloaded_film_is_still_known_as_downloading_without_the_list(self) -> None:
+        reply = await self.post("/v1/download", self.body)
+        self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+        self.grabs.has_grabbed.return_value = True  # what the download history says now
+        [item] = await self.found()
+        self.assertEqual(item["state"], "downloading")  # not "on_list": it never was
+        again = await self.post("/v1/download", self.body)
+        self.assertEqual(again.body["outcome"], "already")
+        self.assertEqual(await self.listed(), [])
+
     async def test_looking_at_the_downloads_doesnt_put_it_on_the_list(self) -> None:
         reply = await self.post("/v1/releases", self.body)
         self.assertEqual([one["title"] for one in reply.body["releases"]], [ARRIVAL_RELEASE])
         self.assertEqual(await self.listed(), [])
 
-    async def test_a_chosen_download_puts_it_on_the_list_once_the_grab_worked(self) -> None:
+    async def test_a_chosen_download_doesnt_put_it_on_the_list_either(self) -> None:
         ref = (await self.post("/v1/releases", self.body)).body["releases"][0]["ref"]
         self.grabs.grab.side_effect = GrabError("The folder is full.")
         self.assertEqual((await self.post("/v1/grab", {"ref": ref})).status, 502)
@@ -1081,7 +1312,7 @@ class FoundFilmTests(FindCase):
         self.grabs.grab.side_effect = None
         reply = await self.post("/v1/grab", {"ref": ref})
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
-        self.assertEqual(await self.listed(), [ARRIVAL])
+        self.assertEqual(await self.listed(), [])
 
     async def test_a_film_tmdb_cant_detail_is_searched_for_anyway(self) -> None:
         self.discovery.clear_cache()
@@ -1142,12 +1373,14 @@ class FoundFilmTests(FindCase):
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)  # searched, as before
         self.assertEqual(await self.listed(), [])  # and not put back on the list
 
-    async def test_a_list_that_cant_be_written_after_a_grab_still_says_grabbed(self) -> None:
+    async def test_a_grab_never_touches_the_list(self) -> None:
         ref = (await self.post("/v1/releases", self.body)).body["releases"][0]["ref"]
-        with mock.patch.object(self.watchlist, "add", side_effect=RuntimeError("disk")):
-            with self.assertLogs("app.services.phone.downloads", "WARNING"):
-                reply = await self.post("/v1/grab", {"ref": ref})
+        with mock.patch.object(self.watchlist, "add", side_effect=RuntimeError("disk")) as add:
+            reply = await self.post("/v1/grab", {"ref": ref})
+            tap = await self.post("/v1/download", self.body)
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+        self.assertEqual(tap.body["outcome"], "grabbed", tap.body)
+        add.assert_not_called()
 
 
 class FoundSeasonTests(FindCase):
@@ -1286,6 +1519,70 @@ class MemoryTests(FindCase):
         self.assertEqual((await self.post("/v1/releases", {**found, "id": 3})).status, 200)
         self.assertEqual((await self.episodes(2)).status, 410)
         self.assertEqual((await self.episodes(3)).status, 200)
+
+
+class AfterARestartTests(FindCase):
+    """The PC restarted since the phone searched: what it asks for by TMDB id is looked up again, so the
+    person searches for nothing (owner, 2026-12-21: a title page the app already had said "search again")."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.known_shows[TMDB_SEVERANCE] = tmdb_show()
+        self.known_films[ARRIVAL] = film(ARRIVAL, "Arrival")
+        self.restart()  # nothing is remembered; TMDB still knows both
+        self.use_sources(self.good(ARRIVAL_RELEASE))
+
+    async def test_the_episode_list_opens_and_the_title_is_remembered_after(self) -> None:
+        reply = await self.episodes(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertTrue(reply.body["seasons"])
+        self.tmdb.tv.side_effect = TMDBError("down")  # a second ask is answered from memory
+        self.assertEqual((await self.episodes(TMDB_SEVERANCE)).status, 200)
+
+    async def test_a_series_can_be_followed(self) -> None:
+        reply = await self.follow_it({"id": TMDB_SEVERANCE})
+        self.assertEqual(reply.body["outcome"], "following", reply.body)
+        self.assertIn(TVMAZE_SEVERANCE, await self.library.tracked_ids(profile_id=self.person))
+
+    async def test_a_season_downloads(self) -> None:
+        self.use_sources(self.good("Severance.S02.1080p.WEB.x264-GROUP"))
+        reply = await self.post("/v1/download", {"kind": "season", "id": TMDB_SEVERANCE, "season": 2})
+        self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+
+    async def test_a_found_film_downloads_without_going_on_the_list(self) -> None:
+        reply = await self.post("/v1/download", {"kind": "movie", "id": ARRIVAL, "found": True})
+        self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+        self.assertEqual(await self.watchlist.by_release_of(self.person), ())
+
+    async def test_an_id_tmdb_doesnt_know_is_still_search_again(self) -> None:
+        for reply in (
+            await self.episodes(777),
+            await self.follow_it({"id": 777}),
+            await self.post("/v1/download", {"kind": "movie", "id": 777, "found": True}),
+        ):
+            self.assertEqual((reply.status, reply.body["error"]), (410, "no_longer_there"))
+            self.assertEqual(reply.body["message"], t(SEARCH_AGAIN))
+
+    async def test_tmdb_out_of_reach_says_so_and_is_not_search_again(self) -> None:
+        self.tmdb.tv.side_effect = TMDBError("down")
+        self.tmdb.movie.side_effect = TMDBError("down")
+        for reply in (
+            await self.episodes(TMDB_SEVERANCE),
+            await self.post("/v1/download", {"kind": "movie", "id": ARRIVAL, "found": True}),
+        ):
+            self.assertEqual((reply.status, reply.body["error"]), (502, "failed"))
+            self.assertEqual(reply.body["message"], t(COULDNT_SEARCH))
+        self.grabs.grab.assert_not_awaited()
+
+    async def test_text_is_never_searched_for(self) -> None:
+        await self.episodes(TMDB_SEVERANCE)
+        self.tmdb.search_movies.assert_not_awaited()
+        self.tmdb.search_tv.assert_not_awaited()
+
+    async def test_the_log_gets_no_id(self) -> None:
+        with self.assertLogs("app.services.phone.find", level="INFO") as logged:
+            await self.episodes(TMDB_SEVERANCE)
+        self.assertNotIn(str(TMDB_SEVERANCE), "\n".join(logged.output))
 
 
 class ClientTests(FindCase):

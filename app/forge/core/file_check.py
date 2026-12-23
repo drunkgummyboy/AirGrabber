@@ -152,6 +152,18 @@ def findings(probe: Probe, name: str, understood: Iterable[str], shown_name: str
     return found
 
 
+def foreign_audio(probe: Probe, understood: Iterable[str]) -> tuple[str | None, bool]:
+    """(the language that plays first when nobody asked for it, else None; whether English is among
+    the tracks). The same rule as `findings`' audio one, for the download journey's flag."""
+    wanted = {_base(code) for code in understood} | {"en"}
+    named = [track for track in probe.audio if track.language not in _NO_LANGUAGE]
+    if not named:
+        return None, False
+    first = next((track for track in named if track.default), named[0])
+    english = any(track.language == "en" for track in named)
+    return (None if first.language in wanted else first.language), english
+
+
 def _nearest(height: int) -> int:
     """A picture height as the usual name ("1080" for 1036)."""
     for usual in (2160, 1440, 1080, 720, 576, 480):
@@ -167,6 +179,12 @@ class FileCheck:
         # In the trailer tools' folder (or the system's ffmpeg away from Windows).
         self._ffprobe = media_tools.ffmpeg_bin(tools_dir) / media_tools.FFPROBE
         self._understood = understood
+        self._listeners: list[Callable[[Path, str | None, bool], object]] = []
+
+    def subscribe(self, listener: Callable[[Path, str | None, bool], object]) -> None:
+        """Call `listener(video, language, english)` for every video `check` could read: the language
+        its sound starts in when nobody asked for it (None: fine), and whether English is in it."""
+        self._listeners.append(listener)
 
     def available(self) -> bool:
         """ffprobe is there, and Windows doesn't block it (`media_tools.blocked`)."""
@@ -212,9 +230,25 @@ class FileCheck:
             return None
         return read_probe(output.decode("utf-8", "replace"))
 
+    async def sound(self, video: Path) -> tuple[str | None, bool] | None:
+        """How `video`'s sound starts, as `foreign_audio` says it; None when it can't be read.
+        Nobody is told (`subscribe`'s listeners are for renamed videos): this is for a download
+        that isn't in the library yet."""
+        probe = await self.probe(video)
+        if probe is None:
+            return None
+        return foreign_audio(probe, tuple(self._understood()))
+
     async def check(self, video: Path, release_name: str) -> list[str]:
         """The warnings for `video` (renamed from `release_name`); [] when it can't be read."""
         probe = await self.probe(video)
         if probe is None:
             return []
-        return findings(probe, release_name, self._understood(), video.name)
+        understood = tuple(self._understood())
+        language, english = foreign_audio(probe, understood)
+        for listener in list(self._listeners):
+            try:
+                listener(video, language, english)
+            except Exception as exc:  # noqa: BLE001 - never the check's problem
+                log.warning("A file check listener failed: %s", type(exc).__name__)
+        return findings(probe, release_name, understood, video.name)

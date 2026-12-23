@@ -49,7 +49,8 @@ import httpx
 
 from app.i18n import N_, t
 from app.health import RECORD
-from app.services.problem_report import ABOUT_FILE, LOG_FILES, about_text
+from app.services import problem_report
+from app.services.problem_report import ABOUT_FILE, LOG_FILES, Extras, about_text
 
 if TYPE_CHECKING:
     from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
@@ -110,13 +111,16 @@ def build(
     note: str = "",
     health: Mapping[str, Any] | None = None,
     from_app: Mapping[str, Any] | None = None,
+    extras: Extras | None = None,
 ) -> bytes:
     """The report as a zip in memory: about.txt, the sender's `note` (note.txt, when there is
     one: trimmed, cut at NOTE_MAX characters), the `health` numbers and the app's (`from_app`),
-    and the logs there are, each scrubbed. Blocking."""
+    and the logs there are, each scrubbed, with the player's and the desktop app's own (`extras`, problem_report.py:
+    its play facts go in about.txt). Blocking."""
+    more = problem_report.collect_extras(logs) if extras is None else extras
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(ABOUT_FILE, about_text(version, now))
+        archive.writestr(ABOUT_FILE, about_text(version, now, facts=more.facts))
         words = note.strip()[:NOTE_MAX].strip()
         if words:
             archive.writestr(NOTE_FILE, scrub(words, user))
@@ -128,6 +132,8 @@ def build(
             if source.is_file():
                 text = source.read_text(encoding="utf-8", errors="replace")
                 archive.writestr(name, scrub(text, user))
+        for name, text in more.files:
+            archive.writestr(name, scrub(text, user))
     return buffer.getvalue()
 
 

@@ -28,6 +28,12 @@ AirGrabber, so downloads start without a pop-up for each one: -NoQBittorrent ski
 program that is already there is left alone, and a failed qBittorrent install doesn't stop the
 AirGrabber install (AirGrabber offers qBittorrent again when it starts).
 
+When no 64-bit VLC is installed, it installs VLC (the free video program AirGrabber's own player
+runs on; Windows may ask for permission) the same way: -NoVLC skips that. It looks where the
+player looks (Program Files, then Program Files (x86): a libvlc.dll built for 64 bits), so a VLC
+that is only 32-bit counts as missing, and a failed VLC install is only a line. The uninstaller
+never removes VLC.
+
 Prowlarr (more torrent sites) comes with AirGrabber now: it fetches its own copy after it starts
 and runs it quietly in the background, so nothing is asked or installed here. A Prowlarr that is
 already installed is used instead. -NoProwlarr keeps AirGrabber from bringing one (-Prowlarr does
@@ -44,7 +50,8 @@ param(
     [switch]$NoLaunch,
     [switch]$Prowlarr,
     [switch]$NoProwlarr,
-    [switch]$NoQBittorrent
+    [switch]$NoQBittorrent,
+    [switch]$NoVLC
 )
 
 $Repo = 'drunkgummyboy/AirGrabber'
@@ -269,6 +276,14 @@ function Copy-StoreData([string]$Local) {
     )
     if ($found.Count -eq 0) { return $false }
     $null = New-Item -ItemType Directory -Force -Path $real
+    # A database goes over with its own -wal / -shm only: one that is left in the real folder
+    # (a start of the normal Python that never finished) is put aside, never mixed with the copy
+    # (the app does the same at its start: app/db_guard.py).
+    $stamp = Get-Date -Format 'yyyyMMdd'
+    foreach ($left in @(Get-ChildItem -LiteralPath $real -Recurse -Force -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '\.db-(wal|shm)$' })) {
+        Rename-Item -LiteralPath $left.FullName -NewName ($left.Name + '.stray-' + $stamp) -Force
+    }
     foreach ($item in @(Get-ChildItem -LiteralPath $found[0] -Force)) {
         Copy-Item -LiteralPath $item.FullName -Destination (Join-Path $real $item.Name) -Recurse -Force
     }
@@ -775,6 +790,91 @@ function Install-QBittorrentIfNeeded([string]$Python) {
     }
 }
 
+function Test-X64Library([string]$Path) {
+    # $true when the file is a PE file built for x64: the machine field of its header, read from
+    # the first 4096 bytes like app/vlc_lookup.py pe_machine does.
+    $head = New-Object byte[] 4096
+    $stream = [IO.File]::OpenRead($Path)
+    try { $count = $stream.Read($head, 0, $head.Length) } finally { $stream.Dispose() }
+    if ($count -lt 64 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) { return $false }
+    $offset = [BitConverter]::ToInt32($head, 0x3C)
+    if ($offset -lt 0 -or $offset + 6 -gt $count) { return $false }
+    if ($head[$offset] -ne 0x50 -or $head[$offset + 1] -ne 0x45 -or $head[$offset + 2] -ne 0 -or $head[$offset + 3] -ne 0) {
+        return $false
+    }
+    return ([BitConverter]::ToUInt16($head, $offset + 4) -eq 0x8664)
+}
+
+function Find-Vlc([string[]]$Roots) {
+    # The folder of a VLC the player can use, or $null: <Program Files>\VideoLAN\VLC holding a
+    # libvlc.dll built for 64 bits and VLC 3's libvlccore.dll beside it (app/vlc_lookup.py's
+    # VLC_PLACES and _look, which the player runs; a VLC only on the PATH doesn't count, a 32-bit
+    # one doesn't either). A 32-bit PowerShell sees Program Files as the x86 folder, so
+    # ProgramW6432 (the real one) is asked too.
+    if (-not $Roots) { $Roots = @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)}) }
+    $seen = @()
+    foreach ($root in $Roots) {
+        if (-not $root) { continue }
+        $folder = Join-Path $root 'VideoLAN\VLC'
+        if ($seen -contains $folder.ToLowerInvariant()) { continue }
+        $seen += $folder.ToLowerInvariant()
+        $library = Join-Path $folder 'libvlc.dll'
+        $core = Join-Path $folder 'libvlccore.dll'
+        try {
+            if ((Test-Path -LiteralPath $library -PathType Leaf) -and (Test-Path -LiteralPath $core -PathType Leaf) -and
+                (Test-X64Library $library)) {
+                return $folder
+            }
+        } catch {
+            # A file that doesn't read counts as not there, as in the player.
+        }
+    }
+    return $null
+}
+
+function Get-VlcPlan([bool]$HasVlc, [bool]$Declined) {
+    # What to do about VLC: 'skip' (-NoVLC), 'present' (a 64-bit VLC is there) or 'install'.
+    if ($Declined) { return 'skip' }
+    if ($HasVlc) { return 'present' }
+    return 'install'
+}
+
+function Install-VlcIfNeeded {
+    # VLC, the free video program AirGrabber's own player (Beam) runs on, when no 64-bit one is
+    # installed: with winget like qBittorrent, the user's consent flags passed on, one Windows
+    # permission prompt. Never fails the AirGrabber install: it only says so, and the player says
+    # it needs VLC when asked to play. The uninstaller never touches VLC.
+    $ErrorActionPreference = 'Continue'  # see Test-Python
+    $folder = $null
+    try { $folder = Find-Vlc } catch { $folder = $null }
+    $plan = Get-VlcPlan ([bool]$folder) $NoVLC.IsPresent
+    if ($plan -eq 'skip') { return }
+    if ($plan -eq 'present') {
+        Write-Host '    A 64-bit VLC is already installed; the player uses it.'
+        return
+    }
+
+    Write-Step 'Installing VLC, the free video program the player runs on (Windows may ask for permission)'
+    $winget = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($winget) {
+        try {
+            & $winget.Source install --id VideoLAN.VLC --exact --source winget --architecture x64 --silent `
+                --accept-package-agreements --accept-source-agreements | Out-Host
+        } catch {
+            Write-Verbose ('VLC: winget failed: ' + $_.Exception.Message)
+        }
+    }
+    # What counts is what the player finds, not winget's exit code (a 32-bit VLC that was there
+    # makes winget do nothing, and it is still missing).
+    $installed = $false
+    try { $installed = [bool](Find-Vlc) } catch { $installed = $false }
+    if ($installed) {
+        Write-Host '    VLC is installed.'
+    } else {
+        Write-Host "VLC couldn't be installed automatically. Install it from videolan.org (64-bit) and the player works." -ForegroundColor Yellow
+    }
+}
+
 function Enable-ForgeMenu([string]$Python) {
     # D8: a new install gets MediaForge's Explorer right-click menu for files and folders, turned
     # on by AirGrabber itself (main.py --forge-menu on, app/forge/context_menu.py: exit code 0 =
@@ -878,7 +978,7 @@ function Install-AirGrabber {
     $ProgressPreference = 'SilentlyContinue'  # Invoke-WebRequest crawls with a progress bar in 5.1
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-    # winget installs Python and qBittorrent below; each has a fallback without it.
+    # winget installs Python, qBittorrent and VLC below; each has a fallback without it.
     $null = Initialize-Winget
 
     Write-Step 'Checking for Python'
@@ -899,6 +999,7 @@ function Install-AirGrabber {
     Install-Requirements $python (Join-Path $InstallDir 'requirements.txt')
 
     Install-QBittorrentIfNeeded $python
+    Install-VlcIfNeeded
     Set-ProwlarrChoice $python
     Install-VideoTools $python
     Install-DesktopApp $python

@@ -17,6 +17,7 @@ from app.indexers.base import BaseIndexer
 from app.models import (
     CalendarEntry,
     DownloadRecord,
+    DownloadsOverview,
     DownloadState,
     Episode,
     GivenUp,
@@ -53,9 +54,12 @@ LINK = "https://prowlarr.example/download?apikey=SECRET-KEY"
 
 
 class DownloadsCase(PhoneCase):
+    replacer: Any = None  # a DownloadReplacer, for the tests of "Choose another…" replacing a download
+
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()
         self.grabs.grab = mock.AsyncMock(return_value=SENT)
+        self.grabs.grabbed_since = mock.AsyncMock(return_value=False)  # nothing made just now
         self.suggestions: Any = mock.Mock(spec=Suggestions)  # nothing was suggested
         self.suggestions.film = mock.AsyncMock(return_value=None)
         self.suggestions.season_one = mock.AsyncMock(return_value=None)
@@ -63,7 +67,11 @@ class DownloadsCase(PhoneCase):
         self.find.film = mock.AsyncMock(return_value=None)
         self.find.series = mock.AsyncMock(return_value=search_again())
         self.use_sources(self.good())
+        self.addAsyncCleanup(self.stop_searches)
         await self.follow(episode(1, TODAY))
+
+    async def stop_searches(self) -> None:
+        await self.service.aclose()
 
     @staticmethod
     def good(title: str = GOOD, **fields: Any) -> TorrentRelease:
@@ -73,9 +81,16 @@ class DownloadsCase(PhoneCase):
     def use_sources(self, *results: TorrentRelease) -> None:
         self.use_indexers(fake("one", result=results))
 
-    def use_indexers(self, *indexers: BaseIndexer, timeout: float = SEARCH_TIMEOUT) -> None:
+    def use_indexers(
+        self,
+        *indexers: BaseIndexer,
+        timeout: float = SEARCH_TIMEOUT,
+        early_grace: float = 0.05,
+        more_wait: float = 0.2,
+    ) -> None:
         self.search = TorrentSearchService(indexers, self.settings)
         self.quick = QuickDownloadService(self.search, self.grabs, self.settings)
+        self.quick.attach_page(cast(Any, self.status))  # as Services does
         self.service = PhoneDownloads(
             self.library,
             self.watchlist,
@@ -87,7 +102,10 @@ class DownloadsCase(PhoneCase):
             self.films,
             self.suggestions,
             find=self.find,
+            replacer=self.replacer,
             timeout=timeout,
+            early_grace=early_grace,
+            more_wait=more_wait,
             clock=lambda: self.seconds,
             now=lambda: NOW,  # the fixtures' day: what is out is never today's real date's call
         )
@@ -135,12 +153,21 @@ class TapTests(DownloadsCase):
         await self.db.history.add(grab)
         self.downloads_page((grab, DownloadState.DOWNLOADING), title="Dune (2021)")
 
+    async def test_a_tap_goes_ahead_when_the_old_grab_left_the_page(self) -> None:
+        """Tulsa King S01 (2026-12-19): the history still has an old grab, the Downloads page no
+        longer lists it and it isn't new: the page says missing, so the tap downloads it."""
+        self.grabs.has_grabbed.return_value = True
+        self.status.latest = DownloadsOverview()
+        reply = await self.post("/v1/download", EPISODE_BODY)
+        self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
+        self.grabs.grab.assert_awaited_once()
+
     async def test_a_tap_on_a_film_just_grabbed_says_already_not_gone(self) -> None:
         await self.grabbed_film()
         reply = await self.post("/v1/download", MOVIE_BODY)
         self.assertEqual(reply.status, 200, reply.body)
         self.assertEqual(reply.body["outcome"], "already")
-        self.assertEqual(reply.body["message"], "Dune (2021) was already downloaded")
+        self.assertEqual(reply.body["message"], "Dune (2021) is already on the Downloads page")
         self.grabs.grab.assert_not_awaited()
 
     async def test_a_tap_before_the_downloads_page_has_it_says_already_too(self) -> None:
@@ -154,7 +181,7 @@ class TapTests(DownloadsCase):
         self.grabs.has_grabbed.return_value = True
         self.downloads_page((grab, DownloadState.READY), title="Dune (2021)")
         reply = await self.post("/v1/download", MOVIE_BODY)
-        self.assertEqual(reply.body["message"], "Dune (2021) was already downloaded")
+        self.assertEqual(reply.body["message"], "Dune (2021) is already on the Downloads page")
 
     async def test_again_works_on_a_film_just_grabbed(self) -> None:
         self.use_sources(self.good("Dune.2021.1080p.WEB.x264-GROUP"))
@@ -316,8 +343,8 @@ class GivenUpTests(DownloadsCase):
         self.listing = listing
         self.use_sources(self.good("Gold.Rush.S17E01.1080p.WEB.x264-GROUP", h=1))
 
-    def use_indexers(self, *indexers: BaseIndexer, timeout: float = SEARCH_TIMEOUT) -> None:
-        super().use_indexers(*indexers, timeout=timeout)
+    def use_indexers(self, *indexers: BaseIndexer, **options: Any) -> None:
+        super().use_indexers(*indexers, **options)
         if hasattr(self, "listing"):
             self.service._given_up = self.listing
 
@@ -502,6 +529,96 @@ class ChoosingTests(DownloadsCase):
         )
         items = await self.choose()
         self.assertEqual([item["title"] for item in items], [GOOD])
+
+    async def test_an_early_answer_does_not_wait_for_a_slow_source(self) -> None:
+        # LimeTorrents answers a search ~20 s after the others: the list must not wait for it.
+        gate = asyncio.Event()
+        slow_hit = self.good("Severance.S02E01.1080p.BluRay.x264-SLOW", h=2)
+        self.use_indexers(
+            fake("quick", result=[self.good(h=1)]),
+            fake("slow", result=[slow_hit], gate=gate),
+        )
+        reply = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        self.assertEqual([item["title"] for item in reply.body["releases"]], [GOOD])
+        self.assertIs(reply.body["searching"], True)
+        search_id = reply.body["search_id"]
+        self.assertIsInstance(search_id, str)
+        states = {site["name"]: site["state"] for site in reply.body["sites"]}
+        self.assertEqual(states, {"quick": "found", "slow": "searching"})
+        # The rest is asked for with the id: the same search, not a new one.
+        gate.set()
+        more = await self.post("/v1/releases", {**EPISODE_BODY, "search_id": search_id})
+        self.assertIs(more.body["searching"], False)
+        self.assertNotIn("search_id", more.body)
+        self.assertEqual({item["title"] for item in more.body["releases"]}, {GOOD, slow_hit.title})
+        self.assertEqual({site["state"] for site in more.body["sites"]}, {"found"})
+        self.assertEqual(len(self.search._indexers[0].requests), 1)
+        self.assertEqual(self.service._running, {})  # nothing is kept for a finished search
+
+    async def test_a_ref_from_the_early_answer_still_grabs(self) -> None:
+        gate = asyncio.Event()
+        self.use_indexers(
+            fake("quick", result=[self.good(h=1)]), fake("slow", gate=gate)
+        )
+        reply = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        grab = await self.post("/v1/grab", {"ref": reply.body["releases"][0]["ref"]})
+        self.assertEqual(grab.body["outcome"], "grabbed")
+
+    async def test_an_early_search_that_finishes_in_time_is_a_whole_answer(self) -> None:
+        reply = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        self.assertIs(reply.body["searching"], False)
+        self.assertNotIn("search_id", reply.body)
+        self.assertEqual(len(reply.body["releases"]), 1)
+
+    async def test_without_early_the_answer_is_the_old_one(self) -> None:
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        self.assertNotIn("searching", reply.body)
+        self.assertNotIn("search_id", reply.body)
+
+    async def test_early_waits_on_while_nothing_has_been_found(self) -> None:
+        # An empty list "still searching" says nothing: it waits as the old answer does.
+        self.use_indexers(
+            fake("quick"), fake("slow", gate=asyncio.Event()), timeout=0.1, early_grace=0.01
+        )
+        reply = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        self.assertEqual(reply.body["releases"], [])
+        self.assertIs(reply.body["searching"], False)
+        self.assertIn("No downloads found", reply.body["message"])
+
+    async def test_asking_for_the_rest_waits_a_while_and_then_says_it_is_still_going(self) -> None:
+        self.use_indexers(
+            fake("quick", result=[self.good(h=1)]), fake("slow", gate=asyncio.Event())
+        )
+        first = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        again = await self.post(
+            "/v1/releases", {**EPISODE_BODY, "search_id": first.body["search_id"]}
+        )
+        self.assertIs(again.body["searching"], True)
+        self.assertEqual(again.body["search_id"], first.body["search_id"])
+        self.assertEqual(len(again.body["releases"]), 1)
+
+    async def test_a_search_id_is_good_for_its_phone_and_its_title_only(self) -> None:
+        self.use_indexers(
+            fake("quick", result=[self.good(h=1)]), fake("slow", gate=asyncio.Event())
+        )
+        first = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        mine = first.body["search_id"]
+        other_phone = PairedPhone(
+            id="dev2", name="Other", token_hash="h", profile_id=self.phone.profile_id,
+            paired_at=NOW,
+        )
+        elsewhere = await self.post(
+            "/v1/releases", {**EPISODE_BODY, "search_id": mine}, phone=other_phone
+        )
+        self.assertNotEqual(elsewhere.body["search_id"], mine)  # a search of its own
+        reply = await self.post("/v1/releases", {**EPISODE_BODY, "search_id": "nope"})
+        self.assertEqual(reply.status, 200)
+        self.assertNotEqual(reply.body.get("search_id"), mine)
+
+    async def test_early_and_search_id_must_be_what_they_say(self) -> None:
+        for body in ({"early": "yes"}, {"search_id": 7}, {"early": 1}):
+            reply = await self.post("/v1/releases", {**EPISODE_BODY, **body})
+            self.assertEqual(reply.status, 400, body)
 
     async def test_what_isnt_out_yet_has_nothing_to_choose(self) -> None:
         await self.follow(episode(1, TODAY), episode(2, date(2099, 1, 1), number=2))

@@ -7,6 +7,7 @@ host's imports and the install's file list. No server, player or VLC is ever rea
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest import IsolatedAsyncioTestCase, TestCase, mock
 
@@ -26,6 +28,7 @@ from app.media_protocol import (
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Notice,
     OpenFile,
@@ -38,6 +41,7 @@ from app.media_protocol import (
     WantPrevious,
 )
 from app.player_host import __main__ as entry
+from app.player_host import host as host_module
 from app.player_host.client import (
     EpisodeItem,
     PlayServer,
@@ -45,6 +49,8 @@ from app.player_host.client import (
     fingerprint_of,
     pinned_context,
 )
+from app.player_host import running
+from app.player_host.fallback import Opened
 from app.player_host.control import CloseLine, PlayLine, TokenLine, read_control
 from app.player_host.host import (
     APP_ROOT,
@@ -136,11 +142,19 @@ class FakeServer:
         self.settings: list[tuple[str, dict[str, Any]]] = []
         self.settings_error: tuple[int, str] | None = None
         self.asked: list[str] = []
+        self.looks: dict[str, Any] | None = None  # GET /v1/looks' answer; none: a server without it
+        self.looks_delay = 0.0
         self.headers: list[httpx.Headers] = []
         self.paths: list[str] = []
         self.delay = 0.02
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/looks":  # a plain setting: no Plex or share to wait for
+            await asyncio.sleep(self.looks_delay)
+            self.paths.append("/v1/looks")
+            if self.looks is None:
+                return httpx.Response(404, json={"error": "not_found"})
+            return httpx.Response(200, json=self.looks)
         if request.method == "GET":
             await asyncio.sleep(self.delay)  # the window's start goes first, as a real one does
         self.headers.append(request.headers)
@@ -202,6 +216,8 @@ class HostCase(IsolatedAsyncioTestCase):
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.places = LocalPlaces(self.data / "played-files.json")
         self.names: dict[str, list[str]] = {}
+        self.opened: list[str] = []  # what the fallback opened in another player (never a real one)
+        self.opener_error: OSError | None = None
         self.host = StandaloneHost(
             self.server,
             FOLDER,
@@ -213,6 +229,7 @@ class HostCase(IsolatedAsyncioTestCase):
             is_file=lambda path: path in self.files,
             places=self.places,
             names_in=lambda folder: self.names.get(folder, []),
+            opener=self.open_elsewhere,
         )
         self.logs = self.enterContext(self.assertLogs("app.player_host", logging.DEBUG))
         logging.getLogger("app.player_host").info("start")
@@ -224,6 +241,12 @@ class HostCase(IsolatedAsyncioTestCase):
         for line in self.logs.output:
             for private in PRIVATE:
                 self.assertNotIn(private, line)
+
+    def open_elsewhere(self, path: str) -> Opened:
+        if self.opener_error is not None:
+            raise self.opener_error
+        self.opened.append(path)
+        return "windows"
 
     async def play(self, key: str, **options: Any) -> FakeProcess:
         self.host.play(key, **options)
@@ -294,7 +317,7 @@ class PlayTests(HostCase):
         process = await self.play("77")
         self.assertEqual(process.plays(), [])
         self.assertTrue(process.stdin.closed)
-        self.assertEqual(self.events, [("problem", {"text": "That video isn't there any more."})])
+        self.assertEqual(self.events, [("problem", {"text": "That video isn't there any more.", "why": "no_longer_there"})])
         self.assertTrue(self.host.idle.is_set())
 
     async def test_plex_away_while_asking(self) -> None:
@@ -318,7 +341,70 @@ class PlayTests(HostCase):
         self.host._ready_timeout = 0.01
         process = await self.play("42")
         self.assertTrue(process.killed)
+        self.assertEqual(self.events[-1][0], "playing")  # the video opened in another player instead
+        self.assertEqual(self.opened, [SHARE.format(2)])
+        self.assertEqual(self.events[-2][0], "problem")
+        self.assertEqual(self.events[-2][1]["why"], "opened_windows")
+        self.assertEqual(self.events[-2][1]["text"], "Beam couldn't be started, so this opens in your video player.")
+        self.assertTrue(any("opened in windows instead" in line for line in self.logs.output))
+
+    async def test_a_player_that_doesnt_come_up_and_a_file_that_cant_open_elsewhere(self) -> None:
+        self.starter.ready = False
+        self.host._ready_timeout = 0.01
+        self.opener_error = OSError("no")
+        await self.play("42")
         self.assertEqual(self.events[-1][0], "problem")
+        self.assertEqual(self.events[-1][1]["why"], "not_started")
+        self.assertEqual(self.events[-1][1]["text"], "Beam couldn't be started.")
+
+    async def test_a_player_that_doesnt_come_up_and_only_a_link_to_play(self) -> None:
+        self.starter.ready = False
+        self.host._ready_timeout = 0.01
+        self.files.clear()  # the path isn't there from this PC: only the link, which is never opened elsewhere
+        await self.play("42")
+        self.assertEqual(self.opened, [])
+        self.assertEqual(self.events[-1][1]["why"], "not_started")
+
+    async def test_play_in_vlc_opens_it_in_vlc_and_starts_no_window(self) -> None:
+        opened: list[str] = []
+        self.host._vlc_opener = opened.append
+        self.host.play("42", play_in="vlc")
+        await self.host.settled()
+        self.assertEqual(opened, [SHARE.format(2)])
+        self.assertEqual(self.starter.processes, [])
+        self.assertEqual(self.events, [("status", {"text": "Opened in VLC.", "why": "opened_vlc"})])
+
+    async def test_play_in_vlc_without_vlc_plays_in_beam_and_says_so(self) -> None:
+        def missing(_path: str) -> None:
+            raise OSError("no vlc")
+
+        self.host._vlc_opener = missing
+        process = await self.play("42", play_in="vlc")
+        self.assertEqual([play.file for play in process.plays()], [SHARE.format(2)])
+        self.assertEqual(self.events[0][0], "problem")
+        self.assertEqual(self.events[0][1]["why"], "play_in_vlc_missing")
+        self.assertEqual(self.events[0][1]["text"], "VLC isn't installed, so this plays in Beam.")
+
+    async def test_play_in_vlc_with_only_a_link_plays_in_beam(self) -> None:
+        self.files.clear()
+        opened: list[str] = []
+        self.host._vlc_opener = opened.append
+        process = await self.play("42", play_in="vlc")
+        self.assertEqual(opened, [])
+        self.assertEqual([play.file for play in process.plays()], [LINK])
+        self.assertEqual(self.events[0][1]["why"], "play_in_vlc_link")
+
+    async def test_play_in_beam_is_as_before(self) -> None:
+        opened: list[str] = []
+        self.host._vlc_opener = opened.append
+        await self.play("42", play_in="")
+        self.assertEqual(opened, [])
+        self.assertEqual(len(self.starter.processes), 1)
+
+    async def test_problems_carry_their_kind(self) -> None:
+        self.fake.answers["42"] = (504, "folder_timeout")
+        await self.play("42")
+        self.assertEqual(self.events[-1][1]["why"], "folder_timeout")
 
     async def test_the_token_only_in_the_header(self) -> None:
         await self.play("42")
@@ -540,6 +626,46 @@ class FileTests(HostCase):
         self.assertEqual(process.plays()[1].file, FILE_2)
         process.say(FindSubtitles(language="nl"))
         await until(lambda: process.sent()[-1] == Notice(text="Finding subtitles isn't available in this version."))
+
+    async def test_beam_is_told_the_apps_accent_colour_by_name(self) -> None:
+        self.fake.looks = {"looks": {"accent": "ocean", "theme_mode": "dark"}, "choices": {}}
+        await self.play("42")
+        command = self.starter.commands[0]
+        self.assertEqual(command[command.index("--accent-name") + 1], "ocean")
+        self.assertEqual(command[-2:], ["--engine", FOLDER])
+        self.assertEqual([path for path in self.fake.paths if "looks" in path], ["/v1/looks"])
+
+    async def test_beam_keeps_its_own_colours_when_the_server_cant_say(self) -> None:
+        await self.play("42")  # no /v1/looks on this server
+        self.assertNotIn("--accent-name", self.starter.commands[0])
+
+    async def test_beam_does_not_wait_long_for_the_accent(self) -> None:
+        self.fake.looks = {"looks": {"accent": "ocean"}}
+        self.fake.looks_delay = 0.5
+        with mock.patch.object(host_module, "ACCENT_TIMEOUT_S", 0.05):
+            await self.play("42")
+        self.assertNotIn("--accent-name", self.starter.commands[0])
+
+    async def test_a_subtitle_file_dropped_is_loaded_not_refused(self) -> None:
+        process = await self.play("42")
+        sub = FILES + r"\Dune.en.srt"
+        with self.assertLogs("app.player_host.host", "INFO") as logs:
+            process.say(OpenFile(file=sub))
+            await until(lambda: Notice(text="Subtitles added from the file.") in process.sent())
+        self.assertIn(LoadSubtitle(path=sub), process.sent())
+        self.assertEqual(len(process.plays()), 1)
+        self.assertFalse([line for line in logs.output if "Dune" in line or ".srt" in line])
+
+    async def test_what_the_player_says_happened_is_logged_by_kind_and_count(self) -> None:
+        process = await self.play("42")
+        with self.assertLogs("app.player_host.host", "INFO") as logs:
+            process.say(Happened(kind="engine_restarted"))
+            process.say(Happened(kind=FILES + r"\Dune.mkv"))  # not a kind
+            await until(lambda: len([line for line in logs.output if "so far" in line]) == 2)
+        text = "\n".join(logs.output)
+        self.assertIn("started afresh", text)
+        self.assertIn("something else (1 so far)", text)
+        self.assertNotIn("Dune", text)
 
     async def test_a_file_takes_the_servers_last_always_pick(self) -> None:
         process = await self.play("3001")  # always_subtitles "off"
@@ -824,6 +950,12 @@ class ControlTests(TestCase):
         self.assertEqual(
             read_control('{"type": "play", "key": "42", "ask_resume": false}'), PlayLine("42", False)
         )
+        self.assertEqual(
+            read_control('{"type": "play", "key": "plex:5", "ask_resume": true, "play_in": "vlc"}'),
+            PlayLine("plex:5", True, "vlc"),
+        )
+        for other in ('"airgrabber"', '"x"', "5", "null"):  # anything but vlc: Beam, as before
+            self.assertEqual(read_control('{"type": "play", "key": "42", "play_in": ' + other + "}"), PlayLine("42", True))
         self.assertEqual(read_control('{"type": "close"}'), CloseLine())
         for bad in ("", "[]", "{", '{"type": "play"}', '{"type": "token", "token": ""}', '{"type": "x"}'):
             self.assertIsNone(read_control(bad), bad)
@@ -835,7 +967,13 @@ class RunTests(IsolatedAsyncioTestCase):
         logging.getLogger("app.player_host").info("start")
 
     async def run_with(
-        self, lines: list[str | None], *, engine: Engine | None = Engine(FOLDER), pin_problem: str = ""
+        self,
+        lines: list[str | None],
+        *,
+        engine: Engine | None = Engine(FOLDER),
+        pin_problem: str = "",
+        why: str | None = "no_vlc",
+        plain: dict[str, Any] | None = None,
     ) -> tuple[int, list[tuple[str, dict[str, Any]]], FakeServer, FakeStarter]:
         fake, starter = FakeServer(), FakeStarter()
         events: list[tuple[str, dict[str, Any]]] = []
@@ -856,7 +994,7 @@ class RunTests(IsolatedAsyncioTestCase):
         assert options is not None
         def emit(kind: str, **fields: Any) -> None:
             events.append((kind, fields))
-            if kind == "playing":
+            if kind == "playing" or (engine is None and kind == "problem" and "why" in fields and fields["why"] != "opened"):
                 queue.put_nowait(None)  # then stdin ends
 
         code = await entry.run(
@@ -864,9 +1002,11 @@ class RunTests(IsolatedAsyncioTestCase):
             queue,
             emit,
             find=lambda: engine,
+            why_not=lambda: why,
             make_server=make_server,
             pin=pin,
             host_options={"starter": starter, "look": lambda: [], "is_file": lambda _path: True},
+            plain_options=plain,
         )
         return code, events, fake, starter
 
@@ -933,11 +1073,91 @@ class RunTests(IsolatedAsyncioTestCase):
         self.assertEqual([kind for kind, _ in events], ["problem", "closed"])
         self.assertEqual(fake.headers, [])  # the token never went out
 
-    async def test_no_vlc(self) -> None:
+    async def test_no_vlc_still_opens_the_video(self) -> None:
         token = json.dumps({"type": "token", "token": TOKEN})
-        code, events, _fake, _starter = await self.run_with([token], engine=None)
-        self.assertEqual(code, entry.EXIT_NOT_READY)
-        self.assertIn("VLC", events[0][1]["text"])
+        opened: list[str] = []
+
+        def opener(path: str) -> str:
+            opened.append(path)
+            return "vlc"
+
+        code, events, fake, starter = await self.run_with(
+            [token, '{"type": "play", "key": "42"}'],
+            engine=None,
+            why="no_binding",
+            plain={"opener": opener, "is_file": lambda _path: True},
+        )
+        self.assertEqual((code, fake.asked, starter.processes), (entry.EXIT_DONE, ["42"], []))
+        self.assertEqual(opened, [SHARE.format(2)])
+        self.assertEqual([kind for kind, _ in events], ["ready", "problem", "playing", "closed"])
+        problem = events[1][1]
+        self.assertEqual(problem["why"], "no_engine_no_binding")
+        self.assertEqual(problem["text"], "Beam needs VLC installed (64-bit), so this opens in VLC.")
+
+    async def test_no_vlc_and_a_video_that_isnt_on_this_pc(self) -> None:
+        token = json.dumps({"type": "token", "token": TOKEN})
+        opened: list[str] = []
+
+        def record(path: str) -> str:
+            opened.append(path)
+            return "vlc"
+
+        code, events, _fake, _starter = await self.run_with(
+            [token, '{"type": "play", "key": "42"}'],
+            engine=None,
+            plain={"opener": record, "is_file": lambda _path: False},
+        )
+        self.assertEqual((code, opened), (entry.EXIT_DONE, []))
+        self.assertEqual([kind for kind, _ in events], ["ready", "problem", "closed"])
+        self.assertEqual(events[1][1]["why"], "no_engine_no_vlc")
+        self.assertIn("isn't on this PC", events[1][1]["text"])
+
+    async def test_no_vlc_and_nothing_to_open_it_with(self) -> None:
+        token = json.dumps({"type": "token", "token": TOKEN})
+
+        def opener(_path: str) -> str:
+            raise OSError("none")
+
+        _code, events, _fake, _starter = await self.run_with(
+            [token, '{"type": "play", "key": "42"}'],
+            engine=None,
+            plain={"opener": opener, "is_file": lambda _path: True},
+        )
+        self.assertEqual([kind for kind, _ in events], ["ready", "problem", "closed"])
+        self.assertEqual(events[1][1]["text"], "Beam needs VLC installed (64-bit).")
+
+    async def test_no_vlc_and_the_server_says_no(self) -> None:
+        token = json.dumps({"type": "token", "token": TOKEN})
+        _code, events, fake, _starter = await self.run_with(
+            [token, '{"type": "play", "key": "99"}'], engine=None, plain={"opener": lambda path: "vlc"}
+        )
+        self.assertEqual(fake.asked, ["99"])
+        self.assertEqual(events[1][0], "problem")
+        self.assertEqual(events[1][1]["why"], "no_longer_there")
+
+
+class CrashTests(TestCase):
+    def test_an_error_nobody_expected_is_logged_and_said(self) -> None:
+        said: list[tuple[str, dict[str, Any]]] = []
+        boom = RuntimeError("C:/Users/Someone/secret.mkv")
+        options = entry.parse(["--server", BASE, "--fingerprint", "ab"])
+        with (
+            mock.patch.object(entry, "data_folder", return_value=Path(tempfile.gettempdir())),
+            mock.patch.object(entry, "start_logging"),
+            mock.patch.object(running, "hold"),
+            mock.patch.object(entry, "output", return_value=lambda kind, **fields: said.append((kind, fields))),
+            mock.patch.object(entry, "run", side_effect=boom),
+            mock.patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b""))),
+            self.assertLogs("app.player_host", logging.ERROR) as logs,
+        ):
+            assert options is not None
+            code = entry.main(["--server", BASE, "--fingerprint", "ab"])
+        self.assertEqual(code, entry.EXIT_CRASHED)
+        self.assertEqual([kind for kind, _ in said], ["problem", "closed"])
+        self.assertEqual(said[0][1]["why"], "crashed")
+        self.assertEqual(said[0][1]["text"], "Beam couldn't be started.")
+        self.assertIn("RuntimeError", logs.output[0])
+        self.assertNotIn("secret", logs.output[0])  # its message may hold a path: only its kind and place
 
 
 class LinkTests(TestCase):

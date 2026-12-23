@@ -261,6 +261,21 @@ class LibraryRunsTest(unittest.TestCase):
         [run] = library_runs([release], SETTINGS, DEFAULT_PRESETS, never)
         assert [lo.folder for lo in run.plan.leftovers] == [release.path.parent]
 
+    def test_a_sites_name_in_front_does_not_make_it_a_category_folder(self) -> None:
+        for folder in (
+            "www.UIndex.org    -    Dune.2021.2160p.WEB-DL",
+            "www.Torrenting.com - Dune 2021 1080p",
+        ):
+            release = movie()
+            release.path = DOWNLOADS / folder / "Dune.2021.mkv"
+            [run] = library_runs([release], SETTINGS, DEFAULT_PRESETS, never)
+            assert [lo.folder for lo in run.plan.leftovers] == [release.path.parent], folder
+        # A site's name alone is still not the download's own folder.
+        loose = movie()
+        loose.path = DOWNLOADS / "www.UIndex.org" / "Dune.2021.mkv"
+        [run] = library_runs([loose], SETTINGS, DEFAULT_PRESETS, never)
+        assert run.plan.leftovers == ()
+
     def test_a_file_outside_its_watched_folder_waits(self) -> None:
         stray = movie()
         stray.watched = Path(r"C:\elsewhere")  # not where the file is any more

@@ -8,6 +8,10 @@ from collections.abc import Callable
 from unittest import mock
 
 from app.models import (
+    DownloadEntry,
+    DownloadRecord,
+    DownloadsOverview,
+    DownloadState,
     GrabOutcome,
     GrabResult,
     GrabTarget,
@@ -53,6 +57,37 @@ SEASON = SearchRequest(
 PACK = GrabTarget(media_type=MediaType.TV, media_id=44933, season=2)
 SAVED = GrabResult(outcome=GrabOutcome.SAVED, path="C:/watch/x.torrent", message="Saved x.torrent")
 LINK = "https://prowlarr.example/download?apikey=SECRET"
+
+
+class PageStatus:
+    """What QuickDownloadService reads of DownloadStatusService: its latest overview."""
+
+    def __init__(self, latest: DownloadsOverview | None) -> None:
+        self.latest = latest
+
+
+def page_entry(
+    media_type: MediaType,
+    media_id: int,
+    season: int | None,
+    episode: int | None,
+    state: DownloadState,
+    *,
+    title: str = "Severance",
+) -> DownloadEntry:
+    """A grab on the Downloads page in `state` (its record: the history's)."""
+    return DownloadEntry(
+        record=DownloadRecord(
+            id=1,
+            media_type=media_type,
+            media_id=media_id,
+            season=season,
+            episode=episode,
+            release_title=title,
+        ),
+        title=title,
+        state=state,
+    )
 
 
 def downloads(result: GrabResult = SAVED) -> mock.Mock:
@@ -266,6 +301,103 @@ class QuickDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(indexer.requests), 1)
         grabber.grab.assert_awaited_once()
         grabber.has_grabbed.assert_not_awaited()
+
+    # -- a person's own click (2026-12-19, Tulsa King S01) ----------------------------------------
+
+    def hand_service(
+        self, page: DownloadsOverview | None, *, recent: bool = False
+    ) -> tuple[QuickDownloadService, mock.Mock, object]:
+        """A service whose history holds every target; the page shows `page`; `recent`: the grab
+        was made in the last two minutes."""
+        indexer = fake("a", result=[release("Severance S02 1080p WEB-A", h=1)])
+        grabber = downloads()
+        grabber.has_grabbed.side_effect = None
+        grabber.has_grabbed.return_value = True
+        grabber.grabbed_since = mock.AsyncMock(return_value=recent)
+        service = self.service([indexer], grabber)
+        service.attach_page(PageStatus(page))
+        return service, grabber, indexer
+
+    async def test_a_click_goes_ahead_when_the_old_grab_left_the_page(self) -> None:
+        service, grabber, indexer = self.hand_service(DownloadsOverview())
+        result = await service.download(SEASON, PACK, by_hand=True)
+        self.assertTrue(result.found)
+        self.assertFalse(result.already_downloaded)
+        grabber.grab.assert_awaited_once()
+        self.assertEqual(len(indexer.requests), 1)  # type: ignore[attr-defined]
+
+    async def test_the_automatic_downloads_still_skip_the_history(self) -> None:
+        service, grabber, indexer = self.hand_service(DownloadsOverview())
+        result = await service.download(SEASON, PACK)
+        self.assertEqual(result, QuickDownloadResult(found=False, already_downloaded=True))
+        grabber.grab.assert_not_awaited()
+        self.assertEqual(indexer.requests, [])  # type: ignore[attr-defined]
+
+    async def test_a_click_is_refused_while_the_grab_is_on_the_page(self) -> None:
+        for target in (PACK, TARGET):
+            with self.subTest(target=target):
+                on_page = DownloadsOverview(
+                    entries=(
+                        page_entry(
+                            MediaType.TV, 44933, 2, target.episode, DownloadState.DOWNLOADING
+                        ),
+                    )
+                )
+                service, grabber, indexer = self.hand_service(on_page)
+                result = await service.download(SEASON, target, by_hand=True)
+                self.assertEqual(
+                    result,
+                    QuickDownloadResult(found=False, already_downloaded=True, on_the_page=True),
+                )
+                grabber.grab.assert_not_awaited()
+                self.assertEqual(indexer.requests, [])  # type: ignore[attr-defined]
+
+    async def test_a_finished_grab_on_the_page_also_stops_a_click(self) -> None:
+        film = GrabTarget(media_type=MediaType.MOVIE, media_id=557)
+        page = DownloadsOverview(
+            entries=(page_entry(MediaType.MOVIE, 557, None, None, DownloadState.READY),)
+        )
+        service, grabber, _ = self.hand_service(page)
+        result = await service.download(SEASON, film, by_hand=True)
+        self.assertTrue(result.on_the_page)
+        grabber.grab.assert_not_awaited()
+
+    async def test_a_grab_the_program_never_had_is_not_on_its_way(self) -> None:
+        page = DownloadsOverview(
+            entries=(page_entry(MediaType.TV, 44933, 2, None, DownloadState.NOT_FOUND),)
+        )
+        service, grabber, _ = self.hand_service(page)
+        result = await service.download(SEASON, PACK, by_hand=True)
+        self.assertTrue(result.found)
+        grabber.grab.assert_awaited_once()
+
+    async def test_a_grab_of_the_last_two_minutes_stops_a_click(self) -> None:
+        service, grabber, _ = self.hand_service(DownloadsOverview(), recent=True)
+        result = await service.download(SEASON, PACK, by_hand=True)
+        self.assertEqual(
+            result, QuickDownloadResult(found=False, already_downloaded=True, on_the_page=True)
+        )
+        grabber.grab.assert_not_awaited()
+
+    async def test_without_a_look_at_the_page_every_grab_counts(self) -> None:
+        service, grabber, _ = self.hand_service(None)  # no check of the page done yet
+        result = await service.download(SEASON, PACK, by_hand=True)
+        self.assertEqual(result, QuickDownloadResult(found=False, already_downloaded=True))
+        grabber.grab.assert_not_awaited()
+
+    async def test_a_pack_of_several_seasons_on_the_page_counts_for_each_season(self) -> None:
+        page = DownloadsOverview(
+            entries=(
+                page_entry(
+                    MediaType.TV, 44933, 1, None, DownloadState.DOWNLOADING,
+                    title="Severance S01-S03 1080p",
+                ),
+            )
+        )
+        service, grabber, _ = self.hand_service(page)
+        result = await service.download(SEASON, PACK, by_hand=True)  # season 2
+        self.assertTrue(result.on_the_page)
+        grabber.grab.assert_not_awaited()
 
     async def test_different_targets_download_side_by_side(self) -> None:
         gate = asyncio.Event()

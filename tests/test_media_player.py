@@ -31,7 +31,11 @@ from app.media_player import (
     EXIT_CODES,
     EXIT_NO_ENGINE,
     TEXTS,
+    EngineWorker,
+    Event,
+    Incoming,
     Look,
+    OutputLost,
     parse_options,
     text_arguments,
 )
@@ -49,6 +53,7 @@ from app.media_protocol import (
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -81,6 +86,8 @@ class FakeEngine:
         self.audio: list[Track] = []
         self.subtitles: list[Track] = []
         self.chapter_list: list[tuple[int, str]] = []
+        self.outputs: list[tuple[str, str]] = [("{0.1}", "Speakers"), ("{0.2}", "Headphones")]
+        self.snapshot_ok = True
         self.hang: threading.Event | None = None
         self.hanging = threading.Event()
         # False: a seek is recorded but the position stays (libVLC that hasn't applied it yet).
@@ -168,6 +175,23 @@ class FakeEngine:
 
     def restyle(self, size: int, raised: bool) -> None:
         self.calls.append(("restyle", size, raised))
+
+    def sound_outputs(self) -> list[tuple[str, str]]:
+        self.calls.append(("sound_outputs",))
+        return list(self.outputs)
+
+    def set_sound_output(self, device: str) -> None:
+        self.calls.append(("set_sound_output", device))
+
+    def output_lost(self) -> bool:
+        return False
+
+    def set_aspect(self, ratio: str) -> None:
+        self.calls.append(("set_aspect", ratio))
+
+    def snapshot(self, path: str) -> bool:
+        self.calls.append(("snapshot", path))
+        return self.snapshot_ok
 
 
 class FakeStdin:
@@ -535,6 +559,12 @@ class KeyTests(PlayerTestCase):
         press("l", "set_brightness", 1)
         press("t")
         self.assertEqual(window.sleep, 15)
+        press("s")  # round 5: a screenshot (the engine's call, its path the Pictures folder's)
+        self.pump(lambda: any(call[0] == "snapshot" for call in self.engine.calls), "the screenshot")
+        press("r")
+        self.assertEqual(window.notice_text, "Repeating this video")
+        press("R")
+        self.assertEqual(window.notice_text, "Not repeating")
         press("Next")  # no chapters: nothing
         press("Prior")
         press("question")
@@ -1071,8 +1101,12 @@ class RoundThreeTests(PlayerTestCase):
             [
                 "Picture: Normal (L)",
                 "Fill the window (A)",
+                "Picture shape: The video's own",
+                "Repeat this video (R)",
+                "Sound output…",
                 "Stay on top",
                 "Sleep timer: Off (T)",
+                "Screenshot (S)",
                 "Keyboard shortcuts (?)",
             ],
         )
@@ -1087,6 +1121,7 @@ class RoundThreeTests(PlayerTestCase):
         self.assertLess(calls.index(("restyle", 2, False)), calls.index(("seek", 60_000)))
         self.assertIn(("load", play().file), calls)
         self.assertEqual(window.notice_text, "Subtitles: Large")
+        self.assertIn(Happened(kind="engine_restarted"), self.sent())
         self.assertIn("Size: Large", window.subtitle_menu_labels())
         window.close()
         saved = json.loads(self.settings.read_text(encoding="utf-8"))
@@ -1770,6 +1805,8 @@ class LifeTests(PlayerTestCase):
         self.pump(lambda: paused in self.sent(), "a pause where it stopped")
         self.assertFalse(any(isinstance(m, (Ended, WantNext)) for m in self.sent()))
         self.assertTrue(window.paused)
+        self.assertIn(Happened(kind="read_failed"), self.sent())  # written down, kind only
+        self.assertIn("stopped part-way", window.notice_text)  # and told in plain words
         self.engine.position = 0  # libVLC after its end: nothing it says counts
         self.wait(0.6)
         self.assertEqual(window.position_ms, 1_200_000)
@@ -2356,6 +2393,45 @@ class OverlayFollowsTests(PlayerTestCase):
             )
 
 
+class AccentTests(unittest.TestCase):
+    """Beam wearing AirGrabber's accent colour in the desktop app (the standalone host passes its name)."""
+
+    def test_the_accent_name_is_read_and_is_not_the_accent_colour_option(self) -> None:
+        options = parse_options(["--accent", "#123456", "--accent-name", "ocean", "--accent-hover", "#654321"])
+        assert options is not None
+        self.assertEqual((options.look.accent, options.look.accent_hover, options.accent), ("#123456", "#654321", "ocean"))
+        plain = parse_options(["--title", "Beam"])
+        assert plain is not None
+        self.assertEqual(plain.accent, "")
+
+    def test_a_known_accent_changes_the_colours_and_nothing_else(self) -> None:
+        from app.models import Accent
+        from app.ui import palettes
+
+        look = Look(title="Beam")
+        worn = media_player.look_for_accent(look, "ocean")
+        self.assertEqual(worn.accent, palettes.PALETTES[Accent.OCEAN].accent)
+        self.assertNotEqual(worn.accent, look.accent)
+        self.assertEqual((worn.title, worn.texts, worn.decimal_mark), (look.title, look.texts, look.decimal_mark))
+        for colour in (worn.background, worn.surface, worn.accent, worn.accent_hover, worn.foreground, worn.muted):
+            self.assertRegex(colour, r"^#[0-9A-Fa-f]{6}$")
+
+    def test_slate_and_unknown_names_leave_beams_own_colours(self) -> None:
+        look = Look()
+        self.assertIs(media_player.look_for_accent(look, ""), look)
+        self.assertIs(media_player.look_for_accent(look, "no-such-colour"), look)
+        slate = media_player.look_for_accent(look, "slate")
+        self.assertEqual((slate.background, slate.surface, slate.accent), (look.background, look.surface, look.accent))
+
+    def test_every_accent_gives_usable_colours(self) -> None:
+        from app.models import Accent
+
+        for accent in Accent:
+            with self.subTest(accent=accent):
+                worn = media_player.look_for_accent(Look(), accent.value)
+                self.assertRegex(worn.accent, r"^#[0-9A-Fa-f]{6}$")
+
+
 class OptionTests(unittest.TestCase):
     def test_colours_checked_and_texts_passed(self) -> None:
         options = parse_options(
@@ -2515,6 +2591,159 @@ class OptionTests(unittest.TestCase):
             app_modules,
             {"app.i18n", "app.identity", "app.media_protocol", "app.media_player_logic", "app.media_preview"},
         )
+
+
+class RoundFiveTests(PlayerTestCase):
+    """The sound output, the picture's shape, repeat and screenshots (owner, 2026-12-22)."""
+
+    SPEAKERS, HEADPHONES = ("{0.1}", "Speakers"), ("{0.2}", "Headphones")
+
+    def test_the_sound_menu_has_windows_choice_then_the_outputs(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.open_sound_menu()
+        self.pump(self.called("sound_outputs"), "the outputs asked for")
+        entries = window.sound_menu_entries((self.SPEAKERS, self.HEADPHONES))
+        self.assertEqual([e.label for e in entries], ["Windows' choice", "Speakers", "Headphones"])
+        self.assertEqual([e.checked for e in entries], [True, False, False])
+
+    def test_an_output_picked_is_sent_kept_and_written_down(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        entries = window.sound_menu_entries((self.SPEAKERS, self.HEADPHONES))
+        action = entries[2].action
+        assert action is not None
+        action()
+        self.pump(self.called("set_sound_output", "{0.2}"), "the output set")
+        self.assertEqual(window.notice_text, "Sound: Headphones")
+        self.assertIn(Happened(kind="sound_output_changed"), self.sent())
+        self.assertTrue(window.sound_menu_entries((self.SPEAKERS, self.HEADPHONES))[2].checked)
+        window.close()
+        saved = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sound_output"], "{0.2}")
+        self.engine.calls.clear()
+        self.start()  # the next run starts on it again
+        self.pump(self.called("set_sound_output", "{0.2}"), "the output set again")
+
+    def test_an_output_that_went_away_is_windows_choice_again_with_a_notice(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.set_sound_output("{0.2}", "Headphones")
+        window.handle(OutputLost())
+        self.assertEqual(window.notice_text, "That sound output went away: back to Windows' choice")
+        self.assertIn(Happened(kind="sound_output_lost"), self.sent())
+        self.assertTrue(window.sound_menu_entries((self.SPEAKERS,))[0].checked)
+        window.close()
+        saved = json.loads(self.settings.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sound_output"], "")
+
+    def test_the_worker_says_when_the_chosen_output_is_gone(self) -> None:
+        engine = FakeEngine()
+        engine.output_lost = lambda: True  # type: ignore[method-assign]
+        events: queue.Queue[Event] = queue.Queue()
+        worker = EngineWorker(engine, events, poll_s=0.01)
+        worker.start()
+        self.addCleanup(worker.stop)
+        with mock.patch.object(media_player, "OUTPUT_CHECK_POLLS", 2):
+            worker.watch(1)
+            deadline = time.monotonic() + 3
+            seen: list[Event] = []
+            while time.monotonic() < deadline and not any(isinstance(e, OutputLost) for e in seen):
+                try:
+                    seen.append(events.get(timeout=0.1))
+                except queue.Empty:
+                    pass
+        self.assertTrue(any(isinstance(e, OutputLost) for e in seen))
+
+    def test_a_picture_shape_replaces_fill_and_fill_replaces_it(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.toggle_fill()
+        self.assertTrue(window.fill)
+        window.set_shape("4:3")
+        self.pump(self.called("set_aspect", "4:3"), "the shape set")
+        self.assertFalse(window.fill)
+        self.assertEqual(window.notice_text, "Picture shape: 4:3")
+        self.assertIn("Picture shape: 4:3", window.more_menu_labels())
+        window.toggle_fill()
+        self.pump(self.called("set_aspect", ""), "the shape given back")
+        self.assertIn("Picture shape: The video's own", window.more_menu_labels())
+
+    def test_a_picture_shape_is_for_one_video(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.set_shape("21:9")
+        self.engine.calls.clear()
+        self.playing(window, play(file="C:\\Videos\\Other.mkv"), at=0)
+        self.assertIn(("set_aspect", ""), self.engine.calls)
+        self.assertIn("Picture shape: The video's own", window.more_menu_labels())
+
+    def test_repeat_plays_the_video_again_instead_of_ending_it(self) -> None:
+        window = self.start()
+        self.engine.duration = 1_800_000
+        message = play(next_label="S01E04")
+        self.playing(window, message, at=1_790_000)
+        window.press("r")
+        self.assertEqual(window.notice_text, "Repeating this video")
+        self.engine.calls.clear()
+        self.engine.position = 1_799_000
+        self.engine.end()
+        self.pump(self.called("play"), "played again")
+        self.assertLess(self.engine.calls.index(("load", message.file)), self.engine.calls.index(("play",)))
+        self.assertFalse(any(isinstance(m, (Ended, WantNext)) for m in self.sent()))
+        self.assertFalse(window.paused)
+        self.engine.position = 3_000
+        self.pump(lambda: window.position_ms == 3_000, "back at the start")
+        window.press("r")
+        self.assertEqual(window.notice_text, "Not repeating")
+
+    def test_repeat_gives_a_found_subtitle_back(self) -> None:
+        window = self.start()
+        self.engine.duration = 1_800_000
+        self.playing(window, at=1_790_000)
+        window.handle(Incoming(LoadSubtitle(path="C:\\Videos\\Lantern.nl.srt")))
+        window.press("r")
+        self.engine.calls.clear()
+        self.engine.end()
+        self.pump(self.called("add_subtitle", "C:\\Videos\\Lantern.nl.srt"), "the subtitle back on")
+
+    def test_without_repeat_a_video_ends_as_before(self) -> None:
+        window = self.start()
+        self.engine.duration = 1_800_000
+        self.playing(window, at=1_790_000)
+        self.engine.end()
+        self.pump(lambda: any(isinstance(m, Ended) for m in self.sent()), "Ended")
+
+    def test_a_screenshot_goes_to_the_pictures_folder_with_a_plain_notice(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.press("s")
+        self.pump(lambda: any(call[0] == "snapshot" for call in self.engine.calls), "the snapshot")
+        path = next(str(call[1]) for call in self.engine.calls if call[0] == "snapshot")
+        self.assertRegex(path, r"Pictures[\\/]Beam[\\/]Beam \d{4}-\d\d-\d\d \d\d\.\d\d\.\d\d\.png$")
+        self.pump(lambda: window.notice_text == "Screenshot saved in your Pictures folder", "the toast")
+        self.assertIn(Happened(kind="screenshot_saved"), self.sent())
+        self.assertNotIn("Lantern", path)  # the video's name is not in the file's
+
+    def test_a_screenshot_libvlc_refused_says_so(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        self.engine.snapshot_ok = False
+        window.screenshot()
+        self.pump(lambda: window.notice_text == "The screenshot couldn't be saved", "the notice")
+        self.assertIn(Happened(kind="screenshot_failed"), self.sent())
+
+    def test_no_screenshot_before_a_video_plays(self) -> None:
+        window = self.start()
+        window.screenshot()
+        self.wait(0.3)
+        self.assertFalse(any(call[0] == "snapshot" for call in self.engine.calls))
+
+    def test_the_keys_list_has_the_new_keys(self) -> None:
+        from app.media_player_window import _SHORTCUTS
+
+        self.assertIn(("S", "key_screenshot"), _SHORTCUTS)
+        self.assertIn(("R", "key_loop"), _SHORTCUTS)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,10 @@ again is the cure.
 
 from __future__ import annotations
 
-from app import config
+from pathlib import Path
+
+from app import config, store_move
+from app.config import AppPaths
 from app.i18n import N_, t
 
 # What install.ps1's README one-liner is (README.md): the installer skips the Store's Python.
@@ -42,3 +45,25 @@ def tell_once(told: bool) -> bool:
 def reason() -> str | None:
     """STORE_PYTHON_TEXT (translated) on the Store's Python; else None."""
     return t(STORE_PYTHON_TEXT) if blocked() else None
+
+
+def _root(root: Path | None) -> Path:
+    return root if root is not None else AppPaths.default().root
+
+
+def move_report(root: Path | None = None) -> store_move.Report | None:
+    """Why the move to the normal Python failed, in words (None: it didn't, or this isn't the
+    Store's Python)."""
+    return store_move.report(_root(root)) if blocked() else None
+
+
+def ask_to_move_again(root: Path | None = None) -> bool:
+    """The button: try the move again at the next start (the caller restarts). False when there is
+    no failed try to repeat."""
+    return blocked() and store_move.ask_to_retry(_root(root))
+
+
+def mark_move_told(root: Path | None = None) -> None:
+    """The failure has been said once for this try."""
+    if blocked():
+        store_move.mark_told(_root(root))

@@ -163,3 +163,83 @@ class MoveNowTest(OwnerWaitsCase):
         self.addCleanup(set_language, Language.EN)
         outcome = await self.waits.move_now([(item.id, file_key(item.path))])
         self.assertEqual(outcome.message, "1 bestand verplaatst.")
+
+
+class ForgeNowTest(OwnerWaitsCase):
+    """The queue's "Forge this" / Forge button (`POST /v1/forge/queue/forge`) on watched downloads:
+    the app's band sends the band's queue ids, the top button none."""
+
+    async def test_a_band_s_forge_this_moves_a_waiting_download(self) -> None:
+        [item] = await self.watched(SHOW_NAME)
+        source = item.path
+        outcome = await self.waits.forge_now([item.id])
+        self.assertEqual((outcome.moved, outcome.held, outcome.failed), (1, 0, 0))
+        self.assertEqual(outcome.message, "Moved 1 file.")
+        self.assertTrue((self.folders.series / SEASON / EPISODE).exists())
+        self.assertFalse(source.exists())
+
+    async def test_the_forge_button_without_ids_moves_every_waiting_download(self) -> None:
+        first, second = await self.watched(SHOW_NAME, "VisionQuest.S01E03.Gone.1080p.WEB.mkv")
+        sources = (first.path, second.path)
+        outcome = await self.waits.forge_now(None)
+        self.assertEqual(outcome.moved, 2)
+        self.assertFalse(any(source.exists() for source in sources))
+
+    async def test_only_the_named_downloads_move(self) -> None:
+        first, second = await self.watched(SHOW_NAME, "VisionQuest.S01E03.Gone.1080p.WEB.mkv")
+        first_source, second_source = first.path, second.path
+        outcome = await self.waits.forge_now([second.id])
+        self.assertEqual(outcome.moved, 1)
+        self.assertTrue(first_source.exists())
+        self.assertFalse(second_source.exists())
+
+    async def test_a_held_download_is_tried_again_by_its_band(self) -> None:
+        [item] = await self.watched(SHOW_NAME)
+        self.queue.hold(item.id, "Waiting for the owner")
+        outcome = await self.waits.forge_now([item.id])
+        self.assertEqual(outcome.moved, 1)
+
+    async def test_one_whose_match_is_still_to_choose_stays(self) -> None:
+        [item] = await self.watched(SHOW_NAME)
+        item.status = ItemStatus.NEEDS_CHOICE
+        outcome = await self.waits.forge_now([item.id])
+        self.assertEqual((outcome.moved, outcome.held), (0, 0))
+        self.assertTrue(item.path.exists())
+
+    async def test_files_added_by_hand_and_unknown_ids_are_left_to_the_hand_queue(self) -> None:
+        file = self.tmp / "elsewhere" / SHOW_NAME
+        file.parent.mkdir()
+        file.write_bytes(b"video")
+        await self.queue.add_paths([file], False)
+        await self.queue.wait_idle()
+        [hand] = [item.id for item in self.queue.items if item.watched is None]
+        outcome = await self.waits.forge_now([hand, 9999])
+        self.assertEqual((outcome.moved, outcome.held, outcome.failed, outcome.gone), (0, 0, 0, 0))
+        self.assertTrue(file.exists())
+
+    async def test_one_that_cannot_go_is_said_to_wait_not_to_have_a_taken_name(self) -> None:
+        [item] = await self.watched(SHOW_NAME)
+        await self.settings.update(series_folder="")  # no library folder to go to
+        outcome = await self.waits.forge_now([item.id])
+        self.assertEqual((outcome.moved, outcome.held), (0, 1))
+        self.assertNotIn("taken", outcome.message)
+        self.assertIn("still waits", outcome.message)
+        self.assertTrue(item.path.exists())
+
+    async def test_a_taken_name_holds_it_as_move_now_does(self) -> None:
+        taken = self.folders.series / SEASON / EPISODE
+        taken.parent.mkdir(parents=True)
+        taken.write_bytes(b"the library's own")
+        [item] = await self.watched(SHOW_NAME)
+        outcome = await self.waits.forge_now([item.id])
+        self.assertEqual((outcome.moved, outcome.held), (0, 1))
+        self.assertEqual(taken.read_bytes(), b"the library's own")
+        self.assertTrue(item.path.exists())
+
+    async def test_the_log_gives_counts_only(self) -> None:
+        [item] = await self.watched(SHOW_NAME)
+        with self.assertLogs("app.forge.core.owner_waits", logging.INFO) as logs:
+            await self.waits.forge_now([item.id])
+        text = "\n".join(logs.output)
+        for secret in ("VisionQuest", "Theseus", str(self.tmp)):
+            self.assertNotIn(secret, text)

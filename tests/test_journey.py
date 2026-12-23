@@ -30,6 +30,8 @@ from app.models import (
 )
 from app.models.downloads import MovedTo, QueueState
 from app.models.plex import PlexFilms
+from app.services.phone.downloads import given_key
+from app.services.audio_flags import AudioFlags
 from app.services.journey import Journey, Sorting, Title, counts
 from app.services.notices import Notice
 from app.services.stuck_downloads import StuckWatch
@@ -315,6 +317,79 @@ class AfterDownloadTests(JourneyCase):
         self.assertEqual((await self.one(grab())).step, "downloading")
 
 
+class OtherAudioTests(JourneyCase):
+    """A sorted video that starts in a language nobody asked for (audio_flags.py)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.audio = AudioFlags(None)
+        self.journey._audio = self.audio
+        self.videos = [Path("Series") / f"Gold Rush S17E{number:02d}.mkv" for number in (8, 9)]
+
+    def sorted_grab(self, *videos: Path, **values: Any) -> DownloadEntry:
+        entry = grab(state=DownloadState.READY, **values)
+        keys = tuple(AudioFlags.key(video) for video in videos or self.videos[:1])
+        place = MovedTo(folder="x", shown=("Series", "Gold Rush"), videos=keys)
+        return entry.model_copy(update={"moved_to": place})
+
+    async def test_it_needs_the_person_with_choose_another(self) -> None:
+        self.had.episode_ids = {1708}
+        self.audio.heard(self.videos[0], "it", True)
+        title = await self.one(self.sorted_grab())
+        self.assertEqual((title.step, title.group, title.row), ("ready", "needs_you", "grab:1"))
+        assert title.stuck is not None and title.other_audio is not None
+        self.assertEqual(
+            (title.stuck.code, title.stuck.text, title.stuck.action),
+            ("other_audio", "It starts in Italian. English is in the file too.", "choose"),
+        )
+        self.assertEqual(
+            (title.other_audio.language, title.other_audio.english, title.other_audio.count),
+            ("it", True, 1),
+        )
+        self.assertTrue(title.in_library)
+
+    async def test_without_english_it_says_so(self) -> None:
+        self.audio.heard(self.videos[0], "cs", False)
+        title = await self.one(self.sorted_grab())
+        assert title.stuck is not None
+        self.assertEqual(title.stuck.text, "It's in Czech, with no English sound.")
+
+    async def test_a_season_pack_counts_its_videos(self) -> None:
+        for video in self.videos:
+            self.audio.heard(video, "it", True)
+        title = await self.one(self.sorted_grab(*self.videos, number=None))
+        assert title.stuck is not None and title.other_audio is not None
+        self.assertEqual(title.other_audio.count, 2)
+        self.assertEqual(
+            title.stuck.text, "2 episodes start in Italian. English is in the files too."
+        )
+
+    async def test_a_sorted_video_that_is_fine_is_just_ready(self) -> None:
+        self.had.episode_ids = {1708}
+        title = await self.one(self.sorted_grab())
+        self.assertEqual((title.group, title.stuck, title.other_audio), ("done", None, None))
+
+    async def test_it_stays_however_old_until_chosen_or_kept(self) -> None:
+        self.audio.heard(self.videos[0], "it", True)
+        old = self.sorted_grab(when=NOW - timedelta(days=12))
+        self.assertEqual((await self.one(old)).group, "needs_you")
+
+    async def test_the_newer_grab_of_it_speaks(self) -> None:
+        self.audio.heard(self.videos[0], "it", True)
+        new = grab(2, when=NOW - timedelta(minutes=5))
+        title = await self.one(new, self.sorted_grab())
+        self.assertEqual((title.row, title.group, title.other_audio), ("grab:2", "busy", None))
+
+    async def test_keeping_it_takes_the_flag_off(self) -> None:
+        self.had.episode_ids = {1708}
+        self.audio.heard(self.videos[0], "it", True)
+        overview = DownloadsOverview(entries=(self.sorted_grab(),), synced=True)
+        self.assertFalse(self.journey.keep_audio(overview, "grab:9"))
+        self.assertTrue(self.journey.keep_audio(overview, "grab:1"))
+        self.assertFalse(self.journey.keep_audio(overview, "grab:1"))  # kept already
+        self.assertEqual((await self.one(*overview.entries)).group, "done")
+
+
 class NotGrabbedTests(JourneyCase):
     def entry(self, number: int = 8, episode_id: int = 1708) -> CalendarEntry:
         return CalendarEntry(
@@ -374,11 +449,33 @@ class NotGrabbedTests(JourneyCase):
         title = await self.one()
         assert title.stuck is not None
         self.assertEqual((title.group, title.stuck.code), ("needs_you", "gave_up"))
-        self.assertEqual(title.given_up, "tv:1708")
+        self.assertEqual(title.given_up, "episode:1708")  # the key the release chooser takes
+        self.assertEqual(title.given_up, given_key(self.given[0]))  # the very one the routes build
 
-    async def test_given_up_long_ago_is_left_out(self) -> None:
+    async def test_given_up_long_ago_still_needs_you(self) -> None:
+        # Not limited to the days asked for: it stays until somebody chooses (2026-12-18).
         self.given = [GivenUp(label="x", tried_at=NOW - timedelta(days=30), episode=self.entry())]
-        self.assertEqual(await self.titles(), [])
+        title = await self.one()
+        assert title.stuck is not None
+        self.assertEqual((title.group, title.stuck.code, title.at), ("needs_you", "gave_up", NOW - timedelta(days=30)))
+
+    async def test_a_film_given_up_carries_its_key_for_the_chooser(self) -> None:
+        film = Movie(id=900, title="Glass Harbour")
+        self.given = [GivenUp(label="Glass Harbour (2026)", tried_at=NOW - timedelta(days=40), movie=film)]
+        title = await self.one()
+        self.assertEqual((title.key, title.given_up, title.group), ("movie:900", "movie:900", "needs_you"))
+        self.assertEqual(title.given_up, given_key(self.given[0]))
+
+    async def test_what_was_grabbed_since_settles_an_old_give_up(self) -> None:
+        self.given = [GivenUp(label="x", tried_at=NOW - timedelta(days=30), episode=self.entry())]
+        title = await self.one(grab())
+        self.assertEqual((title.step, title.group, title.given_up), ("downloading", "busy", None))
+
+    async def test_a_download_waiting_in_the_queue_is_found_not_looking(self) -> None:
+        self.queued = [QueuedItem(key=(MediaType.MOVIE, 900, None, None),
+                                  label="Glass Harbour (2026)", state=QueueState.WAITING)]
+        title = await self.one()
+        self.assertEqual((title.step, title.group, title.stuck), ("found", "busy", None))
 
     async def test_a_download_asked_for_is_looking(self) -> None:
         self.queued = [QueuedItem(key=(MediaType.MOVIE, 900, None, None),
@@ -444,6 +541,14 @@ class StalledTests(JourneyCase):
         self.assertEqual(title.swap_at, NOW + timedelta(hours=4))
         self.assertEqual((title.swap_never, title.swaps_done), (None, 0))
 
+    async def test_a_download_swapped_enough_needs_the_person(self) -> None:
+        [due] = self.heard(still(hours=7))
+        self.watch.gave_up(due)
+        title = await self.one(still(hours=7))
+        self.assertEqual((title.swap_never, title.group), ("tried_enough", "needs_you"))
+        assert title.stuck is not None
+        self.assertEqual((title.stuck.code, title.stuck.action), ("given_up", "choose"))
+
     async def test_swaps_off_says_so(self) -> None:
         self.swap_hours = 0
         self.heard(still())
@@ -485,6 +590,33 @@ class StalledTests(JourneyCase):
         self.watch.removed(due)
         self.had.episode_ids = {1708}
         self.assertEqual(await self.titles(), [])
+
+    async def test_no_other_release_can_be_stopped_looking_for(self) -> None:
+        [due] = self.heard(still(hours=7))
+        self.watch.removed(due)
+        title = await self.one()
+        self.assertEqual(title.stop_looking, "episode:7:17:8")  # the key to send
+        self.assertTrue(await self.journey.stop_looking("episode:7:17:8"))
+        self.assertEqual(await self.titles(), [])  # the card is gone
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:8"))  # nothing left
+
+    async def test_a_swap_still_being_made_has_nothing_to_stop(self) -> None:
+        self.heard(still(hours=7))  # the old download is still in the program
+        title = await self.one()
+        self.assertIsNone(title.stop_looking)
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:8"))
+        self.assertEqual((await self.one()).step, "looking")
+
+    async def test_stopping_one_title_leaves_the_others_and_a_later_swap_alone(self) -> None:
+        [due] = self.heard(still(hours=7))
+        self.watch.removed(due)
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:9"))
+        self.assertFalse(await self.journey.stop_looking("movie:7"))
+        self.assertEqual((await self.one()).group, "needs_you")
+        await self.journey.stop_looking("episode:7:17:8")
+        self.heard(grab(2, when=NOW))  # a newer grab of the title later: an ordinary card
+        title = await self.one(grab(2, when=NOW))
+        self.assertEqual((title.row, title.step, title.stop_looking), ("grab:2", "downloading", None))
 
 
 class CountTests(JourneyCase):

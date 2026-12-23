@@ -154,6 +154,16 @@ class BundleTests(BundleCase):
             [path.name],
         )
 
+    async def test_the_daily_backups_and_damaged_files_never_travel(self) -> None:
+        # They hold keys and passwords of this PC (app/db_guard.py): only this PC's folder.
+        backups = self.paths.root / "backups"
+        backups.mkdir()
+        (backups / "airgrabber-2026-12-18.db").write_bytes(b"backup")
+        (self.paths.root / "airgrabber.db.damaged-20261218").write_bytes(b"damaged")
+        (self.paths.root / "airgrabber.db-wal.stray-20261218").write_bytes(b"stray")
+        names = self.names(await self.make())
+        self.assertEqual(names, {"manifest.json", "databases/airgrabber.db", "databases/forge.db"})
+
     async def test_the_manifest(self) -> None:
         pairs = [
             PathPair(" \\\\nas\\video\\series ", "/media/series/"),

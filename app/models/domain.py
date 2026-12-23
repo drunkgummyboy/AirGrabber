@@ -11,6 +11,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.types import Count, ImdbId, InfoHash, UtcDatetime
+from app.pack_seasons import seasons_of
 
 TMDB_IMAGE_BASE = "https://image.tmdb.org/t/p/"
 
@@ -476,6 +477,16 @@ class DownloadRecord(DomainModel):
             raise ValueError("TV downloads must record a season")
         return self
 
+    @property
+    def seasons(self) -> tuple[int, ...]:
+        """The seasons it covers: a season pack named for a range (\"S01-S03\") holds every
+        season in it (`app/pack_seasons.py`); anything else its own season, or none."""
+        if self.season is None:
+            return ()
+        if self.episode is not None or self.media_type is not MediaType.TV:
+            return (self.season,)
+        return seasons_of(self.release_title, self.season)
+
 
 class ShowActivity(DomainModel):
     """What a tracked show's card says under its title: its next episode, as far as the cached
@@ -498,6 +509,10 @@ class ShowDetails(DomainModel):
     # Never shown as such (owner's decision, 3.1.0): it only keeps "missing" and the downloads
     # from fetching an episode twice.
     downloaded: frozenset[int] = frozenset()
+    # The same, of the grabs of the last JUST_GRABBED (library.py): the Downloads page may not
+    # have looked yet. A phone says `downloading` for these and for what that page lists, never
+    # for an older history row alone (Tulsa King, 2026-12-19).
+    just_grabbed: frozenset[int] = frozenset()
     next_episode: Episode | None = None  # the first numbered episode still to air
     # There is a library (named before the folder library: Plex, or the folder library, or
     # both; app/services/library_source.py `has_library`): only then does the window show what
@@ -574,6 +589,10 @@ class QuickDownloadResult(DomainModel):
     # The target was in the download history already (e.g. grabbed meanwhile from another
     # window or by the automatic downloads): nothing was searched or grabbed; `found` is False.
     already_downloaded: bool = False
+    # With `already_downloaded`, for a person's own click: the grab is still on the Downloads page
+    # (on its way or finished there) or only just made, so the words say where it is. A person's
+    # click is refused for nothing else: an older history entry alone never stops it.
+    on_the_page: bool = False
     release_title: str | None = None
     quality: str | None = None  # the picked release's resolution ("1080p"), when its title says
     seeders: int | None = None
@@ -605,6 +624,7 @@ class AutoGaveUp(DomainModel):
     again."""
 
     label: str  # "Severance S02E04"
+    key: str | None = None  # "episode:<episode id>": what the release chooser takes (given-up routes)
 
 
 class AutoError(DomainModel):
@@ -625,6 +645,7 @@ class AutoMovieGaveUp(DomainModel):
     "Download when it's out" switch went off."""
 
     title: str  # "Dune: Part Three"
+    key: str | None = None  # "movie:<TMDB id>": what the release chooser takes (given-up routes)
 
 
 AutoEvent: TypeAlias = (

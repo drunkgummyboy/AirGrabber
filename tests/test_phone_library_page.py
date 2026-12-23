@@ -3,13 +3,18 @@ sort and card lines over a fake PlexLibraryService; nothing reaches Plex, TMDB o
 
 from __future__ import annotations
 
+import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import UTC, datetime
 from typing import Any
 
 from app.models import LibraryViewChoice, PairedPhone
+from app.models.domain import TitleInfo
 from app.models.plex import PlexContinue, PlexTitle, PlexVideo
+from app.services.phone.genre_book import GenreBook
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.server import Reply, Request
 from app.services.plex import PlexError
@@ -158,6 +163,17 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
         for bad in ({"filter": "4k"}, {"kind": "film"}, {"sort": "size"}, {"shelf": "nas"}):
             self.assertEqual((await self.ask("GET", "/v1/library-page", bad)).status, 400, bad)
 
+    async def test_a_folder_only_film_below_1080p_offers_upgrade_too(self) -> None:
+        """2026-12-18: `/v1/releases`' upgrade now takes it (tests/test_phone_upgrade.py), so the
+        card's `can_upgrade` is what the folder copy's own resolution says."""
+        from app.services.phone.library_page import film_card
+
+        card = film_card(film("folder:movie:7", "Old", resolution="720p", tmdb_id=7), {})
+        self.assertEqual((card["resolution"], card["can_upgrade"], card["sources"]),
+                         ("720p", True, ["downloaded"]))
+        card = film_card(film("folder:movie:8", "New", resolution="1080p", tmdb_id=8), {})
+        self.assertEqual(card["can_upgrade"], False)
+
     async def test_film_cards(self) -> None:
         items = (await self.ask("GET", "/v1/library-page", {"kind": "movie", "sort": "name"})).body["items"]
         dune, heat = items
@@ -301,3 +317,226 @@ class PageTests(unittest.IsolatedAsyncioTestCase):
             await self.ask("POST", "/v1/library-page/follow", body={"key": "11"})
         self.assertNotIn("Andor", "\n".join(logs.output))
         self.assertNotIn("Severance", "\n".join(logs.output))
+
+
+class FakeTMDB:
+    """TMDB's English info of the titles: movie_info / tv_info over a table (id -> genres)."""
+
+    def __init__(self) -> None:
+        self.genres: dict[int, tuple[str, ...]] = {
+            438631: ("Science Fiction", "Adventure"),  # Dune
+            949: ("Crime", "Drama", "Action"),  # Heat
+            95396: ("Drama", "Sci-Fi & Fantasy"),  # Severance
+        }
+        self.asked: list[tuple[str, int, str | None]] = []
+        self.failing: set[int] = set()
+        self.unknown: set[int] = set()
+        self.gate: asyncio.Event | None = None  # while set up and closed, answers wait
+
+    async def _info(self, kind: str, id: int, language: str | None) -> TitleInfo:
+        self.asked.append((kind, id, language))
+        if self.gate is not None:
+            await self.gate.wait()
+        if id in self.unknown:
+            raise TMDBNotFound("TMDB: not found (HTTP 404)")
+        if id in self.failing:
+            raise TMDBError("SECRET")
+        return TitleInfo(id=id, genres=self.genres.get(id, ()))
+
+    async def movie_info(self, id: int, *, language: str | None = None) -> TitleInfo:
+        return await self._info("movie", id, language)
+
+    async def tv_info(self, id: int, *, language: str | None = None) -> TitleInfo:
+        return await self._info("tv", id, language)
+
+
+class GenreFileTests(unittest.IsolatedAsyncioTestCase):
+    """`<data>/genres.json`: what was looked up and what Plex said survive a restart."""
+
+    async def asyncSetUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.file = Path(self.folder.name) / "genres.json"
+        self.tmdb = FakeTMDB()
+
+    def new(self, *, key: bool = True) -> GenreBook:
+        return GenreBook(self.tmdb, lambda: key, path=self.file, wait_s=0.2)  # type: ignore[arg-type]
+
+    async def test_a_restart_does_not_ask_tmdb_again(self) -> None:
+        first = self.new()
+        self.assertTrue(await first.settle([HEAT, SEVERANCE], wait=True))
+        await first.aclose()
+        self.assertEqual(len(self.tmdb.asked), 2)
+        second = self.new()
+        self.assertTrue(await second.settle([HEAT, SEVERANCE], wait=True))
+        self.assertEqual(second.of(HEAT), ("Crime", "Drama", "Action"))
+        self.assertEqual(second.of(SEVERANCE), ("Drama", "Science Fiction", "Fantasy"))
+        self.assertEqual(len(self.tmdb.asked), 2)  # nothing new
+        await second.aclose()
+
+    async def test_plexs_tags_are_kept_too_and_dropped_when_it_is_disconnected(self) -> None:
+        book = self.new()
+        book.use_plex({"20": ("Drama",)})
+        self.assertEqual(self.new().of(DUNE), ("Drama",))
+        book.use_plex({})
+        self.assertEqual(self.new().of(DUNE), ())
+
+    async def test_a_damaged_or_odd_file_is_just_read_again(self) -> None:
+        for text in ("{not json", "[]", '{"version": 9}', '{"version": 1, "tmdb": 3, "plex": [1]}',
+                     '{"version": 1, "tmdb": {"movie:x": ["A"], "tv:1": ["B"]}, "plex": {"1": 5}}'):
+            with self.subTest(text):
+                self.file.write_text(text, encoding="utf-8")
+                book = self.new()
+                self.assertEqual(book.of(HEAT), ())
+                self.assertTrue(await book.settle([HEAT], wait=True))
+                await book.aclose()
+                self.assertEqual(book.of(HEAT), ("Crime", "Drama", "Action"))
+
+    async def test_the_file_holds_names_and_numbers_only(self) -> None:
+        book = self.new()
+        await book.settle([HEAT], wait=True)
+        await book.aclose()
+        text = self.file.read_text(encoding="utf-8")
+        for word in ("Heat", "folder:movie"):
+            self.assertNotIn(word, text)
+        self.assertEqual(json.loads(text)["tmdb"], {"movie:949": ["Crime", "Drama", "Action"]})
+        self.assertFalse(self.file.with_name("genres.json.part").exists())
+
+    async def test_an_unwritable_place_only_costs_the_file(self) -> None:
+        book = GenreBook(
+            self.tmdb, lambda: True, path=Path(self.folder.name) / "none" / "genres.json"  # type: ignore[arg-type]
+        )
+        self.assertTrue(await book.settle([HEAT], wait=True))
+        self.assertEqual(book.of(HEAT), ("Crime", "Drama", "Action"))
+        await book.aclose()
+
+
+class GenreTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.tmdb = FakeTMDB()
+        self.key = True
+        self.book = GenreBook(self.tmdb, lambda: self.key, wait_s=0.2)  # type: ignore[arg-type]
+        self.addAsyncCleanup(self.book.aclose)
+        profiles: Any = type("P", (), {"get": staticmethod(lambda id: object())})()
+        self.routes = PhoneLibraryPage(FakeLibrary(), profiles, self.book).routes()  # type: ignore[arg-type]
+
+    async def page(self, **query: str) -> Reply:
+        request = Request("GET", "/v1/library-page", query, {}, phone(7))
+        reply = await self.routes[("GET", "/v1/library-page")](request)
+        json.dumps(reply.body)
+        return reply
+
+    async def names(self, **query: str) -> list[str]:
+        reply = await self.page(**query)
+        self.assertEqual(reply.status, 200, reply.body)
+        return [item["title"] for item in reply.body["items"]]
+
+    async def test_a_genre_keeps_the_films_that_have_it_and_asks_tmdb_in_english(self) -> None:
+        self.assertEqual(await self.names(kind="movie", genre="Crime"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", genre="adventure"), ["Dune"])  # without case
+        self.assertEqual(await self.names(kind="movie", genre="Western"), [])
+        self.assertEqual({language for _, _, language in self.tmdb.asked}, {"en-US"})
+        self.assertEqual(sorted(id for _, id, _ in self.tmdb.asked), [949, 438631])  # each once
+
+    async def test_a_genre_goes_with_the_other_choices(self) -> None:
+        self.assertEqual(await self.names(kind="movie", genre="Drama", filter="4k"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", genre="Adventure", filter="4k"), [])
+        self.assertEqual(await self.names(kind="movie", genre="Drama", q="du"), [])
+
+    async def test_the_answer_lists_the_genres_of_the_kind_a_to_z_before_anything_narrows_it(self) -> None:
+        body = (await self.page(kind="movie", genre="Crime", q="heat")).body
+        self.assertEqual(
+            body["genres"], ["Action", "Adventure", "Crime", "Drama", "Science Fiction"]
+        )
+        self.assertTrue(body["genres_complete"])
+        await self.book.settle([SEVERANCE], wait=True)  # (a plain answer doesn't wait)
+        shows = (await self.page(kind="show", filter="gaps")).body
+        # TMDB's "Sci-Fi & Fantasy" is two genres, as /v1/suggestions has them; Andor has no TMDB id.
+        self.assertEqual(shows["genres"], ["Drama", "Fantasy", "Science Fiction"])
+        self.assertEqual([item["title"] for item in shows["items"]], ["Severance"])
+
+    async def test_shows_by_genre_and_a_show_without_a_tmdb_id_never_matches(self) -> None:
+        self.assertEqual(await self.names(kind="show", genre="Fantasy"), ["Severance"])
+        self.assertEqual(await self.names(kind="show", genre="Drama"), ["Severance"])
+        self.assertEqual(await self.names(kind="show", genre=""), ["Andor", "Severance"])  # none asked
+
+    async def test_without_a_genre_the_answer_never_waits_and_says_what_is_missing(self) -> None:
+        self.tmdb.gate = asyncio.Event()
+        body = (await self.page(kind="movie")).body
+        self.assertEqual((body["genres"], body["genres_complete"]), ([], False))
+        self.assertEqual(len(body["items"]), 2)  # the cards come as ever
+        self.tmdb.gate.set()
+        await self.book.settle([HEAT, DUNE], wait=True)
+        body = (await self.page(kind="movie")).body
+        self.assertEqual((len(body["genres"]), body["genres_complete"]), (5, True))
+        self.assertEqual(len(self.tmdb.asked), 2)  # what was on its way was not asked twice
+
+    async def test_with_a_genre_the_answer_waits_a_while_then_gives_what_it_has(self) -> None:
+        self.tmdb.gate = asyncio.Event()
+        reply = await self.page(kind="movie", genre="Crime")
+        self.assertEqual((reply.body["items"], reply.body["genres_complete"]), ([], False))
+        self.tmdb.gate.set()  # the late answers are kept for the next one
+        self.assertEqual(await self.names(kind="movie", genre="Crime"), ["Heat"])
+
+    async def test_a_failed_lookup_is_asked_again_and_an_unknown_title_is_settled(self) -> None:
+        self.tmdb.failing, self.tmdb.unknown = {949}, {438631}
+        body = (await self.page(kind="movie", genre="Crime")).body
+        self.assertEqual((body["items"], body["genres"], body["genres_complete"]), ([], [], False))
+        self.tmdb.failing = set()
+        self.assertEqual(await self.names(kind="movie", genre="Crime"), ["Heat"])
+        body = (await self.page(kind="movie")).body
+        self.assertTrue(body["genres_complete"])
+        self.assertEqual(self.tmdb.asked.count(("movie", 438631, "en-US")), 1)  # settled for good
+
+    async def test_without_a_tmdb_key_nothing_is_asked(self) -> None:
+        self.key = False
+        body = (await self.page(kind="movie", genre="Crime")).body
+        self.assertEqual((body["items"], body["genres"], body["genres_complete"]), ([], [], True))
+        self.assertEqual(self.tmdb.asked, [])
+
+    async def test_a_plex_titles_genres_are_plexs_own_and_tmdb_is_not_asked(self) -> None:
+        # Dune is Plex's (key "20"); Heat is a folder title (only TMDB knows its genres).
+        self.book.use_plex({"20": ("Science Fiction", "Sci-Fi & Fantasy", "Thriller"), "10": ()})
+        body = (await self.page(kind="movie", genre="thriller")).body
+        self.assertEqual([item["title"] for item in body["items"]], ["Dune"])
+        self.assertEqual(  # split as /v1/suggestions has them, TMDB's for the folder title, A-Z
+            body["genres"],
+            ["Action", "Crime", "Drama", "Fantasy", "Science Fiction", "Thriller"],
+        )
+        self.assertEqual([id for _, id, _ in self.tmdb.asked], [949])  # not Dune's
+
+    async def test_a_plex_title_tagged_with_none_stays_without_and_is_not_asked_of_tmdb(self) -> None:
+        self.book.use_plex({"20": ()})
+        body = (await self.page(kind="movie", genre="Adventure")).body
+        self.assertEqual((body["items"], body["genres_complete"]), ([], True))
+        self.assertNotIn(438631, [id for _, id, _ in self.tmdb.asked])
+
+    async def test_plex_forgotten_leaves_the_tmdb_ones(self) -> None:
+        self.book.use_plex({"20": ("Western",)})
+        self.assertEqual(await self.names(kind="movie", genre="Western"), ["Dune"])
+        self.book.use_plex({})  # disconnected
+        self.assertEqual(await self.names(kind="movie", genre="Western"), [])
+        self.assertEqual(await self.names(kind="movie", genre="Adventure"), ["Dune"])  # TMDB's
+
+    async def test_a_genre_name_is_short(self) -> None:
+        self.assertEqual((await self.page(genre="x" * 41)).status, 400)
+        self.assertEqual((await self.page(genre="x" * 40)).status, 200)
+
+    async def test_the_one_list_has_them_too(self) -> None:
+        library = FakeLibrary()
+        library.merged = True
+        profiles: Any = type("P", (), {"get": staticmethod(lambda id: object())})()
+        routes = PhoneLibraryPage(library, profiles, self.book).routes()  # type: ignore[arg-type]
+        request = Request(
+            "GET", "/v1/library-page", {"shelf": "all", "kind": "movie", "genre": "Crime"}, {}, phone(7)
+        )
+        body = (await routes[("GET", "/v1/library-page")](request)).body
+        self.assertEqual(([item["title"] for item in body["items"]], body["shelf"]), (["Heat"], "all"))
+
+    async def test_the_log_never_names_a_title_or_a_genre(self) -> None:
+        self.tmdb.failing = {949}
+        with self.assertLogs("app", "INFO") as logs:
+            await self.page(kind="movie", genre="Crime")
+        text = "\n".join(logs.output)
+        for word in ("Heat", "Dune", "Crime", "SECRET", "949"):
+            self.assertNotIn(word, text)

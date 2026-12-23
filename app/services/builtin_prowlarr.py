@@ -124,6 +124,7 @@ class Asset:
     sha256: str  # of the published file
     megabytes: int  # about what the download is
     executable: str  # inside the release's folder: the program without a window or tray icon
+    size: int = 0  # the file's exact size in bytes, when it is pinned: a download is cut off beyond it
 
 
 ASSETS: dict[str, Asset] = {
@@ -212,10 +213,11 @@ def _copy_member(source: IO[bytes], destination: Path, written: list[int]) -> No
             out.write(chunk)
 
 
-def extract(archive: Path, target: Path) -> None:
+def extract(archive: Path, target: Path, label: str = "Prowlarr") -> None:
     """The release's files into `target`, without the archive's top folder. Refuses a member that
     would land outside `target` and an archive that unpacks to more than MAX_UNPACKED; links and
-    devices in a tar are left out. Raises ProwlarrError (the archive isn't what it should be)."""
+    devices in a tar are left out. Raises ProwlarrError (the archive isn't what it should be).
+    `label` names the program in the log (AirGrabber's own FlareSolverr unpacks the same way)."""
     target.mkdir(parents=True, exist_ok=True)
     written = [0]
     try:
@@ -224,7 +226,7 @@ def extract(archive: Path, target: Path) -> None:
         else:
             _extract_tar(archive, target, written)
     except (zipfile.BadZipFile, tarfile.TarError, EOFError) as exc:
-        log.warning("The Prowlarr archive is not usable (%s)", type(exc).__name__)
+        log.warning("The %s archive is not usable (%s)", label, type(exc).__name__)
         raise ProwlarrError(t(FETCH_FAILED_TEXT)) from None
 
 
@@ -295,15 +297,20 @@ class ProwlarrFiles:
         assets: Mapping[str, Asset] = ASSETS,
         base_url: str = RELEASE_URL,
         version: str = PROWLARR_VERSION,
+        label: str = "Prowlarr",
     ) -> None:
-        """`key`, `assets`, `base_url`, `version`: for tests."""
+        """`key`, `assets`, `base_url`, `version`: for tests (and for AirGrabber's own FlareSolverr,
+        which fetches the same way, builtin_flaresolverr.py); `label` names the program in the log."""
         self._folder = folder
         self._http = http
         self._key = key if key is not None else system_key()
         self._assets = assets
         self._base = base_url
         self._version = version
+        self._label = label
         self._lock = asyncio.Lock()
+        # Called with (bytes so far, bytes in all: 0 when not known) while the file comes in.
+        self.on_bytes: Callable[[int, int], None] | None = None
 
     @property
     def available(self) -> bool:
@@ -356,45 +363,56 @@ class ProwlarrFiles:
             archive = self._folder / "download.part"
             new = self._folder / "app.new"
             try:
-                await self._download(self._base + asset.name, archive, on_progress)
+                await self._download(self._base + asset.name, archive, on_progress, asset.size)
                 if await asyncio.to_thread(_sha256, archive) != asset.sha256:
-                    log.warning("Prowlarr didn't match its checksum")
+                    log.warning("%s didn't match its checksum", self._label)
                     raise ProwlarrError(t(FETCH_FAILED_TEXT))
                 await asyncio.to_thread(shutil.rmtree, new, True)
-                await asyncio.to_thread(extract, archive, new)
+                await asyncio.to_thread(extract, archive, new, self._label)
                 if not (new / asset.executable).is_file():
-                    log.warning("The Prowlarr archive doesn't hold its program")
+                    log.warning("The %s archive doesn't hold its program", self._label)
                     raise ProwlarrError(t(FETCH_FAILED_TEXT))
                 await asyncio.to_thread((new / BUILD_FILE).write_text, self._version + "\n", "utf-8")
                 await asyncio.to_thread(_put_in_place, new, self.app_dir)
             except ProwlarrError:
                 raise
             except (httpx.HTTPError, httpx.InvalidURL, OSError) as exc:
-                log.warning("Prowlarr couldn't be fetched (%s)", type(exc).__name__)
+                log.warning("%s couldn't be fetched (%s)", self._label, type(exc).__name__)
                 raise ProwlarrError(t(FETCH_FAILED_TEXT)) from None
             finally:
                 await asyncio.to_thread(archive.unlink, missing_ok=True)
                 await asyncio.to_thread(shutil.rmtree, new, True)
             on_progress(1.0)
-            log.info("Prowlarr fetched")
+            log.info("%s fetched", self._label)
             return True
 
-    async def _download(self, url: str, target: Path, on_progress: Progress) -> None:
+    async def _download(self, url: str, target: Path, on_progress: Progress, size: int = 0) -> None:
+        """The file into `target`. `size`, when the release's exact size is pinned: more than that
+        comes from something else and the download stops there."""
         async with self._http.stream("GET", url, timeout=TIMEOUT, follow_redirects=True) as reply:
             if reply.status_code != 200:
-                log.warning("Prowlarr's download answered %d", reply.status_code)
+                log.warning("%s's download answered %d", self._label, reply.status_code)
                 raise ProwlarrError(t(FETCH_FAILED_TEXT))
             try:
                 total = int(reply.headers.get("content-length") or 0)
             except ValueError:
                 total = 0
+            if size and total > size:
+                log.warning("%s's download is bigger than it should be", self._label)
+                raise ProwlarrError(t(FETCH_FAILED_TEXT))
+            total = total or size
             done = 0
             with target.open("wb") as out:
                 async for chunk in reply.aiter_bytes(CHUNK):
                     await asyncio.to_thread(out.write, chunk)
                     done += len(chunk)
+                    if size and done > size:
+                        log.warning("%s's download is bigger than it should be", self._label)
+                        raise ProwlarrError(t(FETCH_FAILED_TEXT))
                     if total:
                         on_progress(min(done / total, 0.99))
+                    if self.on_bytes is not None:
+                        self.on_bytes(done, total)
 
 
 # -- config.xml -------------------------------------------------------------------------------

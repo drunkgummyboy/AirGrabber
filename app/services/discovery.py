@@ -20,7 +20,7 @@ from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 from app.i18n import is_dutch, t
 from app.models import (
@@ -45,6 +45,7 @@ from app.services.discover_hide import Hidden
 from app.services.library import LibraryService
 from app.services.release_dates import ReleaseDates
 from app.services.tmdb import (
+    GEM_POPULARITY,
     MAX_PAGE,
     ResultPage,
     TMDBAuthError,
@@ -411,6 +412,8 @@ class DiscoveryService:
         self._tracked_via_tmdb: dict[int, int] = {}
         # TMDB id → TMDB's picks for people who like that show ("Because you follow …").
         self._recommended: dict[int, _Entry[tuple[DiscoverShow, ...]]] = {}
+        # ("film" / "show", sorted genre ids) → TMDB's hidden gems there (the "For you" row).
+        self._gems: dict[tuple[str, tuple[int, ...]], _Entry[tuple[Any, ...]]] = {}
 
     def clear_cache(self) -> None:
         """Forget every cached TMDB list and details (e.g. after the API key changed)."""
@@ -431,6 +434,7 @@ class DiscoveryService:
         self._tmdb_ids.clear()
         self._genre_names.clear()
         self._recommended.clear()
+        self._gems.clear()
 
     # -- dashboards ----------------------------------------------------------------------------
 
@@ -540,6 +544,44 @@ class DiscoveryService:
             if shown:
                 return entry.show.name, shown
         return "", ()
+
+    async def gem_films(self, genre_ids: Sequence[int]) -> tuple[Movie, ...]:
+        """TMDB's highly rated, little-known films in any of the film genres `genre_ids` (SHELF_SIZE
+        at most, best rated first): nothing popular, nothing Settings leaves out. Kept 30 minutes per
+        set of genres. Raises TMDBError."""
+        key = ("film", tuple(sorted(set(genre_ids))))
+        cached = self._gems.get(key)
+        if cached is not None and _is_fresh(cached.stored_at, self._clock(), DASHBOARD_TTL):
+            found_films: tuple[Movie, ...] = cached.value
+            return found_films
+        generation = self._generation
+        hidden = self._hidden()
+        films = tuple(
+            movie
+            for movie in await self._tmdb.hidden_gem_movies(key[1])
+            if movie.popularity <= GEM_POPULARITY and not hidden.film(movie)
+        )[:SHELF_SIZE]
+        if generation == self._generation:
+            self._gems[key] = _Entry(films, self._clock())
+        return films
+
+    async def gem_shows(self, genre_ids: Sequence[int]) -> tuple[DiscoverShow, ...]:
+        """`gem_films` for shows (TV genre ids)."""
+        key = ("show", tuple(sorted(set(genre_ids))))
+        cached = self._gems.get(key)
+        if cached is not None and _is_fresh(cached.stored_at, self._clock(), DASHBOARD_TTL):
+            found_shows: tuple[DiscoverShow, ...] = cached.value
+            return found_shows
+        generation = self._generation
+        hidden = self._hidden()
+        shows = tuple(
+            show
+            for show in await self._tmdb.hidden_gem_shows(key[1])
+            if show.popularity <= GEM_POPULARITY and not hidden.show(show)
+        )[:SHELF_SIZE]
+        if generation == self._generation:
+            self._gems[key] = _Entry(shows, self._clock())
+        return shows
 
     async def _recommendations(self, tmdb_id: int) -> tuple[DiscoverShow, ...]:
         cached = self._recommended.get(tmdb_id)

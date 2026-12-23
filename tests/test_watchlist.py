@@ -667,6 +667,7 @@ class FakeQuickDownload(QuickDownloadService):
         progress: Progress | None = None,
         *,
         again: bool = False,
+        by_hand: bool = False,
         avoid: object = (),  # a stuck download's swap
     ) -> QuickDownloadResult:
         self.calls.append((request, target))
@@ -772,7 +773,7 @@ class AutoRunTests(WatchlistTestCase):
         self.now = NOW + GIVE_UP_AFTER
         report = await self.auto.run_once()
         self.assertEqual(report, AutoDownloadReport(movies_gave_up=("Weapons",)))
-        self.assertEqual(self.events, [AutoMovieGaveUp(title="Weapons")])
+        self.assertEqual(self.events, [AutoMovieGaveUp(title="Weapons", key="movie:1")])
         stored = self.service.entry(1)
         assert stored is not None
         self.assertEqual((stored.gave_up, stored.auto_download), (True, False))

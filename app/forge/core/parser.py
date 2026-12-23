@@ -208,6 +208,28 @@ def _after_dashes(name: str, title: str, others: Any) -> list[str]:
     return more
 
 
+# "12.12.12.S01E07", "1923 (2022) - 1x07": a show's name made of numbers only, before the
+# episode's marker. guessit reads it as a date or a year and takes what follows (the episode's
+# title, the release group) for the show.
+_NUMBER_TITLE = re.compile(
+    r"^\s*(?:\[[^\]]*\]\s*)?(?P<title>\d+(?:[ ._-]+\d+)*)"
+    r"(?:[ ._]*\((?P<year>(?:19|20)\d\d)\))?[ ._-]+(?=s\d{1,2}[ ._]?e\d{1,3}|\d{1,2}x\d\d)",
+    re.IGNORECASE,
+)
+_TRAILING_YEAR = re.compile(r"^(.*\d)[ ._-]+((?:19|20)\d\d)$")
+
+
+def _number_title(name: str) -> tuple[str, int | None] | None:
+    """(title, year) of a show named with numbers only; None for any other name."""
+    match = _NUMBER_TITLE.match(name)
+    if match is None:
+        return None
+    title, year = match["title"], match["year"]
+    if year is None and (split := _TRAILING_YEAR.match(title)):
+        title, year = split[1], split[2]
+    return _SPACES.sub(" ", title.replace(".", " ").replace("_", " ")), int(year) if year else None
+
+
 def parse_filename(name: str, hint: TypeHint = TypeHint.AUTO) -> ParsedMedia:
     options = dict(_GUESSIT_OPTIONS)
     if hint is TypeHint.MOVIE:
@@ -244,6 +266,9 @@ def parse_filename(name: str, hint: TypeHint = TypeHint.AUTO) -> ParsedMedia:
     more = _after_dashes(name, first_part, found.get("alternative_title"))
     title = human_title(" ".join((first_part, *more)))
     short_title = human_title(first_part) if first_part and more else None
+    if kind is MediaKind.EPISODE and (numbers_only := _number_title(name)):
+        title, year = numbers_only
+        short_title = None
     if not title:
         stem = PurePath(name).stem
         title = human_title(stem.replace(".", " ").replace("_", " ")) or "_"

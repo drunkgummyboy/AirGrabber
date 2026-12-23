@@ -165,7 +165,7 @@ class AwayBox:
         marks = (
             (helper_here or running, helper_text),
             (running, t(STEP_SIGN_IN)),
-            (False, t(STEP_PHONE)),
+            (status.connected, t(STEP_PHONE)),  # a phone coming through proves it signed in
             (status.connected, t(STEP_TRY)),
         )
         fallback = status.fallback

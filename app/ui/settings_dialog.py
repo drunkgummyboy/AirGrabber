@@ -84,6 +84,18 @@ from app.services.phone.service import PhoneService
 from app.services.plex import PlexService
 from app.services.problem_report import ProblemReports
 from app.services import store_python
+from app.services.reinstall import (
+    BEGUN_WORDS,
+    CONFIRM_BUTTON as REINSTALL_CONFIRM_BUTTON,
+    CONFIRM_TEXT as REINSTALL_CONFIRM_TEXT,
+    CONFIRM_TITLE as REINSTALL_CONFIRM_TITLE,
+    BUTTON as REINSTALL_BUTTON,
+    TEXT as REINSTALL_TEXT,
+    TITLE as REINSTALL_TITLE,
+    Begun,
+    ReinstallService,
+)
+from app.store_move import MOVE_AGAIN, MOVE_AGAIN_TEXT
 from app.services.library_setup import LibrarySetup
 from app.services.library_source import library_shown
 from app.services.report_drop import ReportDrop
@@ -758,6 +770,7 @@ class SettingsDialog(ctk.CTkToplevel):
         report_drop: ReportDrop | None = None,
         away: AwayService | None = None,
         on_use_new_app: Callable[[], None] | None = None,
+        reinstall: ReinstallService | None = None,
     ) -> None:
         """`on_restart`: restarts
         AirGrabber (the Language box's "Restart now"; without it only the note shows).
@@ -769,7 +782,8 @@ class SettingsDialog(ctk.CTkToplevel):
         when either is given (Plex's boxes, Playing's too, with `plex`; the folders' on Folders).
         `problem_reports`: the "Something not working?" box shows when it is given.
         `server_move`: the "Move to a server" box shows when it is given. `on_use_new_app`:
-        the "The new app" box shows when it is given."""
+        the "The new app" box shows when it is given. `reinstall`: "Install AirGrabber again…" shows when it
+        is given and offered (app/services/reinstall.py)."""
         super().__init__(master, fg_color=theme.BG)
         # The pages' width, decided once for the screen it opens on (logical units): as wide as
         # it fits, so that the whole window fits a 1366 x 768 screen at 150 % too. Every page,
@@ -833,6 +847,10 @@ class SettingsDialog(ctk.CTkToplevel):
         self._on_go_back = on_go_back
         self._on_use_new_app = on_use_new_app
         self.new_app_button: ctk.CTkButton | None = None
+        self.move_again_button: ctk.CTkButton | None = None  # after a failed move off the Store's Python
+        self._reinstall = reinstall
+        self.reinstall_button: ctk.CTkButton | None = None  # "Install AirGrabber again…"
+        self.reinstall_result: ctk.CTkLabel | None = None
         self._on_restart = on_restart
         self._tests: dict[str, asyncio.Task[None]] = {}
         # Variable traces this dialog added, removed in destroy(): a trace's callback is held by
@@ -949,6 +967,7 @@ class SettingsDialog(ctk.CTkToplevel):
             "store-python": self._build_store_python,
             "new-app": self._build_new_app,
             "go-back": self._build_go_back,
+            "reinstall": self._build_reinstall,
             "backup": self._build_backup,
             "server-move": self._build_server_move,
             "report": self._build_report,
@@ -2237,7 +2256,24 @@ class SettingsDialog(ctk.CTkToplevel):
             row, t("Copy"), lambda: self._copy_install_line(), width=110
         )
         self.install_copy.pack(side="left", padx=(10, 0))
+        self._build_move_failure(page)
         return True
+
+    def _build_move_failure(self, page: _Page) -> None:
+        """AirGrabber tried to move itself to the normal Python and couldn't (app/store_move.py): why,
+        and a button that tries again at the restart it makes."""
+        report = store_python.move_report()
+        if report is None:
+            return
+        box = page.box(report.title, report.text)
+        box.add(box.text(t(MOVE_AGAIN_TEXT)), gap=6, sticky="w")
+        row = box.frame_row()
+        self.move_again_button = secondary_button(row, t(MOVE_AGAIN), self._move_again, width=180)
+        self.move_again_button.pack(side="left")
+
+    def _move_again(self) -> None:
+        if store_python.ask_to_move_again() and self._on_restart is not None:
+            self._on_restart()
 
     def _copy_install_line(self) -> None:
         self.clipboard_clear()
@@ -2267,6 +2303,43 @@ class SettingsDialog(ctk.CTkToplevel):
         )
         self.go_back_button.pack(side="left")
         return True
+
+    def _build_reinstall(self, page: _Page) -> bool:
+        """Install AirGrabber again (app/services/reinstall.py): the installer's own window, then AirGrabber
+        closes and opens again."""
+        service = self._reinstall
+        if service is None or not service.available:
+            return False
+        box = page.box(t(REINSTALL_TITLE), t(REINSTALL_TEXT))
+        row = box.frame_row()
+        self.reinstall_button = secondary_button(
+            row, t(REINSTALL_BUTTON), self._ask_reinstall, width=_GO_BACK_BUTTON_WIDTH
+        )
+        self.reinstall_button.pack(side="left", anchor="n")
+        self.reinstall_result = text_label(
+            row, "", size=SMALL_SIZE, wraplength=box_inner() - _GO_BACK_BUTTON_WIDTH - 12
+        )
+        self.reinstall_result.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        return True
+
+    def _ask_reinstall(self) -> None:
+        ConfirmDialog(
+            self,
+            title=t(REINSTALL_CONFIRM_TITLE),
+            text=t(REINSTALL_CONFIRM_TEXT),
+            confirm=t(REINSTALL_CONFIRM_BUTTON),
+            on_confirm=lambda: spawn(self._install_again(), name="reinstall"),
+        )
+
+    async def _install_again(self) -> None:
+        service = self._reinstall
+        if service is None:
+            return
+        begun = await service.begin()
+        if begun is Begun.STARTED:
+            return  # AirGrabber closes now
+        if self.winfo_exists() and self.reinstall_result is not None:
+            self.reinstall_result.configure(text=t(BEGUN_WORDS[begun]), text_color=theme.DANGER)
 
     def _build_report(self, page: _Page) -> bool:
         if self._problem_reports is None:

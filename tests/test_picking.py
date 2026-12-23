@@ -15,6 +15,7 @@ from app.models import (
 )
 from app.services.picking import (
     is_dual_audio,
+    language_rank,
     is_likely_fake,
     is_multi_episode,
     is_pre_release,
@@ -289,6 +290,72 @@ class DualAudioTests(unittest.TestCase):
         own = EPISODE.model_copy(update={"title": "Dual Survival"})
         self.assertFalse(is_dual_audio(rel("Dual Survival S02E01 1080p"), own))
         self.assertTrue(is_dual_audio(rel("Severance.S02E01.1080p.DUAL.mkv"), EPISODE))
+
+
+class EnglishFirstTests(unittest.TestCase):
+    """A file that starts in Italian or Czech although English is in it (owner, 2026-12-21): a name
+    with another language in its sound ranks below one without, in either order (".ENG.ITA."
+    releases started in Italian too)."""
+
+    TWO_LANGUAGES = (  # English is in the file, but another language may play first
+        "Star.Trek.Strange.New.Worlds.S03E01.ITA.ENG.1080p.PMTP.WEB-DL.DDP5.1.H.264-MeM",
+        "Tulsa.King.S02E01.iTA-ENG.WEBRip.1080p.x264-CYBER",
+        "Only.Murders.in.the.Building.S04E01.CZ.EN.1080p.WEB.H264",
+        "Show S02E01 1080p WEB iTA ENG AC3 SubS-GRP",
+        "Show.S02E01.ITAENG.1080p.WEB",
+        "Show.S02E01.1080p.WEB.ITA.ENG.SUB.ITA.ENG",
+        "Dune.Part.Two.2024.FRENCH.ENG.1080p.WEB",
+        "Show.S02E01.ENG.ITA.1080p.WEB",
+    )
+    OTHER_ONLY = (  # no English named at all
+        "Show.S02E01.ITA.1080p.WEB.h264",
+        "Show.S02E01.1080p.WEB.FRENCH.H264",
+        "Show.S02E01.GERMAN.DL.1080p.WEB",
+        "Show S02E01 CZ Dabing 1080p",
+    )
+    FINE = (  # English only, or nothing said about the sound
+        "Show.S02E01.1080p.WEB.h264-GRP",
+        "Show.S02E01.ENG.1080p.WEB",
+        "Show.S02E01.1080p.WEB.ENG.SUB.ITA",
+        "Show.S02E01.1080p.WEB.Sub.iTA",
+        "Show.S02E01.1080p.WEB.SubITA",
+        "Show.S02E01.1080p.NORDiC.WEB",
+        "Show.S02E01.The.French.Connection.1080p.WEB",
+        "La.Casa.de.Papel.S02E01.1080p.WEB",
+        "The.Italian.Job.1969.1080p.BluRay.x264",
+        "It.2017.1080p.BluRay",
+        "Show.S02E01.It.Takes.Two.1080p.WEB",
+        "Show.S02E01.1080p.WEB-DL.DDP5.1",
+    )
+
+    def test_what_names_another_language(self) -> None:
+        for title in self.TWO_LANGUAGES:
+            with self.subTest(title):
+                self.assertEqual(language_rank(rel(title), EPISODE), 1)
+        for title in self.OTHER_ONLY:
+            with self.subTest(title):
+                self.assertEqual(language_rank(rel(title), EPISODE), 2)
+        for title in self.FINE:
+            with self.subTest(title):
+                self.assertEqual(language_rank(rel(title), EPISODE), 0)
+
+    def test_an_english_release_is_picked_over_one_that_starts_in_italian(self) -> None:
+        italian = rel("Severance.S02E01.ITA.ENG.1080p.WEB.x264-MeM", seeders=900)
+        english = rel("Severance.S02E01.720p.WEB.x264-GRP", seeders=5)
+        only_italian = rel("Severance.S02E01.ITA.1080p.WEB", seeders=900)
+        self.assertEqual(
+            titles(rank_releases([only_italian, italian, english], EPISODE, DEFAULTS)),
+            [english.title, italian.title, only_italian.title],
+        )
+
+    def test_the_only_release_is_still_picked(self) -> None:
+        only = rel("Severance.S02E01.ITA.ENG.1080p.WEB", seeders=3)
+        self.assertEqual(pick_best([only], EPISODE, DEFAULTS), only)
+
+    def test_a_title_that_has_the_language_word_is_not_counted(self) -> None:
+        own = SearchRequest(kind=SearchKind.MOVIE, title="The French Dispatch", year=2021)
+        self.assertEqual(language_rank(rel("The.French.Dispatch.2021.1080p.BluRay"), own), 0)
+        self.assertEqual(language_rank(rel("The French Dispatch 1080p BluRay"), own), 0)
 
 
 class PackTests(unittest.TestCase):

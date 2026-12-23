@@ -7,7 +7,7 @@ import contextlib
 import json
 import tempfile
 import unittest
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -417,6 +417,17 @@ class SettingsFilterTests(unittest.TestCase):
                 self.assertFalse(passes_settings(release(title), settings), title)
             self.assertTrue(passes_settings(release("Lost.Films.S01E06.1080p"), settings))
 
+    def test_coldfilm_is_skipped_whatever_the_list_says(self) -> None:
+        """The owner's decision 2026-12-20 ("Always skip it"): a Russian dub group, picked four times for one show."""
+        for keywords in ((), ("cam",)):
+            settings = Settings(excluded_keywords=keywords)
+            for title in (
+                "Star.Trek.Strange.New.Worlds.S01E06.720p.ColdFilm.mkv",
+                "Show S01E06 COLDFILM 1080p",
+            ):
+                self.assertFalse(passes_settings(release(title), settings), title)
+            self.assertTrue(passes_settings(release("Cold.Case.S01E06.1080p"), settings))
+
     def test_default_excluded_keywords_are_words(self) -> None:
         settings = Settings()
         self.assertEqual(settings.excluded_keywords, ("cam", "telesync", "hdcam", "sample"))
@@ -766,6 +777,26 @@ def fake(name: str, *, kinds: Iterable[SearchKind] = SearchKind, **options: Any)
     return cls(**options)
 
 
+class StreamingFake(FakeIndexer):
+    """Hands on `early` at once, then answers with `result` after its gate (a site that is slow)."""
+
+    def __init__(self, *, early: Iterable[TorrentRelease], **options: Any) -> None:
+        super().__init__(**options)
+        self.early = list(early)
+
+    async def search_streaming(
+        self, request: SearchRequest, report: Callable[[list[TorrentRelease]], None]
+    ) -> list[TorrentRelease]:
+        report(list(self.early))
+        return await self.search(request)
+
+
+def streaming(name: str, **options: Any) -> StreamingFake:
+    attributes = {"name": name, "label": name.upper(), "kinds": frozenset(SearchKind)}
+    cls = cast(type[StreamingFake], type(f"Streaming_{name}", (StreamingFake,), attributes))
+    return cls(**options)
+
+
 def timed(name: str, search_timeout: float, **options: Any) -> FakeIndexer:
     """A fake indexer with its own `search_timeout`."""
     attributes = {
@@ -852,6 +883,41 @@ class SearchServiceTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(StopAsyncIteration):
             await anext(updates)
         self.assertEqual([a.requests, b.requests, c.requests], [[EPISODE]] * 3)
+
+    async def test_what_an_indexer_has_found_so_far_is_shown_before_it_is_done(self) -> None:
+        # Prowlarr is one indexer over many sites: the fast sites' releases must not wait for the
+        # slowest site (LimeTorrents answered after ~20 s while the rest took a fraction of a second).
+        early = release("Severance S02E01 1080p WEB-FAST", source="a")
+        late = release("Severance S02E01 1080p WEB-SLOW", h=2, source="a")
+        gate = asyncio.Event()
+        a = streaming("a", early=[early], result=[early, late], gate=gate)
+        b = fake("b")
+        service = TorrentSearchService([a, b], settings_service())
+        seen: list[SearchUpdate] = []
+        async for update in service.search(EPISODE):
+            seen.append(update)
+            if early in update.releases and not update.done:
+                gate.set()  # only now may the slow part of `a` answer
+        partial = next(u for u in seen if early in u.releases)
+        self.assertNotIn(late, partial.releases)
+        self.assertFalse(partial.done)
+        self.assertEqual(partial.statuses[0].state, IndexerState.SEARCHING)
+        last = seen[-1]
+        self.assertTrue(last.done)
+        self.assertEqual({r.title for r in last.releases}, {early.title, late.title})
+        self.assertEqual(last.statuses[0].state, IndexerState.FOUND)
+        self.assertEqual(last.statuses[0].count, 2)
+        self.assertEqual(sum(update.done for update in seen), 1)
+
+    async def test_an_indexer_that_fails_after_a_partial_answer_leaves_none_of_it(self) -> None:
+        early = release("Severance S02E01 1080p WEB-FAST", source="a")
+        a = streaming("a", early=[early], error=IndexerError("A: gone"))
+        service = TorrentSearchService([a], settings_service())
+        with self.assertLogs(LOGGER, "WARNING"):
+            seen = [update async for update in service.search(EPISODE)]
+        self.assertEqual(seen[-1].releases, ())
+        self.assertEqual(seen[-1].statuses[0].state, IndexerState.FAILED)
+        self.assertTrue(seen[-1].done)
 
     async def test_simultaneous_finishes_yield_one_update_each(self) -> None:
         indexers = [fake(name) for name in "abc"]

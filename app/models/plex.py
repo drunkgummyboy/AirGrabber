@@ -113,6 +113,12 @@ class PlexMarkerReply(_Wire):
     end_ms: _Index = Field(default=None, alias="endTimeOffset")
 
 
+class PlexTagReply(_Wire):
+    """One of an item's tags (its `Genre` list): the tag's text as the library's language has it."""
+
+    tag: str = ""
+
+
 class PlexItemReply(_Wire):
     """A show, a film or an episode of /library/sections/{id}/all."""
 
@@ -135,6 +141,7 @@ class PlexItemReply(_Wire):
     added_at: _Index = Field(default=None, alias="addedAt")
     child_count: _Index = Field(default=None, alias="childCount")
     leaf_count: _Index = Field(default=None, alias="leafCount")
+    viewed_leaf_count: _Index = Field(default=None, alias="viewedLeafCount")  # a show's episodes watched
     media: list[PlexMediaReply] = Field(default_factory=list, alias="Media")
     view_count: _Index = Field(default=None, alias="viewCount")  # watched once or more: above 0
     # Playing: where it was left and how long it is (milliseconds), its intro / credits markers.
@@ -142,6 +149,7 @@ class PlexItemReply(_Wire):
     last_viewed_at: _Index = Field(default=None, alias="lastViewedAt")  # Unix seconds
     duration: _Index = None
     markers: list[PlexMarkerReply] = Field(default_factory=list, alias="Marker")
+    genres: list[PlexTagReply] = Field(default_factory=list, alias="Genre")  # shows and films
 
     def guid_texts(self) -> tuple[str, ...]:
         """Every guid the item names: its own, then the Guid list."""
@@ -412,3 +420,10 @@ class PlexScan(DomainModel):
     unmatched_films: int = 0  # films without a TMDB or IMDb id
     libraries: tuple[PlexLibrary, ...] = ()
     titles: tuple[PlexTitle, ...] = ()  # every show and film read, for the Library page
+    # Each of those titles' Plex genre tags by its key (empty: Plex tags it with none); never
+    # stored in the database: PlexService hands them to whoever subscribed (`subscribe_genres`).
+    genres: dict[str, tuple[str, ...]] = Field(default_factory=dict)
+    # Each title's watched count by its key: (watched, of how many, last watched in Unix seconds):
+    # a show's episodes, a film 1 of 1. Plex's own account's, as Continue watching is. Never stored
+    # either: PlexService hands it to whoever subscribed (`subscribe_watched`, the WatchBook).
+    watched: dict[str, tuple[int, int, int | None]] = Field(default_factory=dict)

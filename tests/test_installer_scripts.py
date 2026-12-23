@@ -32,6 +32,7 @@ from app.services.app_identity import first_argument
 from app.services.powershell import NO_WINDOW, powershell_exe
 from app.services.qbittorrent_setup import EXIT_CODES
 from app.services.torrent_app import WINGET_COMMAND, command_executable
+from app.vlc_lookup import find_engine
 from app.models import QBittorrentSetupResult
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -143,10 +144,10 @@ foreach ($path in @($env:AG_INSTALLER, $env:AG_UNINSTALLER)) {
 
     def test_every_winget_install_uses_wingets_own_source(self) -> None:
         # Without it a failing Microsoft Store source (e.g. its certificate check) made winget
-        # ask which source to use instead of installing Python / qBittorrent.
+        # ask which source to use instead of installing Python / qBittorrent / VLC.
         text = INSTALLER.read_text(encoding="ascii")
         installs = [line for line in text.splitlines() if "$winget.Source install" in line]
-        self.assertEqual(len(installs), 2)
+        self.assertEqual(len(installs), 3)
         for line in installs:
             self.assertIn(" --exact --source winget ", line)
 
@@ -979,6 +980,209 @@ $values = @(
 
 # Install-Requirements per scenario: AirGrabber's Python is a stub function that logs its
 # arguments and fails (exit code 1) for the packages the scenario names.
+_VLC_FUNCTIONS = ("Write-Step", "Test-X64Library", "Find-Vlc", "Get-VlcPlan", "Install-VlcIfNeeded")
+_VLC_COMMAND = (
+    "winget install --id VideoLAN.VLC --exact --source winget --architecture x64 --silent "
+    "--accept-package-agreements --accept-source-agreements"
+)
+_VLC_INSTALL_LINE = "==> Installing VLC, the free video program the player runs on (Windows may ask for permission)"
+_VLC_DONE = "    VLC is installed."
+_VLC_MISSING = "VLC couldn't be installed automatically. Install it from videolan.org (64-bit) and the player works."
+_VLC_PRESENT = "    A 64-bit VLC is already installed; the player uses it."
+_X64, _X86 = 0x8664, 0x014C
+
+# Find-Vlc against temporary "Program Files" roots.
+_FIND_VLC_SCENARIOS = """
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($scenario in (ConvertFrom-Json $env:AG_SCENARIOS)) {
+    $found = Find-Vlc @($scenario.roots)
+    $results.Add([pscustomobject]@{ name = [string]$scenario.name; found = [string]$found })
+}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $results.ToArray() -Compress))
+"""
+
+# Install-VlcIfNeeded per scenario: Find-Vlc answers in turn, winget is a stub that logs its arguments.
+_VLC_INSTALL_SCENARIOS = """
+function Find-Vlc {
+    $answer = $null
+    if ($global:AgFinds.Count -gt 0) { $answer = $global:AgFinds[0]; $global:AgFinds.RemoveAt(0) }
+    if ($answer) { return $answer }
+    return $null
+}
+function Get-Command { if ($global:AgScenario.winget -ne $null) { [pscustomobject]@{ Source = 'Fake-Winget' } } }
+function Fake-Winget { $global:AgLog.Add('winget ' + ($args -join ' ')); $global:LASTEXITCODE = [int]$global:AgScenario.winget }
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($scenario in (ConvertFrom-Json $env:AG_SCENARIOS)) {
+    $global:AgScenario = $scenario
+    $global:AgFinds = New-Object System.Collections.Generic.List[string]
+    foreach ($answer in @($scenario.finds)) { $global:AgFinds.Add([string]$answer) }
+    $global:AgLog = New-Object System.Collections.Generic.List[string]
+    $NoVLC = [switch][bool]$scenario.declined
+    $records = @(Install-VlcIfNeeded 6>&1)
+    $results.Add([pscustomobject]@{
+        name = [string]$scenario.name
+        host = [string[]]@($records | Where-Object { $_ -is [System.Management.Automation.InformationRecord] } |
+            ForEach-Object { [string]$_.MessageData })
+        log = [string[]]$global:AgLog.ToArray()
+    })
+}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $results.ToArray() -Depth 4 -Compress))
+"""
+
+
+def _library(machine: int | None) -> bytes:
+    """A stub libvlc.dll: a PE header for `machine` (None: not a PE file at all)."""
+    if machine is None:
+        return b"not a library"
+    head = bytearray(512)
+    head[0:2] = b"MZ"
+    head[0x3C:0x40] = (0x80).to_bytes(4, "little")
+    head[0x80:0x84] = b"PE\0\0"
+    head[0x84:0x86] = machine.to_bytes(2, "little")
+    return bytes(head)
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
+class InstallerVlcTests(unittest.TestCase):
+    """VLC in the installer: installed with winget (faked here, never a real one) only when no
+    64-bit VLC is there, looked for where the player looks, skippable with -NoVLC, and a failure
+    is only a line."""
+
+    results: dict[str, dict[str, Any]]
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        folder = r"C:\Program Files\VideoLAN\VLC"
+        base = {"finds": [], "winget": 0, "declined": False}
+        scenarios = [
+            {**base, "name": "installed", "finds": ["", folder]},
+            {**base, "name": "present", "finds": [folder]},
+            {**base, "name": "declined", "declined": True},
+            {**base, "name": "winget_failed", "winget": 1, "finds": ["", ""]},
+            {**base, "name": "no_winget", "winget": None, "finds": ["", ""]},
+            # winget's own answer doesn't count, only what the player would find.
+            {**base, "name": "failed_code_but_there", "winget": -1978335189, "finds": ["", folder]},
+            {**base, "name": "said_ok_but_not_there", "finds": ["", ""]},
+        ]
+        output = _powershell(
+            _load_installer(_VLC_FUNCTIONS) + _VLC_INSTALL_SCENARIOS,
+            {"AG_INSTALLER": str(INSTALLER), "AG_SCENARIOS": json.dumps(scenarios)},
+        )
+        cls.results = {result["name"]: result for result in _json_line(output)}
+
+    def test_installs_the_64_bit_vlc_when_it_is_missing(self) -> None:
+        result = self.results["installed"]
+        self.assertEqual(result["log"], [_VLC_COMMAND])
+        self.assertEqual(result["host"], [_VLC_INSTALL_LINE, _VLC_DONE])
+
+    def test_a_vlc_already_there_is_left_alone(self) -> None:
+        result = self.results["present"]
+        self.assertEqual((result["log"], result["host"]), ([], [_VLC_PRESENT]))
+
+    def test_no_vlc_skips_it(self) -> None:
+        self.assertEqual((self.results["declined"]["log"], self.results["declined"]["host"]), ([], []))
+
+    def test_a_failure_is_only_a_line(self) -> None:
+        failed = self.results["winget_failed"]
+        self.assertEqual(failed["log"], [_VLC_COMMAND])
+        self.assertEqual(failed["host"], [_VLC_INSTALL_LINE, _VLC_MISSING])
+        no_winget = self.results["no_winget"]
+        self.assertEqual((no_winget["log"], no_winget["host"]), ([], [_VLC_INSTALL_LINE, _VLC_MISSING]))
+        self.assertEqual(self.results["said_ok_but_not_there"]["host"], [_VLC_INSTALL_LINE, _VLC_MISSING])
+
+    def test_what_the_player_would_find_decides(self) -> None:
+        self.assertEqual(self.results["failed_code_but_there"]["host"], [_VLC_INSTALL_LINE, _VLC_DONE])
+
+    def test_the_command_asks_the_same_consents_and_the_64_bit_installer(self) -> None:
+        # qBittorrent's command is the app's own (WINGET_COMMAND); VLC's asks for the same consents.
+        self.assertIn("--architecture x64", _VLC_COMMAND)
+        self.assertEqual(
+            [part for part in WINGET_COMMAND if part.startswith("--accept")],
+            [part for part in _VLC_COMMAND.split() if part.startswith("--accept")],
+        )
+
+    def test_plan(self) -> None:
+        script = _load_installer(_VLC_FUNCTIONS) + """
+$plans = @()
+foreach ($case in @(@($false, $false), @($true, $false), @($false, $true), @($true, $true))) {
+    $plans += Get-VlcPlan $case[0] $case[1]
+}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $plans -Compress))
+"""
+        plans = _json_line(_powershell(script, {"AG_INSTALLER": str(INSTALLER)}))
+        # (a 64-bit VLC found, -NoVLC) -> plan
+        self.assertEqual(plans, ["install", "present", "skip", "skip"])
+
+    def test_finds_vlc_where_the_player_looks(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+
+            def root(name: str, machine: int | None, *, core: bool = True) -> str:
+                folder = Path(temp, name, "VideoLAN", "VLC")
+                folder.mkdir(parents=True)
+                (folder / "libvlc.dll").write_bytes(_library(machine))
+                if core:
+                    (folder / "libvlccore.dll").write_bytes(b"core")
+                return str(Path(temp, name))
+
+            roots = {
+                "x64": root("x64", _X64),
+                "x86": root("x86", _X86),
+                "no_core": root("no_core", _X64, core=False),
+                "junk": root("junk", None),
+                "empty": str(Path(temp, "empty")),
+            }
+            cases = [
+                ("x64", [roots["x64"]]),
+                ("only_32_bit", [roots["x86"]]),
+                ("no_core", [roots["no_core"]]),
+                ("not_a_library", [roots["junk"]]),
+                ("nothing", [roots["empty"]]),
+                ("32_bit_then_64_bit", [roots["x86"], roots["x64"]]),
+                ("same_root_twice", [roots["x64"], roots["x64"]]),
+            ]
+            scenarios = [{"name": name, "roots": value} for name, value in cases]
+            found = {
+                result["name"]: result["found"]
+                for result in _json_line(
+                    _powershell(
+                        _load_installer(_VLC_FUNCTIONS) + _FIND_VLC_SCENARIOS,
+                        {"AG_INSTALLER": str(INSTALLER), "AG_SCENARIOS": json.dumps(scenarios)},
+                    )
+                )
+            }
+            self.assertEqual(
+                found,
+                {
+                    "x64": str(Path(roots["x64"], "VideoLAN", "VLC")),
+                    "only_32_bit": "",
+                    "no_core": "",
+                    "not_a_library": "",
+                    "nothing": "",
+                    "32_bit_then_64_bit": str(Path(roots["x64"], "VideoLAN", "VLC")),
+                    "same_root_twice": str(Path(roots["x64"], "VideoLAN", "VLC")),
+                },
+            )
+            # The installer and the player (app/vlc_lookup.py) answer alike for every case.
+            for name, value in cases:
+                environ = {"ProgramFiles": value[0], "ProgramFiles(x86)": value[-1]}
+                with self.subTest(name):
+                    engine = find_engine(environ, has_binding=lambda: True)
+                    self.assertEqual(engine is not None, bool(found[name]), name)
+
+    def test_it_runs_after_qbittorrent_and_before_the_prowlarr_choice(self) -> None:
+        source = INSTALLER.read_text(encoding="ascii")
+        body = source[source.index("function Install-AirGrabber {") :]
+        self.assertLess(body.index("Install-QBittorrentIfNeeded $python"), body.index("    Install-VlcIfNeeded\n"))
+        self.assertLess(body.index("    Install-VlcIfNeeded\n"), body.index("Set-ProwlarrChoice $python"))
+        self.assertIn("[switch]$NoVLC", source)
+        self.assertIn("-NoVLC skips that", source)  # documented in the header
+
+    def test_the_uninstaller_never_removes_vlc(self) -> None:
+        uninstaller = UNINSTALLER.read_text(encoding="utf-8").lower()
+        self.assertNotIn("vlc", uninstaller)
+        self.assertNotIn("videolan", uninstaller)
+
+
 _REQUIREMENTS_SCENARIOS = """
 function Fake-Python {
     $line = 'python ' + ($args -join ' ')
@@ -1281,6 +1485,45 @@ Remove-OwnProwlarr $env:AG_DATA  # nothing there any more: still fine
         self.assertNotIn("if ($removeData) {" + chr(10) + "    Remove-OwnProwlarr", source)
 
 
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
+class UninstallerFlareSolverrTests(unittest.TestCase):
+    """AirGrabber's own FlareSolverr (<data>\\flaresolverr, ~380 MB) goes with the uninstall, whatever is chosen
+    about the library; nothing else in the data folder is touched. install.ps1 does nothing for it."""
+
+    def test_removes_only_the_flaresolverr_folder(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+            data = Path(temp)
+            (data / "flaresolverr" / "app" / "_internal").mkdir(parents=True)
+            (data / "flaresolverr" / "app" / "flaresolverr.exe").write_bytes(b"x")
+            (data / "prowlarr").mkdir()
+            (data / "airgrabber.db").write_bytes(b"library")
+            script = """
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:AG_UNINSTALLER, [ref]$tokens, [ref]$errors)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    if ($function.Name -eq 'Remove-OwnFlareSolverr') { . ([scriptblock]::Create($function.Extent.Text)) }
+}
+Remove-OwnFlareSolverr $env:AG_DATA
+Remove-OwnFlareSolverr $env:AG_DATA  # nothing there any more: still fine
+'done'
+"""
+            output = _powershell(script, {"AG_UNINSTALLER": str(UNINSTALLER), "AG_DATA": str(data)})
+            self.assertIn("done", output)
+            self.assertFalse((data / "flaresolverr").exists())
+            self.assertTrue((data / "prowlarr").exists())
+            self.assertEqual((data / "airgrabber.db").read_bytes(), b"library")
+
+    def test_it_runs_whatever_is_chosen_about_the_library(self) -> None:
+        source = UNINSTALLER.read_text(encoding="utf-8")
+        self.assertEqual(source.count("    Remove-OwnFlareSolverr $dataDir\n"), 1)
+        self.assertLess(source.index("if (-not (Close-App $mainPy))"), source.index("Remove-OwnFlareSolverr $dataDir"))
+
+    def test_the_installer_does_nothing_for_it(self) -> None:
+        self.assertNotIn("flaresolverr", INSTALLER.read_text(encoding="utf-8").casefold())
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1352,6 +1595,30 @@ class InstallerPythonTests(unittest.TestCase):
             self.assertEqual((real / "airgrabber.db").read_bytes(), b"new")
             self.assertEqual((real / "forge" / "forge.db").read_bytes(), b"new")
             self.assertTrue((real / "logs").is_dir())
+
+    def test_a_wal_left_in_the_real_folder_is_set_aside_not_mixed_with_the_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp)
+            private = (
+                local / "Packages" / "PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0"
+                / "LocalCache" / "Local" / "AirGrabber"
+            )
+            private.mkdir(parents=True)
+            (private / "airgrabber.db").write_bytes(b"db")
+            (private / "airgrabber.db-wal").write_bytes(b"its wal")
+            real = local / "AirGrabber"
+            real.mkdir()
+            (real / "airgrabber.db-wal").write_bytes(b"stray wal")
+            (real / "airgrabber.db-shm").write_bytes(b"stray shm")
+            script = _load_installer(["Copy-StoreData"]) + "Copy-StoreData $env:AG_LOCAL\n"
+            output = _powershell(script, {"AG_INSTALLER": str(INSTALLER), "AG_LOCAL": str(local)})
+            self.assertEqual(output.strip().splitlines()[-1:], ["True"])
+            self.assertEqual((real / "airgrabber.db").read_bytes(), b"db")
+            self.assertEqual((real / "airgrabber.db-wal").read_bytes(), b"its wal")  # the copy's own
+            self.assertFalse((real / "airgrabber.db-shm").exists())
+            strays = sorted(path.name for path in real.glob("*.stray-*"))
+            self.assertEqual(len(strays), 2)
+            self.assertTrue(all(name.startswith("airgrabber.db-") for name in strays))
 
     def test_nothing_to_bring_over_without_the_store_python(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

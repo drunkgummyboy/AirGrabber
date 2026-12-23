@@ -14,7 +14,7 @@ original ones, which Transmission 4.1's JSON-RPC 2.0 still accepts):
   `download-dir` (a film's own destination when Settings has one); the answer holds
   `torrent-added`, or `torrent-duplicate` (also a success);
 - the Downloads page (read-only): `torrent-get` with `fields` (hashString, name, percentDone,
-  status 0–6, error 0–3, isFinished, totalSize, addedDate, rateDownload, eta (-1 / -2: not
+  status 0–6, error 0–3, isFinished, totalSize, addedDate, doneDate, rateDownload, eta (-1 / -2: not
   known)) and, when every grab asked about has one, `ids` = their hashes; `free-space` with `path` (the destination in Settings, else
   `session-get`'s `download-dir`; the films destination too) → `size-bytes` and, from 4.0,
   `total_size`;
@@ -70,7 +70,7 @@ _VERSION_RE = re.compile(r"\d+(?:\.\d+)+")
 _MAX_RESULT = 200  # characters of Transmission's own error text shown
 _FIELDS = (
     "hashString", "name", "percentDone", "status", "error", "isFinished", "totalSize", "addedDate",
-    "rateDownload", "eta",
+    "rateDownload", "eta", "doneDate",
 )
 _LOCAL_ERROR = 3  # torrent "error" 3 = a local error (disk full, files gone); 1/2 = tracker's
 # torrent "status": 0 stopped, 1 check-wait, 2 checking, 3 download-wait, 4 downloading,
@@ -407,6 +407,7 @@ def _remote_task(raw: object) -> RemoteTask | None:
         added_at=epoch_time(_field(raw, "addedDate", "added_date")),
         speed_bps=byte_count(_field(raw, "rateDownload", "rate_download")),
         eta_s=seconds_left(raw.get("eta")),  # -1 / -2: not known
+        completed_at=epoch_time(_field(raw, "doneDate", "done_date")),
     )
 
 

@@ -9,7 +9,7 @@ from typing import Any, cast
 
 from app.models import FAMILY, MANAGER, Movie, PairedPhone, Rights, WatchlistEntry
 from app.models.plex import PlexFilms
-from app.services.phone.find import FoundFilm, PhoneFind
+from app.services.phone.find import FoundFilm, PhoneFind, couldnt_search
 from app.services.phone.server import Reply, Request
 from app.services.phone.watchlist import PhoneWatchlist
 from app.services.profiles import ProfileService
@@ -18,6 +18,7 @@ from app.services.watchlist import WatchlistService
 NOW = datetime(2026, 11, 30, 9, 0, tzinfo=UTC)
 DUNE = Movie(id=438631, title="Dune", release_date=date(2021, 9, 15), poster_path="/d.jpg")
 HEAT = Movie(id=949, title="Heat", release_date=date(1995, 12, 15))
+TMDB_DOWN = 502
 
 
 def phone(person: int = 1) -> PairedPhone:
@@ -51,7 +52,9 @@ class FakeWatchlist:
 
 
 class FakeFind:
-    async def film(self, movie_id: int) -> FoundFilm | None:
+    async def film(self, movie_id: int) -> FoundFilm | Reply | None:
+        if movie_id == TMDB_DOWN:
+            return couldnt_search()  # TMDB can't be asked just now
         return FoundFilm(movie=HEAT, imdb_id=None, out=True) if movie_id == HEAT.id else None
 
 
@@ -104,6 +107,11 @@ class WatchlistTests(WatchlistCase):
     async def test_a_film_not_found_this_run(self) -> None:
         reply = await self.ask("POST", "/v1/watchlist", {"id": 603})
         self.assertEqual((reply.status, reply.body["error"]), (410, "no_longer_there"))
+
+    async def test_a_film_tmdb_cant_be_asked_about_is_not_added_and_not_search_again(self) -> None:
+        reply = await self.ask("POST", "/v1/watchlist", {"id": TMDB_DOWN})
+        self.assertEqual((reply.status, reply.body["error"]), (502, "failed"))
+        self.assertEqual(self.watchlist.calls, [])
 
     async def test_bad_bodies(self) -> None:
         self.assertEqual((await self.ask("POST", "/v1/watchlist", {"id": "x"})).status, 400)

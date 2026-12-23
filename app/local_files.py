@@ -33,6 +33,7 @@ FINISHED_SHARE = 0.9  # as Plex's watched mark (app/ui/media_player.py's WATCHED
 VIDEO_SUFFIXES = frozenset(
     {".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".webm", ".ts", ".m2ts", ".mpg", ".mpeg", ".flv"}
 )
+SUBTITLE_SUFFIXES = frozenset({".srt", ".ass", ".ssa", ".sub", ".vtt"})  # a subtitle file dropped on the player
 
 _CODE = re.compile(r"(?<![a-z0-9])s(\d{1,2})[ ._-]?e(\d{1,3})(?!\d)", re.IGNORECASE)
 _NOT_WORD = re.compile(r"[^0-9a-z]+")

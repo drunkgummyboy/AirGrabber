@@ -1,5 +1,9 @@
 """Choosing the release a one-click download grabs, without asking the user.
 
+English first: a release whose name puts another language in the sound (ITA.ENG, and ENG.ITA too:
+those files started in Italian as often) ranks below every release that doesn't (`language_rank`),
+whatever the quality; it is still picked when it is all there is.
+
 `pick_best` looks only at what the search window would show for the request (relevant releases
 without an excluded keyword), drops likely fakes, pre-release copies (cam, telesync, telecine,
 screener: whatever the excluded keywords say) and dead torrents, prefers a single episode to a
@@ -103,6 +107,25 @@ _SEASONS_SPAN = re.compile(
 _EPISODE_SPAN = re.compile(
     r"(?<!\w)s(\d{1,3})\s*e(\d{1,4})\s*(?:e|s\1\s*e)?\s*(\d{1,4})(?!\w)"
 )
+# The languages a release name may give its sound, as normalized words. ENGLISH and "it"-like two-letter
+# codes are words of everyday titles too, so those (_WEAK) count only beside a clearer language.
+_ENGLISH = frozenset({"eng", "english", "en"})
+_OTHER_LANGUAGES = frozenset({
+    "ita", "italian", "it", "cze", "czech", "cz", "svk", "slovak", "sk", "ger", "german", "deu", "de",
+    "fre", "french", "fr", "vff", "vfq", "truefrench", "spa", "spanish", "castellano", "latino", "esp",
+    "es", "pol", "polish", "pl", "rus", "russian", "ru", "ukr", "hun", "hungarian", "hu", "tur",
+    "turkish", "hin", "hindi", "tam", "tamil", "tel", "telugu", "por", "portuguese", "dutch", "nld", "nl",
+})
+_WEAK = frozenset({"en", "it", "de", "es", "fr", "nl", "sk", "pl", "ru", "hu"})
+_JOINED = re.compile(r"(ita|cze|ger|fre|spa)(eng)|(eng)(ita|cze|ger|fre|spa)")  # "ITAENG"
+_AFTER_A_LANGUAGE = frozenset({"dl", "dubbed", "dub", "dabing", "audio"})
+_SUBTITLES = frozenset({"sub", "subs", "subbed", "subtitles", "subtitle"})
+_TECHNICAL = frozenset({
+    "2160p", "1080p", "720p", "480p", "4k", "uhd", "web", "webrip", "webdl", "bluray", "bdrip",
+    "brrip", "hdtv", "dvdrip", "x264", "x265", "h264", "h265", "hevc",
+})
+_EPISODE_OR_YEAR = re.compile(r"s\d{1,3}(?:e\d{1,4})?|\d{1,2}x\d{2,3}|(?:19|20)\d\d|season")
+
 MOST_EPISODES_IN_A_SEASON = 200  # a higher "end" is a year or a resolution, not an episode
 # A pack is too small under this share of its episodes' minimums together: they are only a floor
 # for a normal episode, and a season of short ones is real.
@@ -242,6 +265,46 @@ def is_dual_audio(release: TorrentRelease, request: SearchRequest) -> bool:
     return "dual" in words and "dual" not in normalize_text(request.title).split()
 
 
+def language_rank(release: TorrentRelease, request: SearchRequest) -> int:
+    """What the name says about the sound (owner, "English first"): 0 only English or nothing
+    said, 1 another language beside English (ITA.ENG, CZ.EN, ENG.ITA: the file may start in it),
+    2 another language and no English named. Only what follows the episode or year counts, as a run of
+    languages or after the quality words; a subtitle language ("ENG.SUB", "Sub.ITA") isn't sound."""
+    words: list[str] = []
+    for word in normalize_text(release.title).split():
+        joined = _JOINED.fullmatch(word)
+        words.extend([g for g in joined.groups() if g] if joined else [word])
+    name = normalize_text(request.title).split()
+    marker = next((i for i, word in enumerate(words) if _EPISODE_OR_YEAR.fullmatch(word)), None)
+    start = len(name) if marker is None else marker + 1
+    technical = next(
+        (i for i in range(start, len(words)) if words[i] in _TECHNICAL), len(words)
+    )
+    sound: list[str] = []
+    index = start
+    while index < len(words):
+        end = index
+        while end < len(words) and (words[end] in _ENGLISH or words[end] in _OTHER_LANGUAGES):
+            end += 1
+        if end == index:
+            index += 1
+            continue
+        run = words[index:end]
+        clear = any(word not in _WEAK for word in run)
+        subtitles = (words[index - 1] in _SUBTITLES) or (
+            len(run) == 1 and end < len(words) and words[end] in _SUBTITLES
+        )
+        # One language alone counts where release names put it: after the quality words or right
+        # before them ("S01E01.ITA.1080p"), never inside an episode's title ("The.French.Connection").
+        tagged = index > technical or end == len(words) or words[end] in _TECHNICAL | _AFTER_A_LANGUAGE
+        if clear and not subtitles and (len(run) > 1 or tagged):
+            sound.extend(word for word in run if word not in name)
+        index = end
+    if all(word in _ENGLISH for word in sound):
+        return 0
+    return 1 if any(word in _ENGLISH for word in sound) else 2
+
+
 def group_rank(release: TorrentRelease, settings: Settings) -> int:
     """0 for one of the user's preferred groups, 1 for a group AirGrabber learned to trust from
     the grabs the user kept (`learned_groups`), 2 for the rest."""
@@ -252,8 +315,9 @@ def group_rank(release: TorrentRelease, settings: Settings) -> int:
 
 def _sort_key(
     release: TorrentRelease, request: SearchRequest, settings: Settings
-) -> tuple[int, bool, tuple[int, float], int, int, bool]:
+) -> tuple[int, int, bool, tuple[int, float], int, int, bool]:
     return (
+        language_rank(release, request),
         quality_rank(release, quality_profile(request.kind, settings)),
         is_dual_audio(release, request),
         size_rank(release, request, settings),
@@ -271,7 +335,8 @@ def rank_releases(
     Kept: relevant to `request`, no excluded keyword, not a likely fake, not a pre-release
     copy; and, when any of those has seeders, only the ones that have. For an EPISODE request
     the single-episode releases only, unless there are none (then the packs that hold the
-    episode). Ranked by quality closeness (`quality_profile` for the request's kind), single
+    episode). Ranked by sound language first (`language_rank`: English before a name that starts
+    with another), then quality closeness (`quality_profile` for the request's kind), single
     audio before "DUAL" (`is_dual_audio`), the size range (`size_rank`), preferred then learned
     group (`group_rank`), seeders (most first), known size before unknown; ties keep their order.
     """

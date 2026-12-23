@@ -91,6 +91,10 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "prowlarr_seeded_url": "http://127.0.0.1:9696",
     "prowlarr_seeded_set": 2,
     "prowlarr_builtin": False,
+    "flaresolverr_on": True,
+    "flaresolverr_seeded_set": 1,
+    "flaresolverr_added": ("eztv",),
+    "flaresolverr_failed": ("1337x",),
     "remote_kind": "synology",  # new settings start at qBittorrent
     "remote_url": "https://nas.local:5001",
     "movie_remote_destination": "/downloads/movies",

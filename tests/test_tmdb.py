@@ -116,6 +116,19 @@ class RequestShapeTests(TMDBTestCase):
         [request] = server.requests
         self.assert_request(request, "/trending/tv/week", {})
 
+    async def test_recommendations_and_similar_titles_of_a_title(self) -> None:
+        for path, call in (
+            ("/tv/9/recommendations", "tv_recommendations"),
+            ("/tv/9/similar", "tv_similar"),
+            ("/movie/9/recommendations", "movie_recommendations"),
+            ("/movie/9/similar", "movie_similar"),
+        ):
+            with self.subTest(path):
+                server = FakeTMDB(ok(page()))
+                await getattr(self.client(server), call)(9)
+                [request] = server.requests
+                self.assert_request(request, path, {})
+
     async def test_tv_on_the_air(self) -> None:
         server = FakeTMDB(ok(page()))
         await self.client(server).tv_on_the_air()
@@ -1300,6 +1313,16 @@ class PersonTests(TMDBTestCase):
             await self.client(server).person(7)
         with self.assertRaises(TMDBError):
             await self.client(FakeTMDB(ok({"id": "x"}))).person(1)
+
+    async def test_a_title_by_its_id_leaves_an_adult_one_out_as_the_searches_do(self) -> None:
+        film = {"id": 7, "title": "A Film", "release_date": "2020-01-01"}
+        show = {"id": 8, "name": "A Show", "first_air_date": "2020-01-01"}
+        self.assertEqual((await self.client(FakeTMDB(ok(film))).movie(7)).id, 7)
+        self.assertEqual((await self.client(FakeTMDB(ok({**show, "adult": False}))).tv(8)).id, 8)
+        with self.assertRaises(TMDBNotFound):
+            await self.client(FakeTMDB(ok({**film, "adult": True}))).movie(7)
+        with self.assertRaises(TMDBNotFound):
+            await self.client(FakeTMDB(ok({**show, "adult": True}))).tv(8)
 
     async def test_a_found_person_says_what_they_are_known_for(self) -> None:
         payload = {"results": [{

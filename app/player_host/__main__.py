@@ -23,21 +23,23 @@ import logging
 import os
 import sys
 import threading
+import traceback
 from collections.abc import Callable, Sequence
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, TextIO
 
 from app.config import DATA_DIR_ENV
-from app.i18n import N_, set_language, t
+from app.i18n import set_language, t
 from app.identity import NAMES, PLAYER_FULL_NAME, PLAYER_NAME
 from app.local_files import PLACES_FILE, LocalPlaces
 from app.player_host import handover, running
 from app.player_host.file_subtitles import FileSubtitles
 from app.player_host.client import NoServer, PlayServer, ServerProblem, pinned_context
 from app.player_host.control import CloseLine, PlayLine, TokenLine, event_line, read_control
-from app.player_host.host import StandaloneHost, problem_text
-from app.vlc_lookup import find_engine
+from app.player_host.host import NOT_STARTED_TEXT, StandaloneHost, problem_text
+from app.player_host.plain import NO_ENGINE_TEXT, PlainHost
+from app.vlc_lookup import engine_problem, find_engine
 
 log = logging.getLogger("app.player_host")
 
@@ -45,9 +47,9 @@ DATA_FOLDER = f"{NAMES.folder} Player"
 LOG_FILE = "player.log"
 EXIT_DONE = 0
 EXIT_USAGE = 3
-EXIT_NOT_READY = 5  # no token, the wrong server, no engine
+EXIT_NOT_READY = 5  # no token, the wrong server
+EXIT_CRASHED = 6  # an error nobody expected (the log has its kind and place)
 
-NO_ENGINE_TEXT = N_("{player} needs VLC installed (64-bit).")  # {player}: PLAYER_NAME, "Beam"
 _MB_ICONINFORMATION = 0x40
 
 
@@ -149,9 +151,11 @@ async def run(
     emit: Callable[..., None],
     *,
     find: Callable[[], Any] = find_engine,
+    why_not: Callable[[], str | None] = engine_problem,
     make_server: Callable[..., Any] = PlayServer,
     pin: Callable[..., Any] = pinned_context,
     host_options: dict[str, Any] | None = None,
+    plain_options: dict[str, Any] | None = None,
 ) -> int:
     first = await lines.get()
     token = read_control(first) if first is not None else None
@@ -163,17 +167,20 @@ async def run(
         context = await pin(options.server, options.fingerprint)
     except ServerProblem as problem:
         log.warning("The player host can't use the server (%s)", problem.kind)
-        emit("problem", text=problem_text(problem))
+        emit("problem", text=problem_text(problem), why=problem.kind)
         emit("closed")
         return EXIT_NOT_READY
     engine = await asyncio.to_thread(find)
-    if engine is None:
-        log.info("The player host found no VLC engine")
-        emit("problem", text=t(NO_ENGINE_TEXT, player=PLAYER_NAME))
-        emit("closed")
-        return EXIT_NOT_READY
     server = make_server(options.server, token.token, verify=context)
-    host = StandaloneHost(server, engine.folder, emit=emit, **(host_options or {}))
+    host: StandaloneHost | PlainHost
+    if engine is None:
+        # No Beam: a ▶ Play opens the video in VLC / Windows' player and says why (plain.py), instead of ending.
+        why = await asyncio.to_thread(why_not)
+        log.info("The player host found no VLC engine (%s)", why or "unknown")
+        host = PlainHost(server, why or "", emit=emit, **(plain_options or {}))
+    else:
+        host = StandaloneHost(server, engine.folder, emit=emit, **(host_options or {}))
+    log.info("The player host is ready (%s)", "with Beam" if engine is not None else "without Beam")
     emit("ready")
     reading = asyncio.create_task(lines.get())
     idle = asyncio.create_task(host.idle.wait())
@@ -187,7 +194,8 @@ async def run(
                 break
             control = read_control(line)
             if isinstance(control, PlayLine):
-                host.play(control.key, ask_resume=control.ask_resume)
+                log.info("The player host was asked to play")
+                host.play(control.key, ask_resume=control.ask_resume, play_in=control.play_in)
             elif isinstance(control, CloseLine):
                 host.close()
             reading = asyncio.create_task(lines.get())
@@ -256,7 +264,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         ).start()
         return await run(options, lines, emit, host_options=places)
 
-    return asyncio.run(start())
+    try:
+        return asyncio.run(start())
+    except Exception as exc:  # never silent: the log gets the kind and the place, the desktop app a line
+        place = _where(exc)
+        log.error("The player host failed (%s at %s)", type(exc).__name__, place)
+        emit("problem", text=t(NOT_STARTED_TEXT, player=PLAYER_NAME), why="crashed")
+        emit("closed")
+        return EXIT_CRASHED
+
+
+def _where(exc: BaseException) -> str:
+    """Where an exception came from, in words that hold no path or message: "module:function:line" of its last frame."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return "unknown"
+    last = frames[-1]
+    return f"{Path(last.filename).stem}:{last.name}:{last.lineno}"
 
 
 if __name__ == "__main__":

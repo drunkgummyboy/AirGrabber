@@ -20,6 +20,14 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.2.0": (
+        N_("Downloads are cards that show each step, and Choose another… swaps a download that stands still."),
+        N_("Tonight's picks and four For you rows on the Library page, and the calendar shows films too."),
+        N_("Film and show pages are new, with a trailer, More like this, and Upgrade… for films below 1080p."),
+        N_("▶ Play can open in VLC (Settings › Play in) and always says why when something goes wrong."),
+        N_("Settings › Updates & backup › Install AirGrabber again… repairs AirGrabber in one click, VLC included."),
+        N_("AirGrabber starts faster, uses less memory, and its databases repair themselves from a daily backup."),
+    ),
     "4.1.0": (
         N_("One bell shows what needs you and what happened in the last week."),
         N_("Search finds your library, films, series and people in one go."),
@@ -382,21 +390,21 @@ class Feature(NamedTuple):
 
 # Version -> its big features, at most 3.
 FEATURES: dict[str, tuple[Feature, ...]] = {
-    "4.1.0": (
+    "4.2.0": (
         Feature(
-            N_("A new menu"),
-            N_("Calendar with your films, Series, Movies and Library, each a click away."),
-            "new_menu.png",
+            N_("News for what you follow"),
+            N_("Headlines about the shows and films you follow, read and matched on your own PC."),
+            "news.png",
         ),
         Feature(
-            N_("Who may do what"),
-            N_("Give each person their own rights, and let some ask first before they download or follow."),
-            "rights.png",
+            N_("Use it away from home"),
+            N_("Reach AirGrabber from anywhere, over a private connection that only your own devices can use."),
+            "away.png",
         ),
         Feature(
-            N_("Follow your downloads"),
-            N_("See where each download is on its way to your library, and why one stands still."),
-            "journey.png",
+            N_("People & devices"),
+            N_("See who has which device and what each person may do, all in one place."),
+            "people.png",
         ),
     ),
 }

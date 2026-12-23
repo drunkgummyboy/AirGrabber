@@ -107,10 +107,12 @@ its own Start-menu entry and an entry in the right-click menu of files and folde
 Python yet (the program AirGrabber runs on), the installer adds it for you. If you have no torrent
 program yet, it also installs qBittorrent (the free program AirGrabber downloads with) and sets it up
 so downloads start with one click, without a pop-up for each one; a torrent program you already have
-is left alone. AirGrabber also brings its own copy of a free helper program (Prowlarr) that
+is left alone. It installs VLC too (the free video program AirGrabber's own player runs on) when no
+64-bit VLC is there. AirGrabber also brings its own copy of a free helper program (Prowlarr) that
 searches more websites, and runs it quietly in the background.
 
-To install without qBittorrent, use this line instead (`-NoProwlarr` leaves out Prowlarr the same way):
+To install without qBittorrent, use this line instead (`-NoProwlarr` leaves out Prowlarr the same way,
+`-NoVLC` leaves out VLC):
 
 ```
 & ([scriptblock]::Create((irm is.gd/airgrabber))) -NoQBittorrent
@@ -149,7 +151,7 @@ download history and settings):
 - Answer **Yes** only if you want them gone for good.
 
 MediaForge's Start-menu entry and right-click menu go with it. Python and helper programs (like
-qBittorrent) stay installed; remove them the same way if you no longer need them. AirGrabber's own
+qBittorrent and VLC) stay installed; remove them the same way if you no longer need them. AirGrabber's own
 copy of Prowlarr goes with it.
 
 ## MediaForge

@@ -20,7 +20,7 @@ from app.models import MediaType, MovieDetails, PairedPhone, TVDetails, Watchlis
 from app.models.domain import CastMember, TitleExtras, TitleInfo, Video
 from app.services.discovery import DiscoveryService
 from app.services.phone.server import Reply, Request
-from app.services.phone.title import TITLE_CAST, PhoneTitle, on_list
+from app.services.phone.title import SIMILAR_SHOWN, TITLE_CAST, PhoneTitle, on_list
 from app.services.tmdb import (
     FilmPage,
     TMDBAuthError,
@@ -529,12 +529,12 @@ class FoundTitleTests(TitleCase):
     """A title page's title is remembered as found: the found routes take it as a search
     result."""
 
-    async def test_a_titles_film_downloads_and_goes_on_the_list(self) -> None:
+    async def test_a_titles_film_downloads_without_going_on_the_list(self) -> None:
         await self.film_page_now()
         reply = await self.post("/v1/download", {"kind": "movie", "id": ARRIVAL, "found": True})
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
         listed = [entry.movie_id for entry in await self.watchlist.by_release_of(self.person)]
-        self.assertEqual(listed, [ARRIVAL])
+        self.assertEqual(listed, [])  # a download never follows (owner's bug, 2026-12-18)
 
     async def test_a_titles_series_has_its_episodes_and_may_be_followed(self) -> None:
         await self.series_page_now()
@@ -550,9 +550,121 @@ class FoundTitleTests(TitleCase):
         reply = await self.post("/v1/download", body)
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
 
-    async def test_without_the_page_the_film_isnt_found(self) -> None:
+    async def test_without_the_page_a_film_tmdb_doesnt_know_isnt_found(self) -> None:
+        self.tmdb.movie.side_effect = TMDBNotFound("not found")  # a film TMDB knows is looked up by its id
         reply = await self.post("/v1/download", {"kind": "movie", "id": ARRIVAL, "found": True})
         self.assertEqual(reply.status, 410)
+
+
+class SimilarTests(TitleCase):
+    """`similar` (hello's `title_similar`): TMDB's recommendations, then its similar titles, as find's items."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.title = PhoneTitle(
+            self.find, self.discovery, self.tmdb, self.profiles, settings=self.settings
+        )
+        self.tmdb.movie_recommendations = mock.AsyncMock(return_value=[])
+        self.tmdb.movie_similar = mock.AsyncMock(return_value=[])
+        self.tmdb.tv_recommendations = mock.AsyncMock(return_value=[])
+        self.tmdb.tv_similar = mock.AsyncMock(return_value=[])
+
+    def like(self, *ids: int, **fields: Any) -> list[Any]:
+        return [film(id, f"Film {id}", **fields) for id in ids]
+
+    async def test_a_films_recommendations_are_finds_items_in_tmdbs_order(self) -> None:
+        self.tmdb.movie_recommendations.return_value = self.like(7001, 7002)
+        title = await self.film_page_now()
+        self.assertEqual([one["id"] for one in title["similar"]], [7001, 7002])
+        self.assertEqual(
+            title["similar"][0],
+            {"kind": "movie", "id": 7001, "title": "Film 7001", "year": 2025,
+             "poster_url": "https://image.tmdb.org/t/p/w342/7001.jpg", "overview": "",
+             "state": "new", "out": True},
+        )
+        self.tmdb.movie_recommendations.assert_awaited_once_with(ARRIVAL)
+        self.tmdb.movie_similar.assert_not_awaited()
+
+    async def test_a_series_gets_series_and_at_most_twelve(self) -> None:
+        self.tmdb.tv_recommendations.return_value = [
+            tmdb_show(8000 + n, f"Show {n}") for n in range(15)
+        ]
+        title = await self.series_page_now()
+        self.assertEqual(SIMILAR_SHOWN, 12)
+        self.assertEqual([one["id"] for one in title["similar"]], [8000 + n for n in range(12)])
+        self.assertEqual({one["kind"] for one in title["similar"]}, {"series"})
+        self.tmdb.tv_recommendations.assert_awaited_once_with(TMDB_SEVERANCE)
+
+    async def test_the_title_itself_is_never_in_it(self) -> None:
+        self.tmdb.movie_recommendations.return_value = self.like(ARRIVAL, 7001)
+        self.assertEqual([one["id"] for one in (await self.film_page_now())["similar"]], [7001])
+
+    async def test_similar_titles_come_when_there_are_no_recommendations(self) -> None:
+        self.tmdb.movie_similar.return_value = self.like(7003)
+        self.tmdb.tv_similar.return_value = [tmdb_show(8003, "Like It")]
+        self.assertEqual([one["id"] for one in (await self.film_page_now())["similar"]], [7003])
+        self.assertEqual([one["id"] for one in (await self.series_page_now())["similar"]], [8003])
+
+    async def test_similar_titles_also_come_when_recommendations_could_not_be_had(self) -> None:
+        self.tmdb.movie_recommendations.side_effect = TMDBError("SECRET")
+        self.tmdb.movie_similar.return_value = self.like(7003)
+        self.assertEqual([one["id"] for one in (await self.film_page_now())["similar"]], [7003])
+
+    async def test_without_any_the_key_is_absent_and_the_page_is_whole(self) -> None:
+        film_page, series_page = await self.film_page_now(), await self.series_page_now()
+        self.assertNotIn("similar", film_page)
+        self.assertNotIn("similar", series_page)
+        self.assertEqual(film_page["title"], "Arrival")
+        self.tmdb.movie_recommendations.side_effect = TMDBError("down")
+        self.tmdb.movie_similar.side_effect = TMDBBadReply("odd")
+        broken = await self.film_page_now()
+        self.assertNotIn("similar", broken)
+        self.assertEqual(broken["cast"][0]["name"], "Actor 1")
+
+    async def test_what_settings_hides_by_language_or_genre_is_left_out(self) -> None:
+        await self.settings.update(discover_hide_languages=("ja",), discover_hide_film_genres=(27,))
+        self.tmdb.movie_recommendations.return_value = [
+            film(7001, "Kept", original_language="en", genre_ids=[18]),
+            film(7002, "Japanese", original_language="ja"),
+            film(7003, "Horror", original_language="en", genre_ids=[27]),
+        ]
+        self.assertEqual([one["id"] for one in (await self.film_page_now())["similar"]], [7001])
+        await self.settings.update(discover_hide_languages=(), discover_hide_show_genres=(16,))
+        self.tmdb.tv_recommendations.return_value = [
+            tmdb_show(8001, "Drawn", genre_ids=[16]), tmdb_show(8002, "Plain", genre_ids=[18])
+        ]
+        self.assertEqual([one["id"] for one in (await self.series_page_now())["similar"]], [8002])
+
+    async def test_what_the_library_has_is_not_hidden_and_says_so(self) -> None:
+        self.tmdb.movie_recommendations.return_value = self.like(7001)
+        self.grabs.has_grabbed.side_effect = lambda target: target.media_id == 7001
+        [one] = (await self.film_page_now())["similar"]
+        self.assertNotEqual(one["state"], "new")
+
+    async def test_a_similar_title_is_found_from_here_on(self) -> None:
+        self.tmdb.movie_recommendations.return_value = self.like(7001)
+        self.tmdb.movie_info.side_effect = TMDBError("down")
+        before = await self.post("/v1/download", {"kind": "movie", "id": 7001, "found": True})
+        self.assertEqual(before.status, 410)
+        await self.film_page_now()
+        reply = await self.post("/v1/download", {"kind": "movie", "id": 7001, "found": True})
+        self.assertEqual(reply.status, 200, reply.body)  # found: taken as a search result
+
+    async def test_a_refused_key_still_fails_the_page_as_before(self) -> None:
+        self.tmdb.movie_recommendations.side_effect = TMDBAuthError("refused")
+        reply = await self.open_page({"kind": "movie", "id": str(ARRIVAL)})
+        self.assertEqual((reply.status, reply.body["error"]), (409, "tmdb_key_refused"))
+
+    async def test_the_log_counts_them_and_names_none(self) -> None:
+        self.tmdb.movie_recommendations.side_effect = TMDBError("SECRET")
+        self.tmdb.movie_similar.return_value = self.like(7001, 7002)
+        with self.assertLogs("app", "DEBUG") as logs:
+            await self.film_page_now()
+        text = "\n".join(logs.output)
+        self.assertIn("a trailer, 2 similar", text)
+        self.assertIn("no recommendations from TMDB: TMDBError", text)
+        for secret in ("Film 7001", "7001", "SECRET", "Arrival"):
+            self.assertNotIn(secret, text)
 
 
 class TitleLogTests(TitleCase):

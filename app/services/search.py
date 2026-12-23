@@ -358,9 +358,9 @@ _SOURCE_TAG_FAMILIES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("screener", "scr"), ("screener", "scr", "dvdscr", "bdscr", "webscr")),
 )
 _SOURCE_TAG_ALIASES = {key: tags for keys, tags in _SOURCE_TAG_FAMILIES for key in keys}
-# Skipped whatever Settings' list says: the owner's avoid list, built in (a Russian dub group whose
-# names need not say "rus").
-ALWAYS_SKIPPED: tuple[str, ...] = ("lostfilm", "lostfilms")
+# Skipped whatever Settings' list says: the owner's avoid list, built in (Russian dub groups whose
+# names need not say "rus"; ColdFilm added on the owner's word, 2026-12-20).
+ALWAYS_SKIPPED: tuple[str, ...] = ("lostfilm", "lostfilms", "coldfilm")
 
 
 @functools.lru_cache(maxsize=16)
@@ -698,6 +698,18 @@ class TorrentSearchService:
         statuses: list[IndexerStatus] = []
         results: dict[int, list[TorrentRelease]] = {}
         tasks: dict[asyncio.Task[_Outcome], int] = {}  # running search -> indexer position
+        # What a running indexer has found so far (one made of several sources hands it on while
+        # the slow ones still run), by position; `wake` says there is news.
+        partial: dict[int, list[TorrentRelease]] = {}
+        wake = asyncio.Event()
+
+        def hand_on(index: int) -> Callable[[list[TorrentRelease]], None]:
+            def report(found: list[TorrentRelease]) -> None:
+                partial[index] = found
+                wake.set()
+
+            return report
+
         try:
             for index, indexer in enumerate(self._indexers):
                 self._note_waiting(indexer, request)
@@ -717,21 +729,35 @@ class TorrentSearchService:
                 statuses.append(status)
                 if reason is None:
                     task = asyncio.create_task(
-                        self._run(indexer, request, status),
+                        self._run(indexer, request, status, hand_on(index)),
                         name=f"torrent search: {indexer.name}",
                     )
                     tasks[task] = index
             yield SearchUpdate(statuses=tuple(statuses), releases=(), done=not tasks)
             pending: set[asyncio.Task[_Outcome]] = set(tasks)
             while pending:
-                finished, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED
-                )
+                news = asyncio.create_task(wake.wait(), name="torrent search news")
+                try:
+                    woken, _ = await asyncio.wait(
+                        {*pending, news}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                finally:
+                    news.cancel()
+                wake.clear()
+                finished = {task for task in pending if task in woken}
+                pending -= finished
+                if not finished:  # only an indexer's first answers, the rest of it still running
+                    shown, hidden = _partition({**partial, **results}, request, settings)
+                    yield SearchUpdate(
+                        statuses=tuple(statuses), releases=shown, hidden=hidden, done=False
+                    )
+                    continue
                 ordered = sorted(finished, key=tasks.__getitem__)
                 for position, task in enumerate(ordered, start=1):
                     index = tasks[task]
                     statuses[index], results[index] = task.result()
-                    shown, hidden = _partition(results, request, settings)
+                    partial.pop(index, None)
+                    shown, hidden = _partition({**partial, **results}, request, settings)
                     yield SearchUpdate(
                         statuses=tuple(statuses),
                         releases=shown,
@@ -746,7 +772,11 @@ class TorrentSearchService:
                 await asyncio.wait(running)
 
     async def _run(
-        self, indexer: BaseIndexer, request: SearchRequest, status: IndexerStatus
+        self,
+        indexer: BaseIndexer,
+        request: SearchRequest,
+        status: IndexerStatus,
+        report: Callable[[list[TorrentRelease]], None] = lambda _found: None,
     ) -> _Outcome:
         """One indexer's search, turned into its final status; never raises but CancelledError.
         Giving up after its retries (IndexerUnavailable) or timing out counts towards a rest;
@@ -755,7 +785,7 @@ class TorrentSearchService:
         deadline = asyncio.timeout(limit)
         try:
             async with deadline:
-                releases = await indexer.search(request)
+                releases = await indexer.search_streaming(request, report)
         except IndexerError as exc:
             log.warning("%s search failed: %s", indexer.label, exc)
             failure = str(exc)

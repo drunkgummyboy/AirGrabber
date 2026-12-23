@@ -611,6 +611,19 @@ class Settings(BaseModel):
     # AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py) while this PC has none
     # of its own: off when install.ps1 ran with -NoProwlarr; Settings' Prowlarr panel turns it on.
     prowlarr_builtin: bool = True
+    # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): the
+    # helper that solves Cloudflare's check for a few more sites in AirGrabber's own Prowlarr. Off until
+    # the person switches it on (Settings › Sources, "More sites"): it is a ~380 MB download. This PC's own.
+    flaresolverr_on: bool = False
+    # What AirGrabber's own Prowlarr holds of it (`FLARE_PRESENT` / `FLARE_DONE` in app/services/prowlarr_setup.py:
+    # our tag and proxy, then the Cloudflare sites of that list added once); 0 = nothing of ours is in
+    # it. What it holds is taken out when the switch goes off, and this stays above 0 until that is done.
+    flaresolverr_seeded_set: int = Field(default=0, ge=0)
+    # Which of its Cloudflare sites (definition names) that Prowlarr has, and which could not be added because
+    # their test failed (a site blocked here, or Cloudflare's check not passed): asked again at each start of
+    # FlareSolverr and once a day. Both empty means nothing was written down yet (an older copy).
+    flaresolverr_added: tuple[str, ...] = ()
+    flaresolverr_failed: tuple[str, ...] = ()
     # The torrent program on a NAS or another computer: DownloadMode.REMOTE sends everything
     # there, FOLDER only the releases that have no .torrent file. qBittorrent for new settings;
     # stored settings without the key had Synology's (`stored_settings`).

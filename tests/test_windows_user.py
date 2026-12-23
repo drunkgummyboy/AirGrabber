@@ -11,7 +11,7 @@ from pathlib import Path
 
 from app import windows_user
 from app.services import qbittorrent_setup
-from app.windows_user import downloads_folder
+from app.windows_user import downloads_folder, pictures_folder
 
 
 def failing() -> str | None:
@@ -36,6 +36,16 @@ class DownloadsFolderTests(unittest.TestCase):
         # A save folder in qBittorrent's own settings still wins.
         text = "[BitTorrent]\nSession\\DefaultSavePath=F:/Torrents\n"
         self.assertEqual(qbittorrent_setup.save_path(text), r"F:\Torrents")
+
+
+class PicturesFolderTests(unittest.TestCase):
+    def test_where_windows_has_it(self) -> None:
+        self.assertEqual(pictures_folder(lambda: r"D:\Alex\Pictures"), Path(r"D:\Alex\Pictures"))
+
+    def test_the_profiles_pictures_when_windows_wont_say(self) -> None:
+        for known in (lambda: None, lambda: "", failing):
+            with self.subTest(known=known):
+                self.assertEqual(pictures_folder(known), Path.home() / "Pictures")
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows' own call")

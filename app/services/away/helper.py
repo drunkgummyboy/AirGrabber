@@ -36,7 +36,9 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 HELPER_ENV = "AIRGRABBER_AWAY_HELPER"  # a ready-made helper: the Docker image's, a developer's
-ASSETS_PUBLISHED = False  # the owner's OK to publish the files (and their real hashes below)
+# True once the files below are on the GitHub release `away-helper-1` (the owner's OK); this line and
+# the hashes go in only together with that upload.
+ASSETS_PUBLISHED = True
 ASSET_URL = "https://github.com/drunkgummyboy/AirGrabber/releases/download/away-helper-1/"
 CHUNK = 256 * 1024
 TIMEOUT = httpx.Timeout(10.0, connect=5.0, read=60.0)
@@ -51,24 +53,26 @@ class Asset:
     sha256: str  # of the published file
 
 
-# One per system. The hashes are those of the first local builds (helpers/away, Go 1.27.5,
-# `go build -trimpath -ldflags "-s -w"` with CGO_ENABLED=0): replace them with the published files'.
+# One per system. The hashes are those of the published files: built from helpers/away with Go 1.27.5,
+# `CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags "-s -w"` (`-buildvcs=false`: without it Go
+# stamps the git checkout into the file and no other checkout makes the same one). Changing the
+# helper or its dependencies means new files, a new release and new hashes here.
 ASSETS: dict[str, Asset] = {
     "windows-amd64": Asset(
         "airgrab-away-windows-amd64.exe",
-        "33b93571cf93aba69e6e7c4f02cd88bd991576aba7f73087952285cf89be564b",
+        "6d0819ba77a693d0d54a2202d86b26d1f6b89c705649d6f31b0d3a1fe010dcab",
     ),
     "windows-arm64": Asset(
         "airgrab-away-windows-arm64.exe",
-        "024db123bbd0f36baadece35f8b78d8df925258784f5f32b2a110565ee23b443",
+        "e69efbf5f3727742ce219e057556312f24b5932cec1ad3cf6c11546b45c7e630",
     ),
     "linux-amd64": Asset(
         "airgrab-away-linux-amd64",
-        "5c5d954db682985c6fcca641204aa6351fdee44f69b5261a84902cd6a5549952",
+        "cdfe83f4b02e0e02caa293d6310f386e89e4dab6330c83103c004f4f5e3b49bf",
     ),
     "linux-arm64": Asset(
         "airgrab-away-linux-arm64",
-        "fa52765f3a1cad23ed56b736018cb046724487b62e84f16efd16c12221db20d5",
+        "a57cfdb11eab5e99deef14dd6ae0dddbec002635542e9ebaffdbd4ff21bdd1ce",
     ),
 }
 

@@ -16,9 +16,12 @@ import contextlib
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Protocol
 
 from app.i18n import N_, t, tn
 from app.models import (
+    DownloadsOverview,
     GrabTarget,
     IndexerState,
     IndexerStatus,
@@ -29,6 +32,7 @@ from app.models import (
     TorrentRelease,
 )
 from app.services.downloads import RELEASE_FAILURES, DownloadService, GrabError, ProgramInTorrent
+from app.services.phone.progress import Progress as PageProgress
 from app.services.picking import rank_releases
 from app.services.search import TorrentSearchService
 from app.services.settings import SettingsService
@@ -75,6 +79,17 @@ def request_label(request: SearchRequest) -> str:
     return f"{request.title} {code}"
 
 
+ON_THE_PAGE_TEXT = N_("{label} is already on the Downloads page")
+JUST_GRABBED = timedelta(minutes=2)  # as services/library.py: the Downloads page looks again by then
+
+
+class _PageStatus(Protocol):
+    """What is read of DownloadStatusService: its latest overview, nothing else."""
+
+    @property
+    def latest(self) -> DownloadsOverview | None: ...
+
+
 class QuickDownloadService:
     """Finds the best release for a request and grabs it."""
 
@@ -93,6 +108,30 @@ class QuickDownloadService:
         self._timeout = timeout
         self._grace = grace
         self._target_locks: dict[_TargetKey, _TargetLock] = {}
+        self._page: _PageStatus | None = None
+        self._now: Callable[[], datetime] = lambda: datetime.now().astimezone()
+
+    def attach_page(self, status: _PageStatus) -> None:
+        """Let a person's own click see the Downloads page (`download`'s `by_hand`)."""
+        self._page = status
+
+    def _sees_page(self) -> bool:
+        """The Downloads page has been looked at (attached, and a check is done)."""
+        return self._page is not None and self._page.latest is not None
+
+    async def _active_grab(self, target: GrabTarget) -> bool:
+        """The target has a grab that still counts: on the Downloads page (on its way or finished
+        there) or made in the last JUST_GRABBED. Only asked while `_sees_page`."""
+        assert self._page is not None and self._page.latest is not None
+        if await self._downloads.grabbed_since(target, self._now() - JUST_GRABBED):
+            return True
+        progress = PageProgress(self._page.latest)
+        if target.media_type is MediaType.MOVIE:
+            return progress.film_listed(target.media_id)
+        assert target.season is not None  # GrabTarget requires it for TV
+        if target.episode is None:
+            return progress.season_listed(target.media_id, target.season)
+        return progress.listed(target.media_id, target.season, target.episode)
 
     @contextlib.asynccontextmanager
     async def _target_lock(self, target: GrabTarget) -> AsyncIterator[None]:
@@ -122,6 +161,7 @@ class QuickDownloadService:
         progress: Progress | None = None,
         *,
         again: bool = False,
+        by_hand: bool = False,
         avoid: Iterable[str] = (),
     ) -> QuickDownloadResult:
         """Search every source for `request`, pick the best release (`pick_best`) and grab it
@@ -130,7 +170,11 @@ class QuickDownloadService:
         One download per target at a time: a call for a target already being downloaded waits
         for that one. A target in the download history by then (or from before) is not searched
         again: `already_downloaded=True` and nothing is grabbed; unless `again` (the user asked
-        to download it again: ↻ Again → Auto).
+        to download it again: ↻ Again → Auto). `by_hand`: a person's own click on something the
+        page shows as missing: an older history entry alone (cleared from the Downloads page, lost
+        by the program, not just made) doesn't stop it; a grab still on the page or under
+        JUST_GRABBED old does (`already_downloaded` with `on_the_page`). The automatic downloads
+        never pass it: they still skip everything in the history.
 
         The search runs to completion, but after `timeout` seconds in all the pick is made from
         whatever has arrived; once something it would pick has arrived, the sources still
@@ -149,8 +193,15 @@ class QuickDownloadService:
         label = request_label(request)
         async with self._target_lock(target):
             if not again and await self._downloads.has_grabbed(target):
-                log.info("One-click %s: already downloaded, not searching again", label)
-                return QuickDownloadResult(found=False, already_downloaded=True)
+                if not by_hand or not self._sees_page():  # no look at the page: the history rules
+                    log.info("One-click %s: already downloaded, not searching again", label)
+                    return QuickDownloadResult(found=False, already_downloaded=True)
+                if await self._active_grab(target):
+                    log.info("One-click %s: already on the Downloads page, not searching", label)
+                    return QuickDownloadResult(
+                        found=False, already_downloaded=True, on_the_page=True
+                    )
+                log.info("One-click %s: only an older grab, downloading as asked", label)
             if again:
                 log.info("One-click %s: downloading again, as asked", label)
             return await self._search_and_grab(

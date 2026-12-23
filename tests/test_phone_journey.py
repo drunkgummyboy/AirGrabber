@@ -21,9 +21,9 @@ from app.models import (
     Show,
 )
 from app.models.rights import MANAGER, Rights
-from app.services.journey import Stuck, Title
+from app.services.journey import OtherAudio, Stuck, Title
 from app.services.phone.journey import PhoneJourney, forge_sorting
-from app.services.phone.server import Request
+from app.services.phone.server import Reply, Request
 
 NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 RUSH = Show(id=7, name="Gold Rush", poster_url="https://static.tvmaze.com/7.jpg")
@@ -48,6 +48,22 @@ class FakeJourney:
     def __init__(self) -> None:
         self.asked: list[int] = []
         self.title = TITLE
+        self.stopped: list[str] = []
+        self.stoppable = {"season:7:2"}
+        self.flagged = {"grab:1"}
+
+    async def stop_looking(self, key: str) -> bool:
+        if key in self.stoppable:
+            self.stoppable.discard(key)
+            self.stopped.append(key)
+            return True
+        return False
+
+    def keep_audio(self, overview: DownloadsOverview, row: str) -> bool:
+        if row in self.flagged:
+            self.flagged.discard(row)
+            return True
+        return False
 
     async def titles(self, overview: DownloadsOverview, days: int) -> list[Title]:
         self.asked.append(days)
@@ -69,13 +85,48 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         async def tmdb_ids(shows: Any) -> dict[int, int | None]:
             return {show.id: 4242 for show in shows if show is not None}
 
-        self.route = PhoneJourney(
+        routes = PhoneJourney(
             self.journey,  # type: ignore[arg-type]
             overview,
             Profiles(),  # type: ignore[arg-type]
             tmdb_ids=tmdb_ids,
             now=lambda: NOW,
-        ).routes()[("GET", "/v1/downloads/journey")]
+        ).routes()
+        self.route = routes[("GET", "/v1/downloads/journey")]
+        self.stopper = routes[("DELETE", "/v1/downloads/looking/{key}")]
+        self.keeper = routes[("DELETE", "/v1/downloads/audio/{row}")]
+
+    async def stop(self, key: str, rights: Rights = MANAGER) -> Reply:
+        return await self.stopper(
+            Request("DELETE", "/v1/downloads/looking/{key}", {"key": key}, {}, phone(), rights=rights)
+        )
+
+    async def keep(self, row: str, rights: Rights = MANAGER) -> Reply:
+        return await self.keeper(
+            Request("DELETE", "/v1/downloads/audio/{row}", {"row": row}, {}, phone(), rights=rights)
+        )
+
+    async def test_a_title_in_another_language_says_which(self) -> None:
+        self.journey.title = replace(
+            TITLE, other_audio=OtherAudio(language="it", english=True, count=3)
+        )
+        (title,) = (await self.get())["titles"]
+        self.assertEqual(title["other_audio"], {"language": "it", "english": True, "count": 3})
+
+    async def test_keep_it(self) -> None:
+        reply = await self.keep("grab:1")
+        self.assertEqual((reply.status, reply.body), (200, {"kept": True, "row": "grab:1"}))
+        again = await self.keep("grab:1")
+        self.assertEqual((again.status, again.body["error"]), (404, "no_longer_there"))
+
+    async def test_keep_it_takes_the_downloads_right(self) -> None:
+        reply = await self.keep("grab:1", Rights())
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_allowed"))
+        self.assertEqual(self.journey.flagged, {"grab:1"})
+
+    async def get_other(self) -> dict[str, Any]:
+        self.journey.title = TITLE
+        return await self.get()
 
     async def get(self, rights: Rights = MANAGER, **query: str) -> dict[str, Any]:
         reply = await self.route(
@@ -146,8 +197,15 @@ class StalledRouteTests(unittest.IsolatedAsyncioTestCase):
     async def get(self) -> dict[str, Any]:
         return await RouteTests.get(self)  # type: ignore[arg-type]
 
+    async def stop(self, key: str, rights: Rights = MANAGER) -> Reply:
+        return await RouteTests.stop(self, key, rights)  # type: ignore[arg-type]
+
+    async def get_other(self) -> dict[str, Any]:
+        return await RouteTests.get_other(self)  # type: ignore[arg-type]
+
     journey: FakeJourney
     route: Any
+    stopper: Any
 
     async def test_a_stalled_download(self) -> None:
         self.journey.title = replace(
@@ -164,6 +222,26 @@ class StalledRouteTests(unittest.IsolatedAsyncioTestCase):
                 1,
             ),
         )
+
+    async def test_a_title_that_can_be_stopped_says_its_key(self) -> None:
+        self.journey.title = replace(TITLE, stop_looking="season:7:2")
+        [title] = (await self.get())["titles"]
+        self.assertEqual(title["stop_looking"], "season:7:2")
+        self.assertNotIn("stop_looking", (await self.get_other())["titles"][0])
+
+    async def test_stop_looking_drops_the_card(self) -> None:
+        with self.assertLogs("app", logging.DEBUG) as logs:
+            reply = await self.stop("season:7:2")
+        self.assertEqual((reply.status, reply.body), (200, {"stopped": True, "key": "season:7:2"}))
+        self.assertEqual(self.journey.stopped, ["season:7:2"])
+        self.assertNotIn("season:7:2", " ".join(logs.output))
+        again = await self.stop("season:7:2")
+        self.assertEqual((again.status, again.body["error"]), (404, "no_longer_there"))
+
+    async def test_stop_looking_is_for_who_may_use_the_downloads_page(self) -> None:
+        reply = await self.stop("season:7:2", rights=Rights())
+        self.assertEqual(reply.status, 403)
+        self.assertEqual(self.journey.stopped, [])
 
     async def test_other_titles_have_none_of_these_keys(self) -> None:
         [title] = (await self.get())["titles"]

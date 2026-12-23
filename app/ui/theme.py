@@ -210,6 +210,38 @@ def current_accent() -> Accent:
     return _accent
 
 
+def player_colour_options(accent: Accent | None = None) -> list[str]:
+    """Beam's colour options (`--background #rrggbb …`: the dark halves, the player is always dark), for
+    `accent` (without changing this run's tokens: the standalone host asks for the server's) or the one
+    this run has. A colour that can't be written as #rrggbb is left out (the player keeps its own)."""
+    if accent is None:
+        tokens: dict[str, Color] = {
+            "--background": BG,
+            "--surface": SURFACE,
+            "--accent": ACCENT,
+            "--accent-hover": ACCENT_HOVER,
+            "--foreground": TEXT,
+            "--muted": TEXT_MUTED,
+        }
+    else:
+        shades = palettes.tokens(accent, _SLATE)
+        tokens = {
+            "--background": shades["BG"],
+            "--surface": shades["SURFACE"],
+            "--accent": shades["ACCENT"],
+            "--accent-hover": shades["ACCENT_HOVER"],
+            "--foreground": TEXT,
+            "--muted": TEXT_MUTED,
+        }
+    options: list[str] = []
+    for option, token in tokens.items():
+        try:
+            options += [option, palettes.to_hex(pick(token, dark=True))]
+        except ValueError:
+            continue
+    return options
+
+
 # CTk's own defaults that only suit dark: (widget, option) → the light value; the dark value
 # stays CTk's. White text on the accent reads better than CTk's light grey.
 _LIGHT_DEFAULTS: dict[tuple[str, str], str] = {

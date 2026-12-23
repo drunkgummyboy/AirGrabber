@@ -4,6 +4,7 @@ faked."""
 from __future__ import annotations
 
 import asyncio
+import time
 import unittest
 from datetime import timedelta
 from typing import Any
@@ -79,7 +80,7 @@ class PaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.waited(start, battery=True), [3600.0])
 
     def test_the_downloads_progress_only_while_its_page_is_hidden(self) -> None:
-        service = bare(DownloadStatusService, _visible=False, latest=None)
+        service = bare(DownloadStatusService, _visible=False, latest=None, _watchers={}, _clock=time.monotonic)
         with patch.object(power, "on_battery", lambda: True):
             self.assertEqual(service.interval(), download_status.IDLE_INTERVAL_S * 2)
             service._visible = True

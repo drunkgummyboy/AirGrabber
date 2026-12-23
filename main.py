@@ -69,13 +69,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 # Stdlib-only imports up here: the third-party packages may not be installed until ensure_requirements().
-from app import __version__, desktop_install
+from app import __version__, db_guard, desktop_install, store_move
 from app.bootstrap import ensure_requirements
 from app.config import AppPaths, configure_logging, in_image, store_python
 from app.i18n import set_language, t
 from app.identity import set_process_app_id
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, show_running
-from app.update_guard import CONFIRM_AFTER_S, about_to_go_back, before_start, confirm_started
+from app.update_guard import (
+    CONFIRM_AFTER_S,
+    about_to_go_back,
+    before_start,
+    confirm_started,
+    is_development_copy,
+)
 
 if TYPE_CHECKING:
     from app.services import Services
@@ -102,6 +108,7 @@ class Options:
     start_with_windows: str | None = None  # "tray" / "server" / "off": only the shortcut, then exit
     server: bool = False  # no window: the background work and the phone connection only
     switch_to: str | None = None  # "window" / "app": the way back, then exit
+    moved_from_store: str | None = None  # the move off the Store's Python: its private library's folder
 
     @property
     def forge_request(self) -> ForgeRequest | None:
@@ -141,6 +148,7 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument("--start-with-windows", nargs="?", const="")  # alone: "" (nothing)
     parser.add_argument("--server", action="store_true")
     parser.add_argument("--switch-to", nargs="?", const="")  # alone: "" (nothing)
+    parser.add_argument("--moved-from-store", nargs="?", const="")  # alone: "" (no library of the Store's)
     parser.add_argument("paths", nargs="*")
     namespace, _unknown = parser.parse_known_intermixed_args(_joined_preset(argv))
     preset = namespace.preset
@@ -159,6 +167,7 @@ def parse_options(argv: Sequence[str]) -> Options:
         start_with_windows=namespace.start_with_windows,
         server=bool(namespace.server),
         switch_to=namespace.switch_to,
+        moved_from_store=namespace.moved_from_store,
     )
 
 
@@ -188,8 +197,13 @@ def main() -> int:
         or options.builtin_prowlarr is not None
         or options.fetch_desktop
         or options.start_with_windows is not None
+        or options.moved_from_store is not None
     )
     install = _install_dir()
+    if not only_setup and store_move.forwarded(
+        paths, install, sys.argv[1:], __version__, development=is_development_copy(install)
+    ):
+        return 0  # an old shortcut's start, on to the normal Python the move chose
     if options.switch_to is not None:
         return _switch_to(options.switch_to, paths, install)
     if not only_setup and not options.forge and options.play is None:
@@ -234,11 +248,15 @@ def main() -> int:
     if options.start_with_windows is not None:
         # Not the app either: no lock (AirGrabber may be running) and no window.
         return _start_with_windows(options.start_with_windows)
+    if options.moved_from_store is not None:
+        # The new Python's step of the move (app/store_move.py): no lock, no window.
+        return _moved_from_store(paths, options.moved_from_store)
     log.info("=== AirGrabber starting (data: %s) ===", paths.root)
     if store_python():
         log.warning(
             "Running on the Microsoft Store's Python: its AppData writes are private to it. "
-            "Running the install command again moves AirGrabber to the normal Python."
+            "AirGrabber moves itself to the normal Python at the first start of an update (app/store_move.py); "
+            "running the install command again does it too."
         )
     # Its own name and icon on notifications and its own taskbar group (app/identity.py), not
     # Python's: before any window (the package check's included) or the tray icon exists.
@@ -264,6 +282,20 @@ def main() -> int:
                 arguments = [argument for argument in arguments if argument != "--server"]
             _relaunch(arguments)  # this process still has the left version loaded
             return 0
+        # A copy on the Microsoft Store's Python moves itself to the normal one (app/store_move.py): at
+        # the first start of a version, nothing open yet; never for a hand-over's start.
+        if request is None and store_move.moved(
+            paths,
+            _install_dir(),
+            sys.argv[1:],
+            __version__,
+            visible=not options.server and not options.tray,
+            development=is_development_copy(_install_dir()),
+        ):
+            return 0  # the normal Python starts as this one ends (the lock goes in `finally`)
+        # Before anything opens a database: one set of files each, then a check; a damaged one is
+        # repaired (salvage, else its newest backup) and the user told (app/db_guard.py). Raises nothing.
+        db_guard.at_start(paths.root, paths.databases)
         try:
             # The Docker image's packages come with it (docker/requirements-server.txt).
             if not in_image() and not ensure_requirements(paths):
@@ -676,6 +708,30 @@ def _start_with_windows(choice: str) -> int:
         asyncio.run(startup.set_enabled(choice != "off", server=choice == "server"))
     except Exception as exc:
         log.error("Start with Windows failed (%s)", type(exc).__name__)
+        return 1
+    return 0
+
+
+def _moved_from_store(paths: AppPaths, source: str) -> int:
+    """`--moved-from-store [SRC]`, started by the Store's Python (app/store_move.py) on the normal one:
+    the packages are checked, the library comes over from the Store's private folder `SRC`, then this
+    install's shortcuts start this Python. 0 when done, else store_move's EXIT_* code. Never raises."""
+    log.info("=== AirGrabber: moved from the Microsoft Store's Python ===")
+    if store_python():
+        log.warning("This is the Store's Python: nothing to move to")
+        return 1
+    try:
+        code = store_move.adopt(source or None, paths.root, _install_dir() / "requirements.txt")
+        if code != store_move.EXIT_OK:
+            return code
+        try:
+            from app.services import store_move_links
+
+            asyncio.run(store_move_links.repoint(_install_dir(), store_move.runner_for(sys.executable)))
+        except Exception as exc:  # the shortcuts are forwarded anyway: never undo the move
+            log.warning("The shortcuts couldn't be pointed at the new Python (%s)", type(exc).__name__)
+    except Exception as exc:
+        log.error("Bringing the library over failed (%s)", type(exc).__name__)
         return 1
     return 0
 

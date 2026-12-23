@@ -4,13 +4,19 @@ free space where finished downloads end up.
 DownloadStatusService (`services.download_status`) keeps the latest DownloadsOverview and tells
 its listeners (the page, the header button's badge) about every new one. `run_periodic` checks
 every 10 s while the page shows (`set_visible`), every minute while something is on its way
-(for the badge), else every 30 minutes, and a few seconds after every grab.
+(for the badge), else every 30 minutes, and a few seconds after every grab. A device of the phone
+connection (the Windows app, a phone, a tablet) that shows something with live downloads says so with
+`watch` (`POST /v1/downloads/watching`, good for WATCH_TTL_S, renewed by the device): then the program is
+asked every LIVE_INTERVAL_S (LIVE_REMOTE_INTERVAL_S when it is on a NAS or another computer), backing
+off to the page's 10 s while it answers slowly or not at all. Nothing is watched, nothing speeds up.
 
 Progress comes from the torrent program on a NAS or another computer (Download Station,
 qBittorrent, Transmission: `RemoteDownloads.status`) whenever one is set up and the torrent
 program on this PC isn't the one in use: in REMOTE mode, and in FOLDER mode, where the NAS's
 Download Station picks the .torrent files up from the watch folder. Grabs are matched to its
-tasks by info hash, then by the .torrent's file name, then by name (`match_tasks`).
+tasks by info hash, then by the .torrent's file name, then by name, last by what the name is (the
+same episode or film, added after the grab, when only one task is): Download Station gives an
+uploaded .torrent's task no hash and the torrent's own name (`match_tasks`).
 
 In sync with the program (3.0.2, the rules in app/services/download_sync.py): whenever its task
 list can be read (`DownloadsOverview.synced`), the page lists every task it has. The recent
@@ -96,6 +102,7 @@ from app.models import (
     TaskEntry,
 )
 from app.models.downloads import MovedTo
+from app.services.audio_flags import AudioFlags
 from app.services.download_sync import GoneGrabs, KnownTitles, Recognition, pickup_state
 from app.services.downloads import safe_filename
 from app.services.remote import RemoteError
@@ -105,9 +112,11 @@ from app.services.subtitle_files import (
     FolderScan,
     VideoFile,
     grab_files,
+    movie_identity,
     normalize,
     release_name,
     scan_folder,
+    split_episode,
 )
 
 if TYPE_CHECKING:  # Forge's models and runtime: only typed here, nothing of Forge is imported
@@ -118,7 +127,12 @@ log = logging.getLogger(__name__)
 
 RECENT = timedelta(days=30)  # grabs listed on the page
 RECENT_LIMIT = 100
+ADDED_SLACK = timedelta(minutes=10)  # a task counts as added after a grab from this much before it
 VISIBLE_INTERVAL_S = 10.0  # while the page shows
+LIVE_INTERVAL_S = 2.0  # while a device looks, the program on this PC
+LIVE_REMOTE_INTERVAL_S = 5.0  # while a device looks, a program on a NAS or another computer
+WATCH_TTL_S = 15.0  # "I am looking" lapses this long after the device's last word
+MAX_WATCHERS = 64  # devices remembered as looking at once (more than a home has)
 BUSY_INTERVAL_S = 60.0  # page hidden, something on its way (the header badge)
 IDLE_INTERVAL_S = 30 * 60.0  # page hidden, nothing on its way
 AFTER_GRAB_S = 5.0  # a grab: look again this soon (the program has the task by then)
@@ -336,7 +350,7 @@ def torrent_file_names_of(release_title: str, saved_path: str | None) -> frozens
 
 
 def match_tasks(
-    records: Sequence[DownloadRecord], tasks: Sequence[RemoteTask]
+    records: Sequence[DownloadRecord], tasks: Sequence[RemoteTask], *, by_identity: bool = False
 ) -> dict[int, RemoteTask]:
     """The program's task for each grab (by index in `records`), each task used once (the
     first unused one in `tasks`' order): by info hash first, then by .torrent file name, then
@@ -375,7 +389,53 @@ def match_tasks(
     for index, record in enumerate(records):
         if index not in found and (name := _normal(record.release_title)):
             take(index, by_name, name)
+    if not by_identity:
+        return found
+    # Last, by what it is (`by_identity`: the recent grabs only): Download Station gives a task
+    # made from an uploaded .torrent no hash, and names it after the torrent, which is not always
+    # the release's title. The same episode or film, added after the grab, is its task, but only
+    # when no other task could be.
+    identities = table(lambda task: _identity(task.name))
+    for index, record in enumerate(records):
+        if index in found or (kind := _grab_kind(record)) is None:
+            continue
+        wanted = _identity(record.release_title)
+        if wanted is None or wanted[0] != kind:
+            continue
+        candidates = [
+            position
+            for position in identities.get(wanted, ())
+            if position not in used and _added_after(tasks[position], record)
+        ]
+        if len(candidates) == 1:
+            used.add(candidates[0])
+            found[index] = tasks[candidates[0]]
     return found
+
+
+def _grab_kind(record: DownloadRecord) -> str | None:
+    """"film" or "episode"; None for a season pack (no one episode to recognise it by)."""
+    if record.media_type is MediaType.MOVIE:
+        return "film"
+    return "episode" if record.episode is not None else None
+
+
+@functools.lru_cache(maxsize=8192)
+def _identity(name: str) -> tuple[str, str, str] | None:
+    """What a release or task name is: ("episode", "show words", "2:3") or ("film", "title",
+    "2024"); None when it is neither."""
+    episode = split_episode(name)
+    if episode is not None:
+        words, season, number = episode
+        return "episode", words, f"{season}:{number}"
+    film = movie_identity(name)
+    return ("film", *film) if film is not None else None
+
+
+def _added_after(task: RemoteTask, record: DownloadRecord) -> bool:
+    """The task was added at or after the grab (the NAS's clock may run a little behind this
+    PC's: ADDED_SLACK); one with no time can't be ruled out."""
+    return task.added_at is None or task.added_at >= record.downloaded_at - ADDED_SLACK
 
 
 def entry_state(
@@ -646,9 +706,26 @@ def match_moves_by_name(
     return found
 
 
-def moved_to(move: MoveRecord, library_folders: Sequence[str]) -> MovedTo:
+def videos_of(record: DownloadRecord, move: MoveRecord, moves: Sequence[MoveRecord]) -> tuple[str, ...]:
+    """What the videos of `record`'s grab are known by (AudioFlags.key): `move`'s, or for a season
+    pack every one that came out of its release folder."""
+    pack = record.media_type is MediaType.TV and record.episode is None
+    together = (
+        [other for other in moves if other.source.parent == move.source.parent] if pack else [move]
+    )
+    return tuple(AudioFlags.key(other.target) for other in together)
+
+
+def moved_to(
+    move: MoveRecord, library_folders: Sequence[str], videos: tuple[str, ...] = ()
+) -> MovedTo:
     folder = move.target.parent
-    return MovedTo(folder=str(folder), shown=shown_folder(folder, library_folders))
+    return MovedTo(
+        videos=videos,
+        folder=str(folder),
+        shown=shown_folder(folder, library_folders),
+        moved_at=_aware(move.moved_at).astimezone(UTC),
+    )
 
 
 def _read_disk_usage(path: str) -> DiskUsage:
@@ -712,6 +789,8 @@ class DownloadStatusService:
         self._space_listeners: list[SpaceListener] = []
         self.latest: DownloadsOverview | None = None
         self._visible = False
+        self._watchers: dict[str, float] = {}  # device id -> when its "I am looking" lapses
+        self._struggling = False  # the program answers slowly or not at all: no fast checks
         self._wake = asyncio.Event()
         self._check_task: asyncio.Task[DownloadsOverview] | None = None
         self._space: FreeSpace | None = None
@@ -739,6 +818,53 @@ class DownloadStatusService:
         if visible and changed:
             self._wake.set()
 
+    def watch(self, who: str) -> int:
+        """A device says it shows something with live downloads (renewed by it, lapses after
+        WATCH_TTL_S). The first one to look wakes the loop to check now. Returns the seconds
+        it holds."""
+        was = self.watching
+        self._watchers[who] = self._clock() + WATCH_TTL_S
+        if len(self._watchers) > MAX_WATCHERS:
+            self._forget_lapsed()
+            while len(self._watchers) > MAX_WATCHERS:  # a home never has this many: the oldest go
+                del self._watchers[min(self._watchers, key=lambda one: self._watchers[one])]
+        if not was:
+            self._wake.set()
+        return int(WATCH_TTL_S)
+
+    def _forget_lapsed(self) -> None:
+        now = self._clock()
+        for who in [who for who, until in self._watchers.items() if until <= now]:
+            del self._watchers[who]
+
+    @property
+    def watching(self) -> bool:
+        """Some device looks right now."""
+        self._forget_lapsed()
+        return bool(self._watchers)
+
+    @property
+    def watcher_count(self) -> int:
+        return len(self._watchers)
+
+    @property
+    def looked_at(self) -> bool:
+        """The Tk page shows or a device looks: free space, moved files and an asked program are
+        kept as fresh as for a page that shows."""
+        return self._visible or self.watching
+
+    def pace_after(self, overview: DownloadsOverview, took_s: float) -> None:
+        """A check is done in `took_s`: a program that took longer than the fast pace, or didn't
+        answer, goes back to the page's 10 s until it answers in under half of it again."""
+        live = self._live_interval()
+        if overview.problem is not None or took_s > live:
+            self._struggling = True
+        elif took_s < live / 2:
+            self._struggling = False
+
+    def _live_interval(self) -> float:
+        return LIVE_INTERVAL_S if self._remote.on_this_pc else LIVE_REMOTE_INTERVAL_S
+
     def after_grab(self) -> None:
         """A grab was made (DownloadService.subscribe): look again in a few seconds."""
         try:
@@ -748,6 +874,8 @@ class DownloadStatusService:
 
     def interval(self) -> float:
         """Seconds until the next check."""
+        if self.watching:
+            return VISIBLE_INTERVAL_S if self._struggling else self._live_interval()
         if self._visible:
             return VISIBLE_INTERVAL_S
         if self.latest is not None and self.latest.in_progress:
@@ -759,10 +887,13 @@ class DownloadStatusService:
         await self._sleep(start_delay_s)
         while True:
             self._wake.clear()
+            started = self._clock()
             try:
                 with RECORD.loop_run("download-status"):
-                    await self.check()
+                    overview = await self.check()
+                self.pace_after(overview, self._clock() - started)
             except Exception:
+                self._struggling = True
                 log.exception("Checking the downloads failed")
             await self._sleep(self.interval())
 
@@ -839,7 +970,9 @@ class DownloadStatusService:
             older: list[tuple[DownloadRecord, RemoteTask]] = []
             added: list[RemoteTask] = []
             if status is not None:
-                found = match_tasks([records[index] for index in asked], status.tasks)
+                found = match_tasks(
+                    [records[index] for index in asked], status.tasks, by_identity=True
+                )
                 matches = {asked[position]: task for position, task in found.items()}
                 older, added = await self._match_older(records, status.tasks, matches.values())
             pickup, hidden = await self._sync_marks(records, asked, matches, older, now, synced)
@@ -1229,7 +1362,8 @@ class DownloadStatusService:
                 for index, move in found.items():
                     history_id = records[index].id
                     if history_id is not None:
-                        places[history_id] = moved_to(move, forge.library_folders)
+                        videos = videos_of(records[index], move, moves)
+                        places[history_id] = moved_to(move, forge.library_folders, videos)
                     used.add(id(move))
             if older:
                 rest = [move for move in moves if id(move) not in used]
@@ -1237,7 +1371,8 @@ class DownloadStatusService:
                 for index, move in match_moves_by_name(grabs, rest, folders=folders).items():
                     history_id = grabs[index].id
                     if history_id is not None:
-                        places[history_id] = moved_to(move, forge.library_folders)
+                        videos = videos_of(grabs[index], move, moves)
+                        places[history_id] = moved_to(move, forge.library_folders, videos)
             return places
         except Exception as exc:  # noqa: BLE001 - never the page's problem
             log.info("Downloads page: MediaForge's moves can't be read (%s)", type(exc).__name__)
@@ -1271,7 +1406,7 @@ class DownloadStatusService:
 
     def _moves_changed(self) -> None:
         self._moves = None
-        if self._visible:  # the page shows: the new place at once
+        if self.looked_at:  # the page shows or a device looks: the new place at once
             self._wake.set()
 
     async def _status(
@@ -1286,7 +1421,7 @@ class DownloadStatusService:
             self._last_status = None
             return None, None
         last = self._last_status if self._last_status and self._last_status[0] == program else None
-        if not self._visible and not expected and self._remote.on_this_pc:
+        if not self.looked_at and not expected and self._remote.on_this_pc:
             if last is None:
                 return None, None
             if not any(task.state.in_progress for task in last[1].tasks):
@@ -1328,7 +1463,7 @@ class DownloadStatusService:
     async def _free_space(self, settings: Settings) -> tuple[FreeSpace | None, bool]:
         """The free space (measured again when due, within SPACE_LIMIT_S); and whether it was
         measured just now."""
-        interval = SPACE_VISIBLE_INTERVAL_S if self._visible else SPACE_INTERVAL_S
+        interval = SPACE_VISIBLE_INTERVAL_S if self.looked_at else SPACE_INTERVAL_S
         now = self._clock()
         if self._space_at is not None and now - self._space_at < interval:
             return self._space, False

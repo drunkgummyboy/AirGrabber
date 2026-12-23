@@ -110,8 +110,14 @@ class FakeOverviews:
 
 
 class FakeDownloads:
+    def __init__(self) -> None:
+        self.tried_enough_already = False
+
     async def avoided(self, record: Any) -> tuple[str, ...]:
         return ("show.s01e01.1080p-grp",)
+
+    async def tried_enough(self, record: Any) -> bool:
+        return self.tried_enough_already
 
 
 class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
@@ -124,13 +130,16 @@ class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
             raise AssertionError("no film here")
 
         self.told: list[str] = []
+        self.gave_up: list[str] = []
         self.hours = 6
+        self.downloads = FakeDownloads()
         self.swaps = StuckSwaps(
             self.overviews,
-            FakeDownloads(),
+            self.downloads,
             DownloadAgain(self.queue, no_film),
             hours=lambda: self.hours,
             told=self.told.append,
+            gave_up=self.gave_up.append,
             watch=StuckWatch(now=lambda: self.now),
         )
         self.swaps.start()
@@ -153,6 +162,20 @@ class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.told, ["Show S01E01"])
         (item,) = self.queue.items
         self.assertEqual(item.avoid, ("show.s01e01.1080p-grp",))
+
+    async def test_a_title_swapped_enough_is_left_alone_and_the_person_is_told(self) -> None:
+        self.downloads.tried_enough_already = True
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=6)
+        await self.hear(self.stuck_one())
+        self.assertEqual(self.overviews.removed, [])  # the task stays where it is
+        self.assertEqual(self.queue.items, [])
+        self.assertEqual(self.told, [])
+        self.assertEqual(self.gave_up, ["Show S01E01"])
+        outlook = self.swaps._watch.outlook(self.stuck_one(), 6, synced=True)
+        self.assertEqual(outlook.swap_never, "tried_enough")
+        await self.hear(self.stuck_one())
+        self.assertEqual(self.gave_up, ["Show S01E01"])  # once
 
     async def test_one_that_cant_be_removed_isnt_queued(self) -> None:
         self.overviews.problem = "Download Station didn't answer"

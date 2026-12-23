@@ -358,8 +358,14 @@ class Installer:
     """
 
     def __init__(
-        self, commands: Sequence[Sequence[str]], log_file: Path, optional: Sequence[Sequence[str]] = ()
+        self,
+        commands: Sequence[Sequence[str]],
+        log_file: Path,
+        optional: Sequence[Sequence[str]] = (),
+        *,
+        cwd: Path | None = None,
     ) -> None:
+        self._cwd = cwd  # where the commands run (None: where this process is)
         self._queue = [list(command) for command in commands]
         self._optional = [list(command) for command in optional]
         self._log_file = log_file
@@ -423,6 +429,7 @@ class Installer:
                     stderr=subprocess.STDOUT,
                     env=env,
                     creationflags=_NO_WINDOW,
+                    cwd=self._cwd,
                 )
         except OSError as exc:
             with self._log_file.open("a", encoding="utf-8") as out:
@@ -462,26 +469,75 @@ def _install(
         installer.close()
 
 
-def _run_in_console(installer: Installer) -> int | None:
+def _run_in_console(installer: Installer, *, quiet: bool = False, timeout_s: float | None = None) -> int | None:
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
     try:
         while True:
-            _echo(installer.poll())
+            lines = installer.poll()
+            if not quiet:
+                _echo(lines)
             if installer.finished:
                 return installer.returncode
+            if deadline is not None and time.monotonic() >= deadline:
+                installer.cancel()
+                return None
             time.sleep(_POLL_MS / 1000)
     except KeyboardInterrupt:
         installer.cancel()
         return None
 
 
-class _ProgressWindow:
-    """Plain-tkinter window that drives an Installer and shows pip's latest line."""
+def run_commands(
+    commands: Sequence[Sequence[str]],
+    log_file: Path,
+    *,
+    optional: Sequence[Sequence[str]] = (),
+    heading: str,
+    detail: str,
+    visible: bool,
+    timeout_s: float | None = None,
+    cwd: Path | None = None,
+) -> int | None:
+    """Run `commands` one after another (then the `optional` ones, whatever they do), pip-style: with
+    a progress window when `visible` (console output when Tk can't open one), else silently. The
+    exit code of the first failing required command (0 when all passed), or None when it was
+    cancelled or ran out of `timeout_s`. For the move off the Store's Python (app/store_move.py)."""
+    installer = Installer(commands, log_file, optional, cwd=cwd)
+    try:
+        if not visible:
+            return _run_in_console(installer, quiet=True, timeout_s=timeout_s)
+        try:
+            import tkinter as tk
+        except ImportError:
+            return _run_in_console(installer, timeout_s=timeout_s)
+        try:
+            window = _ProgressWindow(installer, (), heading=heading, detail=detail, timeout_s=timeout_s)
+        except tk.TclError:
+            return _run_in_console(installer, timeout_s=timeout_s)
+        return window.run()
+    finally:
+        installer.close()
 
-    def __init__(self, installer: Installer, problems: Sequence[Problem]) -> None:
+
+class _ProgressWindow:
+    """Plain-tkinter window that drives an Installer and shows pip's latest line. `heading` /
+    `detail` replace the package check's own two lines (the move off the Store's Python,
+    app/store_move.py); `timeout_s` cancels it after that long."""
+
+    def __init__(
+        self,
+        installer: Installer,
+        problems: Sequence[Problem],
+        *,
+        heading: str | None = None,
+        detail: str | None = None,
+        timeout_s: float | None = None,
+    ) -> None:
         import tkinter as tk
         from tkinter import ttk
 
         self._installer = installer
+        self._timeout_s = timeout_s
         self._cancelled = False
         self._after_id: str | None = None
         _enable_dpi_awareness()
@@ -500,15 +556,18 @@ class _ProgressWindow:
             troughcolor=_SURFACE, background=_ACCENT, bordercolor=_BG, lightcolor=_ACCENT, darkcolor=_ACCENT,
         )  # fmt: skip
         names = ", ".join(problem.requirement.name for problem in problems)
-        heading = (
-            "Installing optional packages"
-            if all(problem.requirement.optional for problem in problems)
-            else "Installing required packages"
-        )
+        if heading is None:
+            heading = (
+                "Installing optional packages"
+                if all(problem.requirement.optional for problem in problems)
+                else "Installing required packages"
+            )
+        if detail is None:
+            detail = f"First-time setup: {names}"
         tk.Label(root, text=heading, font=("Segoe UI", 12, "bold"), bg=_BG, fg=_TEXT, anchor="w").pack(fill="x")
-        tk.Label(
-            root, text=f"First-time setup: {names}", font=("Segoe UI", 9), bg=_BG, fg=_TEXT_MUTED, anchor="w"
-        ).pack(fill="x", pady=(2, 12))
+        tk.Label(root, text=detail, font=("Segoe UI", 9), bg=_BG, fg=_TEXT_MUTED, anchor="w").pack(
+            fill="x", pady=(2, 12)
+        )
         bar = ttk.Progressbar(root, mode="indeterminate", style="Setup.Horizontal.TProgressbar")
         bar.pack(fill="x")
         bar.start(12)
@@ -525,6 +584,8 @@ class _ProgressWindow:
 
     def run(self) -> int | None:
         self._after_id = self._root.after(0, self._tick)
+        if self._timeout_s is not None:
+            self._root.after(int(self._timeout_s * 1000), self._cancel)
         self._root.mainloop()
         if self._after_id is not None:
             self._root.after_cancel(self._after_id)

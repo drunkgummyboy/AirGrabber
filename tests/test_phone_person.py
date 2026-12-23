@@ -621,11 +621,11 @@ class FoundCreditTests(PersonCase):
         await super().asyncSetUp()
         await self.credits()
 
-    async def test_a_credited_film_downloads_and_goes_on_the_list(self) -> None:
+    async def test_a_credited_film_downloads_without_going_on_the_list(self) -> None:
         reply = await self.post("/v1/download", {"kind": "movie", "id": ARRIVAL, "found": True})
         self.assertEqual(reply.body["outcome"], "grabbed", reply.body)
         listed = [entry.movie_id for entry in await self.watchlist.by_release_of(self.person)]
-        self.assertEqual(listed, [ARRIVAL])
+        self.assertEqual(listed, [])  # a download never follows (owner's bug, 2026-12-18)
 
     async def test_a_credited_series_has_its_episodes_and_may_be_followed(self) -> None:
         reply = await self.episodes(TMDB_SEVERANCE)

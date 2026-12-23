@@ -212,6 +212,8 @@ _KEYS = {
     "d": "voices",
     "l": "brighter",
     "t": "sleep",
+    "s": "screenshot",
+    "r": "loop",
     "Prior": "previous_chapter",  # Page Up
     "Next": "next_chapter",  # Page Down
     "question": "shortcuts",
@@ -223,6 +225,7 @@ KEYS: Mapping[str, str] = MappingProxyType(
 """Tk keysym → action, as in VLC (a letter with Shift or Caps Lock acts the same)."""
 
 
+SHAPES = ("", "16:9", "4:3", "21:9", "1:1")  # the picture's shape for a stretched file ("": the video's own)
 SYNC_STEP_MS = 50  # G / H, J / K: the subtitles' or the sound's delay changes this much
 SPEEDS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)  # [ / ] step through these; = back to 1.0
 

@@ -180,6 +180,8 @@ class PhoneWatchlist:
         found = await self._find.film(movie_id)
         if found is None:
             return search_again()
+        if isinstance(found, Reply):
+            return found
         await self._watchlist.add(
             found.movie, profile_id=person, auto_download=auto_download_for(request)
         )

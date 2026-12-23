@@ -315,6 +315,74 @@ class ResolverTest(ForgeDbTestCase):
         assert not ResolvedMedia.offline(parsed).episode_known
 
 
+class ResolverGrabbedTest(ForgeDbTestCase):
+    """A file AirGrabber downloaded itself: its grab says what it is, so nobody is asked."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.matches = MatchRepo(self.db)
+        self.two_offices = [
+            res(1, "The Office", "2005-03-24"),
+            res(2, "The Office", "2001-07-09"),
+        ]
+
+    def resolver(self, tmdb: FakeTmdb, tmdb_id: int | None) -> Resolver:
+        async def grabbed(parsed: ParsedMedia) -> int | None:
+            return tmdb_id
+
+        return Resolver(tmdb, self.matches, grabbed=grabbed)
+
+    async def test_the_grab_is_the_answer_without_a_search(self) -> None:
+        tmdb = FakeTmdb(self.two_offices)
+        resolution = await self.resolver(tmdb, 2316).resolve(episode("The Office"))
+        media = resolution.media
+        assert (media.match_state, media.tmdb_id, media.episode_title) == (
+            MatchState.CONFIDENT,
+            2316,
+            "Theseus",
+        )
+        assert [c.id for c in resolution.candidates] == [2316]
+        assert tmdb.searches == []
+        # Nothing is remembered: the name alone is still as unsure as it was.
+        assert await self.matches.get(MediaKind.EPISODE, "the office", None) is None
+
+    async def test_the_owners_remembered_choice_wins_over_the_grab(self) -> None:
+        await self.matches.remember(
+            RememberedMatch(
+                kind=MediaKind.EPISODE, norm_title="the office", year=None, tmdb_id=2, label="UK"
+            )
+        )
+        resolution = await self.resolver(FakeTmdb(), 2316).resolve(episode("The Office"))
+        assert (resolution.media.match_state, resolution.media.tmdb_id) == (
+            MatchState.REMEMBERED,
+            2,
+        )
+
+    async def test_without_a_grab_the_name_is_searched(self) -> None:
+        tmdb = FakeTmdb(self.two_offices)
+        resolution = await self.resolver(tmdb, None).resolve(episode("The Office"))
+        assert resolution.media.match_state is MatchState.UNCERTAIN
+        assert tmdb.searches == [("tv", "The Office", None)]
+
+    async def test_a_grab_lookup_that_fails_changes_nothing(self) -> None:
+        async def broken(parsed: ParsedMedia) -> int | None:
+            raise RuntimeError("database is locked")
+
+        tmdb = FakeTmdb(self.two_offices)
+        with self.assertLogs("app.forge.core.matcher", level="WARNING") as logs:
+            resolution = await Resolver(tmdb, self.matches, grabbed=broken).resolve(
+                episode("The Office")
+            )
+        assert resolution.media.match_state is MatchState.UNCERTAIN
+        assert "locked" not in "".join(logs.output)  # the type only
+
+    async def test_a_grab_tmdb_has_no_details_for_is_searched(self) -> None:
+        tmdb = FakeTmdb(self.two_offices, details_error=TmdbBadReply("unexpected payload"))
+        resolution = await self.resolver(tmdb, 2316).resolve(episode("The Office"))
+        assert resolution.media.match_state is MatchState.UNCERTAIN
+        assert tmdb.searches == [("tv", "The Office", None)]
+
+
 class ResolverShortTitleTest(ForgeDbTestCase):
     async def asyncSetUp(self) -> None:
         await super().asyncSetUp()

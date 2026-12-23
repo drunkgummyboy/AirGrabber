@@ -510,6 +510,44 @@ class ParserRulesTest(ForgeTestCase):
         assert not is_video(Path("a.srt"))
 
 
+class NumberTitleTest(ForgeTestCase):
+    """A show called by numbers only, which guessit reads as a date (or a year), taking the
+    release group or the episode's title for the show's name."""
+
+    def check(self, name: str, title: str, year: int | None, season: int, episode: int) -> None:
+        parsed = parse_filename(name)
+        self.assertEqual(
+            (parsed.title, parsed.year, parsed.season, parsed.episode, parsed.kind),
+            (title, year, season, episode, E),
+            name,
+        )
+
+    def test_a_name_that_reads_as_a_date_is_the_shows(self) -> None:
+        self.check("12.12.12.S01E07.1080p.WEB.H264-CAKES.mkv", "12 12 12", None, 1, 7)
+        self.check("12 12 12 S01E05 1080p WEB H264-CAKES.mkv", "12 12 12", None, 1, 5)
+        self.check("12.12.12.s01e07.1080p.web.h264-cakes[EZTVx.to].mkv", "12 12 12", None, 1, 7)
+        self.check("[eztv] 12.12.12.S01E01.mkv", "12 12 12", None, 1, 1)
+        self.check("12.12.12.1x07.mkv", "12 12 12", None, 1, 7)
+
+    def test_a_year_after_the_number_stays_the_year(self) -> None:
+        self.check("12 12 12 (2026) - S01E07 - The One.mkv", "12 12 12", 2026, 1, 7)
+        self.check("12.12.12.2026.S01E01.1080p.mkv", "12 12 12", 2026, 1, 1)
+
+    def test_other_shows_named_with_numbers(self) -> None:
+        self.check("1923.S01E01.1080p.WEB.H264-CAKES.mkv", "1923", None, 1, 1)
+        self.check("7.7.7.S01E01.1080p.mkv", "7 7 7", None, 1, 1)
+        self.check("9-1-1.S05E01.720p.HDTV.x264-SYNCOPY.mkv", "9-1-1", None, 5, 1)
+        self.check("11.22.63.S01E01.The.Rabbit.Hole.720p.mkv", "11 22 63", None, 1, 1)
+        self.check("24.S01E01.720p.mkv", "24", None, 1, 1)
+        self.check("1883.S01E01.mkv", "1883", None, 1, 1)
+        self.check("90210.S01E01.mkv", "90210", None, 1, 1)
+
+    def test_a_title_with_words_is_left_to_guessit(self) -> None:
+        self.check("3.Body.Problem.S01E01.mkv", "3 Body Problem", None, 1, 1)
+        self.check("Station.19.S01E01.mkv", "Station 19", None, 1, 1)
+        self.check("Doctor.Who.2005.S01E01.mkv", "Doctor Who", 2005, 1, 1)
+
+
 class OptionalGuessitTest(ForgeTestCase):
     """guessit is an optional package: AirGrabber must run without it."""
 

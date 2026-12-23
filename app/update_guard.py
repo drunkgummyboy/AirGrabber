@@ -37,6 +37,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from app import db_guard
+
 log = logging.getLogger(__name__)
 
 APP_ENTRIES = ("main.py", "requirements.txt", "app")  # keep in step with install.ps1
@@ -126,16 +128,13 @@ def _copy_databases(databases: Sequence[Path], folder: Path) -> None:
 
 
 def _copy_database(source: Path, target: Path) -> None:
-    """Through SQLite: right also when the app has the database open (Settings' "Update to …")."""
-    origin = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
-    try:
-        copy = sqlite3.connect(target)
-        try:
-            origin.backup(copy)
-        finally:
-            copy.close()
-    finally:
-        origin.close()
+    """Through SQLite: right also when the app has the database open (Settings' "Update to …").
+    A copy that isn't sound is never kept as the way back (the update then has none; the next
+    start repairs the database, app/db_guard.py): `sqlite3.DatabaseError`."""
+    db_guard.copy_database(source, target)
+    if not db_guard.is_sound(target):
+        target.unlink(missing_ok=True)
+        raise sqlite3.DatabaseError("the database is damaged")
 
 
 # -- what the app asks ---------------------------------------------------------------------------
@@ -311,7 +310,13 @@ def _restore_databases(databases: Sequence[Path], kept: Path) -> None:
             if copy.exists():
                 shutil.copyfile(copy, database)
             continue
-        if copy.exists() and _schema(database) <= _schema(copy):
+        try:
+            current: int | None = _schema(database)
+        except sqlite3.DatabaseError:
+            current = None  # damaged: the kept copy goes back (app/db_guard.py mends the rest)
+        if current is None and not copy.exists():
+            continue  # damaged, and nothing kept: left for the repair at this start to salvage
+        if copy.exists() and current is not None and current <= _schema(copy):
             continue  # the old code reads it as it is: nothing is lost
         aside = database.with_name(database.name + ASIDE_SUFFIX)
         aside.unlink(missing_ok=True)

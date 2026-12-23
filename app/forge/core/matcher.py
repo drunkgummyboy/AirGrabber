@@ -1,6 +1,8 @@
 """Decide which TMDB result a file is, and fetch the official names for it.
 
-`Resolver` works with any `TmdbLike` (in the app: `app.forge.clients.tmdb.ForgeTmdb`). It asks
+`Resolver` works with any `TmdbLike` (in the app: `app.forge.clients.tmdb.ForgeTmdb`). A file
+AirGrabber downloaded itself is what its grab says (`GrabLookup`, app/services/grabbed_titles.py),
+unless the owner's own remembered choice says otherwise. It asks
 `configured()` on every lookup, so a key added or removed in Settings applies at
 once: without one, files are named from what the file name says (OFFLINE).
 
@@ -13,7 +15,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Protocol
 
 from pydantic import BaseModel
@@ -34,6 +36,10 @@ MAX_CANDIDATES = 8
 SKIP_LABEL = N_("Don't use TMDB")
 _NOT_WORD = re.compile(r"[^\w\s]")
 _SPACES = re.compile(r"\s+")
+
+
+# The TMDB id AirGrabber grabbed this file as; None when it didn't, or can't tell.
+type GrabLookup = Callable[[ParsedMedia], Awaitable[int | None]]
 
 
 class TmdbLike(Protocol):
@@ -92,7 +98,9 @@ class Resolver:
         matches: MatchRepo,
         *,
         activity: ActivityFeed | None = None,
+        grabbed: GrabLookup | None = None,
     ) -> None:
+        self._grabbed = grabbed
         self._tmdb = tmdb
         self._matches = matches
         self._say = say_to(activity)  # the Activity strip, next to each English log line
@@ -122,6 +130,9 @@ class Resolver:
                 if details is not None:
                     media = await self._build(parsed, details, MatchState.REMEMBERED)
                     return Resolution(media=media)
+            grabbed = await self._as_grabbed(tmdb, parsed)
+            if grabbed is not None:
+                return grabbed
             results = await self._search(tmdb, parsed, parsed.title)
             if not results and parsed.short_title:
                 results = await self._search(tmdb, parsed, parsed.short_title)
@@ -138,6 +149,28 @@ class Resolver:
                 level=logging.WARNING,
             )
             return Resolution(media=ResolvedMedia.offline(parsed))
+
+    async def _as_grabbed(self, tmdb: TmdbLike, parsed: ParsedMedia) -> Resolution | None:
+        """The file as AirGrabber's grab names it; None without one (then its name is
+        searched). Not remembered: another file of this name may be something else."""
+        if self._grabbed is None:
+            return None
+        try:
+            tmdb_id = await self._grabbed(parsed)
+        except Exception as exc:  # noqa: BLE001 - a help only: never in the way of the match
+            log.warning("Couldn't look up a download's grab (%s)", type(exc).__name__)
+            return None
+        if tmdb_id is None:
+            return None
+        try:
+            details = await tmdb.details(parsed.kind, tmdb_id)
+        except TmdbBadReply:
+            log.warning("TMDB sent a malformed reply for a grabbed title; searching")
+            return None
+        if details is None:
+            return None
+        media = await self._build(parsed, details, MatchState.CONFIDENT)
+        return Resolution(media=media, candidates=(details,))
 
     @staticmethod
     async def _search(tmdb: TmdbLike, parsed: ParsedMedia, query: str) -> list[TMDBTitle]:

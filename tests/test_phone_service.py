@@ -277,10 +277,16 @@ class PairingTests(ServiceCase):
                 "forge_naming": True,  # its naming page and library tools (forge_pages.py)
                 "calendar_parity": True,  # Coming up's notes and suggestions (coming_up.py)
                 "calendar_films": True,  # the calendar's films (calendar_films.py)
+                "calendar_on_its_way": True,  # `on_its_way` beside `note: "downloaded"` (coming_up.py)
                 "journey": True,  # `/v1/downloads/journey` (journey.py)
+                "releases_early": True,  # `/v1/releases` `early` / `search_id`, answers' `searching`
+                "stop_looking": True,  # `DELETE /v1/downloads/looking/{key}`, titles' `stop_looking`
+                "other_audio": True,  # titles' `other_audio`, `DELETE /v1/downloads/audio/{row}`
+                "replace_download": True,  # `/v1/grab`'s `replaces`, titles' `downloads`, DELETE /v1/downloads/{row}
                 "bell": True,  # `/v1/bell…` (bell.py)
                 "downloads_page": True,  # the PC's Downloads page (downloads_page.py)
                 "downloads_count": True,  # the ⬇ badge's count (downloads_page.py)
+                "live": True,  # `POST /v1/downloads/watching`, notice `downloads_changed` (downloads_live.py)
                 "shows_undo": True,  # Undo after "Remove show" (shows.py)
                 "library_page": True,  # the window's Library page (library_page.py)
                 "continue_actions": True,  # Continue watching's Mark as watched / Remove
@@ -288,6 +294,7 @@ class PairingTests(ServiceCase):
                 "downloads_more": True,  # the Downloads page's meta line, Choose…, the folder
                 "spotlight": True,  # the window's band (frame.py)
                 "status_line": True,  # the window's status bar and badges (frame.py)
+                "news": True,  # `GET /v1/news` (news.py)
                 "looks": True,  # the window's look and page choices (looks.py)
                 "watchlist_words": True,  # the window's film card words (watchlist.py)
                 "settings_overview": True,  # Settings → Overview's cards (overview.py)
@@ -300,6 +307,12 @@ class PairingTests(ServiceCase):
                 "forge_top": True,  # "Use top results"
                 "video_tools": True,  # `/v1/video-tools…`
                 "title_more": True,  # the info windows' keys, dates, sites and ★ (title, releases)
+                "title_similar": True,  # `similar` in `GET /v1/title` (title.py)
+                "library_genres": True,  # `genre` / `genres` on `GET /v1/library-page`
+                "find_by_id": True,  # a title the run forgot is asked of TMDB by its id (find.py)
+                "episode_have": True,  # `have`, `counts`, `summary` on a series' episodes (find.py)
+                "calendar_needs_you": True,  # `needs_you` on a Coming up episode (coming_up.py)
+                "upgrade_folders": True,  # Upgrade for a folder-only film (upgrade.py)
                 "forge_page_choices": True,  # MediaForge's page choices (forge_rows.py)
                 "forge_activity": True,  # MediaForge's History › Activity (forge_activity.py)
                 "library_setup": True,  # Set up my library on this PC (pc_library.py)
@@ -308,6 +321,12 @@ class PairingTests(ServiceCase):
                 "people": True,  # the people sharing AirGrabber (people.py)
                 "watchlist": True,  # the person's film watchlist (watchlist.py)
                 "discover_shelves": True,  # the window's Discover / Movies shelves (discover.py)
+                "for_you_waiting": True,  # the "For you" rows on the home (for_you.py)
+                "for_you_finish": True,
+                "for_you_coming_back": True,
+                "for_you_hidden_gems": True,
+                "store_python_move": True,  # "Try moving again" off the Store's Python (store_move.py)
+                "reinstall": False,  # "Install AirGrabber again" (reinstall.py): off without the service
                 "discover_hide": True,  # `/v1/settings`' hidden languages and genres
                 "pc_settings": True,  # the rest of the PC's Settings (pc_settings.py)
                 "upgrade": True,  # Library's Upgrade through /v1/releases (upgrade.py)
@@ -570,6 +589,27 @@ class PhoneAppHelloTests(ServiceCase):
         _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
         self.assertNotIn("app_from_pc", hello)
         self.assertIn("app_update", hello)
+
+    async def test_hello_says_where_flaresolverr_stands_where_the_pc_offers_it(self) -> None:
+        await self.settings.update(**PLEX)
+        await self.service.set_on(True)
+        _, paired = await self.pair()
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertNotIn("flaresolverr", hello)  # a PC without it says nothing
+        self.service.flaresolverr = lambda: {"state": "off", "on": False, "can_switch": True}
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertEqual(hello["flaresolverr"], {"state": "off", "on": False, "can_switch": True})
+
+    async def test_hello_says_whether_install_again_is_offered(self) -> None:
+        await self.settings.update(**PLEX)
+        await self.service.set_on(True)
+        _, paired = await self.pair()
+        self.service.reinstall = SimpleNamespace(available=False)  # type: ignore[assignment]
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["reinstall"], False)
+        self.service.reinstall = SimpleNamespace(available=True)  # type: ignore[assignment]
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["reinstall"], True)
 
     async def test_the_route_answers_over_the_connection_with_no_library(self) -> None:
         folder = self.paths.phone_app

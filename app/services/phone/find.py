@@ -32,6 +32,12 @@ its TMDB id as `DiscoveryService.show_tmdb_id` says). Anything else is 410: afte
 phone searches again. Nothing is ever searched for by text a phone sent
 to a download, or any phone could download anything by naming it.
 
+A title this run doesn't remember (the PC restarted since the phone searched) is asked of TMDB by its id
+alone (`_look_up_show`, `film`): what a new search would have found, kept as found from then on, and
+none the person couldn't have searched for (an adult title is left out, as the searches leave it out). A
+TMDB that doesn't know the id is still 410 `no_longer_there`; hello's `find_by_id` says the PC does this
+(2026-12-21, owner: "why dont it research it?").
+
 States. Film: `in_library` (Plex or the folders) beats `downloading` (AirGrabber grabbed it)
 beats `on_list` (the phone's person's watchlist) beats `new`. Series: `in_library` beats
 `following` (the phone's person follows it, as Discover tells: its TVMaze match or its name) beats
@@ -63,7 +69,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeGuard, TypeVar
 
-from app.i18n import t
+from app.i18n import N_, t
 from app.models import (
     DiscoverShow,
     GrabTarget,
@@ -80,11 +86,11 @@ from app.services.approvals import Ask, Subject
 from app.services.discovery import DiscoveryService, NoTVMazeMatch
 from app.services.download_status import DownloadStatusService
 from app.services.downloads import DownloadService
-from app.services.library import LibraryService
+from app.services.library import JUST_GRABBED, LibraryService
 from app.services.library_source import folders_on
 from app.services.phone.asking import CANT_TEXT, AskRule
 from app.services.phone.coming_up import person_gone, safe_poster
-from app.services.phone.progress import progress_now
+from app.services.phone.progress import Progress, progress_now
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -105,7 +111,7 @@ from app.services.phone.suggestions import (
 from app.services.plex import PlexError, PlexService, plex_connected
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
-from app.services.tmdb import TMDBAuthError, TMDBError, TMDBNotConfigured
+from app.services.tmdb import TMDBAuthError, TMDBError, TMDBNotConfigured, TMDBNotFound
 from app.services.tvmaze import TVMazeError, TVMazeNotFound
 from app.services.watchlist import WatchlistService, is_out
 
@@ -124,6 +130,48 @@ _POSTER_SIZE = "w342"
 FilmState = Literal["in_library", "downloading", "on_list", "new"]
 SeriesState = Literal["in_library", "following", "new"]
 EpisodeState = Literal["in_library", "downloading", "new"]
+HaveWhere = Literal["plex", "folders", "left"]  # an episode's `have`: where it is, or left a while ago
+
+
+@dataclass(frozen=True, slots=True)
+class _Had:
+    """A series' episodes had, (season, number) each: Plex's, the folders' (not Plex's), and the
+    ones that left the folders lately (in neither)."""
+
+    plex: frozenset[tuple[int, int]]
+    folders: frozenset[tuple[int, int]]
+    left: frozenset[tuple[int, int]]
+
+
+def _season_counts(episodes: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """What a season's episodes are, one each: in Plex, in the user's folders, on their way
+    (`downloading`), left the folders, not fetched and out (`missing`), not out yet (`later`).
+    Their sum is the season's episode count."""
+    counts = dict.fromkeys(("plex", "folders", "downloading", "left", "missing", "later"), 0)
+    for one in episodes:
+        if one["state"] == "in_library":
+            counts["plex" if one.get("have") == "plex" else "folders"] += 1
+        elif one["state"] == "downloading":
+            counts["downloading"] += 1
+        elif one.get("have") == "left":
+            counts["left"] += 1
+        elif one["out"]:
+            counts["missing"] += 1
+        else:
+            counts["later"] += 1
+    return counts
+
+
+def _season_summary(counts: Mapping[str, int]) -> str:
+    """The season's one line: "5 in Plex · 4 on their way · 1 missing" (a count of 0 is left out)."""
+    parts = (
+        ("plex", N_("{n} in Plex")),
+        ("folders", N_("{n} in your folders")),
+        ("downloading", N_("{n} on its way")),
+        ("left", N_("{n} left your folders")),
+        ("missing", N_("{n} missing")),
+    )
+    return " · ".join(t(text, n=counts[key]) for key, text in parts if counts[key])
 
 T = TypeVar("T")
 
@@ -406,7 +454,7 @@ class PhoneFind:
         items = []
         for movie in films:
             found = _found_film(movie, details.get(movie.id), now)
-            state = await self._film_state(found, plex, listed)
+            state = await self._film_state(found, plex, listed, progress, now)
             item = _item(
                 "movie",
                 movie.id,
@@ -423,13 +471,24 @@ class PhoneFind:
         return items
 
     async def _film_state(
-        self, found: FoundFilm, plex: PlexFilms, listed: set[int]
+        self,
+        found: FoundFilm,
+        plex: PlexFilms,
+        listed: set[int],
+        progress: Progress,
+        now: datetime,
     ) -> FilmState:
         movie_id = found.movie.id
         if plex.has(movie_id, found.imdb_id):
             return "in_library"
         target = GrabTarget(media_type=MediaType.MOVIE, media_id=movie_id)
-        if await self._downloads.has_grabbed(target):
+        # In the history, and still on the Downloads page (on its way or finished there) or just
+        # grabbed: an older grab that left the page (cleared, lost by the program) is not on its
+        # way (2026-12-19, as the episodes').
+        if await self._downloads.has_grabbed(target) and (
+            progress.film_listed(movie_id)
+            or await self._downloads.film_grabbed_since(movie_id, now - JUST_GRABBED)
+        ):
             return "downloading"
         return "on_list" if movie_id in listed else "new"
 
@@ -492,19 +551,25 @@ class PhoneFind:
             return False
         return bool(await self._files.of_title("episode", tmdb_id))
 
-    async def _had(self, tmdb_id: int, details: ShowDetails) -> frozenset[tuple[int, int]]:
-        """(season, number) of the series' episodes had: the cached episodes' marks, Plex's own
-        list of that show's episodes, and the folders' files of its TMDB id."""
-        cached = await self._library.had_episodes(details.show.id)
-        had = {
-            (episode.season, episode.number)
-            for episode in details.episodes
-            if episode.id in cached and episode.number is not None
-        }
-        had |= await self._plex_episodes(tmdb_id, details.show)
+    async def _had(self, tmdb_id: int, details: ShowDetails) -> _Had:
+        """(season, number) of the series' episodes had, by where: the cached episodes' marks,
+        Plex's own list of that show's episodes, and the folders' files of its TMDB id. `left`:
+        gone from the folders a day or two ago, still counted as had elsewhere (the calendar, the
+        automatic downloads) but with nothing to play."""
+        in_plex_ids, in_folder_ids, left_ids = await self._library.had_split(details.show.id)
+
+        def numbers(ids: frozenset[int]) -> set[tuple[int, int]]:
+            return {
+                (episode.season, episode.number)
+                for episode in details.episodes
+                if episode.id in ids and episode.number is not None
+            }
+
+        plex = numbers(in_plex_ids) | await self._plex_episodes(tmdb_id, details.show)
+        folders = numbers(in_folder_ids)
         if folders_on(self._settings.current):
-            had |= _file_episodes(await self._files.of_title("episode", tmdb_id))
-        return frozenset(had)
+            folders |= _file_episodes(await self._files.of_title("episode", tmdb_id))
+        return _Had(frozenset(plex), frozenset(folders - plex), frozenset(numbers(left_ids) - plex - folders))
 
     async def _plex_episodes(self, tmdb_id: int, show: Show) -> set[tuple[int, int]]:
         """What Plex has of the series now, read from Plex itself; nothing when it doesn't hold
@@ -569,12 +634,21 @@ class PhoneFind:
         if kept.get("handed") is not None:
             self._handed.keep(tmdb_id, kept["handed"])
 
-    async def film(self, movie_id: int) -> FoundFilm | None:
-        """A film found in this run (its release dates from TMDB, cached by Discovery); None
-        when it wasn't found."""
+    async def film(self, movie_id: int) -> FoundFilm | Reply | None:
+        """A film found in this run, or (after a restart) asked of TMDB by its id (its release
+        dates from TMDB, cached by Discovery); None when TMDB doesn't know it, a Reply when TMDB
+        can't be asked just now."""
         movie = self._films.get(movie_id)
         if movie is None:
-            return None
+            try:
+                movie = await self._discovery.movie(movie_id)
+            except TMDBNotFound:
+                return None
+            except TMDBError as exc:
+                log.info("Phone find: a film not looked up: %s", type(exc).__name__)
+                return couldnt_search()
+            self._films.keep(movie_id, movie)
+            log.info("Phone find: a film looked up again by its id")
         details = await details_of(self._discovery.movie_details, [movie_id])
         return _found_film(movie, details.get(movie_id), self._now())
 
@@ -624,7 +698,21 @@ class PhoneFind:
         if found is not None:
             return found
         offered = await self._suggestions.show(tmdb_id, person)
-        return search_again() if offered is None else offered
+        return await self._look_up_show(tmdb_id) if offered is None else offered
+
+    async def _look_up_show(self, tmdb_id: int) -> DiscoverShow | Reply:
+        """A series this run doesn't remember, asked of TMDB by its id alone: kept as found when TMDB
+        knows it, else 410 (search again); a Reply says TMDB can't be asked just now."""
+        try:
+            show = await self._discovery.show(tmdb_id)
+        except TMDBNotFound:
+            return search_again()
+        except TMDBError as exc:
+            log.info("Phone find: a series not looked up: %s", type(exc).__name__)
+            return couldnt_search()
+        self._shows.keep(tmdb_id, show)
+        log.info("Phone find: a series looked up again by its id")
+        return show
 
     async def _counterpart(
         self, show: DiscoverShow, no_match: Callable[[str], Reply]
@@ -665,12 +753,23 @@ class PhoneFind:
         numbered = [(one, one.number) for one in details.episodes if one.number is not None]
         for episode, number in sorted(numbered, key=lambda pair: (pair[0].season, pair[1])):
             state: EpisodeState
-            if (episode.season, number) in had:
-                state = "in_library"
-            elif details.is_downloaded(episode):
+            place = (episode.season, number)
+            have: HaveWhere | None = None
+            if place in had.plex:
+                state, have = "in_library", "plex"
+            elif place in had.folders:
+                state, have = "in_library", "folders"
+            elif details.is_downloaded(episode) and (
+                episode.id in details.just_grabbed
+                or progress.listed(details.show.id, episode.season, number)
+            ):
+                # Not on any row of the history alone: a grab that is long gone from the Downloads
+                # page (cleared, or the program lost it) is not on its way (2026-12-19).
                 state = "downloading"
             else:
                 state = "new"
+            if place in had.left and state != "in_library":
+                have = "left"  # a file was there a day or two ago; none to play now
             item: dict[str, Any] = {
                 "number": number,
                 "name": episode.name,
@@ -679,6 +778,8 @@ class PhoneFind:
                 "date": episode.air_date.isoformat() if episode.air_date else None,
                 "play_key": keys.get((episode.season, number)),
             }
+            if have is not None:
+                item["have"] = have  # added 2026-12-20; only when there is one
             if state == "downloading":
                 item["progress"] = progress.episode(details.show.id, episode.season, number)
             seasons.setdefault(episode.season, []).append(item)
@@ -700,6 +801,8 @@ class PhoneFind:
                     {
                         "number": number,
                         "out": any(one["out"] for one in episodes),
+                        "counts": (counts := _season_counts(episodes)),
+                        "summary": _season_summary(counts),
                         "episodes": episodes,
                     }
                     for number, episodes in sorted(seasons.items())

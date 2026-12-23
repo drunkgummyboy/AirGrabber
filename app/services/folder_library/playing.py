@@ -36,6 +36,7 @@ from app.models.plex import PlexContinue, PlexTitle, PlexVideo
 from app.services.library_source import folders_on
 from app.services.local_files import MIN_PLACE_MS
 from app.services.plex import CONTINUE_SIZE, FOLDER_KEY_PREFIX, episode_order, version_rank
+from app.services.watch_book import PlaceCount
 
 log = logging.getLogger(__name__)
 
@@ -167,6 +168,25 @@ class FolderPlaying:
         hand keeps its mark: ▶ Play's next episode goes on after it)."""
         places = await self._places.places(profile_id)
         return {item for item, place in places.items() if place.watched}
+
+    async def watch_counts(self, *, profile_id: int) -> dict[tuple[str, int], PlaceCount]:
+        """What the person's own places say per title, by ("movie" / "show", TMDB id): videos watched
+        and videos left halfway, and when the newest changed. A title the person never played is left
+        out, so are their unwatched rows without a place (the places of other people never count)."""
+        found: dict[tuple[str, int], PlaceCount] = {}
+        for item, place in (await self._places.places(profile_id)).items():
+            parsed = parse_item(item)
+            partial = place.position_ms > 0 and not place.watched
+            if parsed is None or not (place.watched or partial):
+                continue
+            kind, tmdb_id, _, _ = parsed
+            key = ("movie" if kind == "movie" else "show", tmdb_id)
+            before = found.get(key, PlaceCount(0, 0, None))
+            newest = max((one for one in (before.last, place.updated_at) if one is not None), default=None)
+            found[key] = PlaceCount(
+                before.viewed + int(place.watched), before.partial + int(partial), newest
+            )
+        return found
 
     async def checked_at(self) -> datetime | None:
         """When the folders' last check was stored (None: never)."""

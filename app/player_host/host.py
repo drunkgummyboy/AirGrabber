@@ -55,14 +55,16 @@ from typing import Any, Protocol
 
 from app.identity import PLAYER_NAME
 from app.i18n import N_, t
-from app.local_files import VIDEO_SUFFIXES, LocalPlaces, next_file, video_names
+from app.local_files import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, LocalPlaces, next_file, video_names
 from app.local_files import episode_code as file_code
 from app.media_player import EXIT_CODES, is_link, text_arguments
 from app.media_player_logic import language_key
 from app.media_protocol import (
+    HAPPENED_KINDS,
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -77,7 +79,9 @@ from app.media_protocol import (
     WantPrevious,
     decode,
     encode,
+    happened_text,
 )
+from app.player_host.fallback import Opened, open_elsewhere, open_in_vlc
 from app.player_host.file_subtitles import FileSubtitlesApi
 from app.player_host.client import (
     EpisodeItem,
@@ -93,6 +97,7 @@ log = logging.getLogger(__name__)
 
 PLAYER_MODULE = "app.media_player"
 APP_ROOT = Path(__file__).resolve().parents[2]  # the folder holding app/ (`-m` runs from there)
+ACCENT_TIMEOUT_S = 2.0  # the accent colour is asked of the server this long, else Beam's own colours
 READY_TIMEOUT_S = 10.0
 END_TIMEOUT_S = 5.0
 PATH_TIMEOUT_S = 5.0  # the answer's path looked at by then (a share asleep), else the link
@@ -107,6 +112,13 @@ FINDING_FILE_TEXT = N_("Finding the file…")
 FILE_GONE_TEXT = N_("That video isn't there any more.")
 PLEX_AWAY_TEXT = N_("Plex didn't answer, so your place isn't saved there right now.")
 NOT_STARTED_TEXT = N_("{player} couldn't be started.")  # {player}: PLAYER_NAME, "Beam"
+# Beam couldn't run, so the video opened in another player (app/player_host/fallback.py); {player}: "Beam".
+NOT_STARTED_VLC_TEXT = N_("{player} couldn't be started, so this opens in VLC.")
+OPENED_IN_VLC_TEXT = N_("Opened in VLC.")
+VLC_MISSING_TEXT = N_("VLC isn't installed, so this plays in {player}.")  # {player}: PLAYER_NAME, "Beam"
+VLC_ONLY_LINK_TEXT = N_("This video isn't on this PC, so it plays in {player}.")
+NOT_STARTED_WINDOWS_TEXT = N_("{player} couldn't be started, so this opens in your video player.")
+OPENED_TEXTS: dict[str, str] = {"vlc": NOT_STARTED_VLC_TEXT, "windows": NOT_STARTED_WINDOWS_TEXT}
 FOLDER_ASLEEP_TEXT = N_("The folder with this video didn't answer in time. Try again in a moment.")
 NO_LIBRARY_TEXT = N_("AirGrabber has no library to play from: connect Plex or count your own folders.")
 NOT_PAIRED_TEXT = N_("AirGrabber doesn't know this PC any more. Connect it again in the AirGrabber app.")
@@ -115,6 +127,7 @@ SERVER_AWAY_TEXT = N_("AirGrabber didn't answer. Is it running?")
 SERVER_ODD_TEXT = N_("AirGrabber's answer couldn't be read. Update AirGrabber and the player together.")
 NOT_YET_TEXT = N_("This player can't do that yet.")
 NOT_A_VIDEO_TEXT = N_("That isn't a video file.")
+SUBTITLE_FILE_TEXT = N_("Subtitles added from the file.")
 PLEX_NOT_ANSWERING_TEXT = N_("Plex didn't answer, so this can't play right now. Try again in a moment.")
 # Find subtitles' outcomes, as the PC window says them (app/ui/media_player.py, app/forge/core/subtitles.py).
 FORGE_OFF_TEXT = N_("MediaForge is off, so subtitles can't be found.")
@@ -331,9 +344,13 @@ class StandaloneHost:
         places: LocalPlaces | None = None,
         names_in: Callable[[str], list[str]] = video_names,
         file_subtitles: FileSubtitlesApi | None = None,
+        opener: Callable[[str], Opened] = open_elsewhere,
+        vlc_opener: Callable[[str], None] = open_in_vlc,
     ) -> None:
         self._server = server
+        self._vlc_opener = vlc_opener
         self._engine_folder = engine_folder
+        self._opener = opener
         self._emit = emit
         self._starter = starter
         self._look = look
@@ -349,6 +366,7 @@ class StandaloneHost:
         self._play_task: asyncio.Task[None] | None = None
         self._next_for: _Window | None = None
         self._jobs: set[asyncio.Task[Any]] = set()
+        self._happenings: dict[str, int] = {}  # what the player said happened, by kind: counts for the log
         self._lock = asyncio.Lock()
         self._closed = False
         self._always: dict[str, str] = {}  # Always pick chosen in this run, by kind
@@ -357,9 +375,10 @@ class StandaloneHost:
 
     # -- what the desktop app asks ---------------------------------------------------------------------------------
 
-    def play(self, key: str, *, ask_resume: bool = True) -> None:
-        """Play the video `key` (in the open window when there is one); a play still on its way is dropped."""
-        self._start_play(key, from_next=False, ask=ask_resume)
+    def play(self, key: str, *, ask_resume: bool = True, play_in: str = "") -> None:
+        """Play the video `key` (in the open window when there is one); a play still on its way is dropped.
+        `play_in` "vlc" (Settings' Play in): in VLC when the file is on this PC and VLC is there, else here."""
+        self._start_play(key, from_next=False, ask=ask_resume, play_in=play_in)
 
     def play_file(self, path: str) -> None:
         """Play a file from this PC (Explorer's "Open with"), without the server."""
@@ -423,14 +442,14 @@ class StandaloneHost:
     # -- playing -----------------------------------------------------------------------------------------------------
 
     def _start_play(
-        self, key: str, *, from_next: bool, window: _Window | None = None, ask: bool = True
+        self, key: str, *, from_next: bool, window: _Window | None = None, ask: bool = True, play_in: str = ""
     ) -> None:
         if self._closed:
             return
         self._cancel_play()
         self.idle.clear()
         self._next_for = window if from_next else None
-        self._play_task = self._job(self._play(key, from_next=from_next, ask=ask), "player play")
+        self._play_task = self._job(self._play(key, from_next=from_next, ask=ask, play_in=play_in), "player play")
 
     def _cancel_play(self) -> None:
         task, self._play_task = self._play_task, None
@@ -438,16 +457,17 @@ class StandaloneHost:
         if task is not None and not task.done():
             task.cancel()
 
-    async def _play(self, key: str, *, from_next: bool, ask: bool) -> None:
+    async def _play(self, key: str, *, from_next: bool, ask: bool, play_in: str = "") -> None:
         try:
-            await self._play_now(key, from_next=from_next, ask=ask)
+            await self._play_now(key, from_next=from_next, ask=ask, play_in=play_in)
         finally:
             if asyncio.current_task() is self._play_task:
                 self._play_task = None
             self._idle_check()
 
-    async def _play_now(self, key: str, *, from_next: bool, ask: bool) -> None:
-        early = not from_next and not self._running()
+    async def _play_now(self, key: str, *, from_next: bool, ask: bool, play_in: str = "") -> None:
+        vlc = play_in == "vlc" and not from_next
+        early = not from_next and not self._running() and not vlc  # for VLC no window is started before the answer
         starting = self._job(self._window_for(), "player start") if early else None
         finding = True
         if starting is not None:
@@ -467,18 +487,20 @@ class StandaloneHost:
                 log.info("Player: AirGrabber gave no video (%s)", problem.kind)
                 self._close_unused(starting)
                 away = problem.kind == "plex_unreachable"  # asking, not reporting: nothing to save
-                self._say(t(PLEX_NOT_ANSWERING_TEXT) if away else problem_text(problem))
+                self._say(t(PLEX_NOT_ANSWERING_TEXT) if away else problem_text(problem), kind=problem.kind)
                 return
             place = await self._place(info)
             finding = False
             if place is None:
                 log.info("Player: neither the file nor a link can be played from here")
                 self._close_unused(starting)
-                self._say(t(FILE_GONE_TEXT))
+                self._say(t(FILE_GONE_TEXT), kind="file_gone")
+                return
+            if vlc and await self._in_vlc(info, place):
                 return
             window = await starting if starting is not None else await self._window_for()
             if window is None:
-                self._say(t(NOT_STARTED_TEXT, player=PLAYER_NAME))
+                await self._open_elsewhere(info, place)
                 return
         except BaseException:
             finding = False
@@ -516,7 +538,7 @@ class StandaloneHost:
             window.sessions.remove(session)
             log.warning("Player: the player's window went away")
             self._drop(window)
-            self._say(t(NOT_STARTED_TEXT, player=PLAYER_NAME))
+            await self._open_elsewhere(info, place)
             return
         log.info(
             "Player: a %s sent (from a link: %s, resume asked: %s, intro: %s, next: %s)",
@@ -529,6 +551,40 @@ class StandaloneHost:
                 log.info("Player: the server's subtitle in the language that applies loaded")
                 await _send(window.process, LoadSubtitle(path=beside.url, language=language_key(wanted)))
         self._emit("playing", key=info.key)
+
+    async def _in_vlc(self, info: PlayInfo, place: str) -> bool:
+        """Play in = VLC: the file opens in VLC (a `status` line says so, no failure look); True when it did. A link
+        only, or no VLC: False, with a `problem` line, and the video plays in Beam as usual."""
+        if not info.path or place != info.path:
+            log.info("Player: Play in VLC, but no file on this PC: plays here")
+            self._say(t(VLC_ONLY_LINK_TEXT, player=PLAYER_NAME), kind="play_in_vlc_link")
+            return False
+        try:
+            await asyncio.to_thread(self._vlc_opener, info.path)
+        except OSError as exc:
+            log.info("Player: Play in VLC, but VLC didn't open it (%s): plays here", type(exc).__name__)
+            self._say(t(VLC_MISSING_TEXT, player=PLAYER_NAME), kind="play_in_vlc_missing")
+            return False
+        log.info("Player: the video opened in VLC (Play in)")
+        self._emit("status", text=t(OPENED_IN_VLC_TEXT), why="opened_vlc")
+        return True
+
+    async def _open_elsewhere(self, info: PlayInfo, place: str) -> None:
+        """Beam's window didn't come up: the file opens in VLC / Windows' player when it is on this PC (the server's
+        path, there), else only the line says so. Logs the way it went, never the path."""
+        if place == info.path and info.path:
+            try:
+                opened = await asyncio.to_thread(self._opener, info.path)
+            except OSError as exc:
+                log.warning("Player: the video couldn't open elsewhere either (%s)", type(exc).__name__)
+            else:
+                log.info("Player: the video opened in %s instead", opened)
+                self._say(t(OPENED_TEXTS[opened], player=PLAYER_NAME), kind=f"opened_{opened}")
+                self._emit("playing", key=info.key)
+                return
+        else:
+            log.info("Player: no file on this PC to open elsewhere")
+        self._say(t(NOT_STARTED_TEXT, player=PLAYER_NAME), kind="not_started")
 
     # -- a file from Explorer ("Open with") ----------------------------------------------------------------------
 
@@ -668,8 +724,18 @@ class StandaloneHost:
                 self._window = None
             _close_input(window.process)
 
+    async def _accent(self) -> list[str]:
+        """Beam in the app's accent colour: its name from the server (the player's own process makes the colours
+        of it); nothing without a server, or one that doesn't answer in time: Beam's own."""
+        try:
+            name = await asyncio.wait_for(self._server.accent(), ACCENT_TIMEOUT_S)
+        except (ServerProblem, TimeoutError):
+            return []
+        return ["--accent-name", name] if name else []
+
     async def _start(self) -> _Window | None:
-        command = [self._python, "-m", PLAYER_MODULE, *self._look(), "--engine", self._engine_folder]
+        accent = await self._accent()
+        command = [self._python, "-m", PLAYER_MODULE, *self._look(), *accent, "--engine", self._engine_folder]
         starter = self._starter or start_player_process
         try:
             process = await starter(command, self._cwd)
@@ -763,6 +829,9 @@ class StandaloneHost:
             return
         if isinstance(message, OpenFile):
             self._dropped(window, message.file)
+            return
+        if isinstance(message, Happened):
+            self._happened(message)
             return
         if head is None:
             return
@@ -901,9 +970,21 @@ class StandaloneHost:
         log.info("Player: an episode picked in the player")
         self._start_play(episodes[index].key, from_next=False, window=window)
 
+    def _happened(self, message: Happened) -> None:
+        """Something the player wants written down: its kind's words and how often this run, nothing else."""
+        kind = message.kind if message.kind in HAPPENED_KINDS else ""
+        self._happenings[kind] = self._happenings.get(kind, 0) + 1
+        log.info("Player: %s (%d so far)", happened_text(message.kind), self._happenings[kind])
+
     def _dropped(self, window: _Window, path: str) -> None:
         """A file dropped on the player: played as one from "Open with", or a Notice when it isn't a video."""
-        if ntpath.splitext(path)[1].casefold() not in VIDEO_SUFFIXES:
+        suffix = ntpath.splitext(path)[1].casefold()
+        if suffix in SUBTITLE_SUFFIXES:
+            log.info("Player: a subtitle file was dropped on it")
+            _send_now(window.process, LoadSubtitle(path=path))
+            _send_now(window.process, Notice(text=t(SUBTITLE_FILE_TEXT)))
+            return
+        if suffix not in VIDEO_SUFFIXES:
             log.info("Player: something that isn't a video was dropped on it")
             _send_now(window.process, Notice(text=t(NOT_A_VIDEO_TEXT)))
             return
@@ -996,12 +1077,16 @@ class StandaloneHost:
             exc = task.exception()
             log.error("The player's %s failed (%s)", task.get_name(), type(exc).__name__, exc_info=exc)
 
-    def _say(self, text: str) -> None:
-        """Over the video while a window is open, else to the desktop app."""
+    def _say(self, text: str, *, kind: str = "") -> None:
+        """Over the video while a window is open, else to the desktop app. `kind`: the reason in a word (the app's
+        own log keeps it, never the words): a `problem` line's `why`."""
         window = self._window
         if window is not None and not window.closing and _send_now(window.process, Notice(text=text)):
             return
-        self._emit("problem", text=text)
+        if kind:
+            self._emit("problem", text=text, why=kind)
+        else:
+            self._emit("problem", text=text)
 
 
 def _why(exc: BaseException) -> str:

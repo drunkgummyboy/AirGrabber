@@ -10,7 +10,8 @@ lists them (`waiting_files`: `GET /v1/forge`'s `ready`) and moves them (`OwnerWa
 Only files that can go are listed: a rule takes them, its preset is there and its destination is
 chosen (`rules.route_problem`); the rest wait on the PC with their reason, as before. A file is
 known by its queue id and `file_key` together (the queue lives in memory: after a restart an id
-can mean another file). A move is the owner's own Rename (`RunSource.APP`), kept in History and
+can mean another file). The queue's Forge this / Forge (`forge_now`, `POST /v1/forge/queue/forge`) reaches
+them too, by queue id. A move is the owner's own Rename (`RunSource.APP`), kept in History and
 undone there; a taken name holds the file instead of making a numbered copy (no preview shows it).
 Logs give counts only, never a file's name or path.
 """
@@ -48,6 +49,8 @@ HELD_MANY = N_("{n} files wait: their names are taken there already. Sort them o
 FAILED_ONE = N_("{n} file couldn't be moved. The log has the details.")
 FAILED_MANY = N_("{n} files couldn't be moved. The log has the details.")
 GONE = N_("Already sorted, or AirGrabber restarted.")
+STILL_ONE = N_("{n} file still waits. The PC says why.")
+STILL_MANY = N_("{n} files still wait. The PC says why.")
 
 
 def file_key(path: Path) -> str:
@@ -145,6 +148,10 @@ def waiting_files(
     return [entry for entry in found if entry is not None]
 
 
+# What a band's Forge this takes besides a ready download: one held, or one that failed.
+_FORGEABLE = frozenset({ItemStatus.READY, ItemStatus.HELD, ItemStatus.ERROR})
+
+
 class _Queue(Protocol):
     @property
     def items(self) -> list[QueueItem]: ...
@@ -200,6 +207,27 @@ class OwnerWaits:
         gone = len(set(wanted)) - len(ids)
         if not ids:
             return MoveOutcome(gone=gone, message=t(GONE) if gone else "")
+        return await self._move(ids, gone=gone)
+
+    async def forge_now(self, ids: Sequence[int] | None) -> MoveOutcome:
+        """The queue's Forge this (`ids`: a band's files) and Forge (None: every download that
+        waits for the owner) on watched downloads, for `POST /v1/forge/queue/forge`: as the PC's
+        window does, the owner's Rename where each one's rule sends it, a taken name held. Named
+        ones may also be held ones (tried again) or failed ones; a match still to choose goes by
+        its own routes, a file added by hand by the hand queue's: both are left out here."""
+        if ids is None:
+            wanted = [entry.id for entry in await self.waiting()]
+        else:
+            wanted = []
+            for item_id in dict.fromkeys(ids):
+                item = self._queue.get(item_id)
+                if item is not None and item.watched is not None and item.status in _FORGEABLE:
+                    wanted.append(item_id)
+        if not wanted:
+            return MoveOutcome()
+        return await self._move(wanted, gone=0, still=True)
+
+    async def _move(self, ids: Sequence[int], *, gone: int, still: bool = False) -> MoveOutcome:
         result = await self._renamer.rename(ids, source=RunSource.APP, hold_taken=True)
         held = 0
         for item_id in ids:
@@ -219,16 +247,16 @@ class OwnerWaits:
             held=held,
             failed=result.failed,
             gone=gone,
-            message=_message(result.renamed, held, result.failed),
+            message=_message(result.renamed, held, result.failed, still=still),
         )
 
 
-def _message(moved: int, held: int, failed: int) -> str:
+def _message(moved: int, held: int, failed: int, *, still: bool = False) -> str:
     parts = []
     if moved:
         parts.append(tn(MOVED_ONE, MOVED_MANY, moved))
-    if held:
-        parts.append(tn(HELD_ONE, HELD_MANY, held))
+    if held:  # `still`: a file held for its route, not only for a taken name
+        parts.append(tn(STILL_ONE, STILL_MANY, held) if still else tn(HELD_ONE, HELD_MANY, held))
     if failed:
         parts.append(tn(FAILED_ONE, FAILED_MANY, failed))
     return " ".join(parts) or t(GONE)

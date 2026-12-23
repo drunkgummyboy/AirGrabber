@@ -112,7 +112,11 @@ from app.media_player import (
     InputEnded,
     Look,
     MediaKey,
+    Output,
+    OutputLost,
+    Outputs,
     Rect,
+    SnapshotDone,
     Tick,
     TrackLists,
     VideoEnded,
@@ -123,6 +127,7 @@ from app.media_player import (
     work_area_under_pointer,
 )
 from app.media_keys import MediaKeysSeam
+from app.windows_user import pictures_folder
 from app.sound_device import SoundWatchSeam
 from app.taskbar_buttons import ThumbButtonsSeam
 from app.media_player_logic import (
@@ -147,6 +152,7 @@ from app.media_player_logic import (
     KEYS,
     MINI_LEAST,
     OFF,
+    SHAPES,
     SUBTITLES_OFF,
     SYNC_STEP_MS,
     Track,
@@ -172,6 +178,7 @@ from app.media_protocol import (
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -197,6 +204,8 @@ REFRESH_MS = 250  # how often the controls' fading and the notice are checked
 REPORT_S = 10.0  # a Position this often while playing (and on every pause and seek)
 NOTICE_S = 5.0  # a notice shows this long
 QUICK_NOTICE_S = 1.5  # a sync, speed or Fit / Fill change's notice: this long
+SCREENSHOT_FOLDER = "Beam"  # inside Windows' Pictures folder
+READ_FAILED_NOTICE_S = 20.0  # "the video stopped part-way": long enough to read and press play
 FLASH_MS = 1400  # play / pause, a jump or the sound: its sign in the middle this long (owner 2026-12-06: 700 went too fast)
 FLASH_FADE_MS = 350  # then it fades away over this long (its own small window's see-through level steps down)
 FLASH_FADE_STEPS = 7
@@ -327,6 +336,8 @@ _SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("D", "key_voices"),
     ("L", "key_brighter"),
     ("T", "key_sleep"),
+    ("S", "key_screenshot"),
+    ("R", "key_loop"),
     ("Ctrl+W", "key_close"),
     ("? / F1", "key_list"),
 )
@@ -841,6 +852,8 @@ class PlayerWindow(ctk.CTkToplevel):
         self._shortcuts: ctk.CTkFrame | None = None
         self._loaded_subtitle: str | None = None  # Find subtitles' file (opened again by `_restyle`)
         self._loaded_id: int | None = None
+        self._shape = ""  # the picture's shape for this video (SHAPES; "": its own)
+        self._loop = False  # R: this video plays again when it ends
 
         settings = load_settings(settings_path)
         volume = settings.get("volume")
@@ -853,6 +866,8 @@ class PlayerWindow(ctk.CTkToplevel):
             size if isinstance(size, int) and 0 <= size < len(SUBTITLE_SIZES) else NORMAL_SIZE
         )
         self._subtitles_raised = settings.get("subtitles_raised") is True
+        output = settings.get("sound_output")  # libVLC's id for it: this PC's own, never logged
+        self._sound_output = output if isinstance(output, str) else ""
         self._full_screen = False
         self._window_geometry = ""  # the window's, kept while full screen
         # The mini player (`toggle_mini`): the window's geometry kept meanwhile, and the mini
@@ -910,6 +925,9 @@ class PlayerWindow(ctk.CTkToplevel):
         if self._subtitle_size != NORMAL_SIZE or self._subtitles_raised:
             size, raised = self._subtitle_size, self._subtitles_raised
             self.worker.submit(lambda engine: engine.restyle(size, raised))  # before `attach`
+        if self._sound_output:  # last time's choice; the engine is back on Windows' choice when it's gone
+            output = self._sound_output
+            self.worker.submit(lambda engine: engine.set_sound_output(output))
         self.bind("<Configure>", self._on_configure, add="+")
         self.bind("<Unmap>", self._on_unmap, add="+")
         self.bind("<Map>", self._on_map, add="+")
@@ -963,6 +981,10 @@ class PlayerWindow(ctk.CTkToplevel):
     @property
     def notice_text(self) -> str:
         return self._notice
+
+    @property
+    def fill(self) -> bool:
+        return self._fill
 
     @property
     def audio_tracks(self) -> tuple[Track, ...]:
@@ -1777,6 +1799,12 @@ class PlayerWindow(ctk.CTkToplevel):
             self._on_drop(event.paths)
         elif isinstance(event, MediaKey):
             self._on_media_key(event.name)
+        elif isinstance(event, Outputs):
+            self._open_sound_menu(event.devices)
+        elif isinstance(event, OutputLost):
+            self._on_output_lost()
+        elif isinstance(event, SnapshotDone):
+            self._on_snapshot(event.ok)
 
     # -- files dropped from Explorer -------------------------------------------------------------
 
@@ -1939,6 +1967,10 @@ class PlayerWindow(ctk.CTkToplevel):
         self._cut = None
         self._chapters = ()
         self._loaded_subtitle = self._loaded_id = None
+        self._loop = False  # repeating and the picture's shape are for one video, as the speed is
+        if self._shape:
+            self._shape = ""
+            self.worker.submit(lambda engine: engine.set_aspect(""))
         self._unschedule("hold")
         self._held = None
         self.title(window_title(self.look.title, message.title, message.line))
@@ -2011,6 +2043,9 @@ class PlayerWindow(ctk.CTkToplevel):
                 self._send_delay(kind, ms)
         if self._fill:
             self._apply_fill()
+        if self._shape:
+            shape = self._shape
+            self.worker.submit(lambda engine: engine.set_aspect(shape))
 
     def _report_stopped(self) -> None:
         if self._play is not None and not self._ended:
@@ -2063,6 +2098,9 @@ class PlayerWindow(ctk.CTkToplevel):
         if not played_to_the_end(self._position, self._duration, self._play.credits_ms):
             self._stopped_early()
             return
+        if self._loop:
+            self._play_again()
+            return
         countdown_running = self._countdown and not self._countdown_cancelled
         if self._sleep == SLEEP_END:  # the sleep timer: no next episode, the end stays
             countdown_running = False
@@ -2082,12 +2120,25 @@ class PlayerWindow(ctk.CTkToplevel):
         self._update_times()
         self.activity()
 
+    def _play_again(self) -> None:
+        """R: the video played to its end again from the start: opened afresh (libVLC plays an ended one
+        only anew) with its tracks picked again and a subtitle found for it back on. No Ended is sent."""
+        self._position = 0
+        self._countdown_at = None
+        self._show_skip(False)
+        self._show_countdown(False)
+        self._cut = 0
+        self._reopen()
+        self._put_found_subtitle_back()
+
     def _stopped_early(self) -> None:
         """libVLC's end event far from the end: a read failed part-way (the share or Wi-Fi gone,
         a cut-off file). No Ended (it would be marked watched): a pause at the last real
         position, the window as it was."""
         self._cut = self._position
         self._paused = True
+        self._say(Happened(kind="read_failed"))
+        self.show_notice(self.look.text("read_failed"), seconds=READ_FAILED_NOTICE_S)
         self._countdown_at = None
         self._show_skip(False)
         self._show_countdown(False)
@@ -2233,6 +2284,7 @@ class PlayerWindow(ctk.CTkToplevel):
             or self._duration <= 0
             or self._sleep == SLEEP_END  # the sleep timer stops at this video's end
             or self._countdown_cancelled
+            or self._loop  # repeating: no next episode
             or self._want_sent
             or self._previous_sent  # P / ⏮: the episode before is on its way
         ):
@@ -2370,6 +2422,9 @@ class PlayerWindow(ctk.CTkToplevel):
     def toggle_fill(self) -> None:
         """A: Fit (the whole picture, at first) ↔ Fill (cropped to the window's shape)."""
         self._fill = not self._fill
+        if self._fill and self._shape:
+            self._shape = ""
+            self.worker.submit(lambda engine: engine.set_aspect(""))
         self._apply_fill()
         self.show_notice(
             self.look.text("fill" if self._fill else "fit"), seconds=QUICK_NOTICE_S
@@ -2702,6 +2757,7 @@ class PlayerWindow(ctk.CTkToplevel):
         only at its start), the video opened again where it was, playing or paused as it was,
         with its tracks, delays, speed and found subtitles again."""
         size, raised = self._subtitle_size, self._subtitles_raised
+        self._say(Happened(kind="engine_restarted"))
         self.worker.submit(lambda engine: engine.restyle(size, raised))
         message = self._play
         if message is None:
@@ -2720,6 +2776,14 @@ class PlayerWindow(ctk.CTkToplevel):
         if self._rate != 1.0:
             rate = self._rate
             self.worker.submit(lambda engine: engine.set_rate(rate))
+        self._put_found_subtitle_back()
+        if paused:
+            self.worker.submit(lambda engine: engine.pause())
+            self._paused = True
+            self._update_play_button()
+
+    def _put_found_subtitle_back(self) -> None:
+        """A video opened again: the subtitle Find subtitles (or a dropped file) gave it, on again."""
         found = self._loaded_subtitle
         if found is not None:
             on_it = self._loaded_id is not None and self._subtitle_id == self._loaded_id
@@ -2727,10 +2791,122 @@ class PlayerWindow(ctk.CTkToplevel):
             if on_it:
                 self._applied.add("subtitles")
                 self._new_subtitle = True
-        if paused:
-            self.worker.submit(lambda engine: engine.pause())
-            self._paused = True
-            self._update_play_button()
+
+    # -- sound output, picture shape, repeat and screenshots (round 5) -------------------------
+
+    def open_sound_menu(self) -> None:
+        """Sound output…: libVLC's outputs are asked on the engine's thread, the menu opens when they come."""
+        worker = self.worker
+
+        def ask(engine: EngineSeam) -> None:
+            try:
+                devices = tuple(engine.sound_outputs())
+            except Exception:
+                devices = ()
+            worker.post(Outputs(devices))
+
+        worker.submit(ask)
+
+    def _open_sound_menu(self, devices: tuple[Output, ...]) -> None:
+        if not self._closed:
+            self._open_menu(self.more_button, self.sound_menu_entries(devices))
+
+    def sound_menu_entries(self, devices: tuple[Output, ...]) -> list[MenuEntry]:
+        """Windows' choice, then each output libVLC listed; the chosen one ticked."""
+        entries = [
+            MenuEntry(
+                self.look.text("sound_default"),
+                functools.partial(self.set_sound_output, "", self.look.text("sound_default")),
+                checked=not self._sound_output,
+            )
+        ]
+        entries += [
+            MenuEntry(
+                name or self.look.text("track", number=index),
+                functools.partial(self.set_sound_output, device, name),
+                checked=device == self._sound_output,
+            )
+            for index, (device, name) in enumerate(devices, 1)
+        ]
+        return entries
+
+    def set_sound_output(self, device: str, name: str = "") -> None:
+        self._sound_output = device
+        self.worker.submit(lambda engine: engine.set_sound_output(device))
+        self._say(Happened(kind="sound_output_changed"))
+        self.show_notice(
+            self.look.text("sound_notice", output=name or self.look.text("sound_default")),
+            seconds=QUICK_NOTICE_S,
+        )
+        self.activity()
+
+    def _on_output_lost(self) -> None:
+        """The chosen sound output went away: the engine is on Windows' choice again."""
+        if not self._sound_output:
+            return
+        self._sound_output = ""
+        self._say(Happened(kind="sound_output_lost"))
+        self.show_notice(self.look.text("sound_lost"), seconds=NOTICE_S)
+
+    def shape_name(self, shape: str) -> str:
+        return shape or self.look.text("video_default")
+
+    def _open_shape_menu(self) -> None:
+        entries = [
+            MenuEntry(
+                self.shape_name(shape),
+                functools.partial(self.set_shape, shape),
+                checked=shape == self._shape,
+            )
+            for shape in SHAPES
+        ]
+        self._open_menu(self.more_button, entries)
+
+    def set_shape(self, shape: str) -> None:
+        """A stretched file's picture shown as `shape` ("16:9", "4:3"…; "" its own). It replaces Fill:
+        Fill's crop wants the video's own shape."""
+        if shape and self._fill:
+            self._fill = False
+            self._apply_fill()
+        self._shape = shape
+        self.worker.submit(lambda engine: engine.set_aspect(shape))
+        self.show_notice(
+            self.look.text("shape_notice", shape=self.shape_name(shape)), seconds=QUICK_NOTICE_S
+        )
+        self.activity()
+
+    def toggle_loop(self) -> None:
+        """R: repeat this video when it ends (no next episode then)."""
+        if self._play is None:
+            return
+        self._loop = not self._loop
+        self.show_notice(
+            self.look.text("loop_on" if self._loop else "loop_off"), seconds=QUICK_NOTICE_S
+        )
+        self.activity()
+
+    def screenshot(self) -> None:
+        """S: the picture as it is now, a PNG in Windows' Pictures folder (Beam's own folder in it)."""
+        if self._play is None or not self._started:
+            return
+        path = str(
+            pictures_folder() / SCREENSHOT_FOLDER / time.strftime("Beam %Y-%m-%d %H.%M.%S.png")
+        )
+        worker = self.worker
+
+        def take(engine: EngineSeam) -> None:
+            try:
+                ok = engine.snapshot(path)
+            except Exception:
+                ok = False
+            worker.post(SnapshotDone(ok))
+
+        worker.submit(take)
+        self.activity()
+
+    def _on_snapshot(self, ok: bool) -> None:
+        self._say(Happened(kind="screenshot_saved" if ok else "screenshot_failed"))
+        self.show_notice(self.look.text("screenshot_saved" if ok else "screenshot_failed"))
 
     # -- the Episodes panel (round 4) ----------------------------------------------------------
 
@@ -3053,6 +3229,9 @@ class PlayerWindow(ctk.CTkToplevel):
         entries = [
             MenuEntry(look.text("picture", level=level), self._open_picture_menu),
             MenuEntry(look.text("fill_entry"), self.toggle_fill, checked=self._fill),
+            MenuEntry(look.text("shape_entry", shape=self.shape_name(self._shape)), self._open_shape_menu),
+            MenuEntry(look.text("loop_entry"), self.toggle_loop, checked=self._loop),
+            MenuEntry(look.text("sound_entry"), self.open_sound_menu),
         ]
         if not self._full_screen and not self._mini:  # the mini player is always on top
             entries.append(
@@ -3063,6 +3242,7 @@ class PlayerWindow(ctk.CTkToplevel):
         entries.append(
             MenuEntry(look.text("sleep", state=self._sleep_state()), self._open_sleep_menu)
         )
+        entries.append(MenuEntry(look.text("screenshot_entry"), self.screenshot))
         entries.append(MenuEntry("", None, separator=True))
         entries.append(MenuEntry(look.text("shortcuts_entry"), self.toggle_shortcuts))
         return entries
@@ -3329,6 +3509,10 @@ class PlayerWindow(ctk.CTkToplevel):
             self.chapter_jump(1)
         elif action == "previous_chapter":
             self.chapter_jump(-1)
+        elif action == "screenshot":
+            self.screenshot()
+        elif action == "loop":
+            self.toggle_loop()
         elif action == "shortcuts":
             self.toggle_shortcuts()
 
@@ -3879,6 +4063,7 @@ class PlayerWindow(ctk.CTkToplevel):
             "voices": self._voices,
             "subtitle_size": self._subtitle_size,
             "subtitles_raised": self._subtitles_raised,
+            "sound_output": self._sound_output,
         }
         place = _place_of(geometry)
         if place is not None:

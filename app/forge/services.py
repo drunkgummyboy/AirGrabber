@@ -60,7 +60,7 @@ from app.forge.core.executor import Executor
 from app.forge.core.hand_queue import HandQueue
 from app.forge.core.history_page import HistoryPage
 from app.forge.core.history_service import HistoryService
-from app.forge.core.matcher import Resolver
+from app.forge.core.matcher import GrabLookup, Resolver
 from app.forge.core.ignored import IgnoreService
 from app.forge.core.matches_service import MatchService
 from app.forge.core.moves import ForgeMoveService
@@ -211,6 +211,7 @@ class ForgeServices:
         images: ImageCache,
         http: httpx.AsyncClient,
         airgrabber_settings: SettingsService,
+        grabbed: GrabLookup | None = None,
     ) -> None:
         self._db = db
         self.paths = paths
@@ -235,7 +236,8 @@ class ForgeServices:
         self.matches = MatchService(match_repo)
         # What Sorting leaves alone (the queue's Ignore, Settings › Sorting).
         self.ignored = IgnoreService(IgnoredRepo(db), activity=self.activity)
-        self.resolver = Resolver(tmdb, match_repo, activity=self.activity)
+        # A file AirGrabber downloaded itself is matched by its grab.
+        self.resolver = Resolver(tmdb, match_repo, activity=self.activity, grabbed=grabbed)
         self.queue_events = QueueEvents()
         self.queue = Queue(self.resolver, self.queue_events.emit)
         self.trailers = TrailerService(
@@ -258,6 +260,13 @@ class ForgeServices:
             history_repo,
             own_key=lambda: bool(_own_key(airgrabber_settings)),
         )
+        # Each renamed video read with the trailer tools' ffprobe: audio the user doesn't
+        # understand (English or a Settings › Subtitles language), a smaller picture. AirGrabber
+        # hears how each one's sound starts (`file_check.subscribe`), for the download journey.
+        self.file_check = FileCheck(
+            paths.forge / TOOLS_DIR,
+            lambda: airgrabber_settings.current.subtitle_languages,
+        )
         self.executor = Executor(
             history_repo,
             CachedPosters(images),
@@ -265,12 +274,7 @@ class ForgeServices:
             activity=self.activity,
             moves=self.moves,
             subtitles=self.subtitles,
-            # Each renamed video read with the trailer tools' ffprobe: audio the user doesn't
-            # understand (English or a Settings › Subtitles language), a smaller picture.
-            checker=FileCheck(
-                paths.forge / TOOLS_DIR,
-                lambda: airgrabber_settings.current.subtitle_languages,
-            ),
+            checker=self.file_check,
         )
         self.undo = UndoService(history_repo, activity=self.activity)
         # CC ▾ for the app: subtitles asked for on History's rows and the queue's done files.
@@ -400,6 +404,7 @@ class ForgeServices:
         airgrabber_settings: SettingsService,
         *,
         folders_added: Callable[[], None] | None = None,
+        grabbed: GrabLookup | None = None,
     ) -> ForgeServices:
         """Open forge.db and build every service. The database is closed again if this fails.
         `folders_added`: called as soon as the one-time carry added a destination to
@@ -428,6 +433,7 @@ class ForgeServices:
                 images=images,
                 http=http,
                 airgrabber_settings=airgrabber_settings,
+                grabbed=grabbed,
             )
             await carry_subtitles(settings, services.presets, airgrabber_settings)
             await carry_move_option(settings, services.presets)

@@ -8,6 +8,7 @@ from app.local_files import (
     MIN_PLACE_MS as MIN_PLACE_MS,
     PLACES_FILE as PLACES_FILE,
     PLACES_LIMIT as PLACES_LIMIT,
+    SUBTITLE_SUFFIXES as SUBTITLE_SUFFIXES,
     VIDEO_SUFFIXES as VIDEO_SUFFIXES,
     LocalPlaces as LocalPlaces,
     episode_code as episode_code,

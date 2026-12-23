@@ -4,7 +4,7 @@ The app (app/ui/media_player.py) starts it on ▶ Play and keeps it for later vi
 is a view only: it reads JSON lines on stdin (app/media_protocol.py: `Play`, `LoadSubtitle`,
 `Notice`) and writes event lines on stdout (`Ready` once the window and the engine are up, then
 `Position`, `Stopped`, `Ended`, `WantNext`, `WantPrevious`, `FindSubtitles`, `Tracks`,
-`AlwaysPick`, `OpenFile`). Plex, the
+`AlwaysPick`, `OpenFile`, `Happened`). Plex, the
 network and AirGrabber's settings stay in the app; nothing secret ever reaches this process.
 When stdin ends (the app closing it, or the app ending) the window closes.
 
@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import dataclasses
 import json
 import os
 import queue
@@ -70,6 +71,8 @@ EXIT_CODES = {
 
 SETTINGS_FILE = "media-player.json"  # in the data folder: {"geometry": [x, y, w, h], "on_top": …}
 POLL_S = 0.25  # how often the engine thread asks libVLC where it is
+OUTPUT_TRIES = 4  # polls (≈1 s) the chosen sound output is said again once a video plays
+OUTPUT_CHECK_POLLS = 20  # every this many polls (≈5 s) a chosen sound output is checked to be still there
 RELEASE_WAIT_S = 0.5  # how long a closed window waits for libVLC to let go (then the exit)
 
 _HEX = re.compile(r"#[0-9A-Fa-f]{6}")
@@ -183,6 +186,22 @@ TEXTS: Mapping[str, str] = MappingProxyType(
         "specials": N_("Specials"),
         "paused_locked": N_("Paused: this PC was locked"),
         "paused_sound": N_("Paused: the headphones or speakers went away"),
+        # Round 5 (owner, 2026-12-22): the sound output, the picture's shape, repeat and screenshots.
+        "sound_entry": N_("Sound output…"),
+        "sound_default": N_("Windows' choice"),
+        "sound_notice": N_("Sound: {output}"),
+        "sound_lost": N_("That sound output went away: back to Windows' choice"),
+        "shape_entry": N_("Picture shape: {shape}"),
+        "shape_notice": N_("Picture shape: {shape}"),
+        "loop_entry": N_("Repeat this video (R)"),
+        "loop_on": N_("Repeating this video"),
+        "loop_off": N_("Not repeating"),
+        "screenshot_entry": N_("Screenshot (S)"),
+        "screenshot_saved": N_("Screenshot saved in your Pictures folder"),
+        "screenshot_failed": N_("The screenshot couldn't be saved"),
+        "key_screenshot": N_("Screenshot"),
+        "key_loop": N_("Repeat this video"),
+        "read_failed": N_("The video stopped part-way: the network or the share may have dropped. Press play to carry on."),
     }
 )
 
@@ -230,6 +249,7 @@ _COLOUR_OPTIONS = ("background", "surface", "accent", "accent_hover", "foregroun
 class Options:
     look: Look
     engine_folder: str | None
+    accent: str = ""  # an accent colour's name (Settings › Looks) the colours follow, from the standalone host
 
 
 def _option(name: str) -> str:
@@ -254,6 +274,7 @@ def parse_options(argv: Sequence[str]) -> Options | None:
     for name in TEXTS:
         parser.add_argument(_option(name), dest="text_" + name, default=None)
     parser.add_argument("--engine", dest="engine", default=None)
+    parser.add_argument("--accent-name", dest="accent_name", default="")
     parser.add_argument("--decimal-mark", dest="decimal_mark", default=defaults.decimal_mark)
     try:
         namespace, _unknown = parser.parse_known_args(list(argv))
@@ -272,10 +293,35 @@ def parse_options(argv: Sequence[str]) -> Options | None:
     mark = mark if mark in (".", ",") else defaults.decimal_mark
     look = Look(**colours, title=str(namespace.title), texts=texts, decimal_mark=mark)
     engine = namespace.engine if isinstance(namespace.engine, str) and namespace.engine else None
-    return Options(look=look, engine_folder=engine)
+    accent = namespace.accent_name if isinstance(namespace.accent_name, str) else ""
+    return Options(look=look, engine_folder=engine, accent=accent)
+
+
+def look_for_accent(look: Look, accent: str) -> Look:
+    """`look` in the colours of accent colour `accent` (a name from Settings › Looks, as the server says it);
+    `look` itself when the name isn't one. Imports the theme: only in the window's process."""
+    if not accent:
+        return look
+    from app.models import Accent
+    from app.ui import theme
+
+    try:
+        chosen = Accent(accent)
+    except ValueError:
+        return look
+    options = theme.player_colour_options(chosen)
+    worn = look
+    for option, value in zip(options[::2], options[1::2], strict=True):
+        name = option[2:].replace("-", "_")
+        if name in _COLOUR_OPTIONS and _HEX.fullmatch(value):
+            worn = dataclasses.replace(worn, **{name: value})  # type: ignore[arg-type]
+    return worn
 
 
 # -- the engine ----------------------------------------------------------------------------------
+
+
+Output: TypeAlias = tuple[str, str]  # a sound output: (libVLC's id for it, its name)
 
 
 class EngineSeam(Protocol):
@@ -368,6 +414,27 @@ class EngineSeam(Protocol):
         and the picture as they were and no video (the window opens it again where it was)."""
         ...
 
+    def sound_outputs(self) -> list[Output]:
+        """The sound outputs libVLC knows (device id, name), without Windows' own choice (id "")."""
+        ...
+
+    def set_sound_output(self, device: str) -> None:
+        """Play through output `device` (from `sound_outputs`); "" Windows' choice. Kept for the next video."""
+        ...
+
+    def output_lost(self) -> bool:
+        """Whether the chosen output is no longer there: then it is back on Windows' choice (asked every
+        few seconds while a video plays; False without a chosen output or when libVLC can't list them)."""
+        ...
+
+    def set_aspect(self, ratio: str) -> None:
+        """The picture's shape ("16:9", "4:3"…; "" the video's own), unless Fill is on."""
+        ...
+
+    def snapshot(self, path: str) -> bool:
+        """Save the picture as the PNG `path` (its folder made); whether libVLC took it."""
+        ...
+
 
 class VlcEngine:
     """EngineSeam on python-vlc. A thin adapter: everything the player decides lives in the
@@ -386,6 +453,10 @@ class VlcEngine:
         self._voices = False
         self._brightness = 0
         self._chapters: tuple[Any, int, list[Chapter]] | None = None  # (media, count, chapters)
+        self._output = ""  # the chosen sound output's id ("": Windows' choice)
+        self._output_tries = 0  # polls left to say it again (libVLC has no sound output until a video plays)
+        self._aspect: str | None = None  # the picture's shape (None: the video's own)
+        self._filled = False  # Fill is on (its crop wants the video's own shape)
 
     @classmethod
     def start(cls, folder: str | None) -> VlcEngine:
@@ -411,6 +482,7 @@ class VlcEngine:
         self._path = path
         self._set_media(path)
         self._started = False
+        self._output_tries = OUTPUT_TRIES if self._output else 0
 
     def _set_media(self, path: str) -> None:
         """A fresh media for `path` (no start time on it), the one before released."""
@@ -444,7 +516,18 @@ class VlcEngine:
         self._player.set_time(max(0, ms))
 
     def position_ms(self) -> int:
+        self._say_output_again()
         return max(0, int(self._player.get_time()))
+
+    def _say_output_again(self) -> None:
+        """The chosen sound output, said to libVLC again for a few polls once a video plays (it has no
+        sound output before then, and a new video may open a fresh one)."""
+        if self._output_tries <= 0 or not self._output:
+            return
+        if self._player.get_state() not in (self._vlc.State.Playing, self._vlc.State.Paused):
+            return
+        self._output_tries -= 1
+        self._player.audio_output_device_set(None, self._output)
 
     def duration_ms(self) -> int:
         return max(0, int(self._player.get_length()))
@@ -484,9 +567,47 @@ class VlcEngine:
         # Cropped to the window's shape, then fitted (scale 0): the window filled, nothing
         # stretched. Fit: no crop, scale 0. The aspect stays the video's own.
         crop = fill_aspect(width, height) if on else None
-        self._player.video_set_aspect_ratio(None)
+        self._filled = on
+        self._player.video_set_aspect_ratio(None if on else self._aspect)  # a chosen shape only in Fit
         self._player.video_set_crop_geometry(crop)
         self._player.video_set_scale(0)
+
+    def set_aspect(self, ratio: str) -> None:
+        self._aspect = ratio or None
+        if not self._filled:
+            self._player.video_set_aspect_ratio(self._aspect)
+
+    def sound_outputs(self) -> list[Output]:
+        first = self._player.audio_output_device_enum()
+        found: list[Output] = []
+        try:
+            node = first
+            while node:
+                device = node.contents
+                found.append((_text_of(device.device), _text_of(device.description)))
+                node = device.next
+        finally:
+            if first:
+                self._vlc.libvlc_audio_output_device_list_release(first)
+        return [(device, name) for device, name in found if device]
+
+    def set_sound_output(self, device: str) -> None:
+        self._output = device
+        self._output_tries = OUTPUT_TRIES if device else 0
+        self._player.audio_output_device_set(None, device)  # "": back to Windows' choice
+
+    def output_lost(self) -> bool:
+        if not self._output:
+            return False
+        outputs = self.sound_outputs()
+        if not outputs or any(device == self._output for device, _name in outputs):
+            return False  # still there (or libVLC can't say: no news)
+        self.set_sound_output("")
+        return True
+
+    def snapshot(self, path: str) -> bool:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        return int(self._player.video_take_snapshot(0, path, 0, 0)) == 0
 
     def attach(self, hwnd: int) -> None:
         self._hwnd = hwnd
@@ -605,6 +726,8 @@ class VlcEngine:
             self._apply_voices()
         if self._brightness:
             self._apply_brightness()
+        if self._output:
+            self.set_sound_output(self._output)
 
     @staticmethod
     def _tracks(described: Any) -> list[Track]:
@@ -616,6 +739,13 @@ class VlcEngine:
             text = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)
             tracks.append(Track(int(track_id), _language_in(text), text))
         return tracks
+
+
+def _text_of(value: object) -> str:
+    """libVLC's C string (bytes, or None) as text."""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return "" if value is None else str(value)
 
 
 _BRACKET = re.compile(r"\[([^\[\]]+)\]\s*$")
@@ -686,8 +816,37 @@ class MediaKey:
     name: str
 
 
+@dataclass(frozen=True, slots=True)
+class Outputs:
+    """The sound outputs libVLC listed (asked for by the Sound output menu): (id, name) each."""
+
+    devices: tuple[Output, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OutputLost:
+    """The chosen sound output went away; the engine is back on Windows' choice."""
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotDone:
+    """A screenshot was asked of libVLC: whether it took it."""
+
+    ok: bool
+
+
 Event: TypeAlias = (
-    Incoming | InputEnded | Tick | TrackLists | VideoEnded | Dropped | PreviewFrame | MediaKey
+    Incoming
+    | InputEnded
+    | Tick
+    | TrackLists
+    | VideoEnded
+    | Dropped
+    | PreviewFrame
+    | MediaKey
+    | Outputs
+    | OutputLost
+    | SnapshotDone
 )
 
 
@@ -724,6 +883,7 @@ class EngineWorker:
         self._jobs: queue.Queue[Job | None] = queue.Queue()
         self._submitted = 0
         self._done = 0
+        self._polls = 0
         self._generation = 0  # the video being watched; 0: none
         self._lists: (
             tuple[tuple[Track, ...], tuple[Track, ...], tuple[Chapter, ...]] | None
@@ -738,6 +898,10 @@ class EngineWorker:
         self._submitted += 1
         self._jobs.put(job)
         return self._submitted
+
+    def post(self, event: Event) -> None:
+        """An answer for the window (from a job, on the engine's thread)."""
+        self._events.put(event)
 
     def watch(self, generation: int) -> None:
         """From the next poll on, report video `generation` (0: nothing)."""
@@ -789,6 +953,13 @@ class EngineWorker:
         generation = self._generation
         if not generation:
             return
+        self._polls += 1
+        if self._polls % OUTPUT_CHECK_POLLS == 0:
+            try:
+                if self.engine.output_lost():
+                    self._events.put(OutputLost())
+            except Exception:
+                pass  # no news is no change
         try:
             ms = self.engine.position_ms()
             duration = self.engine.duration_ms()
@@ -933,7 +1104,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         code = run_player(
             root,
             engine,
-            options.look,
+            look_for_accent(options.look, options.accent),
             stdin=sys.stdin.buffer,
             send=send,
             settings_path=settings_path(),

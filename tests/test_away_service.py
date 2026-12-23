@@ -599,6 +599,18 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(system_key(windows=False, machine="armv7l"))
         self.assertEqual(len(ASSETS), 4)
 
+    async def test_the_published_files_are_named_and_checked_one_each(self) -> None:
+        """The names and hashes the release `away-helper-1` is made of (2026-12-19, built with
+        `-trimpath -buildvcs=false`): one file per system, a SHA-256 each, none twice."""
+        for key, asset in ASSETS.items():
+            with self.subTest(key=key):
+                ending = ".exe" if key.startswith("windows") else ""
+                self.assertEqual(asset.name, f"airgrab-away-{key}{ending}")
+                self.assertRegex(asset.sha256, r"^[0-9a-f]{64}$")
+        self.assertEqual(len({asset.sha256 for asset in ASSETS.values()}), 4)
+        self.assertTrue(helper_module.ASSETS_PUBLISHED)
+        self.assertTrue(helper_module.ASSET_URL.endswith("/releases/download/away-helper-1/"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -417,5 +417,34 @@ class OptionalRequirementsTests(unittest.TestCase):
             self.assertTrue(retry_optional("viewer"))
 
 
+class RunCommandsTests(unittest.TestCase):
+    """`run_commands`, silent (the move off the Store's Python with no window): real tiny Python
+    processes, nothing installed."""
+
+    def run_it(self, *programs: str, optional: tuple[str, ...] = (), timeout_s: float | None = None) -> int | None:
+        with tempfile.TemporaryDirectory() as folder:
+            return bootstrap.run_commands(
+                [[sys.executable, "-c", code] for code in programs],
+                Path(folder) / "steps.log",
+                optional=[[sys.executable, "-c", code] for code in optional],
+                heading="Heading",
+                detail="Detail",
+                visible=False,
+                timeout_s=timeout_s,
+            )
+
+    def test_every_command_passing_is_zero(self) -> None:
+        self.assertEqual(self.run_it("pass", "pass"), 0)
+
+    def test_the_first_failing_command_stops_the_rest_and_is_its_exit_code(self) -> None:
+        self.assertEqual(self.run_it("import sys; sys.exit(7)", "raise SystemExit(0)"), 7)
+
+    def test_an_optional_command_that_fails_never_fails_the_run(self) -> None:
+        self.assertEqual(self.run_it("pass", optional=("import sys; sys.exit(3)",)), 0)
+
+    def test_a_command_that_never_ends_is_cancelled_at_the_deadline(self) -> None:
+        self.assertIsNone(self.run_it("import time; time.sleep(60)", timeout_s=0.5))
+
+
 if __name__ == "__main__":
     unittest.main()

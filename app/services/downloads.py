@@ -34,6 +34,7 @@ import re
 import tempfile
 import zlib
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -227,6 +228,20 @@ class DownloadService:
         assert target.season is not None  # GrabTarget requires it for TV
         return await self._history.has_episode(target.media_id, target.season, target.episode)
 
+    async def grabbed_since(self, target: GrabTarget, since: datetime) -> bool:
+        """`has_grabbed`, counting only grabs made at or after `since` (a grab of the last
+        moments)."""
+        if target.media_type is MediaType.MOVIE:
+            return await self._history.movie_grabbed_since(target.media_id, since)
+        assert target.season is not None  # GrabTarget requires it for TV
+        return await self._history.has_episode(
+            target.media_id, target.season, target.episode, since
+        )
+
+    async def film_grabbed_since(self, movie_id: int, since: datetime) -> bool:
+        """Whether the download history holds a grab of the film made at or after `since`."""
+        return await self._history.movie_grabbed_since(movie_id, since)
+
     async def grab(self, release: TorrentRelease, target: GrabTarget) -> GrabResult:
         """Grab the release the way `Settings.download_mode` says; record it in the download
         history and notify listeners.
@@ -290,6 +305,20 @@ class DownloadService:
             log.exception("Could not read the download history")
             grabs = []
         return avoided(grabs, record)
+
+    async def tried_enough(self, record: DownloadRecord) -> bool:
+        """Whether swapping `record` (a stuck download) again is pointless: its title was fetched
+        several times this week already and none arrived (`stuck_downloads.tried_enough`)."""
+        from datetime import UTC
+
+        from app.services.stuck_downloads import tried_enough
+
+        try:
+            grabs = await self._history.every_grab()
+        except Exception:
+            log.exception("Could not read the download history")
+            return False
+        return tried_enough(grabs, record, datetime.now(UTC))
 
     async def learn_groups(self) -> None:
         """Learn the release groups whose grabs the user kept from the whole history

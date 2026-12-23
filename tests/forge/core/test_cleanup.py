@@ -57,7 +57,7 @@ class CleanupTest(ForgeTestCase):
         touch(self.tmp / "movie.mkv")
         assert find_cleanup_targets(self.tmp) == []
 
-    def test_download_leftovers_are_samples_and_notes_only(self) -> None:
+    def test_download_leftovers_are_samples_and_notes_while_a_subtitle_stays(self) -> None:
         from app.forge.core.cleanup import download_leftovers
 
         release = self.tmp / "Show.S01E01.1080p-GRP"
@@ -73,6 +73,34 @@ class CleanupTest(ForgeTestCase):
         touch(release / "Screens" / "shot1.jpg")  # pictures stay
         touch(release / "show.s01e01.mkv")  # the video itself is never a leftover
         assert set(download_leftovers(release)) == junk
+
+    def test_screenshots_go_when_nothing_but_leftovers_is_beside_them(self) -> None:
+        from app.forge.core.cleanup import download_leftovers
+
+        release = self.tmp / "Show.S01E01.1080p-GRP"
+        wanted = {
+            touch(release / "show.nfo"),
+            touch(release / "Screens" / "shot1.jpg"),
+            touch(release / "Screens" / "shot2.PNG"),
+            touch(release / "cover.jpeg"),
+        }
+        assert set(download_leftovers(release)) == wanted
+
+    def test_screenshots_stay_beside_anything_that_is_not_a_leftover(self) -> None:
+        from app.forge.core.cleanup import download_leftovers
+
+        for other in ("show.en.srt", "show.mkv", "show.rar", "show.part1.rar", "extras.zip"):
+            release = self.tmp / other / "Show.S01E01.1080p-GRP"
+            shot = touch(release / "Screens" / "shot1.png")
+            touch(release / other)
+            assert shot not in download_leftovers(release), other
+
+    def test_a_download_folder_of_pictures_only_has_its_pictures_as_leftovers(self) -> None:
+        from app.forge.core.cleanup import download_leftovers
+
+        release = self.tmp / "Star.Trek.S01-GRP"
+        shots = {touch(release / "screens" / f"{n}.png") for n in range(3)}
+        assert set(download_leftovers(release)) == shots
 
     def test_a_folder_with_a_download_still_coming_in_is_busy(self) -> None:
         import os

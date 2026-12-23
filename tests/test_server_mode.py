@@ -96,8 +96,8 @@ class NoticesTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_route_another_run_starts_over(self) -> None:
         notices = Notices()
-        notices.post("forge", title="a", text="b")
-        notices.post("forge", title="c", text="d")
+        notices.post("update_ready", version="a")
+        notices.post("update_ready", version="b")
         handler = notices.routes()[("GET", "/v1/events")]
         reply = await handler(_request(after="2", run="not-this-run"))
         assert isinstance(reply, Reply)
@@ -118,6 +118,15 @@ class AutoValuesTests(unittest.TestCase):
             ("auto_downloaded", {"label": "X S01E01", "quality": "720p"}),
         )
         self.assertEqual(auto_values(AutoGaveUp(label="X S01E02")), ("auto_gave_up", {"label": "X S01E02"}))
+        # With the release chooser's key (the apps' "Choose yourself…"), as the automatic downloads emit it.
+        self.assertEqual(
+            auto_values(AutoGaveUp(label="X S01E02", key="episode:1708")),
+            ("auto_gave_up", {"label": "X S01E02", "given_key": "episode:1708"}),
+        )
+        self.assertEqual(
+            auto_values(AutoMovieGaveUp(title="Dune", key="movie:438631")),
+            ("auto_movie_gave_up", {"title": "Dune", "given_key": "movie:438631"}),
+        )
         self.assertEqual(
             auto_values(AutoMovieDownloaded(title="Dune")),
             ("auto_movie_downloaded", {"title": "Dune", "quality": None}),
@@ -194,9 +203,16 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         forge_services=forge_services,
         prowlarr_setup=SimpleNamespace(run=loop_for("prowlarr-setup")),
         builtin_prowlarr=SimpleNamespace(run=loop_for("prowlarr")),
+        builtin_flaresolverr=SimpleNamespace(run=loop_for("flaresolverr")),
+            news=SimpleNamespace(run=loop_for("news")),
         notices=Notices(),
-        settings=SimpleNamespace(current=SimpleNamespace(auto_update=True, stuck_swap_hours=6)),
+        settings=SimpleNamespace(
+            current=SimpleNamespace(auto_update=True, stuck_swap_hours=6, open_with_player=True)
+        ),
         stuck_watch=StuckWatch(),
+        db_safety=SimpleNamespace(
+            run=loop_for("db-backup"), take_repair=lambda: (), post_repaired=lambda repairs: None
+        ),
         updates=SimpleNamespace(take_went_back=lambda: None, register_install=_registered),
     )
 
@@ -373,6 +389,23 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         await self._notices_of_a_start(services)
         self.assertEqual(registered, [True])
 
+    async def test_open_with_is_written_by_the_server_as_settings_say(self) -> None:
+        # With the desktop app no window starts (the window's start wrote it): a fresh install's Beam
+        # would never be offered in Explorer's "Open with".
+        from app.services import open_with
+
+        for ticked in (True, False):
+            services = _fake_services()
+            services.settings.current.open_with_player = ticked
+            asked: list[bool] = []
+
+            async def apply(on: bool) -> None:
+                asked.append(on)
+
+            with patch.object(open_with, "apply", apply):
+                await self._notices_of_a_start(services)
+            self.assertEqual(asked, [ticked])
+
     async def test_going_back_to_an_older_version_is_told_once(self) -> None:
         for asked in (False, True):
             services = _fake_services()
@@ -384,6 +417,20 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
                 await self._notices_of_a_start(services),
                 [("went_back", {"left": "3.36.0", "back": "3.35.0", "asked": int(asked)})],
             )
+
+    async def test_what_a_start_repaired_in_a_database_is_told_once(self) -> None:
+        from app import db_guard
+        from app.services.db_safety import DatabaseSafety
+
+        services = _fake_services()
+        taken = [(db_guard.Repair(name="airgrabber.db", how="salvage", lost=0, refilled=0, resync=True),)]
+        safety = DatabaseSafety(Path("."), [], services.notices)
+        safety.take_repair = lambda: taken.pop() if taken else ()  # type: ignore[method-assign]
+        services.db_safety = safety
+        self.assertEqual(
+            await self._notices_of_a_start(services),
+            [("database_repaired", {"nothing_lost": 1, "resync": 1, "from_backup": 0, "fresh": 0, "forge": 0})],
+        )
 
     async def test_what_the_prowlarr_setup_did_is_told(self) -> None:
         for result, values in (

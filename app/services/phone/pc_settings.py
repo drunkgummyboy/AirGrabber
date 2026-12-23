@@ -47,6 +47,7 @@ from app.services.phone.server import (
     manager_only,
 )
 from app.services.phone.server_control import NOT_LOCAL_TEXT
+from app.services.reinstall import BEGUN_WORDS, Begun
 from app.services.settings import SettingsService
 from app.services.startup import StartupError
 
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from app.forge.context_menu import MenuRegistry
     from app.forge.runtime import ForgeRuntime
     from app.services.phone.service import PhoneService
+    from app.services.reinstall import ReinstallService
     from app.services.torrent_app import TorrentAppService
 
 log = logging.getLogger(__name__)
@@ -66,6 +68,7 @@ SWITCH_DELAY_S = 0.5  # the phone connection switches after its answer is out
 STARTING_TEXT = N_("The Forge is still starting, so try again in a moment.")
 PICK_ONE_TEXT = N_("Tick at least one preset for the menu.")
 MENU_FAILED_TEXT = N_("The right-click menu couldn't be changed, so try again.")
+NO_MOVE_TEXT = N_("There is no failed move to the normal Python to try again.")
 NOT_WINDOWS_TEXT = N_("Only AirGrabber on a Windows PC has this setting.")
 
 Busy = Literal["installing", "reinstalling", "setting_up", "setup_waiting"]
@@ -462,17 +465,22 @@ class RealStartup:
         await startup.set_enabled(on)
 
 
-def _store_python_box() -> dict[str, str] | None:
+def _store_python_box() -> dict[str, Any] | None:
     """The window's box on the Microsoft Store's Python, in the PC's words; None on any other."""
     from app.services import store_python
 
     if not store_python.blocked():
         return None
+    failed = store_python.move_report()  # AirGrabber tried to move itself to the normal Python
     return {
         "title": t(store_python.STORE_PYTHON_TITLE),
         "text": t(store_python.STORE_PYTHON_TEXT),
         "how": t(store_python.INSTALL_HOW),
         "line": store_python.INSTALL_LINE,
+        # Why that failed, in words (null: it didn't), and whether "Try moving again" is offered
+        # (`POST /v1/windows/store-python/move`; hello's `store_python_move`).
+        "failed": failed.text if failed is not None else None,
+        "can_move": failed is not None,
     }
 
 
@@ -490,9 +498,13 @@ class PhoneWindows:
         open_with_available: Callable[[], bool] | None = None,
         registry: MenuRegistry | None = None,
         windows: Callable[[], bool] = on_windows,
+        restart: Callable[[], bool] | None = None,
+        reinstall: ReinstallService | None = None,
     ) -> None:
         """`registry`: the right-click menu's (None: the real one; tests pass a fake), as
-        `apply_open_with` and `startup` stand in for the real writers."""
+        `apply_open_with` and `startup` stand in for the real writers. `restart`: restarts the
+        hidden server (False where that isn't offered: the next start does the move).
+        `reinstall`: "Install AirGrabber again" (`POST /v1/windows/reinstall`; None: not offered)."""
         from app.services import open_with
 
         self._settings = settings
@@ -502,10 +514,14 @@ class PhoneWindows:
         self._open_with_available = open_with_available or open_with.available
         self._registry = registry
         self._windows = windows
+        self._restart = restart or (lambda: False)
+        self._reinstall = reinstall
         self._changing = asyncio.Lock()
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         routes: dict[tuple[str, str], Handler] = {
+            ("POST", "/v1/windows/store-python/move"): here_only(self._move_again),
+            ("POST", "/v1/windows/reinstall"): here_only(self._install_again),
             ("GET", "/v1/windows"): manager_only(self._read),
             ("PATCH", "/v1/windows"): here_only(self._change),
             ("GET", "/v1/windows/menu"): manager_only(self._read_menu),
@@ -525,6 +541,26 @@ class PhoneWindows:
 
     async def _read(self, request: Request) -> Reply:
         return Reply(200, self._state())
+
+    async def _move_again(self, request: Request) -> Reply:
+        """"Try moving again": the move to the normal Python is tried at the next start, which
+        the PC's hidden server makes happen now where it can (`restarts`)."""
+        from app.services import store_python
+
+        if not store_python.ask_to_move_again():
+            return error_reply(409, "failed", t(NO_MOVE_TEXT))
+        restarts = self._restart()
+        log.info("Moving to the normal Python asked for again from a device")
+        return Reply(202, {"asked": True, "restarts": restarts})
+
+    async def _install_again(self, request: Request) -> Reply:
+        """"Install AirGrabber again": the installer's own PowerShell window opens and AirGrabber closes
+        once this answer has left (app/services/reinstall.py)."""
+        reinstall = self._reinstall
+        begun = await reinstall.begin() if reinstall is not None else Begun.NOT_OFFERED
+        if begun is Begun.STARTED:
+            return Reply(202, {"started": True})
+        return error_reply(409, "failed", t(BEGUN_WORDS[begun]))
 
     async def _change(self, request: Request) -> Reply:
         body = request.body

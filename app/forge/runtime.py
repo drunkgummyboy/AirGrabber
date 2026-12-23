@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     import httpx
 
     from app.config import AppPaths
+    from app.forge.core.matcher import GrabLookup
     from app.forge.services import ForgeServices
     from app.services.images import ImageCache
     from app.services.settings import SettingsService
@@ -79,9 +80,12 @@ class ForgeRuntime:
         parser_ready: Callable[[], bool] | None = None,
         old_install_blocks: Callable[[], bool] | None = None,
         fetch_tools: bool = False,
+        grabbed: GrabLookup | None = None,
     ) -> None:
         """`fetch_tools`: get the trailer tools once started, if they're missing (AirGrabber's
-        own start says so; a test never downloads them unless it asks)."""
+        own start says so; a test never downloads them unless it asks). `grabbed`: what
+        AirGrabber downloaded a file as (app/services/grabbed_titles.py)."""
+        self._grabbed = grabbed
         self._fetch_tools = fetch_tools
         self._paths = paths
         self._http = http
@@ -197,6 +201,7 @@ class ForgeRuntime:
                 self._images,
                 self._airgrabber_settings,
                 folders_added=self._folders_added,
+                grabbed=self._grabbed,
             )
         except Exception as exc:
             # The type only: a message or traceback could name paths with the user's name.

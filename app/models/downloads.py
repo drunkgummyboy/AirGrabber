@@ -62,6 +62,7 @@ class RemoteTask(DomainModel):
     # (Download Station gives no time left: worked out from its size, downloaded and speed).
     speed_bps: int | None = Field(default=None, ge=0)
     eta_s: int | None = Field(default=None, ge=0)
+    completed_at: UtcDatetime | None = None  # when the program finished it, when it says
 
 
 class RemoteStatus(DomainModel):
@@ -87,6 +88,9 @@ class MovedTo(DomainModel):
     # What the row shows: the library folder's base name onward ("Series", "Gold Rush",
     # "Season 17"), never the part before it.
     shown: tuple[str, ...]
+    moved_at: UtcDatetime | None = None  # when MediaForge moved it
+    # What the videos it made of this grab are known by (audio_flags.py): their path hashes.
+    videos: tuple[str, ...] = ()
 
 
 class DownloadEntry(DomainModel):

@@ -784,7 +784,7 @@ class CalmerTests(PageCase):
         self.assertEqual(mark_look("tracked").edge, theme.SUCCESS)
         self.assertEqual(mark_look("idle").edge, theme.EDGE)
         self.assertEqual((mark_look("idle").tip, mark_look("tracked").tip), (t(FOLLOW_TIP), t(FOLLOWING_TIP)))
-        self.assertEqual((NL[FOLLOW_TIP], NL[FOLLOWING_TIP]), ("Volgen", "Volgend"))
+        self.assertEqual((NL[FOLLOW_TIP], NL[FOLLOWING_TIP]), ("Volgen", "Gevolgd"))
         # In the cover's top-right corner, as big as the gaps pill is tall, level with it.
         scaling = card.scaling
         x, y = card._sheet.coords(card.mark_items[0])

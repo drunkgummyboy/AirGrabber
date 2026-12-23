@@ -66,6 +66,10 @@ class ParseOptionsTests(unittest.TestCase):
             # Stage 5's one-PC install: start as the server with Windows (app/services/startup.py).
             ("--start-with-windows", "server"): Options(start_with_windows="server"),
             ("--start-with-windows",): Options(start_with_windows=""),  # refused by the action
+            # The move off the Microsoft Store's Python (app/store_move.py): the new Python's own step.
+            ("--moved-from-store", "C:\\Packages\\x"): Options(moved_from_store="C:\\Packages\\x"),
+            ("--moved-from-store", ""): Options(moved_from_store=""),  # no library of the Store's
+            ("--moved-from-store",): Options(moved_from_store=""),
         }
         for argv, expected in cases.items():
             with self.subTest(argv=argv):
@@ -181,6 +185,36 @@ class MainTests(unittest.TestCase):
         self.assertEqual(
             [call[0] for call in order.mock_calls], ["before_start", "ensure_requirements"]
         )
+
+    def test_the_databases_are_checked_after_the_guard_and_before_the_package_check(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        order = mock.MagicMock()
+        order.ensure_requirements.return_value = False
+        order.before_start.return_value = False
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", order.before_start),
+            mock.patch("app.db_guard.at_start", order.at_start),
+            mock.patch.object(main, "ensure_requirements", order.ensure_requirements),
+        ):
+            self.main()
+        self.assertEqual(
+            [call[0] for call in order.mock_calls], ["before_start", "at_start", "ensure_requirements"]
+        )
+        order.at_start.assert_called_once_with(self.data_dir, AppPaths(self.data_dir).databases)
+
+    def test_a_start_that_went_back_checks_nothing_in_the_old_process(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", return_value=True),
+            mock.patch.object(main, "_relaunch"),
+            mock.patch("app.db_guard.at_start") as checked,
+        ):
+            self.main("--tray")
+        checked.assert_not_called()
 
     @WINDOWS_ONLY
     def test_a_handed_over_request_never_logs_or_checks_packages(self) -> None:
@@ -381,6 +415,128 @@ class MainTests(unittest.TestCase):
             self.assertLogs("airgrabber", "ERROR"),
         ):
             self.assertEqual(self.main("--start-with-windows", "tray"), 1)
+
+    # `--moved-from-store SRC` (app/store_move.py): the new Python's step of the move, run by the
+    # Store Python's start; no lock, no hand-over, no window; never the real library or shortcuts.
+    def test_the_step_on_the_new_python_brings_the_library_and_points_the_shortcuts(self) -> None:
+        links = mock.AsyncMock(return_value=2)
+        with (
+            mock.patch.object(main, "hand_over", side_effect=AssertionError("no hand-over")),
+            mock.patch.object(main, "InstanceLock", side_effect=AssertionError("no lock")),
+            mock.patch.object(main, "store_python", return_value=False),
+            mock.patch("app.store_move.adopt", return_value=0) as adopt,
+            mock.patch("app.services.store_move_links.repoint", links),
+        ):
+            self.assertEqual(self.main("--moved-from-store", "C:\\Packages\\x"), 0)
+        self.assertEqual(adopt.call_args.args[:2], ("C:\\Packages\\x", self.data_dir))
+        links.assert_awaited_once()
+        self.run_app.assert_not_called()
+
+    def test_the_step_without_a_library_of_the_stores_brings_none(self) -> None:
+        with (
+            mock.patch.object(main, "store_python", return_value=False),
+            mock.patch("app.store_move.adopt", return_value=0) as adopt,
+            mock.patch("app.services.store_move_links.repoint", mock.AsyncMock(return_value=0)),
+        ):
+            self.assertEqual(self.main("--moved-from-store"), 0)
+        self.assertIsNone(adopt.call_args.args[0])
+
+    def test_a_failed_step_points_no_shortcut_and_says_why_in_its_exit_code(self) -> None:
+        links = mock.AsyncMock(return_value=0)
+        with (
+            mock.patch.object(main, "store_python", return_value=False),
+            mock.patch("app.store_move.adopt", return_value=4),
+            mock.patch("app.services.store_move_links.repoint", links),
+        ):
+            self.assertEqual(self.main("--moved-from-store", "x"), 4)
+        links.assert_not_called()
+
+    def test_shortcuts_that_cannot_be_pointed_do_not_undo_the_move(self) -> None:
+        with (
+            mock.patch.object(main, "store_python", return_value=False),
+            mock.patch("app.store_move.adopt", return_value=0),
+            mock.patch("app.services.store_move_links.repoint", mock.AsyncMock(side_effect=OSError("no"))),
+            self.assertLogs("airgrabber", "WARNING"),
+        ):
+            self.assertEqual(self.main("--moved-from-store", "x"), 0)
+
+    def test_the_step_never_runs_on_the_stores_python_itself(self) -> None:
+        with (
+            mock.patch.object(main, "store_python", return_value=True),
+            mock.patch("app.store_move.adopt", side_effect=AssertionError("not here")),
+        ):
+            self.assertEqual(self.main("--moved-from-store", "x"), 1)
+
+    # The move itself, at a plain start (app/store_move.py): after the lock and the way back's check,
+    # before the databases and the package check; never for a hand-over; the new Python then starts.
+    def test_a_plain_start_moves_before_the_databases_and_the_package_check(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        order = mock.MagicMock()
+        order.before_start.return_value = False
+        order.moved.return_value = True
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", order.before_start),
+            mock.patch("app.store_move.moved", order.moved),
+            mock.patch("app.db_guard.at_start", order.at_start),
+            mock.patch.object(main, "ensure_requirements", order.ensure_requirements),
+        ):
+            self.assertEqual(self.main("--tray"), 0)
+        self.assertEqual([call[0] for call in order.mock_calls], ["before_start", "moved"])
+        self.assertEqual(order.moved.call_args.args[2], ["--tray"])
+        self.assertFalse(order.moved.call_args.kwargs["visible"])
+        lock.release.assert_called()
+
+    def test_a_start_with_a_window_shows_the_move(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", return_value=False),
+            mock.patch("app.store_move.moved", return_value=True) as moved,
+        ):
+            self.assertEqual(self.main(), 0)
+        self.assertTrue(moved.call_args.kwargs["visible"])
+
+    def test_a_start_that_goes_on_after_a_failed_move_runs_as_before(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", return_value=False),
+            mock.patch("app.store_move.moved", return_value=False),
+        ):
+            self.main()
+        self.requirements.assert_called_once()
+
+    def test_a_way_back_start_moves_nothing(self) -> None:
+        lock = mock.MagicMock()
+        lock.acquire.return_value = True
+        with (
+            mock.patch.object(main, "InstanceLock", return_value=lock),
+            mock.patch.object(main, "before_start", return_value=True),
+            mock.patch.object(main, "_relaunch"),
+            mock.patch("app.store_move.moved", side_effect=AssertionError("not before the way back")),
+        ):
+            self.assertEqual(self.main("--tray"), 0)
+
+    def test_a_first_start_that_carries_a_request_moves_nothing(self) -> None:
+        lock = _FakeLock(acquired=True)
+        with (
+            mock.patch.object(main, "hand_over", return_value=lock),
+            mock.patch("app.store_move.moved", side_effect=AssertionError("a request is no plain start")),
+        ):
+            self.main("--forge", FILE)
+
+    def test_a_start_through_a_shortcut_that_still_has_the_stores_python_is_forwarded(self) -> None:
+        with (
+            mock.patch("app.store_move.forwarded", return_value=True) as forwarded,
+            mock.patch.object(main, "hand_over", side_effect=AssertionError("forwarded first")),
+            mock.patch.object(main, "InstanceLock", side_effect=AssertionError("no lock")),
+        ):
+            self.assertEqual(self.main("--forge", FILE), 0)
+        self.assertEqual(forwarded.call_args.args[2], ["--forge", FILE])
 
     # `--builtin-prowlarr on|off` (install.ps1 -NoProwlarr): the choice only; no lock, no
     # hand-over, no window; never the real database (store_choice is faked).

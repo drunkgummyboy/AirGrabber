@@ -15,6 +15,20 @@ A later source never replaces what an earlier one said about the same title: gra
 A downloaded title the library hasn't got is "adding" for ADDING_FOR, then "ready" without
 `in_library`: a file no rule moves would otherwise wait for Plex for ever.
 
+A title also carries the facts the Downloads page shows on its steps (`quality`, the sizes, the
+speed, the times, where it was sorted to): only what the torrent program, MediaForge or the grab's
+history really say, never a release's name, a link or a path.
+
+What isn't grabbed yet is a title too: a one-click download waiting in AirGrabber's own queue (its
+turn not come) is at `found`, one being searched at `looking`; what the automatic downloads gave up on
+is "needs you" however long ago it was (it stays until somebody chooses; `given_up` is the key of
+`/v1/releases`' `{"kind": "given_up"}`, "episode:<episode id>" / "movie:<TMDB id>").
+
+A title whose episode, pack or film has more than one unfinished download in the torrent program
+(`downloads`: a leftover of a swap, or one added twice) lists each one, newest first, so the apps
+can show "2 downloads" and take the older one out; the card itself is the newest. One download, or
+the others finished, leaves `downloads` empty.
+
 Logs nothing.
 """
 
@@ -35,14 +49,20 @@ from app.models import (
     GivenUp,
     MediaType,
     QueuedItem,
+    RemoteTask,
     Show,
     TaskEntry,
     WatchlistEntry,
 )
+from app.models.downloads import QueueState
 from app.models.plex import PlexFilms
+from app.models.settings import SUBTITLE_LANGUAGES
+from app.services.audio_flags import AudioFlags
 from app.services.auto_download import RUN_INTERVAL_S
 from app.services.download_status import episode_title
 from app.services.notices import Notice
+from app.services.release_quality import quality_words
+from app.services.replace_download import unfinished
 from app.services.stuck_downloads import StuckWatch, Swapping
 from app.services.subtitle_files import normalize
 from app.services.watchlist import RETRY_AFTER, is_out
@@ -76,6 +96,28 @@ class Sorting:
 
 
 @dataclass(frozen=True, slots=True)
+class Download:
+    """One of a title's unfinished downloads in the torrent program."""
+
+    row: str | None  # the Downloads page's row ("grab:5"): what removes it
+    grab_id: int | None
+    state: str  # DownloadState's value
+    progress: float | None
+    found_at: datetime  # when it was grabbed
+    quality: str | None = None  # the release's quality words, never its name
+    size_bytes: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OtherAudio:
+    """A download's videos that start in a language nobody asked for (audio_flags.py)."""
+
+    language: str  # base code ("it", "cs")
+    english: bool  # English is among the tracks too
+    count: int  # how many of its videos
+
+
+@dataclass(frozen=True, slots=True)
 class Title:
     key: str  # "movie:603", "episode:7:17:8", "season:7:17", "task:<id>"
     kind: str  # "movie", "episode", "season", "task"
@@ -96,13 +138,24 @@ class Title:
     next_try: datetime | None = None
     in_library: bool = False
     row: str | None = None  # the Downloads page's row ("grab:5", "task:…")
-    given_up: str | None = None  # "tv:<episode id>" / "movie:<id>": the given-up routes' key
+    given_up: str | None = None  # "episode:<episode id>" / "movie:<id>": the given-up routes' key
+    stop_looking: str | None = None  # this title's `key`, when "Stop looking" may drop its card
     match: tuple[int, str] | None = None  # MediaForge's queue id and path key
     watched: bool = False  # a download the stuck watch speaks for: the next three are its
     still_since: datetime | None = None
     swap_at: datetime | None = None
     swap_never: str | None = None
     swaps_done: int = 0  # releases of this title given up on this run
+    quality: str | None = None  # the release's quality words ("1080p WEB"), never its name
+    size_bytes: int | None = None
+    downloaded_bytes: int | None = None  # so far, while the program still has it unfinished
+    speed_bps: int | None = None  # only while it downloads
+    found_at: datetime | None = None  # when it was grabbed (or added in the program)
+    downloaded_at: datetime | None = None  # when the program finished it
+    sorted_at: datetime | None = None  # when MediaForge moved it
+    sorted_to: tuple[str, ...] = ()  # where, as the Downloads page words it ("Series", "Gold Rush")
+    downloads: tuple[Download, ...] = ()  # more than one unfinished one in the program: each, newest first
+    other_audio: OtherAudio | None = None  # what was downloaded starts in another language
 
 
 class Schedule(Protocol):
@@ -172,7 +225,9 @@ class Journey:
         now: Callable[[], datetime],
         stuck: StuckWatch | None = None,  # the swappers' own
         swap_hours: Callable[[], int] = lambda: 0,
+        audio: AudioFlags | None = None,
     ) -> None:
+        self._audio = audio
         self._stuck = stuck
         self._swap_hours = swap_hours
         self._schedule = schedule
@@ -219,13 +274,11 @@ class Journey:
                 add(refusal)
         searching = {_key_of(swap.entry) for swap in self._unreplaced()}
         for title in self._asked(now, films):
-            if title.key in searching:
-                title = replace(title, stuck=_stalled())
+            if title.key in searching:  # a replacement for a stalled download: still looking
+                title = replace(title, step="looking", stuck=_stalled())
             add(title)
-        for item in await self._given_up():
-            gave_up = self._gave_up(item)
-            if gave_up.at >= since:
-                add(gave_up)
+        for item in await self._given_up():  # whatever its age: it stays until somebody chooses
+            add(self._gave_up(item))
         await self._looking(since, now, films, add)
         await self._swapped(since, films, add)
         for task in overview.tasks:
@@ -250,10 +303,16 @@ class Journey:
     ) -> None:
         library = _Library(self._had)
         sorting = self._sorting()
-        for entry in sorted(overview.entries, key=lambda e: e.listed_at, reverse=True):
-            if entry.listed_at < since and not entry.state.in_progress:
-                continue
+        listed = [
+            entry
+            for entry in sorted(overview.entries, key=lambda e: e.listed_at, reverse=True)
+            if entry.listed_at >= since or entry.state.in_progress or self.flagged(entry)
+        ]
+        several = _several(listed)
+        for entry in listed:
             title = await self._grab(entry, now, films, library, sorting)
+            if (more := several.get(_key_of(entry))) is not None:
+                title = replace(title, downloads=more)
             if self._stuck is not None and title.step == "downloading":
                 seen = self._stuck.outlook(entry, self._swap_hours(), synced=overview.synced)
                 title = replace(
@@ -263,6 +322,17 @@ class Journey:
                     swap_at=seen.swap_at,
                     swap_never=seen.swap_never,
                 )
+                if seen.swap_never == "tried_enough" and seen.still_since is not None:
+                    # Swapped enough and still standing still: nothing more happens without the person.
+                    title = replace(
+                        title,
+                        group="needs_you",
+                        stuck=Stuck(
+                            "given_up",
+                            t("Several releases were tried and none arrived."),
+                            "choose",
+                        ),
+                    )
             add(title)
 
     async def _grab(
@@ -292,7 +362,15 @@ class Journey:
             poster_url=film.movie.poster_url() if film is not None else None,
             row=f"grab:{record.id}" if record.id is not None else None,
             progress=entry.progress,
+            quality=quality_words(record.release_title),
+            found_at=record.downloaded_at,
+            size_bytes=record.size_bytes,
         )
+        title = _with_task_facts(title, entry.task)
+        if entry.moved_to is not None:
+            title = replace(
+                title, sorted_to=entry.moved_to.shown, sorted_at=entry.moved_to.moved_at
+            )
         state = entry.state
         task = entry.task
         if state is DownloadState.DOWNLOADING or state is DownloadState.WAITING:
@@ -312,6 +390,17 @@ class Journey:
             return _sorted_out(replace(title, progress=None), waiting)
         had = await library.has(entry)
         finished = state is DownloadState.READY or entry.moved_to is not None
+        other = self._other_audio(entry)
+        if other is not None:
+            return replace(
+                title,
+                progress=None,
+                step="ready",
+                group="needs_you",
+                in_library=had,
+                other_audio=other,
+                stuck=Stuck("other_audio", _audio_words(other), "choose"),
+            )
         if not finished and not had:
             if state is DownloadState.NOT_FOUND:
                 stuck = Stuck(
@@ -325,10 +414,45 @@ class Journey:
             return replace(title, step="ready", group="done", in_library=had)
         return replace(title, step="adding")
 
+    # -- another language --------------------------------------------------------------------
+
+    def _other_audio(self, entry: DownloadEntry) -> OtherAudio | None:
+        if self._audio is None or entry.moved_to is None:
+            return None
+        found = [flag for key in entry.moved_to.videos if (flag := self._audio.of(key))]
+        if not found:
+            return None
+        first = found[0]
+        english = all(flag.english for flag in found)
+        return OtherAudio(first.language, english, len(found))
+
+    def flagged(self, entry: DownloadEntry) -> bool:
+        """What `entry` downloaded starts in another language: "Choose another…" is offered."""
+        return self._other_audio(entry) is not None
+
+    def keep_audio(self, overview: DownloadsOverview, row: str) -> bool:
+        """"Keep it" on such a card: the flag goes. False when `row` names no flagged download."""
+        entry = next(
+            (one for one in overview.entries if f"grab:{one.record.id}" == row), None
+        )
+        if entry is None or entry.moved_to is None or self._audio is None:
+            return False
+        return any([self._audio.forget(key) for key in entry.moved_to.videos])
+
     # -- swaps -------------------------------------------------------------------------------
 
     def _unreplaced(self) -> tuple[Swapping, ...]:
         return self._stuck.unreplaced() if self._stuck is not None else ()
+
+    async def stop_looking(self, key: str) -> bool:
+        """"Stop looking" on the card of a download given up on with no other release found
+        (`Title.stop_looking`): the card goes. False when `key` names no such card (any more)."""
+        if self._stuck is None:
+            return False
+        for swap in self._unreplaced():
+            if swap.removed and _key_of(swap.entry) == key:
+                return self._stuck.stop_looking(swap.entry)
+        return False
 
     async def _swapped(
         self,
@@ -364,12 +488,14 @@ class Journey:
                     if swap.removed
                     else _stalled()
                 ),
+                stop_looking=_key_of(entry) if swap.removed else None,
             ))
 
     # -- what isn't grabbed ----------------------------------------------------------------
 
     def _asked(self, now: datetime, films: Mapping[int, WatchlistEntry]) -> Iterable[Title]:
-        """The one-click downloads waiting or being searched."""
+        """The one-click downloads waiting (found: asked for, its turn not come) or being
+        searched (looking)."""
         for item in self._queued():
             media_type, media_id, season, episode = item.key
             movie = media_type is MediaType.MOVIE
@@ -378,7 +504,7 @@ class Journey:
                 key=title_key(media_type, media_id, season, episode),
                 kind="movie" if movie else "season" if episode is None else "episode",
                 title=item.label,
-                step="looking",
+                step="found" if item.state is QueueState.WAITING else "looking",
                 group="busy",
                 at=now,
                 show_id=None if movie else media_id,
@@ -445,7 +571,7 @@ class Journey:
                 season=episode.season,
                 episode=episode.number,
                 stuck=stuck,
-                given_up=f"tv:{episode.id}",
+                given_up=f"episode:{episode.id}",
             )
         movie = item.movie
         assert movie is not None
@@ -531,9 +657,52 @@ class Journey:
             ))
 
 
+def _several(entries: Sequence[DownloadEntry]) -> dict[str, tuple[Download, ...]]:
+    """Each title that has more than one unfinished download in the program, as `entries`
+    (newest first) have them."""
+    live: dict[str, list[Download]] = {}
+    for entry in entries:
+        task = entry.task
+        if task is None or task.task_id is None or not unfinished(entry):
+            continue
+        record = entry.record
+        live.setdefault(_key_of(entry), []).append(Download(
+            row=f"grab:{record.id}" if record.id is not None else None,
+            grab_id=record.id,
+            state=entry.state.value,
+            progress=entry.progress,
+            found_at=record.downloaded_at,
+            quality=quality_words(record.release_title),
+            size_bytes=task.size if task.size is not None else record.size_bytes,
+        ))
+    return {key: tuple(found) for key, found in live.items() if len(found) > 1}
+
+
 def _key_of(entry: DownloadEntry) -> str:
     record = entry.record
     return title_key(record.media_type, record.media_id, record.season, record.episode)
+
+
+def _audio_words(other: OtherAudio) -> str:
+    language = next(
+        (t(name) for code, name in SUBTITLE_LANGUAGES.items() if code.lower() == other.language),
+        other.language,
+    )
+    if other.count > 1:
+        if other.english:
+            return t(
+                "{n} episodes start in {language}. English is in the files too.",
+                n=other.count,
+                language=language,
+            )
+        return t(
+            "{n} episodes are in {language}, with no English sound.",
+            n=other.count,
+            language=language,
+        )
+    if other.english:
+        return t("It starts in {language}. English is in the file too.", language=language)
+    return t("It's in {language}, with no English sound.", language=language)
 
 
 def _stalled() -> Stuck:
@@ -564,7 +733,10 @@ def _task(item: TaskEntry, now: datetime) -> Title:
         poster_url=recognised.poster_url if recognised is not None else None,
         progress=item.progress,
         row=f"task:{item.task.task_id}" if item.task.task_id is not None else None,
+        quality=quality_words(item.task.name),
+        found_at=item.task.added_at,
     )
+    title = _with_task_facts(title, item.task)
     if state is DownloadState.READY:
         return replace(title, step="ready", group="done", progress=None)
     if state is DownloadState.PROBLEM:
@@ -575,6 +747,25 @@ def _task(item: TaskEntry, now: datetime) -> Title:
         return replace(title, group="needs_you", stuck=stuck)
     eta = item.task.eta_s if state is DownloadState.DOWNLOADING else None
     return replace(title, time_left_s=eta)
+
+
+def _with_task_facts(title: Title, task: RemoteTask | None) -> Title:
+    """What the program says of the download: its size (else what was already known), how much
+    came in while it is unfinished, the speed while it downloads, when it finished."""
+    if task is None:
+        return title
+    state = task.state
+    size = task.size if task.size is not None else title.size_bytes
+    so_far = None
+    if task.size is not None and state is not DownloadState.READY and task.progress < 1.0:
+        so_far = round(task.size * task.progress)
+    return replace(
+        title,
+        size_bytes=size,
+        downloaded_bytes=so_far,
+        speed_bps=task.speed_bps if state is DownloadState.DOWNLOADING else None,
+        downloaded_at=task.completed_at if state is DownloadState.READY else None,
+    )
 
 
 def _sorting_of(entry: DownloadEntry, sorting: Sequence[Sorting]) -> Sorting | None:

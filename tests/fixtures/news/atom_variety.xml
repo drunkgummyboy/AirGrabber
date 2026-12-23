@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Example Atom Feed</title>
+  <entry>
+    <title>&quot;You&quot; Final Season Gets A Release Date</title>
+    <link rel="self" href="https://variety.com/feed/entry-self/"/>
+    <link rel="alternate" href="https://variety.com/2026/tv/news/you-final-season-date-0007/"/>
+    <published>2026-12-18T12:30:00Z</published>
+    <summary type="html">&lt;p&gt;The Netflix series sets its last season.&lt;/p&gt;</summary>
+  </entry>
+  <entry>
+    <title>You Can Now Stream The Holiday Specials</title>
+    <link href="https://variety.com/2026/tv/news/holiday-specials-0008/"/>
+    <updated>2026-12-17T20:00:00+01:00</updated>
+    <summary>Lost in the schedule: a quiet week.</summary>
+  </entry>
+</feed>

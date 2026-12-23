@@ -28,6 +28,14 @@ The one list (owner, 2026-12-10; docs/folder-library/2026-12-10-one-list-contrac
 request without `shelf`, or for a part, answers as before. Every card says where it is (`sources`, `plex_key`,
 `folder_key`, a film's `play_key`), a Continue watching card its own part (`shelf`).
 
+Genres (owner's plan "PC, phone and tablet work the same", 2026-12-18; hello's `library_genres`): `genre=<one
+English genre name>` (as `/v1/suggestions` names them, compared without case, at most GENRE_LONGEST characters)
+keeps the cards of that genre, with `kind`, `filter`, `sort` and `q` as well; the answer's `genres` lists the
+ones the shelf's titles of that `kind` have (before any of those narrow it), A-Z. A Plex title's are Plex's
+own tags, a folder title's TMDB's by its TMDB id (genre_book.py). A request with `genre` waits (up to 8 s) for the lookups it needs; one
+without never does, and `genres_complete` says whether every title's are known yet (the list only grows). A title
+without Plex's tags or a TMDB id has none; no TMDB key: no TMDB genres, complete.
+
 Any paired device; they need a library (the wiring's `_needs_library`). `thumb` is the Plex server's picture path
 (no token in it: the device fetches it with its own Plex token, as the Companion does); `poster_url` a folder
 title's TMDB poster. The log gets counts only, never a title or a key.
@@ -47,6 +55,7 @@ from app.services.approvals import Ask, Subject
 from app.services.folder_library.playing import film_item, is_folder_video
 from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone
+from app.services.phone.genre_book import GenreBook, distinct
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -84,6 +93,7 @@ log = logging.getLogger(__name__)
 
 SHELVES: tuple[Shelf, ...] = ("plex", "downloaded", "all")
 QUERY_LONGEST = 200
+GENRE_LONGEST = 40
 GONE_TEXT = N_("That show isn't in your library any more, so refresh the Library.")
 CONTINUE_GONE_TEXT = N_("That isn't in Continue watching any more, so refresh the Library.")
 PLEX_SILENT_TEXT = N_("Plex didn't answer, so try again in a moment.")
@@ -192,9 +202,16 @@ def continue_card(item: PlexContinue) -> dict[str, Any]:
 
 
 class PhoneLibraryPage:
-    def __init__(self, library: PlexLibraryService, profiles: ProfileService) -> None:
+    def __init__(
+        self,
+        library: PlexLibraryService,
+        profiles: ProfileService,
+        genres: GenreBook | None = None,
+    ) -> None:
+        """`genres`: TMDB's genres of the titles (None: none known, the genre filter keeps nothing)."""
         self._library = library
         self._profiles = profiles
+        self._genres = genres
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -230,8 +247,14 @@ class PhoneLibraryPage:
         except ValueError:
             return bad_request()
         text = query.get("q", "")
+        genre = query.get("genre", "").strip()
         allowed = SHOW_FILTERS if kind is LibraryKindTab.SHOWS else FILM_FILTERS
-        if not readable or chosen not in allowed or len(text) > QUERY_LONGEST:
+        if (
+            not readable
+            or chosen not in allowed
+            or len(text) > QUERY_LONGEST
+            or len(genre) > GENRE_LONGEST
+        ):
             return bad_request()
         shelves = self._library.shelves()
         own = request.phone.one_list  # this device's "Show my library as" (None: the PC's)
@@ -246,11 +269,23 @@ class PhoneLibraryPage:
         view = None
         if self._library.can_merge:
             view = "one" if merged else "two"
+        titles = (
+            [card.title for card in contents.shows]
+            if kind is LibraryKindTab.SHOWS
+            else list(contents.films)
+        )
+        genres, complete = await self._genres_of(titles, wait=bool(genre))
         if kind is LibraryKindTab.SHOWS:
-            items = [show_card(card, twins) for card in shown_shows(contents.shows, chosen, sort, text)]
+            cards = shown_shows(contents.shows, chosen, sort, text)
+            if genre:
+                cards = [card for card in cards if self._has_genre(card.title, genre)]
+            items = [show_card(card, twins) for card in cards]
         else:
-            items = [film_card(one, twins) for one in shown_films(contents.films, chosen, sort, text)]
-        log.info("Library page: %d cards", len(items))
+            kept = shown_films(contents.films, chosen, sort, text)
+            if genre:
+                kept = [one for one in kept if self._has_genre(one, genre)]
+            items = [film_card(one, twins) for one in kept]
+        log.info("Library page: %d cards, %d genres", len(items), len(genres))
         return Reply(
             200,
             {
@@ -259,9 +294,26 @@ class PhoneLibraryPage:
                 "shelf": shelf if shelf is not None else (shelves[0] if shelves else None),
                 "checked_at": _when(contents.checked_at),
                 "counts": {"shows": shows, "films": films},
+                "genres": genres,
+                "genres_complete": complete,
                 "items": items,
             },
         )
+
+    async def _genres_of(
+        self, titles: Sequence[PlexTitle], *, wait: bool
+    ) -> tuple[list[str], bool]:
+        """(the English genres these titles have, A-Z; whether every title's are known)."""
+        if self._genres is None:
+            return [], True
+        complete = await self._genres.settle(titles, wait=wait)
+        return distinct(name for one in titles for name in self._genres.of(one)), complete
+
+    def _has_genre(self, title: PlexTitle, genre: str) -> bool:
+        if self._genres is None:
+            return False
+        wanted = genre.casefold()
+        return any(name.casefold() == wanted for name in self._genres.of(title))
 
     async def _continue(self, request: Request) -> Reply:
         problem = person_gone(request.phone, self._profiles)

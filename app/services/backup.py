@@ -110,6 +110,10 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "prowlarr_seeded_url",  # the Prowlarr on this PC that got AirGrabber's sites
         "prowlarr_seeded_set",  # …and which list of sites it got
         "prowlarr_builtin",  # whether this PC runs AirGrabber's own Prowlarr
+        "flaresolverr_on",  # whether this PC runs AirGrabber's own FlareSolverr
+        "flaresolverr_seeded_set",  # …and which list of its sites our Prowlarr got
+        "flaresolverr_added",  # …which of those are in it
+        "flaresolverr_failed",  # …and which could not be reached from this PC
         "current_profile",  # who is selected on this PC (the people themselves are in it)
         "recent_searches",  # what was searched on this PC
         "auto_paused_until",  # the tray menu's pause, on this PC

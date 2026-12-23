@@ -24,6 +24,8 @@ import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 
+from app import db_guard
+
 log = logging.getLogger(__name__)
 
 PREVIOUS_DIR = ".previous"  # in the data folder
@@ -42,19 +44,12 @@ def schema(database: Path) -> int:
 
 
 def _copy(source: Path, target: Path) -> None:
-    """Through SQLite (its WAL included), to a `.part` then into place."""
-    part = target.with_name(target.name + ".part")
-    part.unlink(missing_ok=True)
-    origin = sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)
-    try:
-        copy = sqlite3.connect(part)
-        try:
-            origin.backup(copy)
-        finally:
-            copy.close()
-    finally:
-        origin.close()
-    part.replace(target)
+    """Through SQLite (its WAL included), to a `.part` then into place; a copy that isn't sound is
+    not kept (`sqlite3.DatabaseError`: the migration then runs on what the start's repair made)."""
+    db_guard.copy_database(source, target)
+    if not db_guard.is_sound(target):
+        target.unlink(missing_ok=True)
+        raise sqlite3.DatabaseError("the database is damaged")
 
 
 def _copies(folder: Path, name: str) -> dict[int, Path]:
@@ -106,7 +101,11 @@ def _go_back(folder: Path, database: Path, current: int, target: int) -> None:
     database.replace(aside)
     for extra in ("-wal", "-shm"):
         database.with_name(database.name + extra).unlink(missing_ok=True)
-    readable = {version: path for version, path in _copies(folder, database.name).items() if version <= target}
+    readable = {
+        version: path
+        for version, path in _copies(folder, database.name).items()
+        if version <= target and db_guard.is_sound(path)
+    }
     if not readable:
         log.warning(
             "Image guard: %s v%d is newer than this version (v%d) and no copy of before is kept: "

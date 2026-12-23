@@ -481,6 +481,7 @@ class WaysInTests(SettingsWindowCase):
             folder_library=None,
             problem_reports=None,
             server_move=None,
+            reinstall=None,
             library_setup=None,
             report_drop=None,
             away=None,

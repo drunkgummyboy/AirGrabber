@@ -12,6 +12,9 @@ automatic downloads couldn't find.
 A row is known by `row`: "grab:<history id>" or "task:<the program's id>" (a task the program
 gives no id has none: nothing can be done with it here). Actions are for library managers only
 (403 `not_manager`), as the PC's ⋯ menu:
+- `DELETE /v1/downloads/{row}` (2026-12-18, hello's `replace_download`): one download of a title that has
+  several (the journey's `downloads`) out of the torrent program and the list, as `remove` does, answered
+  `{"removed": true, "row"}` instead of the whole page; the title's other downloads stay;
 - `POST /v1/downloads/{row}/pause` / `resume` / `remove` (a task out of the program, never its
   finished files; a grab without a task: off the list, as "Remove from list");
 - `POST /v1/downloads/clear-finished` (every finished one, as "✓ Clear finished");
@@ -24,6 +27,11 @@ gives no id has none: nothing can be done with it here). Actions are for library
 `{"on_its_way": n}` (grabs and program tasks downloading, waiting or pending: the overview's
 `in_progress`), from the last overview without asking the program (null before the first). The
 notice `downloads_count` `{"on_its_way": n}` comes when it changes (`count_notices`).
+
+`POST /v1/downloads/watching` (hello's `live`; any paired device): "I am showing live downloads". It lapses after
+the `ttl_s` it answers (15), so a device renews it about every 10 s while it looks; while someone looks the PC asks
+its torrent program every 2 s (5 s for a NAS or another computer). The notice `downloads_changed` is
+app/services/phone/downloads_live.py's.
 
 Added 2026-11-30 (hello's `downloads_more`): each row's `meta`, the window's line under its title ("Today 14:32
 · Sent to Download Station · Renamed → Series › Gold Rush"; a task's "Recognised as … · 2.1 GB"), and each
@@ -96,6 +104,8 @@ class Status(Protocol):
 
     @property
     def latest(self) -> DownloadsOverview | None: ...
+
+    def watch(self, who: str) -> int: ...
 
     async def check(self) -> DownloadsOverview: ...
 
@@ -201,6 +211,7 @@ class PhoneDownloadsPage:
         return {
             ("GET", "/v1/downloads"): self._page,
             ("GET", "/v1/downloads/count"): self._count,
+            ("POST", "/v1/downloads/watching"): self._watching,
             ("GET", "/v1/downloads/{row}/folder"): here_only(
                 windows_only(self._folder, self._windows)
             ),
@@ -214,6 +225,7 @@ class PhoneDownloadsPage:
             ("POST", "/v1/downloads/{row}/again"): downloads_only(self._download_again),
             ("POST", "/v1/downloads/{row}/block"): downloads_only(self._block_group),
             ("DELETE", "/v1/downloads/waiting/{key}"): downloads_only(self._drop_waiting),
+            ("DELETE", "/v1/downloads/{row}"): downloads_only(self._remove_one),
             ("POST", "/v1/downloads/given-up/{key}/again"): downloads_only(self._try_again),
         }
 
@@ -227,6 +239,13 @@ class PhoneDownloadsPage:
             self._asked_at = now
             latest = await self._status.check()
         return latest
+
+    async def _watching(self, request: Request) -> Reply:
+        """"I am showing live downloads": the PC checks its torrent program every few seconds for
+        `ttl_s` seconds (renewed by the device; a lapse is today's slower pace). Any paired device;
+        nothing is logged."""
+        assert request.phone is not None  # the server lets only paired devices through
+        return Reply(200, {"ttl_s": self._status.watch(request.phone.id)})
 
     async def _count(self, request: Request) -> Reply:
         """The ⬇ badge's count, as the window's header shows it; never asks the program."""
@@ -419,17 +438,35 @@ class PhoneDownloadsPage:
             return _gone()
         return await self._done(request, await self._status.resume(item), "resume")
 
+    def _in_program(self, item: ListedDownload) -> bool:
+        latest = self._status.latest
+        synced = latest is not None and latest.synced
+        return item.task is not None and item.task.task_id is not None and synced
+
     async def _remove(self, request: Request) -> Reply:
         item = self._find(request)
         if item is None:
             return _gone()
-        latest = self._status.latest
-        synced = latest is not None and latest.synced
-        in_program = item.task is not None and item.task.task_id is not None and synced
-        if not in_program and isinstance(item, DownloadEntry) and item.record.id is not None:
+        if not self._in_program(item) and isinstance(item, DownloadEntry) and item.record.id is not None:
             await self._status.clear([item.record.id])  # "Remove from list": history and files stay
             return await self._done(request, None, "removal from the list")
         return await self._done(request, await self._status.remove(item), "removal")
+
+    async def _remove_one(self, request: Request) -> Reply:
+        """One of a title's several downloads out (the journey's `downloads`): as `_remove`."""
+        item = self._find(request)
+        if item is None:
+            return _gone()
+        problem = None
+        if not self._in_program(item) and isinstance(item, DownloadEntry) and item.record.id is not None:
+            await self._status.clear([item.record.id])
+        else:
+            problem = await self._status.remove(item)
+        if problem:
+            log.info("A device's removal of one download was refused by the program")
+            return error_reply(409, "failed", problem)
+        log.info("Device %s: removal of one download", _device(request))
+        return Reply(200, {"removed": True, "row": row_of(item)})
 
     async def _clear_finished(self, request: Request) -> Reply:
         overview = await self.overview()

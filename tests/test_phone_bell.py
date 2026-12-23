@@ -219,6 +219,38 @@ class NeedsYouTests(BellCase):
         await self.get()
         self.assertEqual(self.prowlarr_asked, 2)
 
+    async def test_a_prowlarr_that_is_still_starting_is_no_warning_and_is_asked_again_soon(self) -> None:
+        answers: list[BaseException | ProwlarrStatus] = [TimeoutError(), ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=1)]
+
+        async def starting() -> ProwlarrStatus:
+            answer = answers.pop(0)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        self.bell._prowlarr = starting
+        with self.assertNoLogs("app.services.phone.bell", level="WARNING"):
+            self.assertEqual((await self.get())["needs_you"], [])  # the bell answers without it
+        self.clock.now += timedelta(seconds=40)  # not the five minutes of a settled answer
+        (one,) = (await self.get())["needs_you"]
+        self.assertEqual(one["failing"], 1)
+
+    async def test_any_other_failure_of_prowlarr_is_still_a_warning_and_waits_five_minutes(self) -> None:
+        asked = []
+
+        async def broken() -> ProwlarrStatus:
+            asked.append(1)
+            raise RuntimeError("boom")
+
+        self.bell._prowlarr = broken
+        with self.assertLogs("app.services.phone.bell", level="WARNING") as logged:
+            await self.get()
+        self.assertIn("RuntimeError", logged.output[0])
+        self.assertNotIn("boom", logged.output[0])
+        self.clock.now += timedelta(seconds=40)
+        await self.get()
+        self.assertEqual(len(asked), 1)
+
     async def test_nothing_wrong_nothing_to_say(self) -> None:
         self.assertEqual((await self.get())["needs_you"], [])
 

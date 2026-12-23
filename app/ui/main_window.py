@@ -66,6 +66,7 @@ from app.models import (
 from app.models.plex import PlexTitle
 from app.services import Services, UpdateError, open_with, server_move
 from app.services.approvals import asked_notice
+from app.services.db_safety import DAMAGED_WORDS, DATABASE_TITLE, repaired_words
 from app.services.notices import Notice
 from app.services.search import UPGRADE_KEY
 from app.services.updates import INSTALL_DIR
@@ -154,6 +155,7 @@ log = logging.getLogger(__name__)
 
 _UPDATE_CHECK_DELAY_S = 5  # let the pages load first
 STUCK_SWAP_TEXT = N_("{title} stopped moving: AirGrabber is fetching another release")
+STUCK_GAVE_UP_TEXT = N_("{title}: several releases were tried and none arrived. AirGrabber leaves the last one in your download program.")
 IMDB_TITLE_URL = "https://www.imdb.com/title/{}/"
 _CAUGHT_STATUS_MS = 60_000  # a download removed for holding a program: its line stays a minute
 _STORE_PYTHON_STATUS_MS = 60_000  # the Microsoft Store's Python, said once: for a minute
@@ -189,6 +191,10 @@ _OFF_PAGE_SETTINGS = frozenset(
         "prowlarr_seeded_url",
         "prowlarr_seeded_set",
         "prowlarr_builtin",
+        "flaresolverr_on",
+        "flaresolverr_seeded_set",
+        "flaresolverr_added",
+        "flaresolverr_failed",
         "remote_kind",
         "remote_url",
         "remote_username",
@@ -721,6 +727,8 @@ class MainWindow(AsyncCTk, ctk.CTk):
             on_leaving=self._leaving,
         )
 
+        # "Install AirGrabber again" (Settings › Updates & backup) quits through the window.
+        services.reinstall.attach_window(self.quit_app)
         # Closing the window keeps AirGrabber running in the tray; main.py stops the icon at exit.
         self.tray = TrayHost(
             self,
@@ -764,6 +772,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
         super().async_mainloop(event_loop=loop)
 
     def destroy(self) -> None:
+        self._services.reinstall.attach_window(None)
         self._suggestions.destroy()
         self._show_windows.close()
         self._movie_windows.close()
@@ -1085,6 +1094,12 @@ class MainWindow(AsyncCTk, ctk.CTk):
     async def _swap(self, entry: DownloadEntry) -> None:
         """A download that stopped moving: out of the torrent program, then the next best
         release (the ones fetched for it before left out)."""
+        if await self._services.downloads.tried_enough(entry.record):
+            self._stuck.gave_up(entry)
+            log.info("A stuck download (grab %s) isn't swapped again: tried enough", entry.record.id)
+            self._services.notices.post("stuck_given_up", title=entry.title)
+            self._report(t(STUCK_GAVE_UP_TEXT, title=entry.title), _DOWNLOAD_STATUS_MS)
+            return
         avoid = await self._services.downloads.avoided(entry.record)
         problem = await self._services.download_status.remove(entry)
         if problem:
@@ -1558,7 +1573,14 @@ class MainWindow(AsyncCTk, ctk.CTk):
 
     def _on_notice(self, notice: Notice) -> None:
         """A notice the apps keep in the bell that the window says too: someone asks (the
-        manager's devices get it as `request_created`)."""
+        manager's devices get it as `request_created`), and a database found damaged while
+        running (`database_damaged`: it is repaired at the next start)."""
+        if notice.kind == "database_damaged":
+            text = t(DAMAGED_WORDS)
+            if self.tray.running:
+                self.tray.notify(t(DATABASE_TITLE), text)
+            self._report(text, _STORE_PYTHON_STATUS_MS)
+            return
         if notice.kind != "request_created":
             return
         values = notice.values
@@ -2110,6 +2132,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             on_go_back=self._start_going_back,
             on_use_new_app=self._use_new_app if new_app_waiting() else None,
             on_restart=self.restart,
+            reinstall=self._services.reinstall,
             images=self._services.images,
             library=self._services.library,
             backup=self._services.backup,
@@ -2283,15 +2306,36 @@ class MainWindow(AsyncCTk, ctk.CTk):
             self.set_status(notice, clear_after_ms=_UPDATE_STATUS_MS)
         notes = None if first_run or went_back else whats_new(last_run, __version__)
         await settings.update(last_run_version=__version__)
+        self._tell_database_repair()
         await self._tell_store_python()
         if notes is not None and self.winfo_exists():
             self._show_whats_new(notes)
+
+    def _tell_database_repair(self) -> None:
+        """What this start repaired in a damaged database (app/db_guard.py), said once: the status
+        bar and the tray, and kept in the bell."""
+        safety = self._services.db_safety
+        repairs = safety.take_repair()
+        if not repairs:
+            return
+        safety.post_repaired(repairs)
+        text = repaired_words(repairs)
+        self.set_status(text, clear_after_ms=_STORE_PYTHON_STATUS_MS)
+        if self.tray.running:
+            self.tray.notify(t(DATABASE_TITLE), text)
 
     async def _tell_store_python(self) -> None:
         """The Microsoft Store's Python, said once (status bar and tray): what it can't do for
         other programs, and how to install AirGrabber again (Settings › Updates & backup keeps
         saying it while it is true)."""
         settings = self._services.settings
+        failed = store_python.move_report()  # AirGrabber's move to the normal Python (store_move.py)
+        if failed is not None and not failed.told:
+            self.set_status(failed.text, clear_after_ms=_STORE_PYTHON_STATUS_MS)
+            if self.tray.running:
+                self.tray.notify(failed.title, failed.text)
+            store_python.mark_move_told()
+            log.info("The move to the normal Python failed: said once")
         if not store_python.tell_once(settings.current.store_python_told):
             return
         text = t(store_python.STORE_PYTHON_TEXT)

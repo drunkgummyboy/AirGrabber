@@ -36,6 +36,7 @@ from app.models import (
 )
 from app.models.downloads import MovedTo
 from app.services import download_status as ds
+from app.services.audio_flags import AudioFlags
 from app.services.download_status import (
     DiskUsage,
     DownloadStatusService,
@@ -101,9 +102,15 @@ def task(
     *,
     info_hash: str | None = None,
     file_name: str | None = None,
+    added_at: datetime | None = None,
 ) -> RemoteTask:
     return RemoteTask(
-        name=name, info_hash=info_hash, file_name=file_name, progress=progress, state=state
+        name=name,
+        info_hash=info_hash,
+        file_name=file_name,
+        progress=progress,
+        state=state,
+        added_at=added_at,
     )
 
 
@@ -183,6 +190,64 @@ class MatchTests(unittest.TestCase):
     def test_each_task_once_newest_grab_first(self) -> None:
         records = [record("Fallout.S02E03.1080p"), record("Fallout.S02E03.1080p")]
         found = match_tasks(records, [task("Fallout.S02E03.1080p")])
+        self.assertEqual(list(found), [0])
+
+    # A task with no hash (Download Station gives none for a .torrent) and a name that is the
+    # torrent's own, not the release's: the same episode or film, added after the grab, is it.
+    def test_the_same_episode_added_after_the_grab_is_its_task(self) -> None:
+        grab = record("Bad.Monkey.S02E03.1080p.WEB.H264-CAKES", info_hash=HASH_A)
+        found = match_tasks(
+            [grab],
+            [task("Bad Monkey S02E03 720p x265 [EZTV]", added_at=grab.downloaded_at)],
+            by_identity=True,
+        )
+        self.assertEqual({index: item.name for index, item in found.items()},
+                         {0: "Bad Monkey S02E03 720p x265 [EZTV]"})
+
+    def test_the_same_film_added_after_the_grab_is_its_task(self) -> None:
+        grab = record("Gladiator.II.2024.1080p.WEB-DL", media_type=MediaType.MOVIE, media_id=558449)
+        found = match_tasks(
+            [grab], [task("Gladiator II (2024) [YTS.MX]", added_at=grab.downloaded_at)],
+            by_identity=True,
+        )
+        self.assertEqual(list(found), [0])
+
+    def test_only_the_recent_grabs_are_matched_by_what_they_are(self) -> None:
+        grab = record("Bad.Monkey.S02E03.1080p.WEB.H264-CAKES")
+        added = [task("Bad Monkey S02E03 720p", added_at=grab.downloaded_at)]
+        self.assertEqual(match_tasks([grab], added), {})  # an older grab: name, hash, file only
+
+    def test_a_task_is_never_guessed_between_two(self) -> None:
+        grab = record("Bad.Monkey.S02E03.1080p.WEB.H264-CAKES")
+        added = grab.downloaded_at + timedelta(minutes=1)
+        found = match_tasks(
+            [grab],
+            [task("Bad Monkey S02E03 720p", added_at=added),
+             task("Bad Monkey S02E03 2160p", added_at=added)],
+            by_identity=True,
+        )
+        self.assertEqual(found, {})
+
+    def test_another_episode_or_an_older_task_is_not_its_task(self) -> None:
+        grab = record("Bad.Monkey.S02E03.1080p.WEB.H264-CAKES")
+        before = grab.downloaded_at - timedelta(days=3)  # a finished earlier try of it
+        found = match_tasks(
+            [grab],
+            [task("Bad Monkey S02E04 720p", added_at=grab.downloaded_at),
+             task("Bad Monkey S02E03 720p", added_at=before),
+             task("Bad Monkey S01E03 720p", added_at=grab.downloaded_at)],
+            by_identity=True,
+        )
+        self.assertEqual(found, {})
+
+    def test_a_task_the_hash_or_name_found_is_not_taken_again(self) -> None:
+        grab = record("Bad.Monkey.S02E03.1080p.WEB", info_hash=HASH_A)
+        other = record("Bad.Monkey.S02E03.2160p.WEB")
+        found = match_tasks(
+            [grab, other],
+            [task("Bad Monkey S02E03 1080p", info_hash=HASH_A, added_at=grab.downloaded_at)],
+            by_identity=True,
+        )
         self.assertEqual(list(found), [0])
 
     def test_entry_state(self) -> None:
@@ -427,6 +492,21 @@ class OverviewTests(ServiceTestCase):
         entry = overview.entries[0]
         self.assertEqual((entry.outcome, entry.state, entry.progress),
                          (GrabOutcome.SAVED, DownloadState.DOWNLOADING, 0.5))
+
+    async def test_a_task_with_no_hash_and_another_name_is_still_one_row(self) -> None:
+        # The owner's "2 lines for one episode": a task made from an uploaded .torrent has no
+        # hash, and its name is the torrent's own. Grab and task are one row, not two.
+        grab = await self.add(record("Fallout.S02E03.1080p.WEB.H264-CAKES", info_hash=HASH_A))
+        self.station.tasks = (
+            task("Fallout S02E03 720p", progress=0.0, added_at=grab.downloaded_at),
+        )
+        overview = await self.service.check()
+        self.assertEqual(overview.tasks, ())
+        self.assertEqual(len(overview.entries), 1)
+        entry = overview.entries[0]
+        self.assertEqual((entry.state, entry.progress), (DownloadState.DOWNLOADING, 0.0))
+        self.assertIsNotNone(entry.task)
+        self.assertEqual(len(overview.rows), 1)
 
     async def test_concurrent_checks_share_one(self) -> None:
         await self.add(record("A.S01E01"))
@@ -902,7 +982,9 @@ class MovedTests(ServiceTestCase):
         self.assertEqual(
             overview.entries[1].moved_to,
             MovedTo(
-                folder=rf"{SERIES}\Gold Rush\Season 17", shown=("Series", "Gold Rush", "Season 17")
+                folder=rf"{SERIES}\Gold Rush\Season 17", shown=("Series", "Gold Rush", "Season 17"),
+                moved_at=(NOW - timedelta(minutes=30)).astimezone(UTC),
+                videos=(AudioFlags.key(Path(season_17(3))),),
             ),
         )
         self.assertEqual(self.library.asked, [Path(FINISHED), Path(r"E:\Watched")])
@@ -910,6 +992,21 @@ class MovedTests(ServiceTestCase):
         await self.settings.update(subtitles_folder="")
         located = await self.service.locate(overview.entries[1])
         self.assertEqual(located, Located(rf"{SERIES}\Gold Rush\Season 17", ""))
+
+    @WINDOWS_ONLY
+    async def test_a_season_pack_knows_all_its_videos(self) -> None:
+        when = NOW - timedelta(hours=2)
+        await self.add(record("Gold.Rush.S17.1080p", season=17, episode=None, when=when))
+        self.forge_runs(
+            *(move(rf"Gold.Rush.S17.1080p\Gold.Rush.S17E0{n}.mkv", season_17(n)) for n in (1, 2, 3)),
+            move(r"Other.Show.S01E01\a.mkv", season_17(9)),
+        )
+        (entry,) = (await self.service.check()).entries
+        assert entry.moved_to is not None
+        self.assertEqual(
+            sorted(entry.moved_to.videos),
+            sorted(AudioFlags.key(Path(season_17(n))) for n in (1, 2, 3)),
+        )
 
     @WINDOWS_ONLY
     async def test_moves_are_read_again_only_after_a_change(self) -> None:

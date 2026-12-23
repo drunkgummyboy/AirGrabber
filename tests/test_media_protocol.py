@@ -10,6 +10,7 @@ from app.media_protocol import (
     AlwaysPick,
     Ended,
     FindSubtitles,
+    Happened,
     LoadSubtitle,
     Message,
     Notice,
@@ -24,6 +25,7 @@ from app.media_protocol import (
     WantPrevious,
     decode,
     encode,
+    happened_text,
 )
 
 
@@ -73,6 +75,7 @@ ALL: tuple[Message, ...] = (
     AlwaysPick(kind="subtitles", language="off"),
     AlwaysPick(kind="audio", language=""),
     OpenFile(file="C:\\Downloads\\Holiday 2025.mp4"),
+    Happened(kind="read_failed"),
 )
 
 
@@ -109,6 +112,11 @@ class RoundTripTests(unittest.TestCase):
             Ready().__setattr__("x", 1)
         with self.assertRaises(dataclasses.FrozenInstanceError):
             setattr(Tracks(audio="en", subtitles=""), "audio", "nl")
+
+
+    def test_happened_words_are_known_and_an_unknown_kind_says_nothing_of_it(self) -> None:
+        self.assertIn("read failed", happened_text("read_failed"))
+        self.assertEqual(happened_text("C:\\Films\\Dune.mkv"), "something else")
 
 
 class DecodeRefusesTests(unittest.TestCase):

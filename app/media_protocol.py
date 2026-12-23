@@ -13,7 +13,8 @@ translated). Player → app: `Ready`, `Position` (while playing), `Stopped` (clo
 languages picked by hand, for the next episode: "" none, "off"), `AlwaysPick` (the viewer chose
 Always pick in a track menu: the app stores it in Settings), `OpenFile` (a file dropped from
 Explorer on the player: the app plays it as one from "Open with", or says it isn't a video),
-`WantEpisode` (one picked in the player's Episodes panel: its index in the Play's list).
+`WantEpisode` (one picked in the player's Episodes panel: its index in the Play's list), `Happened` (something
+worth a line in the app's log: a kind from HAPPENED_KINDS, never a name, path or link).
 
 Nothing secret travels here: `Play` has a local file and texts, never a token; its `file` is a URL only
 from the standalone player's host (app/player_host): the AirGrabber server's play link.
@@ -153,6 +154,30 @@ class OpenFile:
     file: str
 
 
+# What a `Happened` may say, and how the app's log words it (the log gets these words and a count, never what the
+# player was playing: a kind the app doesn't know is "something else").
+HAPPENED_KINDS: Mapping[str, str] = {
+    "read_failed": "a read failed part-way (the share or the network went away)",
+    "engine_restarted": "the video engine was started afresh (subtitle size or height)",
+    "sound_output_changed": "another sound output was picked",
+    "sound_output_lost": "the chosen sound output went away: back to the default",
+    "screenshot_saved": "a screenshot was saved",
+    "screenshot_failed": "a screenshot couldn't be saved",
+}
+
+
+def happened_text(kind: str) -> str:
+    """The log's words for a `Happened` kind."""
+    return HAPPENED_KINDS.get(kind, "something else")
+
+
+@dataclass(frozen=True)
+class Happened:
+    """Something the player wants in the app's log: `kind` (HAPPENED_KINDS). Nothing else travels with it."""
+
+    kind: str
+
+
 Message: TypeAlias = (
     Play
     | LoadSubtitle
@@ -168,6 +193,7 @@ Message: TypeAlias = (
     | Tracks
     | AlwaysPick
     | OpenFile
+    | Happened
 )
 
 TYPES: Mapping[type[Any], str] = {
@@ -185,6 +211,7 @@ TYPES: Mapping[type[Any], str] = {
     Tracks: "tracks",
     AlwaysPick: "always_pick",
     OpenFile: "open_file",
+    Happened: "happened",
 }
 _BY_NAME: Mapping[str, type[Any]] = {name: kind for kind, name in TYPES.items()}
 

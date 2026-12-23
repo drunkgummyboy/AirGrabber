@@ -12,10 +12,12 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+from app import store_move
 from app.models import DownloadMode, QBittorrentInstallResult, QBittorrentSetupResult, Settings, TorrentApp
 from app.services import store_python
 from app.services.startup import StartupError
 from app.services.store_python import STORE_PYTHON_TEXT
+from app.store_move import State
 from app.services.torrent_app import TorrentAppService
 
 
@@ -56,11 +58,79 @@ class TellOnceTests(unittest.IsolatedAsyncioTestCase):
             await MainWindow._tell_store_python(window)  # told already
         self.assertEqual(window.set_status.call_count, 1)
 
+    async def test_a_failed_move_is_said_once_per_try(self) -> None:
+        """The move off the Store's Python failed (app/store_move.py): status bar and tray, once."""
+        from app.services.settings import SettingsService
+        from app.ui.main_window import MainWindow
+        from tests.test_qbittorrent_local import MemoryRepository
+
+        settings = SettingsService(MemoryRepository(), Settings(store_python_told=True))  # type: ignore[arg-type]
+        window = mock.Mock()
+        window._services.settings = settings
+        window.tray.running = True
+        report = store_move.Report(store_move.Failure.PACKAGES, "Moving failed", "The parts failed.", False)
+        told: list[bool] = []
+        with (
+            stored(True),
+            mock.patch.object(store_python, "move_report", lambda root=None: report),
+            mock.patch.object(store_python, "mark_move_told", lambda root=None: told.append(True)),
+        ):
+            await MainWindow._tell_store_python(window)
+        self.assertEqual(window.set_status.call_args.args[0], "The parts failed.")
+        window.tray.notify.assert_called_once_with("Moving failed", "The parts failed.")
+        self.assertEqual(told, [True])
+        window.reset_mock()
+        report = store_move.Report(store_move.Failure.PACKAGES, "Moving failed", "The parts failed.", True)
+        with stored(True), mock.patch.object(store_python, "move_report", lambda root=None: report):
+            await MainWindow._tell_store_python(window)
+        window.set_status.assert_not_called()
+
     def test_this_pcs_own_never_in_a_backup(self) -> None:
         from app.services.backup import MACHINE_FIELDS
 
         self.assertIn("store_python_told", MACHINE_FIELDS)
         self.assertTrue(store_python.tell_once(False) is False or store_python.blocked())
+
+
+class MoveWordsTests(unittest.TestCase):
+    """The move off the Store's Python failed: Settings and the apps say why and offer another try."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def failed(self) -> None:
+        store_move.write_state(self.root, State(tried="4.2.0", result="failed", failure="packages"))
+
+    def test_only_on_the_stores_python(self) -> None:
+        self.failed()
+        with stored(False):
+            self.assertIsNone(store_python.move_report(self.root))
+            self.assertFalse(store_python.ask_to_move_again(self.root))
+        with stored(True):
+            report = store_python.move_report(self.root)
+        assert report is not None
+        self.assertEqual(report.failure, store_move.Failure.PACKAGES)
+
+    def test_the_button_asks_for_another_try_at_the_next_start(self) -> None:
+        self.failed()
+        with stored(True):
+            self.assertTrue(store_python.ask_to_move_again(self.root))
+        self.assertTrue(store_move.retry_asked(self.root))
+
+    def test_no_failure_no_report_and_nothing_to_ask(self) -> None:
+        with stored(True):
+            self.assertIsNone(store_python.move_report(self.root))
+            self.assertFalse(store_python.ask_to_move_again(self.root))
+
+    def test_saying_it_once_is_remembered(self) -> None:
+        self.failed()
+        with stored(True):
+            store_python.mark_move_told(self.root)
+            report = store_python.move_report(self.root)
+        assert report is not None
+        self.assertTrue(report.told)
 
 
 class QBittorrentTests(unittest.IsolatedAsyncioTestCase):

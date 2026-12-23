@@ -1,8 +1,9 @@
 """The lines between the desktop app and the standalone player's host (design §2).
 
 One JSON object per line, ASCII only. Desktop app → host: `token` (first, the device token: never on the command
-line), `play` (a video by its key), `close`. Host → desktop app: `ready`, `playing`, `stopped`, `problem` (a line
-already in the user's language), `closed`. `read_control` never raises: anything else is None.
+line), `play` (a video by its key; `play_in` "vlc": in VLC when it can), `close`. Host → desktop app: `ready`, `playing`, `stopped`, `problem` (a line
+already in the user's language, with an optional `why` word), `status` (the same shape, news and not a failure: a video
+opened in VLC), `closed`. `read_control` never raises: anything else is None.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ class TokenLine:
 class PlayLine:
     key: str
     ask_resume: bool = True
+    play_in: str = ""  # "vlc": open it in VLC (Settings' Play in); anything else: Beam
 
 
 @dataclass(frozen=True)
@@ -49,8 +51,9 @@ def read_control(line: str) -> Control | None:
         return None
     if kind == "play":
         key, ask = data.get("key"), data.get("ask_resume", True)
+        play_in = data.get("play_in")
         if isinstance(key, str) and 0 < len(key) <= MAX_KEY and key.isprintable() and isinstance(ask, bool):
-            return PlayLine(key, ask)
+            return PlayLine(key, ask, play_in if play_in == "vlc" else "")
         return None
     if kind == "close":
         return CloseLine()
