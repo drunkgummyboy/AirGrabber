@@ -49,6 +49,30 @@ class ParseTests(unittest.TestCase):
     def test_a_document_with_a_doctype_or_entities_is_refused_whole(self) -> None:
         self.assertEqual(parse_feed(read("evil_entity.xml"), "Deadline", NOW), [])
 
+    def test_a_doctype_hidden_by_another_encoding_is_refused(self) -> None:
+        bomb = '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY a "aaaa">]><rss><channel><item><title>&a;</title></item></channel></rss>'
+        self.assertEqual(parse_feed(bomb.encode("utf-16"), "Deadline", NOW), [])
+        self.assertEqual(parse_feed(bomb.encode("utf-16-le"), "Deadline", NOW), [])
+        latin = b'<?xml version="1.0" encoding="ISO-8859-1"?><rss><channel><item><title>x</title></item></channel></rss>'
+        self.assertEqual(parse_feed(latin, "Deadline", NOW), [])
+        self.assertEqual(parse_feed(b"<rss>\x00</rss>", "Deadline", NOW), [])
+
+    def test_a_utf8_feed_with_a_byte_order_mark_or_declaration_is_read(self) -> None:
+        feed = (
+            '<?xml version="1.0" encoding="UTF-8"?><rss><channel><item><title>Caf\u00e9 news</title>'
+            "<link>https://deadline.com/2026/12/x/</link></item></channel></rss>"
+        )
+        items = parse_feed(b"\xef\xbb\xbf" + feed.encode("utf-8"), "Deadline", NOW)
+        self.assertEqual([item.headline for item in items], ["Caf\u00e9 news"])
+
+    def test_many_open_angle_brackets_are_cut_quickly(self) -> None:
+        import time
+
+        started = time.perf_counter()
+        text = news_feeds.plain("<" * 200_000 + "a", 300)
+        self.assertLess(time.perf_counter() - started, 1.0)
+        self.assertLessEqual(len(text), 300)
+
     def test_what_is_not_xml_or_not_a_feed_gives_nothing(self) -> None:
         self.assertEqual(parse_feed(b"<html><body>Please sign in</body></html>", "Deadline", NOW), [])
         self.assertEqual(parse_feed(b"not xml at all", "Deadline", NOW), [])

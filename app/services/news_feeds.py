@@ -88,7 +88,9 @@ def safe_link(link: str | None) -> str | None:
     return urlunsplit(("https", host, parts.path or "/", "", ""))
 
 
-_TAG = re.compile(r"<[^>]*>")
+_TAG = re.compile(r"<[^<>]*>")  # stops at the next "<": linear on any text
+_DECLARED = re.compile(r"""^<\?xml[^>]*\bencoding\s*=\s*["']([^"']*)["']""")
+CUT_FACTOR = 20  # the raw text is cut to this many times the limit before any markup is taken out
 _SPACE = re.compile(r"\s+")
 
 
@@ -96,6 +98,7 @@ def plain(text: str | None, limit: int) -> str:
     """Text without markup or entities, one line, at most `limit` characters."""
     if not text:
         return ""
+    text = text[: limit * CUT_FACTOR]
     # Markup out, entities decoded, again until nothing changes (an entity can spell a tag); what is left is
     # text: any stray angle bracket goes too, so nothing that reads as markup can come out.
     for _ in range(4):
@@ -128,11 +131,24 @@ def _moment(text: str | None, fallback: datetime) -> datetime:
 def parse_feed(data: bytes, source: str, now: datetime) -> list[FeedItem]:
     """The items of an RSS 2.0 or Atom feed (newest as listed), at most MAX_ITEMS; [] for anything that
     is not a plain feed."""
-    lowered = data.lower()  # no DOCTYPE and no entity anywhere: nothing external or recursive can be expanded
-    if b"<!doctype" in lowered or b"<!entity" in lowered:
+    # Only UTF-8 (the five sites' own), checked on the very text the parser then reads: another encoding
+    # (UTF-16, a declared Latin-1) could hide a DOCTYPE from the check below.
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return []
+    if "\x00" in text:
+        return []
+    declared = _DECLARED.match(text)
+    if declared is not None and declared.group(1).strip().lower() not in {"utf-8", "utf8"}:
+        return []
+    lowered = text.lower()  # no DOCTYPE and no entity anywhere: nothing external or recursive can be expanded
+    if "<!doctype" in lowered or "<!entity" in lowered:
         return []
     try:
-        root = ET.fromstring(data)
+        root = ET.fromstring(text.encode("utf-8"))
     except ET.ParseError:
         return []
     items: list[FeedItem] = []

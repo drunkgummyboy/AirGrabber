@@ -200,8 +200,9 @@ async def end_tree(pid: int) -> None:
     process group (it leads one) is asked to end, then killed after TREE_WAIT_S."""
     if sys.platform == "win32":
         try:
+            system = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32"
             process = await asyncio.create_subprocess_exec(
-                "taskkill",
+                str(system / "taskkill.exe"),
                 "/PID",
                 str(pid),
                 "/T",
@@ -209,6 +210,7 @@ async def end_tree(pid: int) -> None:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
                 creationflags=CREATE_NO_WINDOW,
+                cwd=str(system),
             )
             await asyncio.wait_for(process.wait(), 15.0)
         except (OSError, TimeoutError):
