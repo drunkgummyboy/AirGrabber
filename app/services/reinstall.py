@@ -33,7 +33,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from app import identity, update_guard
 from app.config import in_image
@@ -90,7 +90,7 @@ def default_install_dir(environ: dict[str, str] | None = None) -> Path | None:
 def powershell_exe(environ: dict[str, str] | None = None) -> str:
     """Windows PowerShell 5.1 by its full name (the system's own, never one found on the PATH)."""
     root = (environ if environ is not None else os.environ).get("SystemRoot") or r"C:\Windows"
-    return str(Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+    return str(PureWindowsPath(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
 
 
 def switches(settings: SettingsService) -> tuple[str, ...]:

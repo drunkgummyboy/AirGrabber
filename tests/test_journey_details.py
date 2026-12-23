@@ -14,6 +14,7 @@ from app.models.downloads import MovedTo, QueueState
 from app.services import qbittorrent, synology, transmission
 from app.services.download_status import moved_to
 from app.services.release_quality import quality_words
+from tests.on_windows import WINDOWS_ONLY
 from tests.test_download_status import move
 from tests.test_journey import NOW, JourneyCase, grab
 from tests.test_phone_journey import TITLE, RouteTests, StalledRouteTests
@@ -100,6 +101,7 @@ class ProgramGivesCompletionTests(unittest.TestCase):
 
 
 class MovedAtTests(unittest.TestCase):
+    @WINDOWS_ONLY
     def test_a_moved_grab_says_when(self) -> None:
         moved = moved_to(
             move("a.mkv", r"E:\Series\Gold Rush\Season 17\a.mkv", when=NOW), (r"E:\Series",)
