@@ -68,6 +68,7 @@ from app.services import Services, UpdateError, open_with, server_move
 from app.services.approvals import asked_notice
 from app.services.db_safety import DAMAGED_WORDS, DATABASE_TITLE, repaired_words
 from app.services.notices import Notice
+from app.services.stuck_downloads import say
 from app.services.search import UPGRADE_KEY
 from app.services.updates import INSTALL_DIR
 from app.services.library_source import folders_on, library_source
@@ -1097,7 +1098,9 @@ class MainWindow(AsyncCTk, ctk.CTk):
         if await self._services.downloads.tried_enough(entry.record):
             self._stuck.gave_up(entry)
             log.info("A stuck download (grab %s) isn't swapped again: tried enough", entry.record.id)
-            self._services.notices.post("stuck_given_up", title=entry.title)
+            await say(
+                lambda one: self._services.notice_ids.post_entry("stuck_given_up", one), entry, log
+            )
             self._report(t(STUCK_GAVE_UP_TEXT, title=entry.title), _DOWNLOAD_STATUS_MS)
             return
         avoid = await self._services.downloads.avoided(entry.record)

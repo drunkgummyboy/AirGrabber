@@ -253,3 +253,58 @@ class ReportTests(PlayingTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EveryFileTests(PlayingTestCase):
+    """`film_files` / `episode_files` (the old-copy lookup, app/services/old_copies.py): every
+    version's file with that version's own picture quality."""
+
+    async def test_a_film_with_two_versions_gives_both_files_each_its_own_quality(self) -> None:
+        files = await self.plex.film_files("3001")
+        self.assertEqual(
+            [(file.file.rsplit("/", 1)[-1], file.quality) for file in files],
+            [("Dune Part Two (2024).mkv", "4K"), ("Dune Part Two (2024) 1080p.mkv", "1080p")],
+        )
+        self.assert_token_in_header_only(self.last())
+
+    async def test_a_film_the_server_lacks_has_no_files(self) -> None:
+        self.assertEqual(await self.plex.film_files("9999"), [])
+
+    async def test_an_odd_key_is_refused(self) -> None:
+        with self.assertRaises(PlexError):
+            await self.plex.film_files("../x")
+
+    async def test_a_shows_episode_gives_every_version_of_that_episode_only(self) -> None:
+        def episode(key: str, number: int, *versions: tuple[str, str]) -> dict[str, Any]:
+            return {
+                "ratingKey": key, "type": "episode", "title": f"E{number}", "parentIndex": 2,
+                "index": number,
+                "Media": [
+                    {"videoResolution": quality, "Part": [{"key": "/p", "file": file}]}
+                    for quality, file in versions
+                ],
+            }
+
+        self.server.pages["/library/metadata/1001/allLeaves"] = {"MediaContainer": {"Metadata": [
+            episode("1", 3, ("1080", "/tv/Show/Season 02/Show S02E03.mkv")),
+            episode("2", 4, ("720", "/tv/Show/Season 02/Show S02E04.mkv"),
+                    ("4k", "/uhd/Show/Show S02E04.mkv")),
+            episode("3", 5, ("1080", "/tv/Show/Season 02/Show S02E05.mkv")),
+        ]}}
+        show = PlexTitle(kind="show", key="1001", title="Show")
+        files = await self.plex.episode_files(show, 2, (4,))
+        self.assertEqual(
+            [(file.file, file.quality) for file in files],
+            [("/tv/Show/Season 02/Show S02E04.mkv", "720p"), ("/uhd/Show/Show S02E04.mkv", "4K")],
+        )
+
+    async def test_a_double_episode_file_is_given_once(self) -> None:
+        double = {"ratingKey": "1", "type": "episode", "title": "E", "parentIndex": 1, "index": 1,
+                  "Media": [{"videoResolution": "1080", "Part": [{"key": "/p", "file": "/tv/S01E01-E02.mkv"}]}]}
+        twin = {**double, "ratingKey": "2", "index": 2}
+        self.server.pages["/library/metadata/1001/allLeaves"] = {
+            "MediaContainer": {"Metadata": [double, twin]}
+        }
+        show = PlexTitle(kind="show", key="1001", title="Show")
+        files = await self.plex.episode_files(show, 1, (1, 2))
+        self.assertEqual([file.file for file in files], ["/tv/S01E01-E02.mkv"])

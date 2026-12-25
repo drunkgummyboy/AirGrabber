@@ -45,10 +45,21 @@ REPAIRED_FRESH = N_(
     "AirGrabber found damage in its database that it couldn't repair, so it started a new one. "
     "The damaged file is kept beside it."
 )
+ACCESS_FORGOTTEN = N_(
+    "Paired phones were forgotten for safety: pair them again, and check under People who may do what."
+)
 
 
 def repaired_words(repairs: Sequence[db_guard.Repair]) -> str:
-    """One sentence for what the last start repaired (the worst of them wins)."""
+    """One sentence for what the last start repaired (the worst of them wins), and, when a backup's
+    devices and rights were left out (`Repair.forgot_access`), the one that says to pair again."""
+    words = _repaired_words(repairs)
+    if any(one.forgot_access for one in repairs):
+        return f"{words} {t(ACCESS_FORGOTTEN)}"
+    return words
+
+
+def _repaired_words(repairs: Sequence[db_guard.Repair]) -> str:
     if any(one.how == "new" for one in repairs):
         return t(REPAIRED_FRESH)
     if any(one.how == "backup" for one in repairs):
@@ -72,7 +83,9 @@ class DatabaseSafety:
         return db_guard.take_report(self._root)
 
     def post_repaired(self, repairs: Sequence[db_guard.Repair]) -> None:
-        """The bell's `database_repaired {nothing_lost, resync, from_backup, fresh, forge}`, all 0 / 1."""
+        """The bell's `database_repaired {nothing_lost, resync, from_backup, fresh, forge,
+        access_forgotten}`, all 0 / 1 (`access_forgotten`: paired devices and rights are not put back from a
+        backup: pair again)."""
         if not repairs:
             return
         self._notices.post(
@@ -82,6 +95,7 @@ class DatabaseSafety:
             from_backup=int(any(one.how == "backup" for one in repairs)),
             fresh=int(any(one.how == "new" for one in repairs)),
             forge=int(any(one.name == "forge.db" for one in repairs)),
+            access_forgotten=int(any(one.forgot_access for one in repairs)),
         )
 
     # -- damage met while running ------------------------------------------------------------------

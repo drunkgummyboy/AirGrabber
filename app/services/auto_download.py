@@ -83,6 +83,7 @@ from app.models import (
     WatchlistEntry,
 )
 from app.services.downloads import RELEASE_FAILURES, GrabError
+from app.services.notice_ids import TmdbIdOf, show_tmdb_id
 from app.services.quick_download import QuickDownloadService
 from app.services.remote import ReleaseRefused, RemoteError
 from app.services.search import episode_request, movie_request, season_request
@@ -129,15 +130,18 @@ class AutoDownloadService:
         *,
         watchlist: WatchlistService | None = None,
         clock: Callable[[], datetime] = _utc_now,
+        tmdb_id_of: TmdbIdOf | None = None,
     ) -> None:
         """`watchlist`: its films are fetched too. `clock` returns the current UTC instant
-        (tests move it)."""
+        (tests move it). `tmdb_id_of`: a show's TMDB id (DiscoveryService.show_tmdb_id), for the
+        events' ids (app/services/notice_ids.py); without it they say None."""
         self._library = library
         self._quick_download = quick_download
         self._watchlist = watchlist
         # Not read yet: the grabs read the download preferences through QuickDownloadService.
         self._settings = settings
         self._clock = clock
+        self._tmdb_id_of = tmdb_id_of
         self._listeners: list[AutoListener] = []
         self._run_lock = asyncio.Lock()  # one run at a time; a second caller waits its turn
 
@@ -201,7 +205,15 @@ class AutoDownloadService:
                 GIVE_UP_AFTER.days,
             )
             gave_up.append(label)
-            self._emit(AutoGaveUp(label=label, key=f"episode:{entry.episode.id}"))
+            self._emit(AutoGaveUp(
+                label=label,
+                key=f"episode:{entry.episode.id}",
+                show_id=entry.show.id,
+                tmdb_id=await show_tmdb_id(entry.show, self._tmdb_id_of),
+                season=entry.episode.season,
+                episode=entry.episode.number,
+                poster=entry.show.poster_url,
+            ))
 
         due = await self._library.auto_due(
             aired_from=now - GIVE_UP_AFTER,
@@ -344,7 +356,14 @@ class AutoDownloadService:
             run.attempted -= 1
             log.info("Auto-download %s: no season pack found, trying the episodes", label)
             return False
-        event = AutoDownloaded(label=label, quality=result.quality)
+        event = AutoDownloaded(
+            label=label,
+            quality=result.quality,
+            show_id=show.id,
+            tmdb_id=await show_tmdb_id(show, self._tmdb_id_of),
+            season=season,
+            poster=show.poster_url,
+        )
         log.info("Auto-download %s: downloaded (%s)", label, event.quality or "unknown quality")
         run.downloaded.append(event)
         self._emit(event)
@@ -393,7 +412,15 @@ class AutoDownloadService:
             log.info("Auto-download %s: nothing suitable yet, trying again later", label)
             run.not_found.append(label)
             return
-        event = AutoDownloaded(label=label, quality=result.quality)
+        event = AutoDownloaded(
+            label=label,
+            quality=result.quality,
+            show_id=show.id,
+            tmdb_id=await show_tmdb_id(show, self._tmdb_id_of),
+            season=episode.season,
+            episode=episode.number,
+            poster=show.poster_url,
+        )
         log.info("Auto-download %s: downloaded (%s)", label, event.quality or "unknown quality")
         run.downloaded.append(event)
         self._emit(event)
@@ -452,12 +479,16 @@ class AutoDownloadService:
                         MOVIE_GIVE_UP_AFTER.days,
                     )
                     run.gave_up.append(title)
-                    self._emit(AutoMovieGaveUp(title=title, key=f"movie:{movie.id}"))
+                    self._emit(AutoMovieGaveUp(
+                        title=title, key=f"movie:{movie.id}", tmdb_id=movie.id, poster=movie.poster_url()
+                    ))
                 else:
                     log.info("Auto-download %s: nothing suitable yet, trying again later", title)
                     run.not_found.append(title)
                 continue
-            event = AutoMovieDownloaded(title=title, quality=result.quality)
+            event = AutoMovieDownloaded(
+                title=title, quality=result.quality, tmdb_id=movie.id, poster=movie.poster_url()
+            )
             log.info("Auto-download %s: downloaded (%s)", title, event.quality or "unknown quality")
             run.downloaded.append(event)
             self._emit(event)

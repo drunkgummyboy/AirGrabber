@@ -38,6 +38,7 @@ from app.forge.core.executor import ProgressEvent, RunResult
 from app.forge.core.matcher import Resolution
 from app.forge.core.queue import ItemStatus, QueueItem
 from app.forge.core.replace_facts import ReplaceFacts
+from app.forge.core.upgrade import OldCopy
 from app.forge.core.run_progress import PAGE, RunState
 from app.forge.core.watch import Settling
 from app.forge.models.media import MatchState, MediaKind, ResolvedMedia, TypeHint
@@ -1741,6 +1742,68 @@ class WatchedTest(QueueCase):
         self.view._on_band_action(band.key, "ignore")
         self.assertEqual(asked, [[item_id]])  # the other one keeps its own answer
 
+    async def test_the_keep_menu_offers_the_move_first_and_leaving_it_alone_after(self) -> None:
+        _downloads, _old, _item_id = await self.in_the_library()
+        [band] = self.rows("band")
+        self.view.list.on_action(band.key, "ignore")  # the menu under the button
+        await pump(self.root, 0.05)
+        assert PopupMenu._open is not None
+        self.assertEqual(
+            PopupMenu._open.labels, ("Move it to the Duplicates folder", "Leave this file alone")
+        )
+        PopupMenu._open.close()
+        self.view.running = True  # nothing while a run goes
+        self.assertEqual(self.view.keep_choices([_item_id]), [])
+        self.view.running = False
+
+    async def test_keep_moves_the_download_to_duplicates_and_leaves_the_library_copy(self) -> None:
+        downloads, old, item_id = await self.in_the_library()
+        [(label, move)] = self.view.keep_choices([item_id])
+        self.assertEqual(label, "Move it to the Duplicates folder")
+        move()
+        aside = old.parents[2] / "Duplicates" / "Movies" / "Dune (2021)" / "Dune.2021.mkv"
+        await pump_until(
+            self.root, lambda: aside.exists() and self.services.queue.get(item_id) is None
+        )
+        self.assertEqual(aside.read_bytes(), b"video")
+        self.assertFalse((downloads / "Dune.2021.mkv").exists())
+        self.assertEqual(old.read_bytes(), b"old copy")
+        self.assertEqual(self.services.ignored.entries, ())  # nothing to ignore: it moved
+        lines = [line.text for line in self.services.activity.lines()]
+        self.assertIn("Moved 1 download to the Duplicates folder.", lines)
+        [run] = await self.services.history.list_runs()  # History's Undo puts it back
+        undone = await self.services.undo.undo_run(run.id)
+        self.assertEqual(undone.skipped, [])
+        self.assertEqual((downloads / "Dune.2021.mkv").read_bytes(), b"video")
+
+    async def test_keep_without_a_way_to_go_leaves_it_alone_and_says_so(self) -> None:
+        downloads, old, item_id = await self.in_the_library()
+        await self.services.settings.update(movies_folder="")  # no library folder to go beside
+        [(_label, move)] = self.view.keep_choices([item_id])
+        move()
+        await pump_until(self.root, lambda: self.services.queue.get(item_id) is None)
+        self.assertTrue((downloads / "Dune.2021.mkv").exists())  # not moved, not deleted
+        [entry] = self.services.ignored.entries  # as before: Sorting leaves it alone
+        self.assertEqual((entry.path, entry.folder), (downloads / "Dune.2021.mkv", False))
+        lines = [line.text for line in self.services.activity.lines()]
+        self.assertIn(
+            "1 download has no Duplicates folder to go to, so it is left alone.", lines
+        )
+
+    async def test_keep_asks_for_a_place_at_a_share_root_and_cancel_changes_nothing(self) -> None:
+        downloads, old, item_id = await self.in_the_library()
+        movies = old.parents[1]
+        self.enterContext(
+            mock.patch.object(duplicates_module, "is_root", lambda folder: folder == movies)
+        )
+        self.view.ask_folder = lambda: ""  # the folder picker is closed
+        [(_label, move)] = self.view.keep_choices([item_id])
+        move()
+        await pump(self.root, 0.2)
+        self.assertTrue((downloads / "Dune.2021.mkv").exists())
+        self.assertIsNotNone(self.services.queue.get(item_id))
+        self.assertEqual(self.services.ignored.entries, ())
+
     async def test_a_band_in_the_library_tells_both_copies_once_read(self) -> None:
         read: list[tuple[int, Path]] = []
 
@@ -1764,6 +1827,80 @@ class WatchedTest(QueueCase):
         self.view.refresh()
         await pump(self.root, 0.1)
         self.assertEqual(len(read), 1)  # read once
+
+    async def elsewhere_in_the_library(self, other: str = "") -> tuple[Path, Path, int]:
+        """Dune's old copy in another folder of the Movies folder (`Low quality`), or in another
+        library folder (`other`'s name), not under the name it would get: (the downloads folder,
+        that copy, the download's item id)."""
+        downloads, _, movies = await self.library()
+        library = movies.parent / other if other else movies
+        old = library / "Low quality" / "Dune (2021)" / "Dune.2021.DVDRip.avi"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old dvd")
+        [item_id] = await self.watched(downloads, "Dune.2021.mkv")
+        item = self.services.queue.get(item_id)
+        assert item is not None
+        item.old_copies = (OldCopy(old, library),)
+        self.services.queue.hold(item_id, "Already in the library.", in_library=True)
+        self.view.refresh()
+        await pump(self.root, 0.1)
+        return downloads, old, item_id
+
+    async def test_the_band_names_the_folder_the_old_copy_is_in(self) -> None:
+        async def fake_disk(item: QueueItem, target: Path) -> ReplaceFacts:
+            return ReplaceFacts(
+                library_quality="480p",
+                library_size=700 * 1024**2,
+                download_quality="2160p",
+                download_size=18 * 1024**3,
+                library_where="Movies › Low quality",
+            )
+
+        self.view.read_facts = fake_disk
+        await self.elsewhere_in_the_library()
+        await pump_until(self.root, lambda: self.rows("band")[0].ask_more != "")
+        [band] = self.rows("band")
+        self.assertEqual(band.ask, "You already have this film.")
+        self.assertEqual(
+            band.ask_more,
+            "In your library (Movies › Low quality): 480p · 700 MB — this download: 2160p · 18.0 GB",
+        )
+
+    async def test_replace_takes_the_old_copy_in_another_folder_aside_too(self) -> None:
+        downloads, old, item_id = await self.elsewhere_in_the_library()
+        asked: list[str] = []
+
+        async def replace(title: str, message: str, choices: Sequence[str]) -> str | None:
+            asked.append(message)
+            return choices[0]
+
+        self.view.ask = replace
+        await self.view.replace_band([item_id])
+        self.assertEqual(
+            asked, ["Replace Dune (2021) in the library? The one there now moves to Duplicates."]
+        )
+        movies = old.parents[2]
+        aside = movies.parent / "Duplicates" / "Movies" / "Low quality" / "Dune (2021)"
+        self.assertEqual((aside / old.name).read_bytes(), b"old dvd")
+        self.assertEqual((movies / "Dune (2021)" / "Dune (2021).mkv").read_bytes(), b"video")
+        self.assertFalse(old.exists())
+
+    async def test_replace_at_a_share_root_asks_for_the_place_for_the_other_folder_too(self) -> None:
+        downloads, old, item_id = await self.elsewhere_in_the_library("Old movies")
+        library = old.parents[2]
+        self.enterContext(
+            mock.patch.object(duplicates_module, "is_root", lambda folder: folder == library)
+        )
+        picked: list[str] = []
+
+        def ask_folder() -> str:
+            picked.append("asked")
+            return ""
+
+        self.view.ask_folder = ask_folder
+        await self.view.replace_band([item_id])
+        self.assertEqual(picked, ["asked"])  # the old copy's library folder is a root: a place first
+        self.assertEqual(old.read_bytes(), b"old dvd")
 
     async def test_cancel_leaves_the_library_copy_alone(self) -> None:
         downloads, old, _item_id = await self.in_the_library()

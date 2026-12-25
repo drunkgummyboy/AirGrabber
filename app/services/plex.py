@@ -78,7 +78,7 @@ import logging
 import re
 import sys
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from pathlib import PurePosixPath, PureWindowsPath
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, NamedTuple
@@ -95,6 +95,7 @@ from app.models.plex import (
     PlexConnection,
     PlexConnectionReply,
     PlexContinue,
+    PlexCopy,
     PlexEpisode,
     PlexFilmFile,
     PlexItemReply,
@@ -345,6 +346,7 @@ def match_scan(
     titles: list[PlexTitle] = []
     genres: dict[str, tuple[str, ...]] = {}
     watched: dict[str, tuple[int, int, int | None]] = {}
+    lengths: dict[str, int] = {}
     read = unmatched = 0
     for item in shows:
         read += 1
@@ -375,6 +377,8 @@ def match_scan(
             titles.append(title)
             genres[title.key] = _genre_tags(film)
             watched[title.key] = (1 if (film.view_count or 0) > 0 else 0, 1, _last_viewed(film))
+            if (minutes := ((film.duration or 0) + 30_000) // 60_000) > 0:  # to the nearest minute
+                lengths[title.key] = minutes
         ids = external_ids(film)
         tmdb_id = _first_int(ids.get("tmdb", []))
         imdb_id = ids["imdb"][0] if ids.get("imdb") else None
@@ -392,6 +396,7 @@ def match_scan(
         titles=tuple(titles),
         genres=genres,
         watched=watched,
+        lengths=lengths,
     )
 
 
@@ -1019,6 +1024,16 @@ def best_version(
     return None if best is None else (best[1], best[2])
 
 
+def _copies(item: PlexItemReply) -> list[PlexCopy]:
+    """Each version's files of a film or episode reply, with that version's quality."""
+    return [
+        PlexCopy(file=part.file, quality=resolution_name(media.video_resolution))
+        for media in item.media
+        for part in media.parts
+        if part.file
+    ]
+
+
 def _video(
     item: PlexItemReply,
     key: str,
@@ -1158,6 +1173,8 @@ StatusListener = Callable[[], None]
 GenreListener = Callable[[Mapping[str, tuple[str, ...]]], None]  # every title's genre tags by key
 # every title's (watched, of, last watched) by key: Plex's account's, for the WatchBook
 WatchedListener = Callable[[Mapping[str, tuple[int, int, int | None]]], None]
+# every film's length in minutes by key, for the Library page's Length filter
+LengthListener = Callable[[Mapping[str, int]], None]
 
 
 class PlexPlayItem(NamedTuple):
@@ -1202,6 +1219,7 @@ class PlexService:
         self._listeners: list[StatusListener] = []
         self._genre_listeners: list[GenreListener] = []
         self._watched_listeners: list[WatchedListener] = []
+        self._length_listeners: list[LengthListener] = []
         self._unreachable_at: datetime | None = None  # when Plex was last found away
         self._locations: list[tuple[str, str]] | None = None  # the libraries' folders, kept
         self._listed: tuple[PlexLibrary, ...] = ()  # the server's, as the last check found them
@@ -1242,6 +1260,24 @@ class PlexService:
                 self._watched_listeners.remove(listener)
 
         return unsubscribe
+
+    def subscribe_lengths(self, listener: LengthListener) -> Callable[[], None]:
+        """Call `listener` with every Plex film's length in minutes (by its key) after each check that read the
+        libraries, and with nothing after Disconnect. Returns its unsubscribe."""
+        self._length_listeners.append(listener)
+
+        def unsubscribe() -> None:
+            with contextlib.suppress(ValueError):
+                self._length_listeners.remove(listener)
+
+        return unsubscribe
+
+    def _tell_lengths(self, lengths: Mapping[str, int]) -> None:
+        for listener in list(self._length_listeners):
+            try:
+                listener(lengths)
+            except Exception:
+                log.exception("Plex length listener failed")
 
     def _tell_watched(self, watched: Mapping[str, tuple[int, int, int | None]]) -> None:
         for listener in list(self._watched_listeners):
@@ -1428,6 +1464,7 @@ class PlexService:
         await self._repository.clear()
         self._tell_genres({})
         self._tell_watched({})
+        self._tell_lengths({})
         self._servers = ()
         self._server_tokens = {}
         self._problem = None
@@ -1496,6 +1533,7 @@ class PlexService:
             await self._repository.replace(scan, self._clock())
             self._tell_genres(scan.genres)
             self._tell_watched(scan.watched)
+            self._tell_lengths(scan.lengths)
         except _NoServer as exc:
             self._problem = exc.problem
             log.info("Plex check: %s", exc.problem.value)
@@ -1634,6 +1672,41 @@ class PlexService:
         if len(media.parts) > 1:
             log.info("Play: film has %d parts (%s), the first plays", len(media.parts), key)
         return _video(item, item.rating_key or key, part.file or "", markers_known=True)
+
+    async def film_files(self, key: str) -> list[PlexCopy]:
+        """Every file of a film, each version's own, with that version's quality (a version in
+        several parts gives each part); none without Plex or a known server, or when the server
+        doesn't have it. Raises PlexError (PlexUnreachable when it didn't answer)."""
+        uri = self._settings.current.plex_server_uri
+        if not _ITEM_KEY.fullmatch(key):
+            raise PlexError("A title's key that doesn't read")
+        if not self.connected or not uri:
+            return []
+        item = await self._on_screen(
+            "title",
+            lambda at, token: self._client.metadata(at, token, key, timeout=SCREEN_TIMEOUT),
+        )
+        return [] if item is None else _copies(item)
+
+    async def episode_files(
+        self, show: PlexTitle, season: int, numbers: Collection[int]
+    ) -> list[PlexCopy]:
+        """Every file of these episodes of a show (`numbers` of `season`), each version's own, a
+        file holding two of them once; none without Plex or a known server. Raises PlexError
+        (PlexUnreachable when it didn't answer)."""
+        uri = self._settings.current.plex_server_uri
+        if not self.connected or not uri or show.kind != "show":
+            return []
+        replies = await self._on_screen(
+            "episodes",
+            lambda at, token: self._client.episodes(at, token, show.key, timeout=SCREEN_TIMEOUT),
+        )
+        found: dict[str, PlexCopy] = {}
+        for reply in replies:
+            if reply.parent_index == season and reply.index in numbers:
+                for copy in _copies(reply):
+                    found.setdefault(copy.file, copy)
+        return list(found.values())
 
     async def play_item(self, key: str) -> PlexPlayItem | None:
         """A film's or an episode's video for a device's player (app/services/phone/play.py:

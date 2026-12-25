@@ -20,6 +20,14 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.2.1": (
+        N_("Cards in the corner show your downloads, MediaForge's work and what's ready to watch."),
+        N_("Library: one Filters button for quality, watched, years, length and rating, which you can combine."),
+        N_("A better version you pick yourself replaces the old one, which moves to the Duplicates folder."),
+        N_("Episodes and films you already have can be downloaded again, and download cards show the file's name."),
+        N_("People & devices shows a card per person, with their devices and which ones are on now."),
+        N_("Beam: the mini player keeps the film's shape as you resize it, and a right-click opens a menu."),
+    ),
     "4.2.0": (
         N_("Downloads are cards that show each step, and Choose another… swaps a download that stands still."),
         N_("Tonight's picks and four For you rows on the Library page, and the calendar shows films too."),

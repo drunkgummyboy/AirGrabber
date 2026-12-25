@@ -142,8 +142,8 @@ class ServerMode:
             services.downloads,
             services.download_again,
             hours=lambda: services.settings.current.stuck_swap_hours,
-            told=lambda title: services.notices.post("stuck_swapped", title=title),
-            gave_up=lambda title: services.notices.post("stuck_given_up", title=title),
+            told=lambda entry: services.notice_ids.post_entry("stuck_swapped", entry),
+            gave_up=lambda entry: services.notice_ids.post_entry("stuck_given_up", entry),
             watch=services.stuck_watch,
         )
         swaps.start()

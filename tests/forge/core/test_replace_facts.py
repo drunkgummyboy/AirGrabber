@@ -93,6 +93,32 @@ class FactsTests(ForgeTestCase):
             facts_text(both), "In je bibliotheek: 1080p · 4,2 GB — deze download: 2160p · 18,6 GB"
         )
 
+    def test_the_folder_of_a_copy_in_another_folder_is_named(self) -> None:
+        both = ReplaceFacts(library_size=700 * 1024**2, library_quality="480p",
+                            download_size=round(18.6 * GB), download_quality="2160p",
+                            library_where="Movies › Low quality")  # fmt: skip
+        self.assertEqual(
+            facts_text(both),
+            "In your library (Movies › Low quality): 480p · 700 MB — this download: 2160p · 18.6 GB",
+        )
+        self.assertEqual(
+            facts_text(ReplaceFacts(library_quality="480p", library_where="Movies")),
+            "In your library (Movies): 480p",
+        )
+        self.assertEqual(
+            facts_text(ReplaceFacts(library_where="Movies")), "In your library: Movies"
+        )
+        self.assertEqual(
+            facts_text(ReplaceFacts(library_where="Movies", download_quality="2160p")),
+            "In your library: Movies — this download: 2160p",
+        )
+        i18n.set_language("nl")
+        self.addCleanup(i18n.set_language, "en")
+        self.assertEqual(
+            facts_text(both),
+            "In je bibliotheek (Movies › Low quality): 480p · 700 MB — deze download: 2160p · 18,6 GB",
+        )
+
 
 class ReadInTimeTests(ForgeAsyncTestCase):
     async def test_sizes_through_a_thread_and_qualities_from_the_names(self) -> None:

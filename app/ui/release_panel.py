@@ -1732,6 +1732,7 @@ class ReleasePanel(ctk.CTkFrame):
                 self._row_states[iid] = "failed"
                 self._refresh_row(iid)
             raise  # logged and reported by the task runner
+        self._downloads.picked(target)  # the person chose this release themselves
         state = _OUTCOME_STATES[result.outcome]
         self._finish_grab(iid, state, result.message, theme.SUCCESS, 6000)
 

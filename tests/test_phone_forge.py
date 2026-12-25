@@ -21,6 +21,7 @@ from app.forge.core.auto import AutoRenamer, NamingChoice
 from app.forge.core.ignored import IgnoreService
 from app.forge.core.matcher import Resolution, Resolver
 from app.forge.core.queue import ItemStatus, Queue, QueueItem
+from app.forge.core.upgrade import OldCopy
 from app.forge.core.rules import rules_from_settings
 from app.forge.core.settings import ForgeSettingsService
 from app.forge.db.ignored import IgnoredRepo
@@ -35,7 +36,11 @@ from app.models.tmdb import TMDBTitle
 from app.services import Services
 from app.services.phone.forge import (
     KEPT,
+    KEPT_ASIDE,
+    KEPT_ASIDE_PLACE,
+    KEPT_NO_PLACE,
     NO_ASIDE,
+    NOT_KEPT_MOVE,
     NOT_REPLACED,
     REPLACED,
     REPLACED_TO_PLACE,
@@ -976,14 +981,15 @@ class ReplaceOverPhoneTest(ForgeOverPhoneCase):
                 "kind": "movie",
                 "size_bytes": None,  # not read yet: the request never waits
                 "quality": "2160p",
-                "replaces": {"file_name": None, "size_bytes": None, "quality": None},
+                "replaces": {"file_name": None, "size_bytes": None, "quality": None, "where": None},
             },
         )
         await asyncio.gather(*self.forge._reads)
         [entry] = (await self.listing())["elsewhere"]
         self.assertEqual(entry["size_bytes"], len(b"video"))
         self.assertEqual(
-            entry["replaces"], {"file_name": "Dune (2021).mkv", "size_bytes": 8, "quality": None}
+            entry["replaces"],
+            {"file_name": "Dune (2021).mkv", "size_bytes": 8, "quality": None, "where": None},
         )
         self.assertEqual(self.forge._reads, set())  # read once
         sent = json.dumps(entry)
@@ -1081,6 +1087,43 @@ class ReplaceOverPhoneTest(ForgeOverPhoneCase):
         self.assertEqual(reply.body, {"moved": 1, "message": t(REPLACED)})
         self.assertEqual(old.read_bytes(), b"video")
 
+    async def elsewhere_only(self) -> tuple[QueueItem, Path, Path]:
+        """Dune held as already there, its one old copy in another library folder ("4K")."""
+        other = self.tmp / "4K"
+        old = other / "Dune (2021)" / "Dune (2021).mkv"
+        old.parent.mkdir(parents=True)
+        old.write_bytes(b"old copy")
+        [item] = await self.watched(FILM_NAME)
+        item.resolution = Resolution(media=DUNE.model_copy(update={"parsed": item.parsed}))
+        item.old_copies = (OldCopy(old, other, "1080p"),)
+        self.queue.hold(item.id, t("Already in the library."), in_library=True)
+        return item, old, other
+
+    async def test_an_old_copy_in_another_folder_is_named_by_where_it_is(self) -> None:
+        item, _old, _other = await self.elsewhere_only()
+        await self.listing()
+        await asyncio.gather(*self.forge._reads)
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertEqual(entry["replaces"]["file_name"], "Dune (2021).mkv")
+        self.assertEqual(entry["replaces"]["where"], "4K")
+        self.assertNotIn(self.tmp.name, json.dumps(entry))
+        self.assertIs(entry["can_replace"], True)
+        self.assertEqual(item.id, entry["id"])
+
+    async def test_an_old_copy_in_a_share_root_needs_the_place_too(self) -> None:
+        item, old, other = await self.elsewhere_only()
+        self.enterContext(  # the other library is a share root: nothing beside it
+            mock.patch.object(duplicates_module, "is_root", lambda folder: folder == other)
+        )
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertIs(entry["can_replace"], False)  # the Movies folder is fine, the 4K one isn't
+        reply = await self.post("replace", item)
+        self.assertEqual((reply.status, reply.body), (409, {"error": "failed", "message": t(NO_ASIDE)}))
+        self.assertEqual(old.read_bytes(), b"old copy")
+        self.forge_services.aside_place = self.tmp / "aside"  # chosen on the PC this session
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertIs(entry["can_replace"], True)
+
     async def test_a_library_not_set_up_or_a_refused_replace_says_so(self) -> None:
         item, old = await self.in_library()
         await self.settings.update(movies_folder="")
@@ -1099,17 +1142,79 @@ class ReplaceOverPhoneTest(ForgeOverPhoneCase):
         self.assertEqual(reply.body, {"error": "failed", "message": t(NOT_REPLACED)})
         self.assertEqual(old.read_bytes(), b"old copy")
 
-    async def test_keep_leaves_the_download_alone_like_the_pc(self) -> None:
+    async def test_keep_moves_the_download_to_duplicates_like_the_pc(self) -> None:
         item, old = await self.in_library()
-        reply = await self.post("keep", item)
+        download = item.path
+        with self.assertLogs("app", logging.INFO) as logs:
+            reply = await self.post("keep", item)
         self.assertEqual(reply.status, 200)
-        self.assertEqual(reply.body, {"message": t(KEPT)})
+        self.assertEqual(reply.body, {"message": t(KEPT_ASIDE)})
+        aside = self.folders.movies.parent / "Duplicates" / "Movies" / FILM_TARGET.parent
+        self.assertEqual((aside / FILM_NAME).read_bytes(), b"video")
+        self.assertFalse(download.exists())
+        self.assertEqual(old.read_bytes(), b"old copy")  # the library's own stays
         self.assertIsNone(self.queue.get(item.id))
-        self.assertTrue(self.ignored.snapshot().ignored(item.path))  # Auto-rename won't again
-        self.assertEqual(old.read_bytes(), b"old copy")
-        self.assertTrue(item.path.exists())  # nothing moved or deleted
+        self.assertFalse(self.ignored.snapshot().ignored(download))  # a moved file needs no entry
+        self.assertEqual(await self.scalar("SELECT source FROM runs"), "app")  # Undo on the PC
+        written = "\n".join(r.getMessage() for r in logs.records if "phone" in r.name)
+        for secret in (FILM_NAME, "Dune", self.tmp.name):
+            self.assertNotIn(secret, written)
         again = await self.post("keep", item)
         self.assertEqual(again.status, 410)
+
+    async def test_keep_goes_to_the_place_chosen_on_the_pc_for_a_share_root(self) -> None:
+        item, old = await self.in_library()
+        movies = self.folders.movies
+        self.enterContext(
+            mock.patch.object(duplicates_module, "is_root", lambda folder: folder == movies)
+        )
+        self.forge_services.aside_place = self.tmp / "aside"
+        reply = await self.post("keep", item)
+        self.assertEqual((reply.status, reply.body), (200, {"message": t(KEPT_ASIDE_PLACE)}))
+        self.assertEqual(
+            (self.tmp / "aside" / "Movies" / FILM_TARGET.parent / FILM_NAME).read_bytes(), b"video"
+        )
+        self.assertEqual(old.read_bytes(), b"old copy")
+
+    async def test_keep_without_a_place_leaves_the_download_alone_and_says_why(self) -> None:
+        item, old = await self.in_library()
+        download = item.path
+        movies = self.folders.movies
+        self.enterContext(  # as if the Movies folder were \\NAS\Movies: nothing beside it
+            mock.patch.object(duplicates_module, "is_root", lambda folder: folder == movies)
+        )
+        reply = await self.post("keep", item)
+        self.assertEqual((reply.status, reply.body), (200, {"message": t(KEPT_NO_PLACE)}))
+        self.assertTrue(download.exists())  # nothing moved or deleted
+        self.assertIsNone(self.queue.get(item.id))
+        self.assertTrue(self.ignored.snapshot().ignored(download))  # as before: Sorting leaves it
+        self.assertEqual(old.read_bytes(), b"old copy")
+
+    async def test_a_keep_that_cant_move_leaves_everything_where_it_is(self) -> None:
+        item, old = await self.in_library()
+        download = item.path
+
+        async def failed(ids: Any, **kwargs: Any) -> Any:
+            from app.forge.core.auto import KeepResult
+
+            return KeepResult(failed=1)
+
+        self.enterContext(mock.patch.object(self.auto, "keep_mine", failed))
+        reply = await self.post("keep", item)
+        self.assertEqual(reply.status, 409)
+        self.assertEqual(reply.body, {"error": "failed", "message": t(NOT_KEPT_MOVE)})
+        self.assertTrue(download.exists())
+        self.assertIs(self.queue.get(item.id), item)  # still on the list, to try again
+        self.assertFalse(self.ignored.snapshot().ignored(download))
+        self.assertEqual(old.read_bytes(), b"old copy")
+
+    async def test_keep_leaves_it_alone_when_nothing_else_can_be_done(self) -> None:
+        item, old = await self.in_library()
+        await self.settings.update(movies_folder="")  # no library folder: no way to go
+        reply = await self.post("keep", item)
+        self.assertEqual((reply.status, reply.body), (200, {"message": t(KEPT)}))
+        self.assertTrue(item.path.exists())
+        self.assertTrue(self.ignored.snapshot().ignored(item.path))
 
     async def test_a_forge_not_started_says_starting(self) -> None:
         self.runtime.services = None

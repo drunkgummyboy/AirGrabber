@@ -713,7 +713,7 @@ class AutoRunTests(WatchlistTestCase):
     async def test_an_out_film_is_downloaded_and_stays_on_the_list(self) -> None:
         film = await self.add(1, "Dune: Part Three", imdb_id="tt15239678")
         report = await self.auto.run_once()
-        expected = AutoMovieDownloaded(title="Dune: Part Three", quality="1080p")
+        expected = AutoMovieDownloaded(title="Dune: Part Three", quality="1080p", tmdb_id=1)
         self.assertEqual(report, AutoDownloadReport(movies_downloaded=(expected,)))
         self.assertEqual(self.events, [expected])
         [(request, target)] = self.quick.calls
@@ -773,7 +773,7 @@ class AutoRunTests(WatchlistTestCase):
         self.now = NOW + GIVE_UP_AFTER
         report = await self.auto.run_once()
         self.assertEqual(report, AutoDownloadReport(movies_gave_up=("Weapons",)))
-        self.assertEqual(self.events, [AutoMovieGaveUp(title="Weapons", key="movie:1")])
+        self.assertEqual(self.events, [AutoMovieGaveUp(title="Weapons", key="movie:1", tmdb_id=1)])
         stored = self.service.entry(1)
         assert stored is not None
         self.assertEqual((stored.gave_up, stored.auto_download), (True, False))

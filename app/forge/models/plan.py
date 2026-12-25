@@ -65,6 +65,12 @@ class PlannedAside(BaseModel, frozen=True):
     item_id: int
     source: Path
     target: Path
+    # An old copy in another folder than the file's own place (an upgrade, app/forge/core/upgrade.py):
+    # moved only once the file is in its place, so a failure leaves the old copy where it was and
+    # the new file stays. `with_files`: what clearly belongs to the old video (its pictures, NFO,
+    # trailer) and goes along into `target`'s folder.
+    after_rename: bool = False
+    with_files: tuple[Path, ...] = ()
 
 
 class PlannedLeftovers(BaseModel, frozen=True):

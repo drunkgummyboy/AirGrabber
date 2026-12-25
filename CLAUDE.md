@@ -10,7 +10,10 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   the phone connection is its only way in; it ends on Ctrl+C / SIGTERM. A plain start takes over as the window, a
   hand-over restarts it as the hidden window; a ready update is installed at 04:00.
 - Tests: `python -m unittest discover -s tests -t .` (stdlib unittest; no pytest)
-- Types: `python -m mypy` (config in `mypy.ini`, strict) — must report no issues
+  On the owner's PC everything that can open a window (tests, builds) runs through `python -m tools.quiet_run -- COMMAND`
+  (a desktop of its own), so nothing flashes on their screen.
+- Types: `python -m mypy` (config in `mypy.ini`, strict) — must report no issues; `tests.yml` pins the mypy version (a newer one is
+  tried here first)
 - Import 1.x JSON data: `python -m tools.import_legacy [LEGACY_DIR] [--db PATH]`
 - Release: bump `__version__` in `app/__init__.py`, run `python -m tools.sync_repo CLONE` into the git clone
   of github.com/drunkgummyboy/AirGrabber (kept outside Google Drive), review `git status`, commit, push to
@@ -73,7 +76,8 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   `database_damaged`: both in `KEPT_KINDS`). `<data>/backups` (daily, last 7, each copy `integrity_check`ed) holds keys
   and passwords: this PC only, never in an export or a server-move bundle. A copy of a live database goes through
   SQLite's backup API (`db_guard.copy_database`) and is never kept damaged; on the Microsoft Store's Python the
-  databases use `journal_mode = DELETE`. Logs give names and counts, never a path or row.
+  databases use `journal_mode = DELETE`. Logs give names and counts, never a path or row. Who may do what is never put back
+  from a backup (`ACCESS_TABLES`, `DEVICES_KEY`; owner 2026-12-23): after such a repair the devices pair again.
 - `install.ps1` must run in Windows PowerShell 5.1 under `irm | iex`: no `&&`/ternaries/`??`, and no `exit`.
 - The Microsoft Store's Python (`app.config.store_python`) writes AppData into a private copy other programs
   can't see: a data-folder file handed to another program goes as its `os.path.realpath`. install.ps1 skips that
@@ -531,11 +535,25 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   (`app/forge/core/auto.py`'s `SwapLike`), `english_swap.wanted` says yes only when a library file of that name carries the
   mark and the new file's own sound (read now, the video tools' ffprobe) is fine; anything else, an unreadable file too, says
   no and the download waits as before. The replacement is MediaForge's journaled "Use this one instead" run, so Undo brings
-  the old file back. This is the one place a file replaces another without a click on it; it never happens without the mark.
-  Logs: kinds only, never a path, name or language.
+  the old file back. It never happens without the mark. This and "Upgrades" (below) are the only
+  two places a file replaces another without a click on it. Logs: kinds only, never a path, name or language.
+- Upgrades (owner 2026-12-25 "Replace if I chose it"; `app/forge/core/upgrade.py`, contract
+  docs/companion/2026-12-25-upgrade-replaces-old-copy-contract.md): a watched download whose film or episode is in the library
+  already, also under another name or in another folder, takes the old copy's place by itself only when the person picked that
+  download themselves and its picture is better; every other case, an unknown quality too, waits as "You already have this
+  film". The old copy moves to Duplicates in one journaled run (Undo puts both back); nothing is ever deleted. Where the old
+  copies are comes from AirGrabber (`app/services/old_copies.py`, handed in with `auto.use_elsewhere`): Plex's files and the
+  folder library's; a share that doesn't answer in time means nothing is known, so it asks. "Picked" is
+  `app/services/by_hand.py` (`<data>/by-hand.json`, this PC's, 14 days, at most 500, title keys only, never in a backup): a
+  chosen release or the person's own Download click, never an automatic download or a stuck one's swap. Logs: counts only.
+- "Keep the one I have" (owner 2026-12-24) moves the new download to Duplicates (`AutoRenamer.keep_mine`, journaled); one with
+  no place to go stays where it is. Fix my library and Find duplicates use MediaForge's own Series / Movies folder, else the
+  folders of that kind listed on Settings › Folders.
 - "Stop looking" (`stop_looking`, hello key; `DELETE /v1/downloads/looking/{key}`, Downloads right, 404 `no_longer_there`): the
   card of a download given up on when no other release was found has no row and no `given_up`; it carries `stop_looking`
   (its own key) and the route drops it from `StuckWatch`'s memory. The follow and the automatic downloads are untouched.
+  A card whose release held a program has it too: `app/services/journey_dismissed.py` (`<data>/journey-dismissed.json`, this
+  PC's, never in a backup) keeps that card away until the title is refused again; the refused hash stays refused.
 - Stop endless swapping (`app/services/stuck_downloads.py`, `download_again.py`): a title fetched `GIVE_UP_AFTER` (4) times
   within `GIVE_UP_DAYS` (7) is not swapped again — counted from the history, which outlives a restart — its task stays, a
   `stuck_given_up` notice (kept) tells the person and the journey says it needs them. `GET /v1/find/series` says where each
@@ -558,6 +576,18 @@ Python 3.13 desktop app: customtkinter 6 + async-tkinter-loop, aiosqlite, httpx,
   status / season count, a film's dates; the first look only records) and their baselines are kept 14 days in
   `<data>/news.json` (this PC's cache: no database, no migration, never in a backup). Logs give counts and kinds only,
   never a headline, title, link or feed address; tests use `tests/fixtures/news/` and fakes, never a live feed.
+- Library filters (owner 2026-12-25; `app/services/library_filters.py`, `/v1/library-page`, hello `library_filters`; contract
+  docs/companion/2026-12-25-library-filters-contract.md): `quality`, `watched`, `years`, `length`, `rating`, `status`, `added`
+  and `count_only` combine: one of the choices within a group, every group at once. A fact that isn't known never passes;
+  `facts_complete` / `watched_known` say so. Lengths are Plex's, else TMDB's; ratings TMDB's only. They are kept in
+  `<data>/library-facts.json` (`phone/library_facts.py`: this PC's cache, no migration, never in a backup). Logs: counts only.
+- Names are compared through one folding (`app/text_fold.py`, stdlib only: accents off, Æ Œ Ø ß Ł Đ and the like spelled out),
+  used by `subtitle_files.normalize` and search's `normalize_text`; a new comparison of titles uses `normalize`, never a
+  folding of its own. A name that folds to nothing never matches.
+- Film posters (`app/services/film_posters.py`): a film that isn't on the watchlist gets its poster from memory (what a search
+  found, the folder library), else from TMDB by id, once, in the background; the journey never waits for it.
+- The Windows app's pop-up cards (owner 2026-12-23; docs/companion/2026-12-23-popup-cards-design.md): the notices of the
+  automatic and stuck downloads say which title they are about (`app/services/notice_ids.py`, hello `notice_ids`).
 - Library genres (`app/services/phone/genre_book.py`, owner 2026-12-18; `/v1/library-page`'s `genre` / `genres`, hello's
   `library_genres`; `/v1/title`'s `similar`, hello's `title_similar`): `<data>/genres.json` is this PC's cache of library
   genres (Plex's own `Genre` tags from the section listing, TMDB's only for folder titles), mapped to /v1/suggestions'

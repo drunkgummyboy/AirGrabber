@@ -256,6 +256,19 @@ class WhatIsFoundTests(FindCase):
             },
         )
 
+    async def test_a_film_found_is_told_to_whoever_wants_its_poster(self) -> None:
+        heard: list[int] = []
+        self.find = PhoneFind(
+            self.library, self.watchlist, self.discovery, self.grabs, self.profiles,
+            self.suggestions, settings=self.settings, plex=self.plex,
+            files=self.db.library_files, status=cast(DownloadStatusService, self.status),
+            now=lambda: NOW, on_film=lambda movie: heard.append(movie.id),
+        )
+        self.films_found(film(ARRIVAL, "Arrival"))
+        self.shows_found()
+        await self.look_for(TYPED)
+        self.assertEqual(heard, [ARRIVAL])
+
     async def test_each_kind_in_tmdbs_order_at_most_ten(self) -> None:
         self.assertEqual(FIND_LIMIT, 10)
         self.films_found(*(film(id) for id in range(100, 112)))

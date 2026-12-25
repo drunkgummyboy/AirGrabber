@@ -187,6 +187,12 @@ class DesktopAppService:
 
     # -- what others ask ---------------------------------------------------------------------------
 
+    def release_version(self) -> str | None:
+        """The desktop app version this release names (`desktop_release.json`), or None where it
+        names none (a development folder, the test copy): `GET /v1/devices`' `update_waiting`."""
+        release = installed_release(self._dir)
+        return release.version if release is not None else None
+
     def hello(self) -> dict[str, Any] | None:
         """Hello's `desktop_update`: the version waiting for the app's Restart; None otherwise."""
         if not self._enabled or files.window_chosen(self._dir):

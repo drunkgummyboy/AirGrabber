@@ -119,6 +119,11 @@ IGNORE_ACTION = "ignore"  # a menu: Watch folders leaves the file (or its folder
 LEAVE_ALONE = N_("Leave it alone ▾")
 KEEP_MINE = N_("Keep the one I have ▾")
 LEAVE_TIP = N_("Takes it off the list. Sorting won't touch it again.")
+# "Keep the one I have ▾" (owner 2026-12-24): its first choice moves the new download aside
+# (QueueView.keep_band).
+KEEP_TIP = N_(
+    "The new download moves to the Duplicates folder. Nothing is deleted; Undo puts it back."
+)
 # A band held as already in the library: the download takes the library copy's place, which
 # moves aside (QueueView.replace_band).
 REPLACE_ACTION = "replace"
@@ -423,7 +428,7 @@ def _have(group: Sequence[QueueItem], episodes: bool, facts: ReplaceFacts | None
             (REPLACE_ACTION, t(REPLACE_LABEL)),
         ),
         quiet=(CHOOSE_ACTION,),
-        tips=((IGNORE_ACTION, t(LEAVE_TIP)), (REPLACE_ACTION, t(REPLACE_TIP))),
+        tips=((IGNORE_ACTION, t(KEEP_TIP)), (REPLACE_ACTION, t(REPLACE_TIP))),
         ask=ask,
         ask_more=more,
     )

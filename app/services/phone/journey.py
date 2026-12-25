@@ -8,7 +8,7 @@ counts only.
 
 A title that has more than one unfinished download in the torrent program (a swap's leftover, a
 double add) also lists them as `downloads` (`row`, `grab_id`, `state`, `progress`, `found_at`, and
-`quality` / `size_bytes` when known; newest first, the card is the first): each `row` can be taken out
+`quality` / `size_bytes` / `release` when known; newest first, the card is the first): each `row` can be taken out
 with `DELETE /v1/downloads/{row}` (downloads_page.py). No key with one (hello's `replace_download`).
 
 A title whose download was given up on with no other release found (step `looking`, stuck code `no_release`) has
@@ -16,6 +16,10 @@ no row to remove: it carries `stop_looking` (its own `key`; no key on other titl
 /v1/downloads/looking/{key}` (the Downloads page's right; hello's `stop_looking`) drops its card:
 `{"stopped": true, "key"}`, or 404 `no_longer_there`. Only the card goes (this run's note): the show's follow and
 its automatic downloads are untouched, so a followed episode may come back as "No good release was found".
+The card of a release refused for holding a program and removed (stuck code `refused`, `needs_you`; no grab,
+nothing to remove) carries `stop_looking` the same way and is dropped by the same route: what is written down
+is that its notice was seen (`services/journey_dismissed.py`, kept 7 days), the refused hash stays refused, and a
+new refusal of the title shows the card again. No key while a replacement is on its way (`refused_again`).
 
 A download whose video starts in a language nobody asked for (MediaForge's file check; hello's `other_audio`)
 is `needs_you`, step `ready`, stuck code `other_audio` with action `choose`, and carries `other_audio`
@@ -219,7 +223,8 @@ class PhoneJourney:
 
 def _facts(title: Title) -> dict[str, Any]:
     """The Downloads page's facts of a title, each only when it is known (no key otherwise):
-    quality words, never the release's name; no path (`sorted_to` is the shown place's words)."""
+    quality words and `release`, the release's name as it was grabbed (hello's `journey_release`;
+    never a link, a hash or a path: `sorted_to` is the shown place's words)."""
     moments = {
         key: _local(moment)
         for key, moment in (
@@ -233,6 +238,7 @@ def _facts(title: Title) -> dict[str, Any]:
         key: value
         for key, value in (
             ("quality", title.quality),
+            ("release", title.release),
             ("size_bytes", title.size_bytes),
             ("downloaded_bytes", title.downloaded_bytes),
             ("speed_bps", title.speed_bps),
@@ -246,7 +252,7 @@ def _facts(title: Title) -> dict[str, Any]:
 
 def _download(one: Download) -> dict[str, Any]:
     """One of a title's several downloads: its row removes it (`DELETE /v1/downloads/{row}`);
-    quality words and size only when known, never the release's name."""
+    quality words, size and the release's name only when known."""
     body: dict[str, Any] = {
         "row": one.row,
         "grab_id": one.grab_id,
@@ -258,6 +264,8 @@ def _download(one: Download) -> dict[str, Any]:
         body["quality"] = one.quality
     if one.size_bytes is not None:
         body["size_bytes"] = one.size_bytes
+    if one.release is not None:
+        body["release"] = one.release
     return body
 
 

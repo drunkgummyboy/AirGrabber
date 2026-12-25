@@ -767,6 +767,38 @@ class PlaybackService:
         """Plex's titles of its last check (none without a token)."""
         return await self._plex.titles() if self._plex.connected else []
 
+    async def plex_titles(self) -> list[PlexTitle]:
+        """Plex's titles of its last check (none without a token): the old-copy lookup's."""
+        return await self._plex_titles()
+
+    async def reach(self, kind: LibraryKind, server_file: str) -> Located | PlayOutcome:
+        """A Plex file (as the server names it) as this PC reaches it, through the same places
+        ▶ Play looks (`_locate_plex`): the `Located` file when it is there now, else the PlayOutcome
+        saying why not (TIMED_OUT when a share didn't answer in time)."""
+        return await self._locate_plex("", kind, PlexVideo(key="", file=server_file))
+
+    async def library_roots(self, kind: LibraryKind) -> list[str]:
+        """This PC's library folders of a kind: Settings → Folders' list, MediaForge's folder, and
+        the Plex libraries' folders through the path pairs learned (worked out now, as `_locate_plex`
+        does; Plex lists its show and film folders together, and a title only ever lies below its own
+        kind's). A file's library folder is the longest of these it is in."""
+        own = [folder for folder in self._own_folders(kind) if folder.strip()]
+        forge = await self._folders()
+        known = [
+            *self._own_folders("show"),
+            *self._own_folders("movie"),
+            *((forge.series, forge.movies) if forge is not None else ()),
+        ]
+        known = [folder for folder in known if folder.strip()]
+        roots = list(own)
+        if forge is not None and forge.of(kind).strip():
+            roots.append(forge.of(kind).strip())
+        if known:
+            locations = await self._locations()
+            for pair in self._pairs(known, locations):
+                roots += [mapped for path in locations if (mapped := pair.mapped(path))]
+        return list(dict.fromkeys(roots))
+
     async def _folder_titles(self) -> list[PlexTitle]:
         """The folder library's titles of its last check (none while its folders are off)."""
         library = self._folder_library()

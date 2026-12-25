@@ -5,6 +5,7 @@ for the bell. Fakes only: nothing is sent to a torrent program."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import unittest
@@ -88,7 +89,7 @@ class ReplacerTests(unittest.IsolatedAsyncioTestCase):
         self.status = FakeStatus(self.old)
         self.watch = mock.Mock(spec=StuckWatch)
         self.told: list[str] = []
-        self.replacer = DownloadReplacer(self.status, self.watch, self.told.append)
+        self.replacer = DownloadReplacer(self.status, self.watch, lambda one: self.told.append(one.title))
 
     def test_the_grab_a_row_names_is_found_when_it_is_the_same_title(self) -> None:
         self.assertIs(self.replacer.lookup("grab:5", EPISODE_TARGET), self.old)
@@ -138,7 +139,7 @@ class ReplacerTests(unittest.IsolatedAsyncioTestCase):
         entry = stuck_entry(7, DownloadState.READY, moved=True)
         asked: list[DownloadEntry] = []
         replacer = DownloadReplacer(
-            self.status, self.watch, self.told.append,
+            self.status, self.watch, lambda one: self.told.append(one.title),
             flagged=lambda one: one is entry, swap=asked.append,
         )
         with self.assertLogs("app.services.replace_download", logging.INFO) as logged:
@@ -160,6 +161,27 @@ class ReplacerTests(unittest.IsolatedAsyncioTestCase):
         self.status.remove.assert_awaited_once_with(self.old)
         self.watch.removed.assert_called_once_with(self.old)
         self.assertEqual(self.told, ["Severance S02E01"])
+
+    async def test_the_notice_may_be_async_and_gets_the_entry(self) -> None:
+        heard: list[DownloadEntry] = []
+
+        async def told(one: DownloadEntry) -> None:
+            await asyncio.sleep(0)
+            heard.append(one)
+
+        replacer = DownloadReplacer(self.status, self.watch, told)
+        self.assertIsNone(await replacer.replace(self.old))
+        self.assertEqual(heard, [self.old])
+
+    async def test_a_notice_that_fails_doesnt_undo_the_replacement(self) -> None:
+        def told(one: DownloadEntry) -> None:
+            raise RuntimeError("secret title")
+
+        replacer = DownloadReplacer(self.status, self.watch, told)
+        with self.assertLogs("app.services.replace_download", logging.INFO) as logs:
+            self.assertIsNone(await replacer.replace(self.old))
+        self.watch.removed.assert_called_once_with(self.old)
+        self.assertNotIn("secret", "\n".join(logs.output))
 
     async def test_a_program_that_refuses_leaves_it_and_says_nothing(self) -> None:
         self.status.remove.return_value = "Download Station didn't answer."
@@ -193,7 +215,7 @@ class ReplaceRouteCase(DownloadsCase):
         self.old = stuck_entry()
         self.program = FakeStatus(self.old)
         self.watch = mock.Mock(spec=StuckWatch)
-        self.replacer = DownloadReplacer(self.program, self.watch, self.told.append)
+        self.replacer = DownloadReplacer(self.program, self.watch, lambda one: self.told.append(one.title))
         await super().asyncSetUp()
 
     async def refs(self) -> str:
@@ -469,13 +491,13 @@ class JourneyRouteTests(JourneyCase):
             [
                 {"row": "grab:2", "grab_id": 2, "state": "downloading", "progress": 0.4,
                  "found_at": (NOW - timedelta(hours=1)).astimezone().isoformat(timespec="seconds"),
-                 "quality": "1080p WEB"},
+                 "quality": "1080p WEB", "release": "Gold.Rush.S17E08.1080p.WEB.h264-EDITH"},
                 {"row": "grab:1", "grab_id": 1, "state": "downloading", "progress": 0.0,
                  "found_at": (NOW - timedelta(hours=3)).astimezone().isoformat(timespec="seconds"),
-                 "quality": "1080p WEB"},
+                 "quality": "1080p WEB", "release": "Gold.Rush.S17E08.1080p.WEB.h264-EDITH"},
             ],
         )
-        self.assertNotIn("EDITH", json.dumps(body))  # the release's name never goes
+        self.assertNotIn("magnet", json.dumps(body))  # the release's name only: never a link
 
     async def test_one_download_has_no_downloads_key(self) -> None:
         self.assertNotIn("downloads", await self.route(grab(1)))

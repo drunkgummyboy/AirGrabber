@@ -643,6 +643,7 @@ class ChoosingTests(DownloadsCase):
         grabbed, target = self.grabs.grab.await_args.args
         self.assertEqual(grabbed.title, GOOD)
         self.assertEqual(target, EPISODE_TARGET)
+        self.grabs.picked.assert_called_once_with(EPISODE_TARGET)  # a chosen release: by hand
 
     async def test_refs_are_short_random_and_different(self) -> None:
         self.use_sources(self.good(h=1), self.good(GOOD + "-B", h=2))

@@ -406,6 +406,66 @@ class RelevanceTests(unittest.TestCase):
         self.assertFalse(relevant("The.King.2019.1080p", rotk.model_copy(update={"year": None})))
 
 
+class NumberTitleTests(unittest.TestCase):
+    """A show named only with numbers carries its whole name, in order, and nothing else before
+    the season / episode marker: "12 Monkeys" is no release of "12 12 12" (owner, 2026-12-24)."""
+
+    def episode(self, title: str, season: int = 1, episode: int = 8) -> SearchRequest:
+        return EPISODE.model_copy(update={"title": title, "season": season, "episode": episode})
+
+    def test_a_release_of_another_show_with_the_first_number_is_no_release(self) -> None:
+        twelve = self.episode("12 12 12")
+        self.assertFalse(relevant("12.Monkeys.S01E08.1080p.WEB.H264-GROUP", twelve))
+        self.assertFalse(relevant("12 Monkeys S01E08 1080p WEB", twelve))
+        self.assertTrue(relevant("12.12.12.S01E08.1080p.WEB.H264-GROUP", twelve))
+        self.assertTrue(relevant("12 12 12 S01E08 1080p WEB", twelve))
+
+    def test_every_word_must_be_there_and_none_extra(self) -> None:
+        twelve = self.episode("12 12 12")
+        self.assertFalse(relevant("12.12.S01E08.1080p", twelve))  # a word short
+        self.assertFalse(relevant("12.12.12.12.S01E08.1080p", twelve))  # one too many
+        self.assertFalse(relevant("12.12.12.Extra.S01E08.1080p", twelve))  # between title and marker
+        self.assertFalse(relevant("Extra.12.12.12.S01E08.1080p", twelve))  # before the title
+        self.assertFalse(relevant("12.Monkeys.12.12.S01E08.1080p", twelve))
+
+    def test_tags_a_site_and_a_year_around_the_name_are_fine(self) -> None:
+        twelve = self.episode("12 12 12")
+        self.assertTrue(relevant("[rartv] 12.12.12.S01E08.1080p", twelve))
+        self.assertTrue(relevant("www.Torrenting.com - 12.12.12.S01E08.1080p", twelve))
+        self.assertTrue(relevant("12.12.12.2025.S01E08.1080p", twelve))
+        self.assertTrue(relevant("12.12.12.1x08.720p.HDTV", twelve))
+
+    def test_a_season_pack_follows_the_same_rule(self) -> None:
+        twelve = SearchRequest(kind=SearchKind.SEASON, title="12 12 12", season=1)
+        self.assertTrue(relevant("12.12.12.S01.COMPLETE.1080p", twelve))
+        self.assertFalse(relevant("12.Monkeys.S01.COMPLETE.1080p", twelve))
+        self.assertFalse(relevant("12.Monkeys.Season.1.1080p", twelve))
+
+    def test_other_short_and_number_titles(self) -> None:
+        tf = self.episode("24", 8, 1)
+        self.assertTrue(relevant("24.S08E01.720p.HDTV", tf))
+        self.assertFalse(relevant("24.Legacy.S08E01.720p.HDTV", tf))
+        self.assertFalse(relevant("24.Hours.in.Police.Custody.S08E01.720p", tf))
+        self.assertFalse(relevant("Stranger.Things.S08E01.24.720p", tf))
+        year = self.episode("1923", 1, 1)
+        self.assertTrue(relevant("1923.S01E01.1080p.WEB", year))
+        self.assertTrue(relevant("1923.2022.S01E01.1080p.WEB", year))
+        self.assertFalse(relevant("1923.The.Other.Show.S01E01.1080p", year))
+        emergency = self.episode("9-1-1", 8, 1)
+        self.assertTrue(relevant("9-1-1.S08E01.1080p.WEB", emergency))
+        self.assertTrue(relevant("9.1.1.S08E01.1080p.WEB", emergency))
+        self.assertTrue(relevant("911.S08E01.1080p.WEB", emergency))
+        self.assertFalse(relevant("9-1-1.Lone.Star.S08E01.1080p.WEB", emergency))
+        self.assertFalse(relevant("9-1-1.Nashville.S08E01.1080p.WEB", emergency))
+
+    def test_titles_with_letters_are_judged_as_before(self) -> None:
+        severance = self.episode("Severance", 2, 1)
+        self.assertTrue(relevant("Severance.S02E01.1080p", severance))
+        self.assertFalse(relevant("Other.Show.S02E01.1080p", severance))
+        mixed = self.episode("Seven 7", 1, 1)  # one word is not a number: the usual rule
+        self.assertTrue(relevant("Seven.7.S01E01", mixed))
+
+
 # --- settings filters ---------------------------------------------------------------------------
 
 

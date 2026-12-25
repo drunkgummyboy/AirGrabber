@@ -14,6 +14,8 @@ root (`//NAS/Movies`, `M:/`) has no folder beside it: then the owner chooses one
 the library folder's name. A top-level "Duplicates" folder in a library folder is never scanned.
 The queue's "Use this one instead" (app/forge/core/auto.py's `replace_runs`) moves the
 copy it replaces aside by the same rule (`quarantine_target`, `free_aside`, `aside_folder`).
+"Keep the one I have" (`AutoRenamer.keep_mine`, `keep_plan` in app/forge/core/auto.py) puts the new
+download in the same Duplicates folder, under the sub-folders it would have been named into.
 
 Reading the folders is plain file-system work for a thread (`asyncio.to_thread`); nothing here
 logs a path.
@@ -112,17 +114,31 @@ def _groups(found: dict[object, tuple[str, list[Copy]]]) -> list[Duplicate]:
     return sorted(duplicates, key=lambda duplicate: duplicate.label.casefold())
 
 
-def find_duplicates(series: Path | None, movies: Path | None) -> list[Duplicate]:
-    """The duplicates in the Series and Movies folders (either may be None), by label."""
+def _folders(folders: Path | Sequence[Path] | None) -> list[Path]:
+    """One folder, several, or none, as a list."""
+    if folders is None:
+        return []
+    return [folders] if isinstance(folders, Path) else list(folders)
+
+
+def find_duplicates(
+    series: Path | Sequence[Path] | None, movies: Path | Sequence[Path] | None
+) -> list[Duplicate]:
+    """The duplicates in the Series and Movies folders (each one folder, several or None), by
+    label: the same episode or film in two Series (or Movies) folders is one too."""
     found: dict[object, tuple[str, list[Copy]]] = {}
-    if series is not None and series.is_dir():
-        for path, size in _videos(series):
-            key = episode_key(series, path)
+    for root in _folders(series):
+        if not root.is_dir():
+            continue
+        for path, size in _videos(root):
+            key = episode_key(root, path)
             if key is not None:
                 label, episode = key
                 found.setdefault(("tv", episode), (label, []))[1].append(Copy(path, size))
-    if movies is not None and movies.is_dir():
-        for path, size in _videos(movies):
+    for root in _folders(movies):
+        if not root.is_dir():
+            continue
+        for path, size in _videos(root):
             label, film = film_key(path)
             found.setdefault(("film", film), (label, []))[1].append(Copy(path, size))
     return _groups(found)

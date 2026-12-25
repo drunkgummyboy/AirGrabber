@@ -36,6 +36,14 @@ own tags, a folder title's TMDB's by its TMDB id (genre_book.py). A request with
 without never does, and `genres_complete` says whether every title's are known yet (the list only grows). A title
 without Plex's tags or a TMDB id has none; no TMDB key: no TMDB genres, complete.
 
+Filters (owner 2026-12-25; contract docs/companion/2026-12-25-library-filters-contract.md; hello's `library_filters`):
+`quality`, `watched`, `years`, `length`, `rating`, `status`, `added` (comma-separated names; an unknown one is 400, one
+for the other kind is ignored) combine with each other, with `filter`, `q` and `genre`: one of these within a group, all
+between groups (library_filters.py). The answer also gives `count` (the cards that pass everything, whatever `count_only=1`
+leaves out of `items`), `facts_complete` (false while lengths or ratings are still looked up: library_facts.py; a request
+with `length` or `rating` waits up to 8 s for them, any other never does) and `watched_known` (false while Plex hasn't said
+its marks yet: a title whose marks aren't known is in none of Watched's choices, never "Not watched").
+
 Any paired device; they need a library (the wiring's `_needs_library`). `thumb` is the Plex server's picture path
 (no token in it: the device fetches it with its own Plex token, as the Companion does); `poster_url` a folder
 title's TMDB poster. The log gets counts only, never a title or a key.
@@ -46,13 +54,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 from app.i18n import N_, t
 from app.models.domain import TMDB_IMAGE_BASE
 from app.models.plex import PlexContinue, PlexTitle
 from app.services.approvals import Ask, Subject
-from app.services.folder_library.playing import film_item, is_folder_video
+from app.services.folder_library.playing import film_item, from_folders, is_folder_video
 from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone
 from app.services.phone.genre_book import GenreBook, distinct
@@ -66,6 +74,15 @@ from app.services.phone.server import (
     follow_only,
     manager_only,
 )
+from app.services.library_filters import (
+    FilterAsk,
+    TitleFacts,
+    parse_filters,
+    passes_film,
+    passes_show,
+    watch_state,
+)
+from app.services.phone.library_facts import FactBook
 from app.services.plex import PlexError, poster_url
 from app.services.plex_library import (
     FILM_FILTERS,
@@ -88,6 +105,7 @@ from app.services.plex_library import (
 )
 from app.services.profiles import ProfileService
 from app.services.tmdb import TMDBError, TMDBNotFound
+from app.services.watch_book import PlaceCount, WatchBook
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +119,17 @@ FILM_GONE_TEXT = N_("That film isn't in Plex any more, so refresh the Library.")
 NO_MATCH_TEXT = N_("Plex couldn't find that film to match it to, so try another one.")
 TMDB_UNKNOWN_TEXT = N_("TMDB doesn't know that film, so search again.")
 TMDB_SILENT_TEXT = N_("TMDB didn't answer, so try again in a moment.")
+
+
+def _groups(asked: FilterAsk) -> int:
+    """How many filter groups a request used (for the log: never which)."""
+    return sum(
+        bool(group)
+        for group in (
+            asked.quality, asked.watched, asked.years, asked.length, asked.status,
+            asked.rating is not None, asked.added,
+        )
+    )
 
 
 def _when(moment: datetime | None) -> str | None:
@@ -201,17 +230,42 @@ def continue_card(item: PlexContinue) -> dict[str, Any]:
     }
 
 
+class _NoFacts:
+    """No lengths and ratings known (no book wired): the Length and Rating filters keep nothing."""
+
+    def length_of(self, title: PlexTitle) -> int | None:
+        return None
+
+    def rating_of(self, title: PlexTitle) -> float | None:
+        return None
+
+
+class Marks(Protocol):
+    """FolderPlaying's part: what the person's own places say per title."""
+
+    async def watch_counts(self, *, profile_id: int) -> dict[tuple[str, int], PlaceCount]: ...
+
+
 class PhoneLibraryPage:
     def __init__(
         self,
         library: PlexLibraryService,
         profiles: ProfileService,
         genres: GenreBook | None = None,
+        *,
+        facts: FactBook | None = None,
+        watched: WatchBook | None = None,
+        marks: Marks | None = None,
     ) -> None:
-        """`genres`: TMDB's genres of the titles (None: none known, the genre filter keeps nothing)."""
+        """`genres`: TMDB's genres of the titles (None: none known, the genre filter keeps nothing). `facts`: their
+        lengths and ratings (None: none known). `watched`: Plex's marks, `marks`: the folder library's, the
+        device's person's (None: none known)."""
         self._library = library
         self._profiles = profiles
         self._genres = genres
+        self._facts = facts
+        self._watched = watched
+        self._marks = marks
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -249,8 +303,10 @@ class PhoneLibraryPage:
         text = query.get("q", "")
         genre = query.get("genre", "").strip()
         allowed = SHOW_FILTERS if kind is LibraryKindTab.SHOWS else FILM_FILTERS
+        asked = parse_filters(query, films=kind is LibraryKindTab.FILMS)
         if (
             not readable
+            or asked is None
             or chosen not in allowed
             or len(text) > QUERY_LONGEST
             or len(genre) > GENRE_LONGEST
@@ -275,17 +331,31 @@ class PhoneLibraryPage:
             else list(contents.films)
         )
         genres, complete = await self._genres_of(titles, wait=bool(genre))
+        facts_complete = await self._facts_of(titles, asked)
+        facts: TitleFacts = self._facts or _NoFacts()
+        states = await self._states(titles, asked, request.phone.profile_id)
         if kind is LibraryKindTab.SHOWS:
             cards = shown_shows(contents.shows, chosen, sort, text)
             if genre:
                 cards = [card for card in cards if self._has_genre(card.title, genre)]
-            items = [show_card(card, twins) for card in cards]
+            cards = [
+                card for card in cards if passes_show(card, asked, facts, states.get(card.title.key))
+            ]
+            count, items = len(cards), [show_card(card, twins) for card in cards]
         else:
             kept = shown_films(contents.films, chosen, sort, text)
             if genre:
                 kept = [one for one in kept if self._has_genre(one, genre)]
-            items = [film_card(one, twins) for one in kept]
-        log.info("Library page: %d cards, %d genres", len(items), len(genres))
+            kept = [one for one in kept if passes_film(one, asked, facts, states.get(one.key))]
+            count, items = len(kept), [film_card(one, twins) for one in kept]
+        if asked.count_only:
+            items = []
+        log.info(
+            "Library page: %d cards, %d genres, %d filter group(s)",
+            count,
+            len(genres),
+            _groups(asked),
+        )
         return Reply(
             200,
             {
@@ -296,9 +366,42 @@ class PhoneLibraryPage:
                 "counts": {"shows": shows, "films": films},
                 "genres": genres,
                 "genres_complete": complete,
+                "count": count,
+                "facts_complete": facts_complete,
+                "watched_known": self._watched_known(titles),
                 "items": items,
             },
         )
+
+    async def _facts_of(self, titles: Sequence[PlexTitle], asked: FilterAsk) -> bool:
+        """Start the lengths' and ratings' lookups the titles need (a request that filters by them waits a
+        while for them); whether every title's are known (always, with nothing to look them up)."""
+        if self._facts is None:
+            return True
+        wait = asked.wants_length or asked.wants_rating
+        return await self._facts.settle(
+            titles, length=asked.wants_length, rating=asked.wants_rating, wait=wait
+        )
+
+    async def _states(
+        self, titles: Sequence[PlexTitle], asked: FilterAsk, person: int
+    ) -> dict[str, str | None]:
+        """Each title's watched state by its key ("yes", "started", "no"; None: not known), only when asked."""
+        if not asked.wants_watched:
+            return {}
+        places = await self._marks.watch_counts(profile_id=person) if self._marks is not None else {}
+        states: dict[str, str | None] = {}
+        for one in titles:
+            folder = places.get((one.kind, one.tmdb_id)) if one.tmdb_id is not None else None
+            plex = None if from_folders(one) or self._watched is None else self._watched.of(one)
+            states[one.key] = watch_state(one, plex, folder, from_folders=from_folders(one))
+        return states
+
+    def _watched_known(self, titles: Sequence[PlexTitle]) -> bool:
+        """Whether the marks of these titles are known: a folder title's always are; Plex's once a check told them."""
+        if all(from_folders(one) for one in titles):
+            return True
+        return self._watched is not None and self._watched.known
 
     async def _genres_of(
         self, titles: Sequence[PlexTitle], *, wait: bool

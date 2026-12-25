@@ -259,6 +259,15 @@ REPLACE_QUESTION_MORE = N_(
     "Replace these {n} files in the library? The ones there now move to {folder}."
 )
 REPLACE_BUTTON = N_("Replace")
+# "Keep the one I have ▾": the menu's first choice, and what the Activity panel says after it.
+KEEP_MOVE = N_("Move it to the Duplicates folder")
+KEEP_MOVE_MORE = N_("Move these {n} to the Duplicates folder")
+KEPT_MOVED = N_("Moved {n} download to the Duplicates folder.")
+KEPT_MOVED_MORE = N_("Moved {n} downloads to the Duplicates folder.")
+KEPT_FAILED = N_("{n} download couldn't be moved to Duplicates; it stays on the list.")
+KEPT_FAILED_MORE = N_("{n} downloads couldn't be moved to Duplicates; they stay on the list.")
+KEPT_NO_WAY = N_("{n} download has no Duplicates folder to go to, so it is left alone.")
+KEPT_NO_WAY_MORE = N_("{n} downloads have no Duplicates folder to go to, so they are left alone.")
 WHERE_REPLACED_GO = N_("Where should the copies you replace go?")
 # "Yes, forge it" clicked while the band's guess had changed since it was shown: nothing forged.
 GUESS_CHANGED = N_("MediaForge's guess changed meanwhile: have another look.")
@@ -1904,12 +1913,28 @@ class QueueView(ctk.CTkFrame):
         """Band `key`'s Leave-it-alone button: its menu under the button, left edges lined up so
         the band's chip stays in sight (at the pointer when the button isn't drawn)."""
         choices = self.ignore_choices(ids)
+        if key is not None and key in self._keeps:  # "Keep the one I have ▾": moving it comes first
+            choices = [*self.keep_choices(ids), *choices]
         box = self.list.action_box(key, "ignore") if key is not None else None
         if box is None:
             popup_menu(self, choices, point=self.winfo_pointerxy(), look=self.look)
         else:
             under = self.list.screen_box(box)
             popup_menu(self, choices, under=under, look=self.look, align="left")
+
+    def keep_choices(self, ids: Sequence[int]) -> list[tuple[str, Callable[[], None]]]:
+        """The first choice of "Keep the one I have ▾": these downloads, held as already in the
+        library, move to the Duplicates folder (`keep_band`). Nothing while a run goes."""
+        queue = self.services.queue
+        items = [
+            i
+            for i in (queue.get(n) for n in ids)
+            if i is not None and i.watched is not None and held_in_library(i)
+        ]
+        if not items or self.running:
+            return []
+        label = tn(KEEP_MOVE, KEEP_MOVE_MORE, len(items))
+        return [(label, lambda: self._spawn_ignore(self.keep_band([i.id for i in items])))]
 
     def _spawn_ignore(self, coro: Coroutine[Any, Any, None]) -> None:
         self.spawn(coro)
@@ -2490,12 +2515,16 @@ class QueueView(ctk.CTkFrame):
         roots = [route.root for route in routes if route is not None and route.root is not None]
         if not items or len(roots) != len(items):
             return
-        go, place = self._aside_place(roots)
+        # The copies in other folders (an upgrade, app/forge/core/upgrade.py) go aside beside their
+        # own library folder: a share or drive root among them needs the place too.
+        elsewhere = [c.library for i in items for c in i.old_copies]
+        go, place = self._aside_place([*roots, *elsewhere])
         if not go:
             return
-        # A band is one show or film: one folder its names start in. Its name only, never the
-        # full path.
-        folder = aside_folder(roots[0], place) or Path()
+        # A band is one show or film: one folder its names start in (or the library folder its
+        # old copy is in). Its name only, never the full path.
+        old = next((c for i in items for c in i.old_copies), None)
+        folder = aside_folder(old.library if old is not None else roots[0], place) or Path()
         where = folder.name or folder.anchor
         if len(items) == 1:
             first = items[0]
@@ -2526,6 +2555,61 @@ class QueueView(ctk.CTkFrame):
         moved = sum(1 for item in items if item.status is ItemStatus.DONE)
         level = logging.WARNING if result.failed else logging.INFO
         self._say(summary_text(result, moved), level=level, success=not result.failed)
+
+    @_one_at_a_time
+    async def keep_band(self, ids: Sequence[int]) -> None:
+        """A band's "Keep the one I have ▾" → "Move it to the Duplicates folder", for its
+        downloads held because the film or episode is there already: they move to the Duplicates
+        folder beside their library folder (`services.auto.keep_mine`; at a share or drive root
+        the place asked as for a replace), as one journaled run whose Undo (History's) puts them
+        back; the library's copy stays and nothing is deleted. A download with no way to go is
+        left alone instead (Sorting ignores it, as this button did before); a move that fails
+        leaves its download on the list."""
+        queue = self.services.queue
+        items = [
+            i
+            for i in (queue.get(n) for n in ids)
+            if i is not None and i.watched is not None and held_in_library(i)
+        ]
+        if not items:
+            return
+        routes = [self.route_of(i) for i in items]
+        roots = [route.root for route in routes if route is not None and route.root is not None]
+        go, place = self._aside_place(roots)
+        if not go:
+            return
+        self._cancel = asyncio.Event()
+        self._set_running(True, len(items))
+        try:
+            result = await self.services.auto.keep_mine(
+                [i.id for i in items],
+                source=RunSource.APP,
+                place=place,
+                on_progress=self._on_watched_progress,
+                cancel=self._cancel,
+                naming=self._library_naming(items),
+                on_wait=self._on_lock_wait,
+            )
+        finally:
+            self._run_ended()
+        if result.stays:  # nowhere to put them: left alone, as before
+            stayed = [i for i in (queue.get(n) for n in result.stays) if i is not None]
+            await self.ignore_files(stayed)
+        log.info(
+            "Kept %d download(s) aside, %d failed, %d left alone",
+            result.moved,
+            result.failed,
+            len(result.stays),
+        )
+        sentences = [
+            tn(KEPT_MOVED, KEPT_MOVED_MORE, result.moved) if result.moved else "",
+            tn(KEPT_FAILED, KEPT_FAILED_MORE, result.failed) if result.failed else "",
+            tn(KEPT_NO_WAY, KEPT_NO_WAY_MORE, len(result.stays)) if result.stays else "",
+        ]
+        said = " ".join(s for s in sentences if s)
+        if said:
+            problem = bool(result.failed or result.stays)
+            self._say(said, level=logging.WARNING if problem else logging.INFO, success=not problem)
 
     async def undo_band(self, ids: Sequence[int]) -> None:
         """A Done band's Undo: put those files back, with what their run made for them alone

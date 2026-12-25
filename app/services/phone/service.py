@@ -94,7 +94,7 @@ from app.services.phone.cast_stream import CastStreams
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.companion_app import app_update
 from app.services.phone.copies import PhoneCopies
-from app.services.phone.devices import DeviceStore, PairingCode, rights_of
+from app.services.phone.devices import DeviceStore, PairingCode, is_older, rights_of
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.invites import MAX_WRONG as MAX_WRONG_INVITES
 from app.services.phone.invites import InviteCode, fingerprint_short, server_proof
@@ -309,6 +309,14 @@ def _delete_pairing_file(target: Path) -> None:
     target.unlink(missing_ok=True)
 
 
+def _said(request: Request) -> tuple[object, object]:
+    """What a device says about itself (`kind`, `app_version`): in the body of a POST, or in the
+    query of a GET (`/v1/hello?kind=phone&app_version=0.17.2`); the body first. Not yet checked
+    (devices.py's `clean_kind`, `clean_version`)."""
+    body, query = request.body, request.query
+    return body.get("kind", query.get("kind")), body.get("app_version", query.get("app_version"))
+
+
 def _clean_name(name: str) -> str:
     """What a phone calls itself as shown in Settings: one line, of a sensible size."""
     printable = "".join(char if char.isprintable() else " " for char in name)
@@ -401,6 +409,9 @@ class PhoneService:
         # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
         # of the desktop app waiting for its Restart.
         self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
+        # The version of the desktop app this release names (app/desktop_release.json; set by the
+        # wiring): `update_waiting` of This PC's device in `GET /v1/devices`.
+        self.desktop_version: Callable[[], str | None] | None = None
         # Hello's `app_from_pc` (app/services/phone_app.py; set by the wiring): the version code
         # of the phone app this PC can hand out, looked at again at each hello and pairing.
         self.phone_app: PhoneApp | None = None
@@ -429,7 +440,7 @@ class PhoneService:
         self.available = OPEN_TO_EVERYONE or (paths.root / ENABLED_MARKER).is_file()
         # The hidden switch has something to switch while it isn't open to everyone.
         self.can_switch = not OPEN_TO_EVERYONE
-        self._devices = DeviceStore(settings)
+        self._devices = DeviceStore(settings, clock=clock)
         # Without a window the last person who can manage needs a device to do it with.
         profiles.needs_device = lambda: self.run_mode == "server"
         self._code = PairingCode()
@@ -540,6 +551,22 @@ class PhoneService:
 
     def phones(self) -> tuple[PairedPhone, ...]:
         return self._settings.current.phone_devices
+
+    def last_seen(self, phone: PairedPhone) -> datetime | None:
+        """When the device last asked something (devices.py: a little behind in the settings,
+        right here)."""
+        return self._devices.last_seen(phone)
+
+    def update_waiting(self, phone: PairedPhone) -> bool:
+        """Whether this device's app is older than the one this PC hands out: a phone, foldable or
+        tablet against the phone app's version.json, This PC's own app against the release's
+        desktop app. False when either version is unknown, and for any other device."""
+        latest: str | None = None
+        if phone.this_pc:
+            latest = self.desktop_version() if self.desktop_version is not None else None
+        elif phone.kind in ("phone", "foldable", "tablet"):
+            latest = self.phone_app.version_name if self.phone_app is not None else None
+        return is_older(phone.app_version, latest)
 
     @property
     def people(self) -> tuple[Profile, ...]:
@@ -810,6 +837,7 @@ class PhoneService:
         await self._this_pc.remove()
         if server is not None:
             await server.stop()
+        await self._devices.flush()  # when each device was last seen, until now
 
     async def open_ingress(self) -> dict[int, int] | None:
         """The away helper's doors ({tailnet port: 127.0.0.1 port}) while the phone connection
@@ -958,7 +986,9 @@ class PhoneService:
         could be someone who may do more)."""
         return chosen is not None and self._profiles.get(chosen) is None
 
-    async def _add_device(self, name: str, chosen: int | None) -> tuple[PairedPhone, str]:
+    async def _add_device(
+        self, name: str, chosen: int | None, request: Request
+    ) -> tuple[PairedPhone, str]:
         """A new device, following the person its code was made for. Without one: the person
         selected on the PC, as a viewer's phone until someone picks a person for it (`unpicked`);
         the very first device follows the first person who can manage."""
@@ -971,8 +1001,10 @@ class PhoneService:
         else:
             profile_id, unpicked = self._profiles.current_id, True
         manager = not unpicked and self._profiles.rights(profile_id).settings
+        kind, version = _said(request)
         return await self._devices.add(
-            _clean_name(name), profile_id, manager=manager, unpicked=unpicked
+            _clean_name(name), profile_id, manager=manager, unpicked=unpicked,
+            kind=kind, app_version=version,
         )
 
     async def _pair(self, request: Request) -> Reply:
@@ -988,7 +1020,7 @@ class PhoneService:
             return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
         if not self._code.take(code, datetime.now(UTC)) or self._gone(self._code.person):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
-        phone, token = await self._add_device(name, self._code.person)
+        phone, token = await self._add_device(name, self._code.person, request)
         # Someone is using this certificate now: the note about the earlier one has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
@@ -1016,7 +1048,7 @@ class PhoneService:
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
         if self._gone(self._invites.person):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
-        phone, token = await self._add_device(name, self._invites.person)
+        phone, token = await self._add_device(name, self._invites.person, request)
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
         log.info("Device %s paired with an invite code", phone.id)
@@ -1035,7 +1067,8 @@ class PhoneService:
         if not is_loopback(request.peer_address) or not await self._this_pc.take(code):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
         phone, token = await self._devices.add(
-            t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True, this_pc=True
+            t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True, this_pc=True,
+            kind="pc", app_version=_said(request)[1],
         )
         # The desktop app pinned this certificate: as for a phone, the note has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
@@ -1046,6 +1079,8 @@ class PhoneService:
 
     async def _hello(self, request: Request) -> Reply:
         assert request.phone is not None  # the server lets only paired phones through
+        kind, version = _said(request)
+        await self._devices.describe(request.phone.id, kind=kind, app_version=version)
         await self._look_for_phone_app()
         return Reply(200, self._about(request.phone))
 
@@ -1093,6 +1128,9 @@ class PhoneService:
             "requests": True,  # "Ask first" and `/v1/requests` (approvals.py)
             "devices": True,  # `/v1/devices…` (manage.py): managers list, change and unpair
             "invites": True,  # `POST /v1/devices/invite` and `/v1/pair`'s `invite` (invites.py)
+            # `kind` and `app_version` at `/v1/pair` and `/v1/hello`; `kind`, `app_version`, `last_seen`
+            # and `update_waiting` in `GET /v1/devices` (devices.py, manage.py)
+            "device_facts": True,
             # The finder also answers `AGC? *` while a typed invite works (Type a code, design 6a)
             "finder_any": True,
             # `/v1/shortlist` keeps one row per film; each item says every key it answers to (`keys`)
@@ -1126,6 +1164,9 @@ class PhoneService:
             # that isn't in the library yet (the apps say "On its way", not "✓ Downloaded")
             "calendar_on_its_way": True,
             "journey": True,  # `/v1/downloads/journey` (journey.py): each title's road
+            # Each journey title and each of its `downloads` carries `release`: the release's name as
+            # it was grabbed (journey.py, phone/journey.py)
+            "journey_release": True,
             # `POST /v1/grab`'s `replaces` (downloads.py), journey titles' `downloads` and
             # `DELETE /v1/downloads/{row}` (downloads_page.py): replace a download, remove one of several
             "replace_download": True,
@@ -1186,6 +1227,9 @@ class PhoneService:
             "title_similar": True,
             # `genre` and `genres` / `genres_complete` on `GET /v1/library-page` (library_page.py)
             "library_genres": True,
+            # `quality`, `watched`, `years`, `length`, `rating`, `status`, `added`, `count_only` and `count` /
+            # `facts_complete` / `watched_known` on `GET /v1/library-page` (library_filters.py, 2026-12-25)
+            "library_filters": True,
             # `have` on a series' episode, `counts` and `summary` on its seasons (find.py,
             # 2026-12-20): where an episode is (Plex, the folders, or left them lately)
             "episode_have": True,
@@ -1218,6 +1262,10 @@ class PhoneService:
             # `POST /v1/windows/store-python/move` ("Try moving again" when AirGrabber's move off the
             # Microsoft Store's Python failed; the box's `failed` / `can_move`: app/store_move.py)
             "store_python_move": True,
+            # The automatic and stuck notices (`auto_downloaded`, `auto_movie_downloaded`, `auto_gave_up`,
+            # `auto_movie_gave_up`, `stuck_swapped`, `stuck_given_up`) carry `media`, `tmdb_id`, `show_id`,
+            # `season`, `episode` and `poster` (notice_ids.py), for the Windows app's pop-up cards
+            "notice_ids": True,
             # `POST /v1/windows/reinstall` ("Install AirGrabber again", this PC only): true where this copy can
             "reinstall": self.reinstall is not None and self.reinstall.available,
             # `/v1/settings`' `discover_hide_*`: languages and genres left out of the discovery lists

@@ -432,7 +432,10 @@ class DeviceRouteTests(DevicesCase):
         status, body = await self.ask("GET", "/v1/devices", token=self.token)
         self.assertEqual(status, 200)
         sam, kim = body["devices"]
-        keys = {"id", "name", "manager", "this_pc", "profile_id", "person_picked", "paired_at", "this_device"}
+        keys = {
+            "id", "name", "manager", "this_pc", "profile_id", "person_picked", "paired_at",
+            "this_device", "kind", "app_version", "last_seen", "update_waiting",
+        }
         self.assertEqual((set(sam), set(kim)), (keys, keys))
         self.assertEqual(
             (sam["id"], sam["name"], sam["manager"], sam["this_device"]),

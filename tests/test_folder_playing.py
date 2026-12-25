@@ -409,6 +409,34 @@ class FolderPlayingTests(FolderTestCase):
         self.assertEqual((await page.contents(profile_id=1)).films, ())
 
 
+class EveryFileTests(FolderTestCase):
+    """`files_of` (the old-copy lookup, app/services/old_copies.py): every file of a film or of the
+    episodes, the double ones too, from what the last check stored."""
+
+    async def test_a_film_gives_every_copy_in_every_folder(self) -> None:
+        files = await self.playing.files_of("movie", DUNE_ID)
+        self.assertEqual({file.path for file in files}, {str(self.dune_1080), str(self.dune_4k)})
+        self.assertEqual({file.quality for file in files}, {"1080p", "4K"})
+
+    async def test_an_episode_gives_the_files_holding_it_a_double_one_for_each_number(self) -> None:
+        one = await self.playing.files_of("episode", SEVERANCE_ID, 1, (1,))
+        self.assertEqual([file.path for file in one], [str(self.episodes[1, 1])])
+        for number in (3, 4):
+            double = await self.playing.files_of("episode", SEVERANCE_ID, 1, (number,))
+            self.assertEqual([file.path for file in double], [str(self.episodes[1, 3])])
+        both = await self.playing.files_of("episode", SEVERANCE_ID, 1, (3, 4))
+        self.assertEqual(len(both), 1)  # once
+
+    async def test_another_season_or_an_episode_that_is_not_there_gives_none(self) -> None:
+        self.assertEqual(await self.playing.files_of("episode", SEVERANCE_ID, 2, (2,)), [])
+        self.assertEqual(await self.playing.files_of("episode", SEVERANCE_ID, None, (1,)), [])
+        self.assertEqual(await self.playing.files_of("episode", SEVERANCE_ID, 1, ()), [])
+
+    async def test_while_the_folders_are_off_it_gives_none(self) -> None:
+        await self.settings.update(folder_library_on=False)
+        self.assertEqual(await self.playing.files_of("movie", DUNE_ID), [])
+
+
 class _NoLibrary:
     """LibraryService's part the Library page's contents use: nobody follows anything."""
 

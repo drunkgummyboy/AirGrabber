@@ -204,9 +204,11 @@ class QuickDownloadService:
                 log.info("One-click %s: only an older grab, downloading as asked", label)
             if again:
                 log.info("One-click %s: downloading again, as asked", label)
-            return await self._search_and_grab(
-                request, target, label, progress, frozenset(avoid)
-            )
+            skipped = frozenset(avoid)
+            result = await self._search_and_grab(request, target, label, progress, skipped)
+            if by_hand and not skipped and result.found and result.grab is not None:
+                self._downloads.picked(target)  # a person's own click (not a swap: it avoids)
+            return result
 
     async def _search_and_grab(
         self,

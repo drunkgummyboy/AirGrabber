@@ -23,6 +23,7 @@ from app.models import (
     Movie,
     ProfileColour,
     QueuedItem,
+    Recognised,
     RemoteTask,
     Show,
     TaskEntry,
@@ -33,6 +34,7 @@ from app.models.plex import PlexFilms
 from app.services.phone.downloads import given_key
 from app.services.audio_flags import AudioFlags
 from app.services.journey import Journey, Sorting, Title, counts
+from app.services.journey_dismissed import JourneyDismissed
 from app.services.notices import Notice
 from app.services.stuck_downloads import StuckWatch
 
@@ -149,6 +151,7 @@ class JourneyCase(unittest.IsolatedAsyncioTestCase):
         self.queued: list[QueuedItem] = []
         self.sorting: list[Sorting] = []
         self.refused: list[Notice] = []
+        self.film_posters: dict[int, str] = {}
         self.paused = False
         self.watch = StuckWatch(now=lambda: NOW)
         self.swap_hours = 6
@@ -172,6 +175,8 @@ class JourneyCase(unittest.IsolatedAsyncioTestCase):
             now=lambda: NOW,
             stuck=self.watch,
             swap_hours=lambda: self.swap_hours,
+            dismissed=JourneyDismissed(None, now=lambda: NOW),
+            posters=lambda movie_id: self.film_posters.get(movie_id),
         )
 
     async def titles(self, *entries: DownloadEntry, days: int = 7, **more: Any) -> list[Title]:
@@ -250,6 +255,42 @@ class GrabTests(JourneyCase):
         title = await self.one(tasks=(task,))
         self.assertEqual((title.key, title.kind, title.row), ("task:zz", "task", "task:zz"))
         self.assertEqual((title.step, title.people), ("downloading", ()))
+
+
+class FilmPosterTests(JourneyCase):
+    """A film that isn't on the watchlist still gets its picture (`posters`: FilmPosters.of)."""
+
+    async def test_a_film_off_the_watchlist_gets_the_poster_this_pc_knows(self) -> None:
+        self.film_posters[900] = "https://image.tmdb.org/t/p/w342/found.jpg"
+        title = await self.one(film_grab())
+        self.assertEqual(title.poster_url, "https://image.tmdb.org/t/p/w342/found.jpg")
+
+    async def test_without_one_known_yet_there_is_none_and_the_answer_does_not_wait(self) -> None:
+        self.assertIsNone((await self.one(film_grab())).poster_url)
+        self.film_posters[900] = "https://image.tmdb.org/t/p/w342/found.jpg"  # the next answer
+        self.assertIsNotNone((await self.one(film_grab())).poster_url)
+
+    async def test_the_watchlist_poster_comes_first(self) -> None:
+        self.watchlist.entries = [WatchlistEntry(
+            movie=Movie(id=900, title="Glass Harbour", poster_path="/g.jpg"), added_at=NOW)]
+        self.film_posters[900] = "https://image.tmdb.org/t/p/w342/other.jpg"
+        title = await self.one(film_grab())
+        self.assertEqual(title.poster_url, "https://image.tmdb.org/t/p/w342/g.jpg")
+
+    async def test_a_task_recognised_as_a_film_gets_it_too(self) -> None:
+        self.film_posters[900] = "https://image.tmdb.org/t/p/w342/found.jpg"
+        task = TaskEntry(
+            task=RemoteTask(name="Glass.Harbour.2026", state=DownloadState.DOWNLOADING,
+                            progress=0.5, task_id="zz"),
+            title="Glass Harbour (2026)", recognised=Recognised(name="Glass Harbour", movie_id=900),
+        )
+        title = await self.one(tasks=(task,))
+        self.assertEqual((title.kind, title.movie_id), ("task", 900))
+        self.assertEqual(title.poster_url, "https://image.tmdb.org/t/p/w342/found.jpg")
+
+    async def test_a_show_is_not_given_a_film_poster(self) -> None:
+        self.film_posters[7] = "https://image.tmdb.org/t/p/w342/found.jpg"  # a TVMaze id by chance
+        self.assertIsNone((await self.one(grab())).poster_url)
 
 
 class AfterDownloadTests(JourneyCase):
@@ -517,6 +558,39 @@ class RefusedTests(JourneyCase):
         self.refused = [self.refusal(NOW - timedelta(hours=3))]
         self.assertIsNone((await self.one(grab())).stuck)
 
+    async def test_a_refused_card_carries_the_key_to_send_it_away(self) -> None:
+        self.refused = [self.refusal()]
+        title = await self.one()
+        self.assertEqual(title.stop_looking, "episode:7:17:8")
+
+    async def test_a_replacement_on_its_way_has_nothing_to_stop(self) -> None:
+        self.refused = [self.refusal()]
+        self.queued = [QueuedItem(key=(MediaType.TV, 7, 17, 8), label="Gold Rush S17E08")]
+        self.assertIsNone((await self.one()).stop_looking)
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:8"))
+        self.assertEqual(len(await self.titles()), 1)
+
+    async def test_stopping_looking_sends_the_card_away_for_good(self) -> None:
+        self.refused = [self.refusal()]
+        self.assertTrue(await self.journey.stop_looking("episode:7:17:8"))
+        self.assertEqual(await self.titles(), [])
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:8"))  # nothing left
+        self.assertFalse(await self.journey.stop_looking("episode:7:17:9"))
+
+    async def test_a_new_refusal_of_the_title_brings_the_card_back(self) -> None:
+        self.refused = [self.refusal()]
+        await self.journey.stop_looking("episode:7:17:8")
+        later = Notice(2, NOW + timedelta(hours=1), "program_caught", dict(self.refusal().values))
+        self.refused = [later, *self.refused]
+        self.assertEqual((await self.one()).stop_looking, "episode:7:17:8")
+
+    async def test_it_leaves_the_follow_and_the_automatic_downloads_alone(self) -> None:
+        self.refused = [self.refusal()]
+        self.queued = []
+        await self.journey.stop_looking("episode:7:17:8")
+        self.assertEqual(self.schedule.follows, {7: (1,)})  # still followed by the same person
+        self.assertEqual(self.watch.unreplaced(), ())
+
 
 def still(grab_id: int = 1, hours: int = 2) -> DownloadEntry:
     """A grab whose task has had nothing for `hours`."""
@@ -617,6 +691,26 @@ class StalledTests(JourneyCase):
         self.heard(grab(2, when=NOW))  # a newer grab of the title later: an ordinary card
         title = await self.one(grab(2, when=NOW))
         self.assertEqual((title.row, title.step, title.stop_looking), ("grab:2", "downloading", None))
+
+
+class SentAwayTests(unittest.TestCase):
+    def test_it_is_kept_across_a_restart_and_lapses_after_a_week(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "gone.json"
+            JourneyDismissed(path, now=lambda: NOW).drop("episode:7:17:8")
+            again = JourneyDismissed(path, now=lambda: NOW)
+            self.assertTrue(again.covers("episode:7:17:8", NOW - timedelta(hours=1)))
+            self.assertFalse(again.covers("episode:7:17:8", NOW + timedelta(hours=1)))
+            self.assertFalse(again.covers("movie:7", NOW - timedelta(hours=1)))
+            JourneyDismissed(path, now=lambda: NOW + timedelta(days=8)).drop("movie:9")
+            late = JourneyDismissed(path, now=lambda: NOW + timedelta(days=8))
+            self.assertFalse(late.covers("episode:7:17:8", NOW - timedelta(hours=1)))
+
+    def test_a_damaged_file_is_an_empty_list(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "gone.json"
+            path.write_text("[not json", encoding="utf-8")
+            self.assertFalse(JourneyDismissed(path, now=lambda: NOW).covers("movie:7", NOW))
 
 
 class CountTests(JourneyCase):

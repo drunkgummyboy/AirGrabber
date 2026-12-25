@@ -23,6 +23,10 @@ from app.models.plex import PlexTitle
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
 from app.services.approvals import Approvals
 from app.services.audio_flags import AUDIO_FLAGS_FILE, AudioFlags
+from app.services.by_hand import BY_HAND_FILE, ByHand
+from app.services.film_posters import FilmPosters
+from app.services.old_copies import OldCopyLookup
+from app.services.journey_dismissed import DISMISSED_FILE, JourneyDismissed
 from app.services.english_swap import EnglishSwap
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
@@ -45,6 +49,7 @@ from app.services.builtin_flaresolverr import BuiltInFlareSolverr
 from app.services.builtin_prowlarr import BuiltInProwlarr
 from app.services.media_tools import MediaTools, tools_folder
 from app.services.news import NewsService
+from app.services.notice_ids import NoticeIds
 from app.services.notices import Notices, folder_notices, version_notices
 from app.services.away.service import AwayService
 from app.services.phone.accounts import PhoneAccounts
@@ -105,6 +110,7 @@ from app.services.phone.forge_sorting import PhoneForgeSorting
 from app.services.phone.forge_run import NoticeThrottle, PhoneForgeRun
 from app.services.phone.forge_pages import PhoneForgePages
 from app.services.phone.genre_book import GENRES_FILE, GenreBook
+from app.services.phone.library_facts import FACTS_FILE, FactBook
 from app.services.phone.library import TIMED_OUT, PhoneLibrary, find_copy, reachable_copy
 from app.services.phone.pc_status import PhonePc
 from app.services.phone.people import PhonePeople
@@ -190,6 +196,7 @@ class Services:
         "_forge_activity",
         "_phone_library",
         "_genre_book",
+        "_fact_book",
         "_watch_book",
         "playback",
         "local_places",
@@ -205,6 +212,7 @@ class Services:
         "airdates",
         "auto_download",
         "notices",
+        "notice_ids",
         "notice_store",
         "ready_watch",
         "backup",
@@ -216,6 +224,9 @@ class Services:
         "download_queue",
         "download_status",
         "audio_flags",
+        "journey_dismissed",
+        "film_posters",
+        "by_hand",
         "downloads",
         "forge",
         "given_up",
@@ -283,6 +294,9 @@ class Services:
         # The header's spotlight band: tonight's episodes, trending shows, new films.
         self.spotlight = SpotlightService(library, discovery)
         self.downloads = downloads
+        # Which titles the person picked a download for (an upgrade replaces its old copy only then).
+        self.by_hand = ByHand(paths.root / BY_HAND_FILE)
+        downloads.use_by_hand(self.by_hand)
         # The torrent program on a NAS or another computer; also Settings' "Test connection".
         self.remote = remote
         self.search = search
@@ -331,11 +345,21 @@ class Services:
         # Downloads new episodes of the shows whose switch is on, and the watchlist films whose
         # "Download when it's out" is on, on everyone's lists (`run_periodic` from the UI).
         self.auto_download = AutoDownloadService(
-            db.library, self.quick_download, settings, watchlist=self.watchlist
+            db.library,
+            self.quick_download,
+            settings,
+            watchlist=self.watchlist,
+            tmdb_id_of=discovery.show_tmdb_id,  # the events' ids (notice_ids.py)
         )
         # What a window would have said (automatic downloads, MediaForge, updates), kept for
         # the phone connection's `GET /v1/events`; the window tells them its own way as well.
         self.notices = Notices()
+        # The ids and poster the automatic and stuck notices carry, for the Windows app's pop-up cards.
+        # A film's poster when the watchlist has none (the journey's cards and these notices).
+        self.film_posters = FilmPosters(folder=db.folders.film_poster_path, fetch=discovery.movie)
+        self.notice_ids = NoticeIds(
+            self.notices, discovery.show_tmdb_id, db.watchlist.films, self.film_posters
+        )
         # The databases' daily backup, and telling what a start repaired or a run found damaged
         # (app/db_guard.py); a damaged file met while running is noted from now on.
         self.db_safety = DatabaseSafety(paths.root, paths.databases, self.notices)
@@ -364,6 +388,7 @@ class Services:
         # followed shows and watchlist films (`known`).
         # Videos MediaForge read that start in another language (the download journey's flag).
         self.audio_flags = AudioFlags(paths.root / AUDIO_FLAGS_FILE)
+        self.journey_dismissed = JourneyDismissed(paths.root / DISMISSED_FILE)
         self.audio_flags.subscribe(
             lambda: self.notices.post_downloads_changed((), changed=True)
         )
@@ -372,6 +397,20 @@ class Services:
         forge.when_ready(
             lambda started: started.auto.use_swap(
                 EnglishSwap(self.audio_flags, started.file_check.sound)
+            )
+        )
+        # An upgrade the person picked takes its old copy's place, also in another folder: where the
+        # old copies are (Plex, the folder library) and whether the person chose it (old_copies.py).
+        forge.when_ready(
+            lambda started: started.auto.use_elsewhere(
+                OldCopyLookup(
+                    plex=self.plex,
+                    where=self.playback,
+                    folders=self.folder_playing,
+                    by_hand=self.by_hand,
+                    show=db.library.get_show,
+                    show_tmdb_id=discovery.show_tmdb_id,
+                )
             )
         )
         self.download_status = DownloadStatusService(
@@ -512,6 +551,7 @@ class Services:
             plex=self.plex,
             files=db.library_files,
             status=self.download_status,  # its `latest` only: a download's `progress`
+            on_film=self.film_posters.learn,
         )
         # ▶ Play's and Send to phone's keys for the info windows, found as the window finds them.
         play_keys = PlayKeys(self.playback, self.plex.titles)
@@ -680,7 +720,7 @@ class Services:
             replacer=DownloadReplacer(
                 self.download_status,
                 self.stuck_watch,
-                lambda title: self.notices.post("stuck_swapped", title=title),
+                lambda entry: self.notice_ids.post_entry("stuck_swapped", entry),
                 flagged=lambda entry: journey_titles.flagged(entry),
                 swap=lambda entry: self.audio_flags.ask_swap(entry.moved_to.videos)
                 if entry.moved_to is not None
@@ -701,10 +741,22 @@ class Services:
             tmdb, lambda: discovery.has_tmdb_key, path=paths.root / GENRES_FILE
         )
         self.plex.subscribe_genres(self._genre_book.use_plex)  # Plex's own tags, as it is checked
+        # The Library page's Length and Rating filters: Plex's film lengths, TMDB's runtimes and ratings by id.
+        self._fact_book = FactBook(
+            tmdb, lambda: discovery.has_tmdb_key, path=paths.root / FACTS_FILE
+        )
+        self.plex.subscribe_lengths(self._fact_book.use_plex)
         # What Plex says was watched of each title, for the "For you" rows (in memory only).
         self._watch_book = WatchBook()
         self.plex.subscribe_watched(self._watch_book.use_plex)
-        phone_library_page = PhoneLibraryPage(self.plex_library, self.profiles, self._genre_book)
+        phone_library_page = PhoneLibraryPage(
+            self.plex_library,
+            self.profiles,
+            self._genre_book,
+            facts=self._fact_book,
+            watched=self._watch_book,
+            marks=self.folder_playing,
+        )
         # "Ask first" (approvals.py): what a person who may only ask would do waits on the PC
         # until a manager approves it, from a device or the window.
         self.approvals = Approvals(db.requests, self.profiles, self.notices.post)
@@ -855,6 +907,8 @@ class Services:
             stuck=self.stuck_watch,
             swap_hours=lambda: settings.current.stuck_swap_hours,
             audio=self.audio_flags,
+            dismissed=self.journey_dismissed,
+            posters=self.film_posters.of,
         )
         journey = PhoneJourney(
             titles, downloads_page.overview, self.profiles, tmdb_ids=downloads_page.tmdb_ids
@@ -1025,6 +1079,7 @@ class Services:
         # at once (127.0.0.1, this-pc.json), no restart needed.
         self.desktop_app.on_marked = self.phone.desktop_app_marked
         self.phone.desktop_update = self.desktop_app.hello
+        self.phone.desktop_version = self.desktop_app.release_version
         self.phone.way_back = self.way_back.hello
         self.phone.flaresolverr = phone_flare.body
         phone_settings = PhoneSettings(settings, self.profiles, self.phone.change_phone)
@@ -1197,6 +1252,7 @@ class Services:
                 try:
                     await self._phone_library.aclose()  # the one list's genre lookups
                     await self._genre_book.aclose()  # the Library page's genre lookups
+                    await self._fact_book.aclose()  # and its lengths' and ratings'
                     await self.phone_plex.aclose()  # a code waited for, a check it started
                     await self.phone_shows_tools.aclose()  # a check now, an import
                 finally:

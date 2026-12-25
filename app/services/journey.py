@@ -17,7 +17,9 @@ A downloaded title the library hasn't got is "adding" for ADDING_FOR, then "read
 
 A title also carries the facts the Downloads page shows on its steps (`quality`, the sizes, the
 speed, the times, where it was sorted to): only what the torrent program, MediaForge or the grab's
-history really say, never a release's name, a link or a path.
+history really say, never a link, a hash or a path. A title made by a grab also says `release`, the
+release's own name as it was grabbed (owner, 2026-12-24: to see a wrong download while it downloads;
+this replaces 4.1's "never a release's name"; the name only, and it is never logged here).
 
 What isn't grabbed yet is a title too: a one-click download waiting in AirGrabber's own queue (its
 turn not come) is at `found`, one being searched at `looking`; what the automatic downloads gave up on
@@ -60,6 +62,7 @@ from app.models.settings import SUBTITLE_LANGUAGES
 from app.services.audio_flags import AudioFlags
 from app.services.auto_download import RUN_INTERVAL_S
 from app.services.download_status import episode_title
+from app.services.journey_dismissed import JourneyDismissed
 from app.services.notices import Notice
 from app.services.release_quality import quality_words
 from app.services.replace_download import unfinished
@@ -104,8 +107,9 @@ class Download:
     state: str  # DownloadState's value
     progress: float | None
     found_at: datetime  # when it was grabbed
-    quality: str | None = None  # the release's quality words, never its name
+    quality: str | None = None  # the release's quality words
     size_bytes: int | None = None
+    release: str | None = None  # the release's name as it was grabbed
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +150,8 @@ class Title:
     swap_at: datetime | None = None
     swap_never: str | None = None
     swaps_done: int = 0  # releases of this title given up on this run
-    quality: str | None = None  # the release's quality words ("1080p WEB"), never its name
+    quality: str | None = None  # the release's quality words ("1080p WEB")
+    release: str | None = None  # the release's name as it was grabbed (a grab's title only)
     size_bytes: int | None = None
     downloaded_bytes: int | None = None  # so far, while the program still has it unfinished
     speed_bps: int | None = None  # only while it downloads
@@ -226,8 +231,12 @@ class Journey:
         stuck: StuckWatch | None = None,  # the swappers' own
         swap_hours: Callable[[], int] = lambda: 0,
         audio: AudioFlags | None = None,
+        dismissed: JourneyDismissed | None = None,  # refused cards sent away
+        posters: Callable[[int], str | None] | None = None,  # a film's poster by TMDB id, at once
     ) -> None:
+        self._posters = posters
         self._audio = audio
+        self._dismissed = dismissed
         self._stuck = stuck
         self._swap_hours = swap_hours
         self._schedule = schedule
@@ -270,7 +279,7 @@ class Journey:
         queued = {title.key for title in self._asked(now, films)}
         for notice in await self._refused():  # the latest refusal of a title counts
             refusal = self._refusal(notice, now, films, queued)
-            if refusal is not None and notice.at >= since:
+            if refusal is not None and notice.at >= since and not self._sent_away(refusal.key, notice):
                 add(refusal)
         searching = {_key_of(swap.entry) for swap in self._unreplaced()}
         for title in self._asked(now, films):
@@ -283,8 +292,16 @@ class Journey:
         await self._swapped(since, films, add)
         for task in overview.tasks:
             add(_task(task, now))
-        titles = [await self._with_show(title) for title in found.values()]
+        titles = [self._with_poster(await self._with_show(title)) for title in found.values()]
         return sorted(titles, key=lambda title: (title.at, title.key), reverse=True)
+
+    def _with_poster(self, title: Title) -> Title:
+        """A film the watchlist has no poster for gets what this PC knows of it
+        (`FilmPosters.of`: never waits; a lookup under way answers the next time)."""
+        if title.poster_url is not None or title.movie_id is None or self._posters is None:
+            return title
+        url = self._posters(title.movie_id)
+        return replace(title, poster_url=url) if url else title
 
     async def _with_show(self, title: Title) -> Title:
         if title.show is not None or title.show_id is None:
@@ -363,6 +380,7 @@ class Journey:
             row=f"grab:{record.id}" if record.id is not None else None,
             progress=entry.progress,
             quality=quality_words(record.release_title),
+            release=record.release_title or None,
             found_at=record.downloaded_at,
             size_bytes=record.size_bytes,
         )
@@ -452,6 +470,29 @@ class Journey:
         for swap in self._unreplaced():
             if swap.removed and _key_of(swap.entry) == key:
                 return self._stuck.stop_looking(swap.entry)
+        return await self._send_away(key)
+
+    def _sent_away(self, key: str, notice: Notice) -> bool:
+        return self._dismissed is not None and self._dismissed.covers(key, notice.at)
+
+    async def _send_away(self, key: str) -> bool:
+        """The card of a release that held a program and was removed, with nothing after it: it
+        has no row, so what is written down is that its notice was seen (`JourneyDismissed`). The
+        follow, the automatic downloads and the refused hash are left alone."""
+        if self._dismissed is None:
+            return False
+        now = self._now()
+        queued = {title.key for title in self._asked(now, {})}
+        for notice in await self._refused():
+            refusal = self._refusal(notice, now, {}, queued)
+            if (
+                refusal is not None
+                and refusal.stop_looking == key
+                and notice.at >= now - timedelta(days=7)
+                and not self._sent_away(key, notice)
+            ):
+                self._dismissed.drop(key)
+                return True
         return False
 
     async def _swapped(
@@ -552,6 +593,7 @@ class Journey:
             episode=episode,
             poster_url=film.movie.poster_url() if film is not None else None,
             stuck=stuck,
+            stop_looking=key if not again and self._dismissed is not None else None,
         )
 
     def _gave_up(self, item: GivenUp) -> Title:
@@ -674,6 +716,7 @@ def _several(entries: Sequence[DownloadEntry]) -> dict[str, tuple[Download, ...]
             found_at=record.downloaded_at,
             quality=quality_words(record.release_title),
             size_bytes=task.size if task.size is not None else record.size_bytes,
+            release=record.release_title or None,
         ))
     return {key: tuple(found) for key, found in live.items() if len(found) > 1}
 

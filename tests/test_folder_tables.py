@@ -122,6 +122,24 @@ class ReplaceTests(FolderTablesTestCase):
         )
         self.assertEqual(await self.gone_rows(), [])
 
+    async def test_a_films_poster_path(self) -> None:
+        await self.db.folders.replace(
+            scan(titles=(
+                PlexTitle.model_validate(
+                    {"kind": "movie", "key": "folder:movie:8202", "title": "Aeon Flux",
+                     "thumb": "/aeon.jpg"}
+                ),
+                PlexTitle.model_validate(
+                    {"kind": "show", "key": "folder:show:8202", "title": "A show", "thumb": "/show.jpg"}
+                ),
+                title("movie", "folder:movie:5", "No picture"),
+            )),
+            NOW,
+        )
+        self.assertEqual(await self.db.folders.film_poster_path(8202), "/aeon.jpg")
+        self.assertIsNone(await self.db.folders.film_poster_path(5))
+        self.assertIsNone(await self.db.folders.film_poster_path(404))
+
     async def test_titles_by_key(self) -> None:
         await self.db.folders.replace(
             scan(

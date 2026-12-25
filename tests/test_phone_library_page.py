@@ -15,11 +15,13 @@ from app.models import LibraryViewChoice, PairedPhone
 from app.models.domain import TitleInfo
 from app.models.plex import PlexContinue, PlexTitle, PlexVideo
 from app.services.phone.genre_book import GenreBook
+from app.services.phone.library_facts import FactBook
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.server import Reply, Request
 from app.services.plex import PlexError
 from app.services.tmdb import TMDBError, TMDBNotFound
 from app.services.plex_library import LibraryContents, LibraryShow
+from app.services.watch_book import PlaceCount, WatchBook
 
 NOW = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
 
@@ -540,3 +542,196 @@ class GenreTests(unittest.IsolatedAsyncioTestCase):
         text = "\n".join(logs.output)
         for word in ("Heat", "Dune", "Crime", "SECRET", "949"):
             self.assertNotIn(word, text)
+
+
+class FactsTMDB:
+    """movie_info / tv_info with runtimes and votes: id -> (runtime, vote_average, vote_count)."""
+
+    def __init__(self) -> None:
+        self.table: dict[tuple[str, int], tuple[int | None, float, int]] = {
+            ("movie", 438631): (155, 6.54, 900),  # Dune: shows as 6.5
+            ("movie", 949): (170, 8.25, 5000),  # Heat: a long film, 8.3 (a folder film: no Plex length)
+            ("tv", 95396): (None, 8.43, 3000),  # Severance: 8.4
+        }
+        self.gate: asyncio.Event | None = None
+        self.asked: list[tuple[str, int]] = []
+
+    async def _info(self, kind: str, id: int) -> TitleInfo:
+        self.asked.append((kind, id))
+        if self.gate is not None:
+            await self.gate.wait()
+        runtime, average, votes = self.table.get((kind, id), (None, 0.0, 0))
+        return TitleInfo(id=id, runtime=runtime, vote_average=average, vote_count=votes)
+
+    async def movie_info(self, id: int, *, language: str | None = None) -> TitleInfo:
+        return await self._info("movie", id)
+
+    async def tv_info(self, id: int, *, language: str | None = None) -> TitleInfo:
+        return await self._info("tv", id)
+
+
+class FolderMarks:
+    """The folder library's marks of the device's person: ("movie" / "show", TMDB id) -> PlaceCount."""
+
+    def __init__(self) -> None:
+        self.counts: dict[tuple[str, int], PlaceCount] = {}
+        self.asked_for: list[int] = []
+
+    async def watch_counts(self, *, profile_id: int) -> dict[tuple[str, int], PlaceCount]:
+        self.asked_for.append(profile_id)
+        return dict(self.counts)
+
+
+class FilterTests(unittest.IsolatedAsyncioTestCase):
+    """The combinable filters (library_filters.py) through the route, over Dune (Plex, 720p, 2021), Heat (a folder
+    film, 4K, 1995), Severance (Plex, 2022, followed, 2 gaps) and Andor (Plex, 2022, ended, no TMDB id)."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmdb = FactsTMDB()
+        self.facts = FactBook(self.tmdb, lambda: True, wait_s=0.2)  # type: ignore[arg-type]
+        self.addAsyncCleanup(self.facts.aclose)
+        self.watched = WatchBook()
+        self.marks = FolderMarks()
+        self.library = FakeLibrary()
+        self.build()
+
+    def build(self) -> None:
+        profiles: Any = type("P", (), {"get": staticmethod(lambda id: object())})()
+        self.routes = PhoneLibraryPage(
+            self.library, profiles, facts=self.facts, watched=self.watched, marks=self.marks  # type: ignore[arg-type]
+        ).routes()
+
+    async def page(self, **query: str) -> Reply:
+        request = Request("GET", "/v1/library-page", query, {}, phone(7))
+        reply = await self.routes[("GET", "/v1/library-page")](request)
+        json.dumps(reply.body)
+        return reply
+
+    async def names(self, **query: str) -> list[str]:
+        reply = await self.page(**query)
+        self.assertEqual(reply.status, 200, reply.body)
+        return [item["title"] for item in reply.body["items"]]
+
+    async def test_quality_and_years_are_groups_that_combine(self) -> None:
+        self.assertEqual(await self.names(kind="movie", quality="4k"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", quality="below_1080p"), ["Dune"])
+        self.assertEqual(await self.names(kind="movie", quality="4k,720p", sort="name"), ["Dune", "Heat"])
+        self.assertEqual(await self.names(kind="movie", quality="4k,720p", years="1990s"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", years="2020s"), ["Dune"])
+        self.assertEqual(await self.names(kind="movie", quality="1080p"), [])
+
+    async def test_the_old_filter_q_and_genre_work_together_with_them(self) -> None:
+        self.assertEqual(await self.names(kind="movie", filter="4k", years="2020s"), [])
+        self.assertEqual(await self.names(kind="movie", filter="4k", years="1990s"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", q="du", years="2020s"), ["Dune"])
+        self.assertEqual(await self.names(kind="movie", q="du", years="1990s"), [])
+
+    async def test_the_answer_counts_what_passes_and_count_only_leaves_the_items_out(self) -> None:
+        body = (await self.page(kind="movie", years="2020s", count_only="1")).body
+        self.assertEqual((body["count"], body["items"]), (1, []))
+        body = (await self.page(kind="movie", years="2020s")).body
+        self.assertEqual((body["count"], len(body["items"])), (1, 1))
+        body = (await self.page(kind="movie", q="du", genre="")).body  # q counts too
+        self.assertEqual(body["count"], 1)
+        self.assertEqual((await self.page(kind="movie")).body["count"], 2)
+        self.assertEqual((await self.page(kind="movie", count_only="0")).body["count"], 2)
+
+    async def test_an_unknown_name_is_refused_and_one_for_the_other_kind_is_ignored(self) -> None:
+        for query in ({"quality": "8k"}, {"watched": "maybe"}, {"years": "1980s"}, {"rating": "9"}):
+            with self.subTest(query=query):
+                self.assertEqual((await self.page(kind="movie", **query)).status, 400)
+        self.assertEqual((await self.page(kind="show", status="banana")).status, 400)
+        self.assertEqual(await self.names(kind="show", quality="banana", length="short", sort="name"),
+                         ["Andor", "Severance"])
+        self.assertEqual(await self.names(kind="movie", status="banana", sort="name"), ["Dune", "Heat"])
+        self.assertEqual(await self.names(kind="movie", quality=""), ["Dune", "Heat"])  # empty: not given
+
+    async def test_a_shows_status_is_one_of_and_works_with_years_and_watched(self) -> None:
+        self.assertEqual(await self.names(kind="show", status="not_followed"), ["Andor"])
+        self.assertEqual(await self.names(kind="show", status="gaps,ended", sort="name"), ["Andor", "Severance"])
+        self.assertEqual(await self.names(kind="show", status="gaps", years="2010s"), [])
+        self.assertEqual(await self.names(kind="show", years="2020s", sort="name"), ["Andor", "Severance"])
+
+    async def test_length_waits_for_what_it_needs_and_a_film_keeps_plexs_own(self) -> None:
+        self.facts.use_plex({"20": 120})  # Plex: Dune is 120 minutes (TMDB's 155 isn't used)
+        self.assertEqual(await self.names(kind="movie", length="medium"), ["Dune"])
+        self.assertEqual(await self.names(kind="movie", length="long"), ["Heat"])  # TMDB's 170
+        self.assertEqual(await self.names(kind="movie", length="short"), [])
+        self.assertEqual(await self.names(kind="movie", length="medium,long", sort="name"), ["Dune", "Heat"])
+
+    async def test_rating_is_the_title_pages_number_at_least_and_unrated_never_passes(self) -> None:
+        self.assertEqual(await self.names(kind="movie", rating="7"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", rating="8"), ["Heat"])
+        self.assertEqual(await self.names(kind="show", rating="8"), ["Severance"])  # Andor: no TMDB id
+        self.assertEqual(await self.names(kind="show", rating="8", status="ended"), [])
+
+    async def test_without_a_filter_for_them_the_answer_never_waits_and_says_what_is_missing(self) -> None:
+        self.tmdb.gate = asyncio.Event()
+        body = (await self.page(kind="movie")).body
+        self.assertEqual((len(body["items"]), body["facts_complete"]), (2, False))
+        self.tmdb.gate.set()
+        await asyncio.sleep(0.05)
+        self.assertTrue((await self.page(kind="movie")).body["facts_complete"])
+
+    async def test_with_length_or_rating_it_waits_a_while_then_gives_what_it_has(self) -> None:
+        self.tmdb.gate = asyncio.Event()  # TMDB never answers
+        body = (await self.page(kind="movie", rating="7")).body
+        self.assertEqual((body["items"], body["count"], body["facts_complete"]), ([], 0, False))
+        self.tmdb.gate.set()
+
+    async def test_without_a_book_the_length_and_rating_filters_keep_nothing_and_it_is_complete(self) -> None:
+        profiles: Any = type("P", (), {"get": staticmethod(lambda id: object())})()
+        routes = PhoneLibraryPage(self.library, profiles).routes()  # type: ignore[arg-type]
+        request = Request("GET", "/v1/library-page", {"kind": "movie", "rating": "7"}, {}, phone(7))
+        body = (await routes[("GET", "/v1/library-page")](request)).body
+        self.assertEqual((body["items"], body["facts_complete"]), ([], True))
+
+    async def test_watched_is_plexs_for_plex_titles_and_the_persons_own_for_folder_titles(self) -> None:
+        self.watched.use_plex({"20": (1, 1, None), "10": (0, 19, None)})  # Dune seen; Severance not; Andor unknown
+        self.marks.counts = {("movie", 949): PlexCountFor(0, 1)}  # Heat: left halfway
+        self.assertEqual(await self.names(kind="movie", watched="yes"), ["Dune"])
+        self.assertEqual(await self.names(kind="movie", watched="started"), ["Heat"])
+        self.assertEqual(await self.names(kind="movie", watched="no"), [])
+        self.assertEqual(await self.names(kind="movie", watched="yes,started", sort="name"), ["Dune", "Heat"])
+        self.assertEqual(await self.names(kind="show", watched="no"), ["Severance"])  # Andor: not known
+        self.assertEqual(await self.names(kind="show", watched="yes,started,no", sort="name"), ["Severance"])
+        self.assertEqual(self.marks.asked_for, [7] * 6)  # the device's own person's
+
+    async def test_marks_not_known_yet_are_in_none_of_the_choices_and_say_so(self) -> None:
+        body = (await self.page(kind="movie", watched="no")).body  # Plex hasn't said anything yet
+        self.assertEqual(([item["title"] for item in body["items"]], body["watched_known"]), (["Heat"], False))
+        self.watched.use_plex({"20": (0, 1, None)})
+        body = (await self.page(kind="movie", watched="no", sort="name")).body
+        self.assertEqual(([item["title"] for item in body["items"]], body["watched_known"]), (["Dune", "Heat"], True))
+
+    async def test_the_marks_of_folder_titles_alone_are_always_known(self) -> None:
+        class OnlyFolders(FakeLibrary):
+            async def contents(self, *, profile_id: int, shelf: str | None = None,
+                               one_list: bool | None = None) -> LibraryContents:
+                return LibraryContents(films=(HEAT,), checked_at=NOW)
+
+        self.library = OnlyFolders()
+        self.build()
+        self.assertTrue((await self.page(kind="movie")).body["watched_known"])
+
+    async def test_a_title_in_both_places_is_watched_when_either_says_so(self) -> None:
+        self.library.merged = True
+        self.watched.use_plex({"20": (0, 1, None)})  # Plex: Dune not seen
+        self.marks.counts = {("movie", 438631): PlexCountFor(1, 0)}  # the person saw its folder copy
+        request = Request("GET", "/v1/library-page",
+                          {"shelf": "all", "kind": "movie", "watched": "yes"}, {}, phone(7))
+        body = (await self.routes[("GET", "/v1/library-page")](request)).body
+        self.assertEqual([item["title"] for item in body["items"]], ["Dune"])
+
+    async def test_the_log_gives_counts_only(self) -> None:
+        self.watched.use_plex({"20": (1, 1, None)})
+        with self.assertLogs("app", "INFO") as logs:
+            await self.page(kind="movie", quality="4k", rating="7", watched="yes", years="1990s")
+        text = "\n".join(logs.output)
+        for word in ("Heat", "Dune", "4k", "4K", "1990", "949", "438631", "rating"):
+            self.assertNotIn(word, text)
+        self.assertIn("4 filter group(s)", text)
+
+
+def PlexCountFor(viewed: int, partial: int) -> PlaceCount:
+    return PlaceCount(viewed, partial, None)

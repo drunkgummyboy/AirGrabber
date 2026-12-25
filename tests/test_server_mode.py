@@ -111,27 +111,37 @@ class NoticesTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reply.status, 400, query)
 
 
+# What a notice carries about its title when nothing is known (app/services/notice_ids.py).
+NO_IDS_TV = {"media": "tv", "tmdb_id": None, "show_id": None, "season": None, "episode": None, "poster": None}
+NO_IDS_FILM = {**NO_IDS_TV, "media": "movie"}
+
+
 class AutoValuesTests(unittest.TestCase):
     def test_every_event(self) -> None:
         self.assertEqual(
             auto_values(AutoDownloaded(label="X S01E01", quality="720p")),
-            ("auto_downloaded", {"label": "X S01E01", "quality": "720p"}),
+            ("auto_downloaded", {"label": "X S01E01", "quality": "720p", **NO_IDS_TV}),
         )
-        self.assertEqual(auto_values(AutoGaveUp(label="X S01E02")), ("auto_gave_up", {"label": "X S01E02"}))
+        self.assertEqual(
+            auto_values(AutoGaveUp(label="X S01E02")),
+            ("auto_gave_up", {"label": "X S01E02", **NO_IDS_TV}),
+        )
         # With the release chooser's key (the apps' "Choose yourself…"), as the automatic downloads emit it.
         self.assertEqual(
             auto_values(AutoGaveUp(label="X S01E02", key="episode:1708")),
-            ("auto_gave_up", {"label": "X S01E02", "given_key": "episode:1708"}),
+            ("auto_gave_up", {"label": "X S01E02", "given_key": "episode:1708", **NO_IDS_TV}),
         )
         self.assertEqual(
             auto_values(AutoMovieGaveUp(title="Dune", key="movie:438631")),
-            ("auto_movie_gave_up", {"title": "Dune", "given_key": "movie:438631"}),
+            ("auto_movie_gave_up", {"title": "Dune", "given_key": "movie:438631", **NO_IDS_FILM}),
         )
         self.assertEqual(
             auto_values(AutoMovieDownloaded(title="Dune")),
-            ("auto_movie_downloaded", {"title": "Dune", "quality": None}),
+            ("auto_movie_downloaded", {"title": "Dune", "quality": None, **NO_IDS_FILM}),
         )
-        self.assertEqual(auto_values(AutoMovieGaveUp(title="Dune")), ("auto_movie_gave_up", {"title": "Dune"}))
+        self.assertEqual(
+            auto_values(AutoMovieGaveUp(title="Dune")), ("auto_movie_gave_up", {"title": "Dune", **NO_IDS_FILM})
+        )
         self.assertEqual(auto_values(AutoError(message="No torrent program")), ("auto_error", {"message": "No torrent program"}))
 
     def test_post_auto(self) -> None:
@@ -429,7 +439,12 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         services.db_safety = safety
         self.assertEqual(
             await self._notices_of_a_start(services),
-            [("database_repaired", {"nothing_lost": 1, "resync": 1, "from_backup": 0, "fresh": 0, "forge": 0})],
+            [
+                (
+                    "database_repaired",
+                    {"nothing_lost": 1, "resync": 1, "from_backup": 0, "fresh": 0, "forge": 0, "access_forgotten": 0},
+                )
+            ],
         )
 
     async def test_what_the_prowlarr_setup_did_is_told(self) -> None:

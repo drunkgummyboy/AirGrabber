@@ -552,6 +552,56 @@ class PathPairPlayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("one didn't answer in time", "\n".join(logs.output))
 
 
+class OldCopyPlacesTests(PathPairPlayTests):
+    """What the old-copy lookup (app/services/old_copies.py) asks of ▶ Play's places: a Plex file as
+    this PC reaches it (`reach`) and this PC's library folders (`library_roots`)."""
+
+    async def test_a_plex_file_reached_through_the_path_pairs(self) -> None:
+        found = await self.make().reach("movie", OWNER_FILM)
+        assert isinstance(found, playback.Located), found
+        self.assertEqual(found.path, self.film_here)
+
+    async def test_a_file_that_is_not_there_says_why_and_a_sleeping_share_says_so(self) -> None:
+        missing = await self.make().reach("movie", "/volume1/Multimedia/Movies/Gone/Gone.mkv")
+        assert isinstance(missing, PlayOutcome)
+        self.assertEqual(missing.problem, PlayProblem.NOT_FOUND)
+
+        def asleep(path: str) -> bool:
+            time.sleep(0.3)
+            return False
+
+        slow = await self.make(exists=asleep, timeout_s=0.05).reach("movie", OWNER_FILM)
+        assert isinstance(slow, PlayOutcome)
+        self.assertEqual(slow.problem, PlayProblem.TIMED_OUT)
+
+    async def test_the_roots_are_the_settings_folders_the_forge_folder_and_plexs_through_the_pairs(
+        self,
+    ) -> None:
+        self.forge = LibraryFolders(movies=os.path.join(self.root, "Elsewhere", "Films"))
+        roots = await self.make().library_roots("movie")
+        self.assertIn(self.films, roots)  # Settings → Folders'
+        self.assertIn(os.path.join(self.root, "Elsewhere", "Films"), roots)  # MediaForge's
+        self.assertIn(os.path.join(self.root, "Multimedia", "Movies"), roots)  # Plex's, mapped
+        self.assertEqual(len(roots), len(set(roots)))
+
+    async def test_without_a_folder_known_there_are_no_pairs_and_only_what_is_set(self) -> None:
+        self.own = {"movie": [], "show": []}
+        self.assertEqual(await self.make().library_roots("movie"), [])
+
+    async def test_plexs_titles_are_those_of_its_last_check(self) -> None:
+        class Titled(LocationsPlex):
+            async def titles(self) -> list[PlexTitle]:
+                return [self.FILM]
+
+            FILM = PlexTitle(kind="movie", key="3001", title="Dune")
+
+        service = PlaybackService(cast(Any, Titled(OWNER_LOCATIONS)), self.make()._folders)
+        self.assertEqual([t.key for t in await service.plex_titles()], ["3001"])
+        plex = Titled(OWNER_LOCATIONS)
+        plex.connected = False
+        self.assertEqual(await PlaybackService(cast(Any, plex), self.make()._folders).plex_titles(), [])
+
+
 class EpisodeTests(unittest.TestCase):
     def video(self, season: int, episode: int, *, watched: bool = False) -> PlexVideo:
         return PlexVideo(key=f"{season}{episode}", file="/f", season=season, episode=episode, watched=watched)

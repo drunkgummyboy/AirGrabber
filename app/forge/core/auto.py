@@ -15,10 +15,22 @@ queue band's "Use this one instead" (`AutoRenamer.replace`, `replace_runs`) move
 aside first, to the Duplicates folder by app/forge/core/duplicates.py's rule with the folder its
 rule sends it to as the root (a share or drive root: the place the owner chose), with its
 subtitles, in the same journaled run; so Undo puts both back. Nothing is deleted.
+"Keep the one I have" (`AutoRenamer.keep_mine`, `keep_plan`; owner 2026-12-24) moves the download
+itself to the same Duplicates folder instead, under the sub-folders it would have gone into and
+under its own file name (a taken name gets a "(1)"), as a journaled run of its own: the library's
+copy stays. A download with no way to go comes back as `stays` (the caller leaves it alone, as
+before); a move that fails leaves it held as already there.
 One case needs no click (owner 2026-12-21, `RenamerParts.swap`, AirGrabber's app/services/english_swap.py):
 the library copy starts in another language and the person chose another release for it. After an
 automatic run (its lock free) `_swap_taken` asks, per download it held as already there, whether it
 may take the copy's place; a yes goes through the same `replace`.
+An upgrade takes its old copy's place also in another folder (owner 2026-12-25, `upgrade.py`,
+`RenamerParts.elsewhere`, `use_elsewhere`): before a run plans, `_look_elsewhere` asks AirGrabber where
+else the film or episode is (never blocking a sort: a lookup that fails or is slow knows nothing); a
+download with such an old copy is held as already there (`QueueItem.old_copies`), and `_upgrade_taken`
+replaces by itself, after the run, only one the person picked themselves whose picture is better than
+its single old copy's; every other asks. The old copy moves aside once the new file is in place
+(`PlannedAside.after_rename`), with what belongs to it, and its emptied folders are tidied.
 Everything runs on the one asyncio loop; only the disk work of a look happens in worker threads.
 
 A look goes by the rules (`RenamerParts.rules`; without it today's setup, `rules_from_settings`):
@@ -75,6 +87,7 @@ import asyncio
 import builtins
 import contextlib
 import dataclasses
+import functools
 import logging
 import math
 import os
@@ -97,7 +110,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple, Protocol
 
 from app import power
-from app.forge.core import fsops
+from app.forge.core import fsops, upgrade
 from app.forge.core.activity import ActivityFeed, say_to
 from app.forge.core.duplicates import free_aside, place_problem, quarantine_target
 from app.forge.core.executor import ProgressEvent, RunResult
@@ -123,6 +136,7 @@ from app.forge.core.rules import (
     watched_folders,
 )
 from app.forge.core.run_progress import AUTO, RunProgress, item_name
+from app.forge.core.upgrade import ElsewhereLike, OldCopies, OldCopy, PictureLike
 from app.forge.core.watch import (
     LOOK_INTERVAL_S,
     SECOND_LOOK_S,
@@ -134,7 +148,7 @@ from app.forge.core.watch import (
 )
 from app.forge.models.history import RunSource, RunSummary
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia
-from app.forge.models.plan import Plan, PlanInput, PlannedAside, PlannedLeftovers
+from app.forge.models.plan import Plan, PlanInput, PlannedAside, PlannedFile, PlannedLeftovers
 from app.forge.models.preset import DEFAULT_PRESETS, Preset, PresetOptions, with_options
 from app.forge.models.rules import Rule
 from app.forge.models.settings import ForgeSettings
@@ -208,6 +222,19 @@ class LibraryRun(NamedTuple):
     # Per item held as already there (a taken name held it): the library files that hold its name
     # (`library_copies`), for the swap (`SwapLike`).
     copies: Mapping[int, tuple[Path, ...]] = {}
+    # Per item held as already there: every old copy (where it is, its library folder): the one
+    # under the name it would get, and those the lookup found elsewhere (`upgrade.py`).
+    old: Mapping[int, tuple[OldCopy, ...]] = {}
+
+
+class Aside(NamedTuple):
+    """One old copy that moves aside for a download (`_asides`)."""
+
+    source: Path
+    target: Path
+    after: bool = False  # once the download is in place: a copy that is not under its name
+    with_files: tuple[Path, ...] = ()  # what goes along with it (`upgrade.companions`)
+    tidy: tuple[Path, ...] = ()  # its emptied folders to remove, deepest first
 
 
 class NamingChoice(NamedTuple):
@@ -323,6 +350,7 @@ def _runs(
     place: Path | None = None,
     keep: Callable[[Path], bool] | None = None,
     watched: Sequence[Path] = (),
+    elsewhere: Mapping[int, Sequence[OldCopy]] | None = None,
 ) -> list[LibraryRun]:
     """One run per rule, kind and folder the names start in (`routes`, per item id), and
     inside that one per naming: the route's preset with the rule's extras, or the owner's
@@ -333,8 +361,11 @@ def _runs(
     downloads wanting one name (whatever its extension) the first goes, the others wait.
     `roots`: every folder files go to (the destinations and the Stays rules' watched folders):
     never a place for the copies moved aside. `watched`: the folders the rules watch (a file
-    in one that no rule takes says so, `route_problem`)."""
+    in one that no rule takes says so, `route_problem`). `elsewhere`: per item, the old copies of
+    its film or episode found in other folders (`upgrade.py`): a download with one is held as
+    already there (`hold_taken`), and `replace` moves them aside too."""
     chosen = naming or {}
+    elsewhere = elsewhere or {}
     held: dict[int, str] = {}
     how: dict[int, NamingChoice] = {}
     for item in items:
@@ -382,7 +413,8 @@ def _runs(
 
     there: set[int] = set()  # held as already there
     copies: dict[int, tuple[Path, ...]] = {}  # of those, the library files that hold the name
-    asides: dict[int, list[tuple[Path, Path]]] = {}
+    asides: dict[int, list[Aside]] = {}
+    old_found: dict[int, tuple[OldCopy, ...]] = {}  # of those held, all the old copies
     unreplaced: list[int] = []
     aside_names: set[str] = set()  # names given to copies moved aside in this plan
     if replace:
@@ -401,11 +433,11 @@ def _runs(
                 continue
             mine = {i.id: wanted[i.id] for i in group if i.id in wanted}
             found, none_there = _asides(
-                mine, held, there, group_root, roots, place, exists, aside_names
+                mine, held, there, group_root, roots, place, exists, aside_names, elsewhere
             )
             asides.update(found)
             unreplaced += none_there
-    moving_aside = {_key(old) for moves in asides.values() for old, _ in moves}
+    moving_aside = {_key(move.source) for moves in asides.values() for move in moves}
 
     def in_use(path: Path) -> bool:
         return _key(path) not in moving_aside and exists(path)
@@ -439,23 +471,42 @@ def _runs(
                 ]
                 plan = build_plan(inputs, part_how.rule, options, in_use)
             if asides:  # only for a file that does get the name it replaces
+                going = [
+                    (f.item_id, move)
+                    for f in plan.files
+                    if not f.skip_reason and _same(f.target, wanted[f.item_id])
+                    for move in asides.get(f.item_id, ())
+                ]
+                tidy: list[Path] = []
+                for _, move in going:
+                    tidy += [folder for folder in move.tidy if folder not in tidy]
                 plan = plan.model_copy(
                     update={
                         "aside": tuple(
-                            PlannedAside(item_id=f.item_id, source=old, target=new)
-                            for f in plan.files
-                            if not f.skip_reason and _same(f.target, wanted[f.item_id])
-                            for old, new in asides.get(f.item_id, ())
-                        )
+                            PlannedAside(
+                                item_id=item_id,
+                                source=move.source,
+                                target=move.target,
+                                after_rename=move.after,
+                                with_files=move.with_files,
+                            )
+                            for item_id, move in going
+                        ),
+                        "prune_dirs": (*plan.prune_dirs, *tidy),
                     }
                 )
             if hold_taken:
                 for planned in plan.files:
                     target = wanted[planned.item_id]
-                    if not _same(planned.target, target) or _other_copy(target, exists):
+                    other = elsewhere.get(planned.item_id, ())
+                    if not _same(planned.target, target) or _other_copy(target, exists) or other:
                         held[planned.item_id] = t(ALREADY_THERE)
                         there.add(planned.item_id)
-                        copies[planned.item_id] = tuple(library_copies(target, exists))
+                        named = library_copies(target, exists)
+                        every = [OldCopy(path, root) for path in named if root is not None]
+                        every += [c for c in other if _key(c.path) not in {_key(p) for p in named}]
+                        copies[planned.item_id] = tuple(c.path for c in every) or tuple(named)
+                        old_found[planned.item_id] = tuple(every)
                 plan = plan.model_copy(
                     update={"files": tuple(f for f in plan.files if f.item_id not in held)}
                 )
@@ -477,6 +528,7 @@ def _runs(
                     tuple(n for n in unreplaced if n in planned_ids),
                     rule_id,
                     {i: found for i, found in copies.items() if i in mine_held},
+                    {i: found for i, found in old_found.items() if i in mine_held},
                 )
             )
     return runs
@@ -491,27 +543,56 @@ def _asides(
     place: Path | None,
     exists: Callable[[Path], bool],
     names: set[str],
-) -> tuple[dict[int, list[tuple[Path, Path]]], list[int]]:
+    elsewhere: Mapping[int, Sequence[OldCopy]] | None = None,
+) -> tuple[dict[int, list[Aside]], list[int]]:
     """Per download whose name starts in `root`, the copies there under its name and where
     each moves aside (`quarantine_target` with `root` as the root, a free name there), and the
     downloads with nothing there under their name (renamed as usual). A copy with nowhere to go
     (a share or drive root without a chosen place, or a place inside any of `roots`) holds the
-    download as it was (`there`)."""
+    download as it was (`there`). `elsewhere`: the old copies found in other folders: each goes
+    aside beside its own library folder, once the download is in place, with what belongs to it
+    (`upgrade.companions`) and its emptied folders tidied."""
     if place is not None and place_problem(place, roots) is not None:
         place = None  # never inside where files go
-    asides: dict[int, list[tuple[Path, Path]]] = {}
+    asides: dict[int, list[Aside]] = {}
     unreplaced: list[int] = []
     for item_id, target in wanted.items():
         if item_id in held:
             continue
-        moves: list[tuple[Path, Path]] = []
-        for old in library_copies(target, exists):
-            new = quarantine_target(old, [root], place)
+        named = library_copies(target, exists)
+        taken = {_key(path) for path in named}
+        others = [
+            c
+            for c in (elsewhere or {}).get(item_id, ())
+            if _key(c.path) not in taken and exists(c.path)
+        ]
+        moves: list[Aside] = []
+        for old, library, after in (
+            *((path, root, False) for path in named),
+            *((c.path, c.library, True) for c in others),
+        ):
+            new = quarantine_target(old, [library], place)
             if new is None or any(inside(new, r) for r in roots):
                 held[item_id] = t(ALREADY_THERE)
                 there.add(item_id)
                 break
-            moves.append((old, free_aside(new, exists, names)))
+            free = free_aside(new, exists, names)
+            if not after:
+                moves.append(Aside(old, free))
+                continue
+            try:
+                beside = fsops.list_names(old.parent)
+            except OSError:
+                beside = []
+            moves.append(
+                Aside(
+                    old,
+                    free,
+                    True,
+                    tuple(old.parent / name for name in upgrade.companions(old, beside)),
+                    tuple(upgrade.tidy_dirs(old, library)),
+                )
+            )
         else:
             if moves:
                 asides[item_id] = moves
@@ -562,10 +643,12 @@ def library_runs(
     preferred: int | None = None,
     rules: Sequence[Rule] | None = None,
     keep: Callable[[Path], bool] | None = None,
+    elsewhere: Mapping[int, Sequence[OldCopy]] | None = None,
 ) -> list[LibraryRun]:
     """One run per rule and kind for renaming on its own; a taken name holds the file instead.
     `rules`: the rules for watched folders (None: today's setup, `rules_from_settings`);
-    `keep(folder)`: a download folder never cleaned away."""
+    `keep(folder)`: a download folder never cleaned away; `elsewhere`: the old copies found in
+    other folders (a download with one is held as already there too)."""
     routes, roots, watched = _planned(items, settings, presets, rules)
     return _runs(
         items,
@@ -577,6 +660,7 @@ def library_runs(
         preferred=preferred,
         keep=keep,
         watched=watched,
+        elsewhere=elsewhere,
     )
 
 
@@ -617,11 +701,14 @@ def replace_runs(
     place: Path | None = None,
     rules: Sequence[Rule] | None = None,
     keep: Callable[[Path], bool] | None = None,
+    elsewhere: Mapping[int, Sequence[OldCopy]] | None = None,
 ) -> list[LibraryRun]:
     """The owner's "Use this one instead": as `owner_runs`, but each download takes the name it
     wants and what is there under it moves aside first (`Plan.aside`), to the Duplicates folder
     beside the folder its rule sends it to (a Stays rule's: its watched folder); `place`: where
-    the copies of a share or drive root go (the owner's choice)."""
+    the copies of a share or drive root go (the owner's choice). `elsewhere`: the old copies of
+    these downloads found in other folders (`QueueItem.old_copies`): they move aside too, beside
+    their own library folder, once the download is in place."""
     routes, roots, watched = _planned(items, settings, presets, rules)
     return _runs(
         items,
@@ -635,7 +722,73 @@ def replace_runs(
         place=place,
         keep=keep,
         watched=watched,
+        elsewhere=elsewhere,
     )
+
+
+class KeepResult(NamedTuple):
+    """What "Keep the one I have" did (`AutoRenamer.keep_mine`)."""
+
+    moved: int = 0  # downloads moved to the Duplicates folder
+    failed: int = 0  # downloads whose move failed: left where they were, still held as there
+    stays: tuple[int, ...] = ()  # no way to go (no rule, no Duplicates place): nothing was touched
+    cancelled: bool = False  # Stop, during a copy between shares
+    run_id: int | None = None  # the journaled run (History's Undo)
+
+
+KEEP_FAILED = N_("Couldn't move it to Duplicates: {reason}")
+
+
+def keep_plan(
+    items: Sequence[QueueItem],
+    settings: ForgeSettings,
+    presets: Sequence[Preset],
+    exists: Callable[[Path], bool] = fsops.exists,
+    naming: Mapping[int, NamingChoice] | None = None,
+    *,
+    place: Path | None = None,
+    rules: Sequence[Rule] | None = None,
+) -> tuple[Plan, list[int]]:
+    """The owner's "Keep the one I have", for downloads held as already in the library: each
+    moves, under its own name, to the Duplicates folder beside the library folder its rule sends
+    it to (a Stays rule's: beside its watched folder), in the sub-folders it would have been
+    named into (`Duplicates/Series/Show/Season 01/`), by the same rule as a replaced copy
+    (`quarantine_target`; `place`: where a share or drive root's go). A name that is taken there
+    gets a "(1)" (`free_aside`). Also the ids that can't go: no rule takes the file, its library
+    folder isn't chosen, or no place for it (never inside any folder files go to)."""
+    routes, roots, watched = _planned(items, settings, presets, rules)
+    if place is not None and place_problem(place, roots) is not None:
+        place = None
+    chosen = naming or {}
+    files: list[PlannedFile] = []
+    stays: list[int] = []
+    names: set[str] = set()
+    for item in items:
+        route = routes.get(item.id)
+        in_one = any(inside(item.path, folder) for folder in watched)
+        if (
+            route is None
+            or route.root is None
+            or route_problem(route, item.media.kind, watched=in_one) is not None
+        ):
+            stays.append(item.id)
+            continue
+        how = chosen.get(item.id)
+        if how is None and route.preset is not None:
+            how = NamingChoice(
+                route.preset, with_options(route.preset.format, route.options), route.options
+            )
+        if how is None:
+            stays.append(item.id)
+            continue
+        wanted = route.root.joinpath(*name_file(how.rule, item.media, item.path.suffix).parts)
+        away = quarantine_target(wanted, [route.root], place)
+        if away is None or any(inside(away, root) for root in roots):
+            stays.append(item.id)
+            continue
+        target = free_aside(away.with_name(item.path.name), exists, names)
+        files.append(PlannedFile(item_id=item.id, source=item.path, target=target))
+    return Plan(files=tuple(files)), stays
 
 
 # --- what the renamer needs ----------------------------------------------------------------------
@@ -661,6 +814,7 @@ class ExecutorLike(Protocol):
         cancel: asyncio.Event,
         kinds: Collection[MediaKind] = ...,
         media: Mapping[int, ResolvedMedia] | None = ...,
+        check_files: bool = ...,
     ) -> RunResult: ...
 
 
@@ -747,6 +901,8 @@ class RenamerParts:
     rules: RulesLike | None = None
     outputs: OutputsLike | None = None
     swap: SwapLike | None = None  # None: a taken name always waits for the owner
+    elsewhere: ElsewhereLike | None = None  # None: old copies in other folders are not looked for
+    picture: PictureLike | None = None  # None: a picture no name or lookup tells is not known
 
 
 # --- the renamer ---------------------------------------------------------------------------------
@@ -1032,6 +1188,10 @@ class AutoRenamer:
         # Held as already there in an automatic run, to ask `RenamerParts.swap` about once the run's
         # lock is free (item id → the library files that hold its name).
         self._taken: dict[int, tuple[Path, ...]] = {}
+        # What the lookup of old copies said of the downloads of the run (item id → whether the
+        # person picked that download themselves), asked about by `_upgrade_taken` after it.
+        self._by_hand: dict[int, bool] = {}
+        self._upgrading: set[int] = set()  # held by an automatic run with old copies elsewhere
         self._lost: dict[str, Path] = {}  # folders that couldn't be reached at the last look
         self._unreachable: list[Path] = []  # the last look's lost listed folders, destinations
         self._parsed: dict[str, ParsedMedia] = {}  # listed files' parsed names, by `_key`
@@ -1697,11 +1857,135 @@ class AutoRenamer:
         if not movers:
             return 0
         run = await self._run(movers, RunSource.AUTOMATIC, owner=False, generation=generation)
-        return run.renamed + await self._swap_taken()
+        return run.renamed + await self._swap_taken() + await self._upgrade_taken()
 
     def use_swap(self, swap: SwapLike | None) -> None:
         """Hand the renamer AirGrabber's swap once it exists (the renamer is built before it)."""
         self._parts = dataclasses.replace(self._parts, swap=swap)
+
+    def use_picture(self, picture: PictureLike | None) -> None:
+        """Hand the renamer the reader of a video file's own picture height (the video tools'
+        ffprobe), for an upgrade's quality when neither a name nor the lookup says it."""
+        self._parts = dataclasses.replace(self._parts, picture=picture)
+
+    async def _read_picture(self, video: Path) -> int | None:
+        """`video`'s own picture height, in the background under a time limit; None when it can't
+        be read (no reader, a slow or broken one: the upgrade then asks). Logs the kind only."""
+        reader = self._parts.picture
+        if reader is None:
+            return None
+        try:
+            return await asyncio.wait_for(reader.picture_height(video), upgrade.PICTURE_TIMEOUT_S)
+        except TimeoutError:
+            log.info("Reading a picture's size took too long")
+        except Exception as exc:  # noqa: BLE001 - an unreadable file means the upgrade asks
+            log.warning("Reading a picture's size failed (%s)", type(exc).__name__)
+        return None
+
+    async def _heights_read(
+        self, item: QueueItem, copies: Sequence[OldCopy]
+    ) -> tuple[int | None, int | None]:
+        """(the download's, the single old copy's) picture height as the file says it, read only
+        for a side whose quality, name and lookup say nothing."""
+        new = old = None
+        if upgrade.new_height_of(item.parsed.quality, item.path.name) is None:
+            new = await self._read_picture(item.path)
+        if len(copies) == 1 and upgrade.old_height_of(copies[0]) is None:
+            old = await self._read_picture(copies[0].path)
+        return new, old
+
+    def use_elsewhere(self, elsewhere: ElsewhereLike | None) -> None:
+        """Hand the renamer AirGrabber's lookup of old copies in other folders (an upgrade takes
+        its old copy's place: app/forge/core/upgrade.py) once it exists."""
+        self._parts = dataclasses.replace(self._parts, elsewhere=elsewhere)
+
+    async def _look_elsewhere(
+        self, items: Sequence[QueueItem], watched: Sequence[Path]
+    ) -> dict[int, tuple[OldCopy, ...]]:
+        """Per download, the old copies of its film or episode the lookup knows in the library,
+        beyond the name it would get (`upgrade.usable`: never the download itself, a watched
+        folder or a Duplicates folder), and whether the person picked it (`_by_hand`). A lookup
+        that fails or is too slow knows nothing, and the rest of this run is not asked: the sort
+        goes on as it did, a lookup never holds one up for long. Logs kinds and counts only."""
+        lookup = self._parts.elsewhere
+        found: dict[int, tuple[OldCopy, ...]] = {}
+        if lookup is None:
+            return found
+        for item in items:
+            media, parsed = item.media, item.parsed
+            if media.tmdb_id is None or item.id in self._undone:
+                continue
+            episodes: tuple[int, ...] = ()
+            if media.kind is MediaKind.EPISODE:
+                if parsed.episode is None:
+                    continue
+                episodes = tuple(range(parsed.episode, (parsed.episode_end or parsed.episode) + 1))
+            try:
+                answer = await asyncio.wait_for(
+                    lookup.copies(item.path, media.kind, media.tmdb_id, parsed.season, episodes),
+                    upgrade.LOOKUP_TIMEOUT_S,
+                )
+            except Exception as exc:  # noqa: BLE001 - nothing known: the sort goes on as before
+                log.warning("Looking for old copies failed (%s)", type(exc).__name__)
+                break
+            if answer is None or not answer.files:
+                continue
+            copies = await asyncio.to_thread(
+                upgrade.usable, answer.files, download=item.path, watched=watched, exists=fsops.exists
+            )
+            if copies:
+                found[item.id] = copies
+                self._by_hand[item.id] = answer.by_hand
+        return found
+
+    async def _upgrade_taken(self) -> int:
+        """The downloads the run held as already in the library with old copies in other folders:
+        one the person picked themselves whose picture is better than its single old copy's takes
+        that copy's place by itself (`replace`: the old copy moves to Duplicates once the new file
+        is in place, journaled, so Undo puts both back); every other waits for the owner, who is
+        asked as for a taken name. How many were renamed. Logs kinds and counts only."""
+        waiting, self._upgrading = self._upgrading, set()
+        queue = self._parts.queue
+        going: list[int] = []
+        asked: Counter[str] = Counter()
+        for item_id in waiting:
+            item = queue.get(item_id)
+            if item is None or not held_in_library(item) or not item.old_copies:
+                continue
+            ask = functools.partial(
+                upgrade.ask_reason,
+                new_name=f"{item.path.parent.name} {item.path.name}",
+                new_quality=item.parsed.quality,
+                new_episodes=(
+                    None
+                    if item.media.kind is MediaKind.MOVIE
+                    else (item.parsed.episode_end or item.parsed.episode or 1)
+                    - (item.parsed.episode or 1)
+                    + 1
+                ),
+                old=item.old_copies,
+                by_hand=self._by_hand.get(item_id, False),
+                busy=upgrade.file_in_use,
+            )
+            why = ask()
+            if why == "quality":  # nothing said it? then the files themselves may
+                new_height, old_height = await self._heights_read(item, item.old_copies)
+                if new_height is not None or old_height is not None:
+                    why = ask(new_height=new_height, old_height=old_height)
+            if why is None:
+                going.append(item_id)
+            else:
+                asked[why] += 1
+        if not going and not asked:
+            return 0
+        result = await self.replace(going, source=RunSource.AUTOMATIC) if going else RunResult()
+        log.info(
+            "Upgrade: %d replaced by itself, %d left to ask (%s)",
+            result.renamed,
+            sum(asked.values()),
+            ", ".join(f"{why} {n}" for why, n in sorted(asked.items())) or "-",
+        )
+        return result.renamed
 
     async def _swap_taken(self) -> int:
         """The downloads the run held as already in the library: those `RenamerParts.swap` says
@@ -1904,6 +2188,90 @@ class AutoRenamer:
             place=place,
         )
 
+    async def keep_mine(
+        self,
+        ids: Sequence[int],
+        *,
+        source: RunSource,
+        place: Path | None = None,
+        on_progress: Callable[[ProgressEvent], None] | None = None,
+        cancel: asyncio.Event | None = None,
+        naming: Mapping[int, NamingChoice] | None = None,
+        on_wait: Callable[[bool], None] | None = None,
+    ) -> KeepResult:
+        """The queue band's "Keep the one I have", for those of `ids` held as already in the
+        library (the others are left as they are): the download moves to the Duplicates folder
+        (`keep_plan`: beside the library folder, for a share or drive root `place`) as one
+        journaled run, so Undo puts it back, and leaves the queue. The library's copy is never
+        touched; nothing is deleted. Downloads with no way to go come back in `stays`, untouched
+        (the caller falls back to leaving them alone); a move that fails leaves its download where
+        it was, held as already there with why (`KEEP_FAILED`). Logs give counts only."""
+        parts = self._parts
+        queue = parts.queue
+        asked = [
+            item
+            for item in (queue.get(item_id) for item_id in ids)
+            if item is not None and item.watched is not None and held_in_library(item)
+        ]
+        if not asked:
+            return KeepResult()
+        stop = cancel if cancel is not None else self._cancel
+        async with taking(parts.run_lock, on_wait):
+            items = [i for i in asked if queue.get(i.id) is i and held_in_library(i)]
+            if not items:  # sorted by someone else while waiting for the lock
+                return KeepResult()
+            presets = await parts.presets.list()
+            plan, stays = await asyncio.to_thread(
+                keep_plan,
+                items,
+                self._settings,
+                presets,
+                fsops.exists,
+                naming,
+                place=place,
+                rules=self._rules(),
+            )
+            if not plan.files:
+                log.info("Keep: %d download(s) have no place to go", len(stays))
+                return KeepResult(stays=tuple(stays))
+            finished: list[int] = []
+
+            def progress(event: ProgressEvent) -> None:
+                if event.item_id is not None:
+                    if event.status == "done":
+                        finished.append(event.item_id)
+                    elif event.status == "error":
+                        reason = t(KEEP_FAILED, reason=event.message)
+                        queue.hold(event.item_id, reason, in_library=True)
+                if on_progress is not None:
+                    on_progress(event)
+
+            result = await parts.executor.run(
+                plan,
+                source=source,
+                preset_name=None,
+                on_progress=progress,
+                cancel=stop,
+                kinds={i.media.kind for i in items},
+                check_files=False,  # a copy kept aside is not read for its sound
+            )
+            for item_id in finished:
+                self._taken.pop(item_id, None)
+            queue.remove_many(finished)
+        log.info(
+            "Keep: %d download(s) moved to Duplicates, %d failed, %d with no place to go",
+            result.renamed,
+            result.failed,
+            len(stays),
+        )
+        return KeepResult(
+            moved=result.renamed,
+            failed=result.failed,
+            stays=tuple(stays),
+            cancelled=result.cancelled,
+            run_id=result.run_id,
+        )
+
     async def _owner_run(
         self,
         ids: Sequence[int],
@@ -2027,6 +2395,16 @@ class AutoRenamer:
             watched = list({_key(i.watched): i.watched for i in items if i.watched}.values())
             outputs = await parts.outputs.targets_in(watched) if parts.outputs else set()
             keep = _keeper(outputs)
+            elsewhere: dict[int, tuple[OldCopy, ...]] = {}
+            if replace:
+                elsewhere = {i.id: i.old_copies for i in items if i.old_copies}
+            elif parts.elsewhere is not None and (hold_taken or not owner):
+                self._by_hand.clear()
+                for item in items:
+                    item.old_copies = ()
+                elsewhere = await self._look_elsewhere(
+                    items, [Path(f) for f in watched_folders(rules, settings)]
+                )
             if replace:
                 runs = await asyncio.to_thread(
                     replace_runs,
@@ -2038,6 +2416,7 @@ class AutoRenamer:
                     place=place,
                     rules=rules,
                     keep=keep,
+                    elsewhere=elsewhere,
                 )
             elif hold_taken:
                 runs = await asyncio.to_thread(
@@ -2048,6 +2427,7 @@ class AutoRenamer:
                     preferred=preferred,
                     rules=rules,
                     keep=keep,
+                    elsewhere=elsewhere,
                 )
             elif owner:
                 runs = await asyncio.to_thread(
@@ -2055,7 +2435,13 @@ class AutoRenamer:
                 )
             else:
                 runs = await asyncio.to_thread(
-                    library_runs, items, settings, presets, rules=rules, keep=keep
+                    library_runs,
+                    items,
+                    settings,
+                    presets,
+                    rules=rules,
+                    keep=keep,
+                    elsewhere=elsewhere,
                 )
             # Reported for the dock on every page when the caller shows no progress of its own
             # (an automatic run, the phone's tap; the page reports its own run itself).
@@ -2103,6 +2489,10 @@ class AutoRenamer:
         for run in runs:
             for item_id, reason in run.held.items():
                 queue.hold(item_id, reason, in_library=item_id in run.in_library)
+                if item_id in run.old and (held := queue.get(item_id)) is not None:
+                    held.old_copies = run.old[item_id]
+                    if not owner and item_id in self._by_hand:
+                        self._upgrading.add(item_id)
                 if not owner and parts.swap is not None and item_id in run.copies:
                     self._taken[item_id] = run.copies[item_id]
             if run.unreplaced:

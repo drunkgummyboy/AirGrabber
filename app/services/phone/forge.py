@@ -31,8 +31,14 @@ rule sends it (`rules.route_for_item`'s root: a library folder, a rule's own fol
 watched folder), and at a drive or share root only with the place chosen on the PC this session
 (`aside_place`). A tap or a replace whose rule's way can't go (no rule takes the file, its library
 folder not chosen: `route_problem`) is refused with that reason.
-"Keep the one I have" (`keep`) is the PC's "Leave this file alone": `services.ignored`, and the
-file leaves the queue.
+"Keep the one I have" (`keep`, owner 2026-12-24) is the PC's "Keep the one I have ▾" →
+"Move it to the Duplicates folder": `AutoRenamer.keep_mine` as the owner's run (`RunSource.APP`):
+the new download moves to the Duplicates folder beside the library folder its rule sends it to (at
+a drive or share root: the place chosen on the PC this session), under the sub-folders it would
+have gone into, as one journaled run whose Undo is in the PC's History; the library's copy stays
+and nothing is deleted. A download with no way to go (no place chosen at a drive or share root, its
+rule's way can't go) is left alone as before (`services.ignored`; the answer says why), and a move
+that fails changes nothing (409 `failed`; it stays on the list).
 
 A file is known by its queue id and `path_key` together: the queue lives in memory, so after a
 restart an id can mean another file, and the key then differs ("no longer there", nothing moved).
@@ -103,8 +109,29 @@ NO_ASIDE = N_(
     "Your library folder is the top of a drive or share, so choose on the PC where replaced "
     "copies go first."
 )
-KEPT = N_("Left this download alone. The one in your library stays.")
+# "Keep the one I have" (owner 2026-12-24): the new download moves to the Duplicates folder.
+KEPT_ASIDE = N_(
+    "Moved this download to the Duplicates folder. The one in your library stays. Undo on the PC "
+    "puts it back."
+)
+KEPT_ASIDE_PLACE = N_(
+    "Moved this download to the folder chosen on the PC. The one in your library stays. Undo on "
+    "the PC puts it back."
+)
+# The fallbacks: it can't go, so it is left alone as before (Sorting never picks it up again).
+KEPT = N_(
+    "Left this download alone, because it couldn't go to the Duplicates folder. The one in your "
+    "library stays."
+)
+KEPT_NO_PLACE = N_(
+    "Left this download alone: your library folder is the top of a drive or share, so choose on "
+    "the PC where Duplicates go first. The one in your library stays."
+)
 NOT_KEPT = N_("Couldn't leave this download alone, so sort it out on the PC.")
+NOT_KEPT_MOVE = N_(
+    "Couldn't move this download to the Duplicates folder, so it stays where it is. Sort it out "
+    "on the PC."
+)
 
 
 def path_key(path: Path) -> str:
@@ -215,7 +242,10 @@ def _can_replace(services: ForgeServices, item: QueueItem, presets: Sequence[Pre
     route = _route(services, item, presets)
     if route is None or route.root is None:  # `route_problem` would say why
         return False
-    return aside_folder(route.root, services.aside_place) is not None
+    place = services.aside_place
+    # The old copies in other library folders (an upgrade) go aside beside their own folder.
+    folders = [route.root, *(copy.library for copy in item.old_copies)]
+    return all(aside_folder(folder, place) is not None for folder in folders)
 
 
 def _band_naming(services: ForgeServices, item: QueueItem) -> NamingChoice | None:
@@ -239,6 +269,8 @@ def _replace_entry(item: QueueItem, facts: ReplaceFacts | None, can: bool) -> di
             "file_name": facts.library_name if facts is not None else None,
             "size_bytes": facts.library_size if facts is not None else None,
             "quality": facts.library_quality if facts is not None else None,
+            # Where an old copy in another folder is ("Movies › Low quality"); null for the usual one.
+            "where": facts.library_where if facts is not None else None,
         },
     }
 
@@ -530,7 +562,8 @@ class PhoneForge:
         assert route is not None and route.root is not None  # what `route_problem` checked
         library = route.root  # its rule's destination (a Stays rule's: its watched folder)
         place = services.aside_place
-        if aside_folder(library, place) is None:
+        elsewhere = (copy.library for copy in item.old_copies)  # an upgrade's copies in other folders
+        if any(aside_folder(folder, place) is None for folder in (library, *elsewhere)):
             return error_reply(409, "failed", t(NO_ASIDE))
         choice = _band_naming(services, item)
         result = await services.auto.replace(
@@ -565,10 +598,37 @@ class PhoneForge:
             return await self._keep_now(*asked)
 
     async def _keep_now(self, services: ForgeServices, item_id: int, key: str) -> Reply:
-        """"Keep the one I have": this download left alone, as the PC's "Leave this file alone"
-        (MediaForge's watching never picks it up again; Settings › Sorting lists it)."""
+        """"Keep the one I have", as the PC's band does it: this download moves to the Duplicates
+        folder beside its library folder (`services.auto.keep_mine`; one journaled run, so Undo
+        on the PC puts it back) and the library's copy stays. A download with no way to go (its
+        library folder is a drive or share root without a place chosen on the PC, say) is left
+        alone instead, as before (MediaForge's watching never picks it up again; Settings ›
+        Sorting lists it). A move that fails changes nothing."""
+        from app.forge.core.duplicates import aside_folder, is_root
+        from app.forge.models.history import RunSource
+
         item = _in_library_item(services, item_id, key)
         if item is None:
+            return _gone()
+        route = _route(services, item, await services.presets.list())
+        library = route.root if route is not None else None
+        place = services.aside_place
+        choice = _band_naming(services, item)
+        result = await services.auto.keep_mine(
+            [item.id],
+            source=RunSource.APP,
+            place=place,
+            naming={item.id: choice} if choice is not None else None,
+        )
+        if result.moved:
+            self._facts.pop(item.id, None)
+            log.info("The phone moved %d download(s) aside to Duplicates", result.moved)
+            chosen = library is not None and is_root(library)  # a place chosen on the PC
+            return Reply(200, {"message": t(KEPT_ASIDE_PLACE if chosen else KEPT_ASIDE)})
+        if result.failed or result.cancelled:
+            log.info("The phone's keep moved nothing (%d failed)", result.failed)
+            return error_reply(409, "failed", t(NOT_KEPT_MOVE))
+        if not result.stays:  # the PC sorted it meanwhile
             return _gone()
         try:
             await services.ignored.ignore(item.path, folder=False)
@@ -578,7 +638,8 @@ class PhoneForge:
         services.queue.remove_many([item.id])
         self._facts.pop(item.id, None)
         log.info("The phone left 1 download alone")
-        return Reply(200, {"message": t(KEPT)})
+        no_place = library is not None and aside_folder(library, place) is None
+        return Reply(200, {"message": t(KEPT_NO_PLACE if no_place else KEPT)})
 
     async def _choose_and_move(
         self, services: ForgeServices, item_id: int, tmdb_id: int, kind: str, key: str

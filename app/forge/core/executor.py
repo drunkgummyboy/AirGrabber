@@ -473,7 +473,8 @@ class Executor:
             rename_op: int | None = None
             try:
                 for aside in mine:
-                    await self._move_aside(run_id, aside, moved_aside, cancel, made)
+                    if not aside.after_rename:
+                        await self._move_aside(run_id, aside, moved_aside, cancel, made)
                 heard = self._copy_progress(planned.item_id, index, total, on_progress)
                 await self._ensure_dir(run_id, planned.target.parent)
                 note = self._note(planned, media.get(planned.item_id))
@@ -534,6 +535,7 @@ class Executor:
             except Exception:  # an unforeseen error (the journal's, say): the library keeps it
                 await self._put_back_shielded(made, rename_op, mine)
                 raise
+            stopped = await self._move_old_copies(run_id, mine, moved_aside, cancel)
             result.replaced += moved_aside.replaced
             result.subtitles += moved_aside.subtitles
             result.renamed += 1
@@ -552,7 +554,56 @@ class Executor:
                     fraction=fraction,
                 )
             )
+            if stopped:  # Stop during the old copy's move: the new file stands, the old one stays
+                result.cancelled = True
+                if index + 1 < len(plan.files):
+                    self._stopped(len(plan.files) - index - 1)
+                break
         return succeeded
+
+    async def _move_old_copies(
+        self,
+        run_id: int,
+        asides: Sequence[PlannedAside],
+        result: RunResult,
+        cancel: asyncio.Event,
+    ) -> bool:
+        """The old copies in other folders (`PlannedAside.after_rename`), moved once the new file
+        is in its place. One that can't move stays where it was and says so (the new file stands);
+        True when Stop cut a copy between shares short."""
+        for aside in asides:
+            if not aside.after_rename:
+                continue
+            made: list[int] = []
+            try:
+                await self._move_aside(run_id, aside, result, cancel, made)
+            except fsops.CopyCancelled:
+                await self._put_back_shielded(made, None, [aside])
+                return True
+            except _AsideFailed as exc:
+                await self._put_back_shielded(made, None, [aside])
+                text = t(ASIDE_FAILED, name=exc.name, reason=t(log_reason(exc.error)))
+                result.errors.append(text)
+                self._say(text, level=logging.WARNING)
+            else:
+                await self._move_companions(run_id, aside)
+        return False
+
+    async def _move_companions(self, run_id: int, aside: PlannedAside) -> None:
+        """What belongs to an old video that moved aside (`PlannedAside.with_files`) goes along,
+        each its own journaled rename into the folder it went to (Undo puts it back). One that is
+        gone, or whose name is taken there, or can't move, stays where it is."""
+        for source in aside.with_files:
+            dest = aside.target.parent / source.name
+            if not await asyncio.to_thread(fsops.exists, source) or await asyncio.to_thread(
+                fsops.exists, dest
+            ):
+                continue
+            op = await self._history.record_pending(run_id, OpKind.RENAME, source, dest)
+            try:
+                await self._journaled(op, partial(fsops.move_file, source, dest))
+            except OSError as exc:
+                log.warning("Couldn't move %s along with the old copy: %s", source.name, log_reason(exc))
 
     async def _move_aside(
         self,

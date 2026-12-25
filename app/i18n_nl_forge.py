@@ -43,6 +43,26 @@ NL: dict[str, str] = {
     "Keep the one I have ▾": "Houd die ik heb ▾",
     "Takes it off the list. Sorting won't touch it again.":
         "Haalt het van de lijst. Sorteren komt er niet meer aan.",
+    "The new download moves to the Duplicates folder. Nothing is deleted; Undo puts it back.":
+        "De nieuwe download gaat naar de map Duplicates. Er wordt niets verwijderd; Ongedaan "
+        "maken zet hem terug.",
+    "Move it to the Duplicates folder": "Verplaats hem naar de map Duplicates",
+    "Move these {n} to the Duplicates folder": "Verplaats deze {n} naar de map Duplicates",
+    "Moved {n} download to the Duplicates folder.":
+        "{n} download naar de map Duplicates verplaatst.",
+    "Moved {n} downloads to the Duplicates folder.":
+        "{n} downloads naar de map Duplicates verplaatst.",
+    "{n} download couldn't be moved to Duplicates; it stays on the list.":
+        "{n} download kon niet naar Duplicates worden verplaatst; hij blijft op de lijst.",
+    "{n} downloads couldn't be moved to Duplicates; they stay on the list.":
+        "{n} downloads konden niet naar Duplicates worden verplaatst; ze blijven op de lijst.",
+    "{n} download has no Duplicates folder to go to, so it is left alone.":
+        "{n} download heeft geen map Duplicates om naartoe te gaan, dus hij wordt met rust "
+        "gelaten.",
+    "{n} downloads have no Duplicates folder to go to, so they are left alone.":
+        "{n} downloads hebben geen map Duplicates om naartoe te gaan, dus ze worden met rust "
+        "gelaten.",
+    "Couldn't move it to Duplicates: {reason}": "Verplaatsen naar Duplicates lukte niet: {reason}",
     "Use this one instead": "Gebruik deze in de plaats",
     "MediaForge's guess changed meanwhile: have another look.":
         "Wat MediaForge dacht, is intussen veranderd: kijk nog eens.",
@@ -55,6 +75,12 @@ NL: dict[str, str] = {
         "In je bibliotheek: {library} — deze download: {download}",
     "In your library: {library}": "In je bibliotheek: {library}",
     "This download: {download}": "Deze download: {download}",
+    "In your library ({where}): {library} — this download: {download}":
+        "In je bibliotheek ({where}): {library} — deze download: {download}",
+    "In your library ({where}): {library}": "In je bibliotheek ({where}): {library}",
+    "In your library: {where}": "In je bibliotheek: {where}",
+    "In your library: {where} — this download: {download}":
+        "In je bibliotheek: {where} — deze download: {download}",
     "Current name:": "Huidige naam:",
     "Drop video files or folders here": "Sleep videobestanden of mappen hierheen",
     "or add them with the buttons above. Nothing is renamed until you click Forge.":

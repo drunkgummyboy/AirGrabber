@@ -14,6 +14,12 @@ What is guarded: `airgrabber.db` and Forge's `forge.db` (`AppPaths.databases`).
   newest good backup is filled from it, and the followed shows are marked to sync from TVMaze again
   (their episode lists are a cache). If the salvage fails the newest good backup is put back; with
   none the database starts anew. The user is told once (`take_report`).
+- **Who may do what is never put back from a backup** (`ACCESS_TABLES`, `DEVICES_KEY`; owner 2026-12-23, "pair
+  again"): a backup is up to a day old, so a device removed or a person demoted since would be let in again. The
+  top-up skips `person_rights`, `approval_requests` and the `phone_devices` setting; a whole backup put back has
+  them taken out (`profiles` stay: their lists hang on them), and cleaned *before* it takes the live name. A person
+  left without rights (one a repair brought back, or whose row wasn't put back) gets a new person's (`LEAST_RIGHTS`:
+  asks first, no manager). `Repair.forgot_access` says it, and the notice too.
 - **A daily backup** (`backup_now`) of each database through SQLite's backup API into
   `<data>/backups/`: kept only when `integrity_check` passes the copy, the last KEEP_BACKUPS per
   database. They hold keys and passwords: this PC only, in no export or server-move bundle.
@@ -48,6 +54,18 @@ REPORT_FILE = "database-repair.json"  # in the data folder: what the last start 
 DAMAGED = ".damaged-"
 STRAY = ".stray-"
 EXTRAS = ("-wal", "-shm")
+# Who may do what is never put back from a backup (owner 2026-12-23, after the 4.2.0 security review: a repair brings back
+# state up to a day old or more, so a device removed or a person demoted since would be let in again): the tables below, and
+# the one settings value that lists the paired devices. People (`profiles`) stay: their lists hang on them.
+ACCESS_TABLES = ("person_rights", "approval_requests")
+DEVICES_KEY = "phone_devices"
+# What a person a repair leaves without stored rights gets, written down at once (the migration of people from before there
+# were rights would give a viewer's, which downloads without asking): a new person's (`rights.FAMILY`, a test compares).
+# Nobody is made a manager here: the PC's first person is, as always, when nobody else can manage.
+LEAST_RIGHTS = (
+    '{"download":"ask","follow":"ask","tonight_add":true,"tonight_remove":"own",'
+    '"downloads":false,"forge":false,"settings":false}'
+)
 STEP = 200  # rows read at once while salvaging; a range that fails is read row by row
 _MAX_ROWID = 2_000_000  # the most a table is probed to when its rowids can't be asked
 _BACKUP_NAME = re.compile(r"(?P<stem>.+)-(?P<day>\d{4}-\d{2}-\d{2})\.db")
@@ -71,6 +89,7 @@ class Repair:
     lost: int  # rows the salvage couldn't read
     refilled: int  # rows put back from a backup
     resync: bool  # the followed shows are fetched from TVMaze again
+    forgot_access: bool = False  # paired devices / rights a backup held are not put back: pair again
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,11 +516,29 @@ def _copy_table(
 
 def fill_from(target: Path, backup: Path) -> int:
     """Rows a table of `target` lacks compared with `backup` are put back (`INSERT OR IGNORE`: what
-    was salvaged stays as it is), for each table that came out emptier. Returns the rows added."""
+    was salvaged stays as it is), for each table that came out emptier. Returns the rows added. Who
+    may do what is never put back (`ACCESS_TABLES`, the `DEVICES_KEY` setting)."""
+    return _fill(target, backup)[0]
+
+
+def _has_devices(value: object) -> bool:
+    """Whether a `phone_devices` value lists a device (one that can't be read counts: be careful)."""
+    try:
+        listed = json.loads(str(value))
+    except ValueError:
+        return True
+    return bool(listed) if isinstance(listed, list) else True
+
+
+def _fill(target: Path, backup: Path) -> tuple[int, bool]:
+    """`fill_from`, and whether the backup held access that was left out (paired devices that the
+    salvage lost, rights or requests that came out fewer)."""
     connection = sqlite3.connect(target)
     added = 0
+    held_back = False
     try:
         connection.execute("ATTACH DATABASE ? AS old", (str(backup),))
+        people_before = _people(connection)
         tables = [
             row[0]
             for row in connection.execute(
@@ -515,8 +552,19 @@ def fill_from(target: Path, backup: Path) -> int:
                 had = connection.execute(f"SELECT count(*) FROM old.{quoted}").fetchone()[0]
             except sqlite3.DatabaseError:
                 continue  # the backup has no such table
+            if table in ACCESS_TABLES:
+                held_back = held_back or had > have
+                continue  # never put back
             if have >= had:
                 continue
+            where = ""
+            if table == "settings":
+                lost = connection.execute(
+                    'SELECT value FROM old.settings WHERE "key" = ? AND "key" NOT IN (SELECT "key" FROM main.settings)',
+                    (DEVICES_KEY,),
+                ).fetchone()
+                held_back = held_back or (lost is not None and _has_devices(lost[0]))
+                where = f' WHERE "key" <> {_sql_text(DEVICES_KEY)}'
             mine = [row[1] for row in connection.execute(f"PRAGMA main.table_info({quoted})")]
             theirs = {row[1] for row in connection.execute(f"PRAGMA old.table_info({quoted})")}
             common = ",".join(_quote(column) for column in mine if column in theirs)
@@ -526,16 +574,90 @@ def fill_from(target: Path, backup: Path) -> int:
                 before = connection.total_changes
                 connection.execute(
                     f"INSERT OR IGNORE INTO main.{quoted} ({common}) "
-                    f"SELECT {common} FROM old.{quoted}"
+                    f"SELECT {common} FROM old.{quoted}{where}"
                 )
                 added += connection.total_changes - before
             except sqlite3.DatabaseError:
                 log.warning("Filling a table from the backup failed")
+        _least_rights_for_the_rest(connection)
+        held_back = _unpair_returned(connection, _people(connection) - people_before) or held_back
         connection.commit()
         connection.execute("DETACH DATABASE old")
     finally:
         connection.close()
-    return added
+    return added, held_back
+
+
+def _people(connection: sqlite3.Connection) -> set[int]:
+    try:
+        return {int(row[0]) for row in connection.execute("SELECT id FROM main.profiles")}
+    except sqlite3.DatabaseError:
+        return set()
+
+
+def _unpair_returned(connection: sqlite3.Connection, returned: set[int]) -> bool:
+    """A person a repair brought back may have been removed on purpose, and a device that survived the salvage
+    still points at them: those devices are taken out of the list (a list that can't be read goes whole), so they
+    pair again. Returns whether any went."""
+    if not returned:
+        return False
+    row = connection.execute('SELECT value FROM main.settings WHERE "key" = ?', (DEVICES_KEY,)).fetchone()
+    if row is None:
+        return False
+    try:
+        listed = json.loads(str(row[0]))
+        kept = [one for one in listed if not (isinstance(one, dict) and one.get("profile_id") in returned)]
+        if len(kept) == len(listed):
+            return False
+        connection.execute(
+            'UPDATE main.settings SET value = ? WHERE "key" = ?', (json.dumps(kept), DEVICES_KEY)
+        )
+    except (ValueError, TypeError):
+        connection.execute('DELETE FROM main.settings WHERE "key" = ?', (DEVICES_KEY,))
+    return True
+
+
+def _least_rights_for_the_rest(connection: sqlite3.Connection) -> None:
+    """Every person without stored rights gets `LEAST_RIGHTS` (a person a repair brought back, one whose rights
+    were not put back). Raises sqlite3.Error: a repair that can't do this fails rather than leave them open."""
+    tables = {
+        row[0] for row in connection.execute("SELECT name FROM main.sqlite_master WHERE type = 'table'")
+    }
+    if "profiles" in tables and "person_rights" in tables:
+        connection.execute(
+            "INSERT OR IGNORE INTO main.person_rights (profile_id, rights) "
+            "SELECT id, ? FROM main.profiles WHERE id NOT IN (SELECT profile_id FROM main.person_rights)",
+            (LEAST_RIGHTS,),
+        )
+
+
+def _sql_text(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _forget_access(database: Path) -> bool:
+    """A whole backup that was put back: take out who may do what (the devices' setting, each person's rights, the
+    waiting requests); `profiles` stay. Returns whether anything was there. Raises sqlite3.Error."""
+    connection = sqlite3.connect(database)
+    forgot = False
+    try:
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        if "settings" in tables:
+            row = connection.execute('SELECT value FROM settings WHERE "key" = ?', (DEVICES_KEY,)).fetchone()
+            if row is not None:
+                forgot = _has_devices(row[0])
+                connection.execute('DELETE FROM settings WHERE "key" = ?', (DEVICES_KEY,))
+        for table in ACCESS_TABLES:
+            if table in tables:
+                forgot = connection.execute(f"DELETE FROM {_quote(table)}").rowcount > 0 or forgot
+        _least_rights_for_the_rest(connection)
+        connection.commit()
+    finally:
+        connection.close()
+    return forgot
 
 
 def _followed_shows_again(target: Path) -> bool:
@@ -572,32 +694,38 @@ def repair(root: Path, database: Path, today: date | None = None) -> Repair:
     backup = newest_good_backup(root, database)
     rebuilt = database.with_name(name + ".rebuilding")
     rebuilt.unlink(missing_ok=True)
-    how, lost, refilled, resync = "new", 0, 0, False
+    how, lost, refilled, resync, forgot = "new", 0, 0, False, False
     try:
         saved = salvage(damaged, rebuilt)
         if not is_intact(rebuilt):
             raise SalvageError("integrity")
         lost = saved.lost
         if backup is not None and _newer_or_same_schema(rebuilt, backup):
-            refilled = fill_from(rebuilt, backup)
+            refilled, forgot = _fill(rebuilt, backup)
         resync = _followed_shows_again(rebuilt)
         os.replace(rebuilt, database)
         how = "salvage"
     except (SalvageError, sqlite3.Error, OSError) as exc:
         log.warning("Salvaging %s failed: %s", name, type(exc).__name__)
         rebuilt.unlink(missing_ok=True)
+        forgot = resync = False
         if backup is not None:
+            # Cleaned before it takes the live name: an unclean copy is never there, whatever fails.
             try:
-                copy_database(backup, database)
-                resync = _followed_shows_again(database)
+                copy_database(backup, rebuilt)
+                forgot = _forget_access(rebuilt)
+                resync = _followed_shows_again(rebuilt)
+                os.replace(rebuilt, database)
                 how = "backup"
             except (sqlite3.Error, OSError) as more:
                 log.warning("Putting the backup of %s back failed: %s", name, type(more).__name__)
+                forgot = resync = False
+                rebuilt.unlink(missing_ok=True)
                 database.unlink(missing_ok=True)
     log.warning(
         "Repaired %s: %s, %d row(s) lost, %d filled from a backup", name, how, lost, refilled
     )
-    return Repair(name=name, how=how, lost=lost, refilled=refilled, resync=resync)
+    return Repair(name=name, how=how, lost=lost, refilled=refilled, resync=resync, forgot_access=forgot)
 
 
 def _newer_or_same_schema(rebuilt: Path, backup: Path) -> bool:
@@ -653,6 +781,7 @@ def _write_report(root: Path, done: Sequence[Repair]) -> None:
                 "lost": one.lost,
                 "refilled": one.refilled,
                 "resync": one.resync,
+                "forgot_access": one.forgot_access,
             }
             for one in done
         ]
@@ -673,6 +802,7 @@ def take_report(root: Path) -> tuple[Repair, ...]:
                 lost=int(one["lost"]),
                 refilled=int(one["refilled"]),
                 resync=bool(one["resync"]),
+                forgot_access=bool(one.get("forgot_access", False)),
             )
             for one in data["databases"]
         )
@@ -685,7 +815,7 @@ def take_report(root: Path) -> tuple[Repair, ...]:
 
 def lost_nothing(repairs: Sequence[Repair]) -> bool:
     """Nothing the user made was lost: only a cache that is fetched again (or nothing at all)."""
-    return all(one.how == "salvage" and one.lost == 0 for one in repairs)
+    return all(one.how == "salvage" and one.lost == 0 and not one.forgot_access for one in repairs)
 
 
 __all__ = [

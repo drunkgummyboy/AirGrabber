@@ -71,6 +71,7 @@ EXIT_CODES = {
 
 SETTINGS_FILE = "media-player.json"  # in the data folder: {"geometry": [x, y, w, h], "on_top": …}
 POLL_S = 0.25  # how often the engine thread asks libVLC where it is
+SIZE_WAIT_POLLS = 12  # polls without a picture size before it is called sound alone (the mini player's shape)
 OUTPUT_TRIES = 4  # polls (≈1 s) the chosen sound output is said again once a video plays
 OUTPUT_CHECK_POLLS = 20  # every this many polls (≈5 s) a chosen sound output is checked to be still there
 RELEASE_WAIT_S = 0.5  # how long a closed window waits for libVLC to let go (then the exit)
@@ -435,6 +436,11 @@ class EngineSeam(Protocol):
         """Save the picture as the PNG `path` (its folder made); whether libVLC took it."""
         ...
 
+    def video_size(self) -> tuple[int, int]:
+        """The picture's width and height in pixels as libVLC reads them ((0, 0) while unknown, and for
+        sound alone). Polled."""
+        ...
+
 
 class VlcEngine:
     """EngineSeam on python-vlc. A thin adapter: everything the player decides lives in the
@@ -576,6 +582,11 @@ class VlcEngine:
         self._aspect = ratio or None
         if not self._filled:
             self._player.video_set_aspect_ratio(self._aspect)
+
+    def video_size(self) -> tuple[int, int]:
+        size = self._player.video_get_size(0)
+        width, height = int(size[0]), int(size[1])
+        return (width, height) if width > 0 and height > 0 else (0, 0)
 
     def sound_outputs(self) -> list[Output]:
         first = self._player.audio_output_device_enum()
@@ -797,6 +808,15 @@ class TrackLists:
 
 
 @dataclass(frozen=True, slots=True)
+class VideoSize:
+    """The picture's size, once libVLC knows it (and again when it changes): the mini player's shape."""
+
+    generation: int
+    width: int
+    height: int
+
+
+@dataclass(frozen=True, slots=True)
 class VideoEnded:
     generation: int
 
@@ -840,6 +860,7 @@ Event: TypeAlias = (
     | InputEnded
     | Tick
     | TrackLists
+    | VideoSize
     | VideoEnded
     | Dropped
     | PreviewFrame
@@ -888,6 +909,8 @@ class EngineWorker:
         self._lists: (
             tuple[tuple[Track, ...], tuple[Track, ...], tuple[Chapter, ...]] | None
         ) = None
+        self._size = (0, 0)  # the picture's size last told
+        self._unknown = 0  # polls of this video that found no picture
         self._thread = threading.Thread(target=self._run, name="media-engine", daemon=True)
 
     def start(self) -> None:
@@ -909,6 +932,8 @@ class EngineWorker:
         def job(_engine: EngineSeam) -> None:
             self._generation = generation
             self._lists = None
+            self._size = (0, 0)
+            self._unknown = 0
 
         self.submit(job)
 
@@ -975,6 +1000,17 @@ class EngineWorker:
         if lists != self._lists:
             self._lists = lists
             self._events.put(TrackLists(generation, *lists))
+        try:
+            size = self.engine.video_size()
+        except Exception:
+            size = (0, 0)  # no picture news is no change
+        if size == (0, 0):
+            self._unknown += 1
+            if self._unknown == SIZE_WAIT_POLLS:
+                self._events.put(VideoSize(generation, 0, 0))  # still no picture: sound alone
+        elif size != self._size:
+            self._size = size
+            self._events.put(VideoSize(generation, *size))
 
 
 def _poll_marker(_engine: EngineSeam) -> None:

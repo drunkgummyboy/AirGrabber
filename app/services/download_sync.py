@@ -23,7 +23,6 @@ page checks every 10 s): `Recognition.of` is a dictionary lookup after the first
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -47,8 +46,7 @@ def pickup_state(downloaded_at: datetime, now: datetime) -> DownloadState:
 def title_key(text: str) -> str:
     """A show's or film's name as release names spell it: accents folded ("Shōgun" →
     "shogun"), then subtitle_files' `normalize`."""
-    folded = unicodedata.normalize("NFKD", text)
-    return normalize("".join(char for char in folded if not unicodedata.combining(char)))
+    return normalize(text)
 
 
 def _shorter(key: str) -> str:

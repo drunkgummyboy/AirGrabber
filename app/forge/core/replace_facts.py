@@ -30,6 +30,7 @@ from app.forge.core import fsops
 from app.forge.core.auto import library_copies
 from app.forge.core.parser import parse_filename, parser_ready
 from app.forge.core.queue import QueueItem
+from app.forge.core.upgrade import where_text
 from app.i18n import N_, number, t
 
 log = logging.getLogger(__name__)
@@ -44,6 +45,12 @@ _SCREEN = re.compile(r"\b(\d{3,4}[pi]|[48]K)\b", re.IGNORECASE)
 FACTS_BOTH = N_("In your library: {library} — this download: {download}")
 FACTS_LIBRARY = N_("In your library: {library}")
 FACTS_DOWNLOAD = N_("This download: {download}")
+# The copy in the library is in another folder than the download's place (an upgrade, upgrade.py):
+# the folder is named, by its shown names only.
+FACTS_BOTH_IN = N_("In your library ({where}): {library} — this download: {download}")
+FACTS_LIBRARY_IN = N_("In your library ({where}): {library}")
+FACTS_WHERE = N_("In your library: {where}")
+FACTS_WHERE_DOWNLOAD = N_("In your library: {where} — this download: {download}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +63,8 @@ class ReplaceFacts:
     library_quality: str | None = None
     download_size: int | None = None
     download_quality: str | None = None
+    # Where the copy is when that isn't where the download goes ("Movies › Low quality").
+    library_where: str | None = None
 
 
 def screen_quality(quality: str | None) -> str | None:
@@ -139,7 +148,19 @@ async def replace_facts(
     if earlier is not None:
         log.info("An earlier size read on that drive or share still hangs; sizes left out")
     else:
-        step = asyncio.ensure_future(asyncio.to_thread(read, item.path, target))
+        old = next(
+            (c for c in item.old_copies if c.path.parent != target.parent and c.path != target), None
+        )
+
+        def read_both(download: Path, wanted: Path) -> ReplaceFacts:
+            found = read(download, wanted)
+            if found.library_name is None and old is not None:  # only a copy in another folder
+                found = dataclasses.replace(
+                    found, library_name=old.path.name, library_size=_size(old.path)
+                )
+            return found
+
+        step = asyncio.ensure_future(asyncio.to_thread(read_both, item.path, target))
         try:
             facts = await asyncio.wait_for(asyncio.shield(step), timeout_s)
         except (TimeoutError, OSError) as exc:
@@ -149,10 +170,19 @@ async def replace_facts(
                 busy[key] = step
                 step.add_done_callback(_retrieve)
     library_quality = quality_of(facts.library_name) if facts.library_name else None
+    elsewhere = next(
+        (
+            c
+            for c in item.old_copies
+            if facts.library_name == c.path.name and c.path.parent != target.parent
+        ),
+        None,
+    )
     return dataclasses.replace(
         facts,
         library_quality=library_quality,
         download_quality=screen_quality(item.parsed.quality),
+        library_where=where_text(elsewhere) if elsewhere is not None else None,
     )
 
 
@@ -172,10 +202,19 @@ def facts_text(facts: ReplaceFacts) -> str:
     that isn't known is left out, and "" when neither is."""
     library = _side(facts.library_quality, facts.library_size)
     download = _side(facts.download_quality, facts.download_size)
+    where = facts.library_where
     if library and download:
+        if where:
+            return t(FACTS_BOTH_IN, where=where, library=library, download=download)
         return t(FACTS_BOTH, library=library, download=download)
     if library:
+        if where:
+            return t(FACTS_LIBRARY_IN, where=where, library=library)
         return t(FACTS_LIBRARY, library=library)
+    if where and download:
+        return t(FACTS_WHERE_DOWNLOAD, where=where, download=download)
+    if where:
+        return t(FACTS_WHERE, where=where)
     if download:
         return t(FACTS_DOWNLOAD, download=download)
     return ""

@@ -7,8 +7,13 @@ can be run from the desktop app or the Companion. `/v1/hello` says `"devices": t
   the one selected on the PC): a typed invite code for a device that can't scan (invites.py):
   `{"code": "AG7K-Q2MX", "expires_in": 300, "fingerprint_short": "3F2A 91BC 0D4E 77A1"}`.
 - `GET /v1/devices`: `{"devices": [{"id", "name", "manager", "profile_id", "person_picked",
-  "paired_at", "this_pc", "this_device"}, …]}`; never a token or its hash. `manager`: the Settings
-  right. `person_picked` false: it keeps a viewer's limits until a `PATCH` sends `profile_id`.
+  "paired_at", "this_pc", "this_device", "kind", "app_version", "last_seen", "update_waiting"}, …]}`;
+  never a token or its hash. `manager`: the Settings right. `person_picked` false: it keeps a
+  viewer's limits until a `PATCH` sends `profile_id`. `kind` ("phone" | "foldable" | "tablet" |
+  "pc" | "tv", This PC's entry always "pc"), `app_version` and `last_seen` (UTC, a few minutes
+  behind at most) are null when the device never said or asked; `update_waiting`: its app is older
+  than the one this PC hands out (false when unknown). `/v1/hello` says `"device_facts": true`
+  (docs/companion/2026-12-24-device-facts-contract.md).
 - `PATCH /v1/devices/{id}`: any of `name` (text), `profile_id` (a person who is there; what the
   device may do goes with them; `manager` is 409 `rights_per_person`), through `PhoneService.change_phone`. All or nothing: every field is
   checked first (400 `bad_request`, nothing changed). The answer is the device as listed.
@@ -26,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Protocol, cast
 
 from app.i18n import N_, t
@@ -61,6 +66,10 @@ class ManagedDevices(Protocol):
 
     def rights_of(self, phone: PairedPhone) -> Rights: ...
 
+    def last_seen(self, phone: PairedPhone) -> datetime | None: ...
+
+    def update_waiting(self, phone: PairedPhone) -> bool: ...
+
     async def change_phone(
         self,
         id: str,
@@ -85,8 +94,15 @@ def _whole_number(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def listed(phone: PairedPhone, asking: PairedPhone, rights: Rights) -> dict[str, Any]:
-    """A device as the list shows it: no token, no hash. `rights`: what it may do."""
+def listed(
+    phone: PairedPhone,
+    asking: PairedPhone,
+    rights: Rights,
+    last_seen: datetime | None = None,
+    update_waiting: bool = False,
+) -> dict[str, Any]:
+    """A device as the list shows it: no token, no hash. `rights`: what it may do; `last_seen`:
+    when it last asked something (the PC's memory); `update_waiting`: its app is out of date."""
     return {
         "id": phone.id,
         "name": phone.name,
@@ -96,7 +112,22 @@ def listed(phone: PairedPhone, asking: PairedPhone, rights: Rights) -> dict[str,
         "person_picked": not phone.unpicked,
         "paired_at": phone.paired_at.isoformat(timespec="seconds"),
         "this_device": phone.id == asking.id,
+        # This PC is always a PC, also when it paired before devices said what they are.
+        "kind": "pc" if phone.this_pc else phone.kind,
+        "app_version": phone.app_version,
+        "last_seen": None if last_seen is None else last_seen.isoformat(timespec="seconds"),
+        "update_waiting": update_waiting,
     }
+
+
+def _listed(devices: ManagedDevices, phone: PairedPhone, asking: PairedPhone) -> dict[str, Any]:
+    return listed(
+        phone,
+        asking,
+        devices.rights_of(phone),
+        devices.last_seen(phone),
+        devices.update_waiting(phone),
+    )
 
 
 class DeviceRoutes:
@@ -141,7 +172,7 @@ class DeviceRoutes:
         devices = self._devices
         return Reply(
             200,
-            {"devices": [listed(one, asking, devices.rights_of(one)) for one in devices.phones()]},
+            {"devices": [_listed(devices, one, asking) for one in devices.phones()]},
         )
 
     async def _change(self, request: Request) -> Reply:
@@ -176,7 +207,7 @@ class DeviceRoutes:
         fields = sorted(key for key in _FIELDS if body.get(key) is not None)
         if fields:
             log.info("Device %s changed device %s: %s", asking.id, id, ", ".join(fields))
-        return Reply(200, listed(changed, asking, self._devices.rights_of(changed)))
+        return Reply(200, _listed(self._devices, changed, asking))
 
     async def _remove(self, request: Request) -> Reply:
         asking = request.phone

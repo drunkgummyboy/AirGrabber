@@ -55,6 +55,7 @@ from app.models import (
     TorrentApp,
     TorrentRelease,
 )
+from app.services.by_hand import ByHand
 from app.services.remote import ReleaseRefused, magnet_hash
 from app.services.remote_downloads import RemoteDownloads
 from app.services.settings import SettingsService
@@ -164,6 +165,18 @@ class DownloadService:
         self._listeners: list[DownloadListener] = []
         self._grab_listeners: list[GrabListener] = []
         self._magnet_listeners: list[MagnetListener] = []
+        self._by_hand: ByHand | None = None
+
+    def use_by_hand(self, by_hand: ByHand | None) -> None:
+        """Hand over the memory of which titles the person picked (app/services/by_hand.py)."""
+        self._by_hand = by_hand
+
+    def picked(self, target: GrabTarget) -> None:
+        """The person picked the download just grabbed for `target` (a chosen release, their own
+        Download / Download again click): an upgrade of it may replace its old copy by itself.
+        Automatic downloads and a stuck download's swap never call this."""
+        if self._by_hand is not None:
+            self._by_hand.mark(target)
 
     def subscribe(self, listener: DownloadListener) -> Callable[[], None]:
         """Call `listener` after every successful grab. Returns a function that unsubscribes it."""

@@ -24,7 +24,7 @@ Nothing here touches a file on disk. Logs give counts only, never a path, a file
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from datetime import UTC, datetime
 from typing import Protocol
 
@@ -221,6 +221,26 @@ class FolderPlaying:
         videos.sort(key=episode_order)
         log.info("Folder library: %d episode file(s) of a show", len(videos))
         return videos
+
+    async def files_of(
+        self, kind: FileKind, tmdb_id: int, season: int | None = None,
+        episodes: Collection[int] = (),
+    ) -> list[LibraryFile]:
+        """Every file of a film (`kind` "movie") or of these episodes of a show ("episode":
+        `season`, `episodes`; a file holding several counts for each), as the last check stored
+        them: the old-copy lookup's (app/services/old_copies.py). None while the folders are off."""
+        if not self.on:
+            return []
+        wanted = set(episodes)
+        found = []
+        for file in await self._files.of_title(kind, tmdb_id):
+            if kind == "movie":
+                found.append(file)
+            elif file.season == season and file.episode is not None:
+                last = file.episode_end if file.episode_end is not None else file.episode
+                if any(file.episode <= number <= last for number in wanted):
+                    found.append(file)
+        return found
 
     async def copies(self, video: PlexVideo) -> list[str]:
         """Every file of `video`'s film or episode, best first (`locate` plays the first one

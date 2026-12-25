@@ -202,6 +202,10 @@ class ForgeServicesTest(ForgeAsyncTestCase):
         self.addAsyncCleanup(services.aclose)
         return services
 
+    async def test_an_upgrade_reads_a_files_own_picture_with_the_file_check(self) -> None:
+        services = await self.open()
+        self.assertIs(services.auto._parts.picture, services.file_check)
+
     async def test_the_trailer_tools_come_by_themselves(self) -> None:
         services = await self.open()
         with mock.patch.object(

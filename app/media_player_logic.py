@@ -8,7 +8,9 @@ credits marker or NO_CREDITS_MS before the end; libVLC's end event only counts a
 within END_SLACK_MS / END_SLACK_SHARE of it (`played_to_the_end`); the first window
 WIDTH_SHARE of the work area, 16:9, centred, at most MAX_HEIGHT_SHARE tall. The mini player
 (owner, 2026-11-14): MINI_SIZE in the bottom-right corner at first, flush against an edge it is
-dropped near (`tucked`), kept 16:9, never below MINI_LEAST nor above `mini_most`; Ctrl+H (`is_mini_key`). VLC's sync and speed
+dropped near (`tucked`), kept in the video's own shape (`shape_ratio`; 16:9 until it is known), held while an edge
+is dragged (borderless.py's WM_SIZING) and put right afterwards where that isn't live, never below nor above
+`mini_limits`; Ctrl+H (`is_mini_key`). VLC's sync and speed
 keys (round 2, item 20): G / H the subtitles, J / K the sound SYNC_STEP_MS earlier / later,
 [ / ] through SPEEDS, = back to 1×; N / P the next / previous episode, A Fit / Fill, Ctrl+W
 closes (`is_close_key`; Esc only leaves full screen or the mini player). Round 3 (owner,
@@ -325,19 +327,71 @@ def tucked(rect: Rect, work: Rect, scale: float) -> Rect:
     return (flush(x, w, left, width), flush(y, h, top, height), w, h)
 
 
+WIDE = 16 / 9  # the shape before a video's own is known, and for sound alone
+MINI_FLOOR = 300  # the narrowest the mini player gets (CTk units): the controls need the room
+SHAPE_LEAST, SHAPE_MOST = 0.5, 3.0  # the shapes taken (width / height): 1:2 to 3:1
+
+
+def shape_ratio(video: tuple[int, int], chosen: str = "") -> float:
+    """The shape (width / height) the mini player keeps: the picture shape the person chose
+    ("16:9", "4:3"…), else the video's own (`video`: its width and height as libVLC says, 0 while
+    unknown), else WIDE. Kept within SHAPE_LEAST..SHAPE_MOST (a broken size can't make a sliver)."""
+    ratio = 0.0
+    parts = chosen.split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) > 0:
+        ratio = int(parts[0]) / int(parts[1])
+    elif video[0] > 0 and video[1] > 0:
+        ratio = video[0] / video[1]
+    if ratio <= 0:
+        return WIDE
+    return min(max(ratio, SHAPE_LEAST), SHAPE_MOST)
+
+
+def mini_limits(
+    ratio: float, work: Rect, scale: float
+) -> tuple[tuple[int, int], tuple[int, int]]:
+    """The mini player's smallest and largest size (pixels) in shape `ratio`: for a wide picture
+    (16:9 and wider) MINI_LEAST's width up to `mini_most`'s width, for a taller one MINI_LEAST's
+    height up to `mini_most`'s height, so a 2.39:1 film is 400 x 167 at least, not 400 x 225. Never
+    narrower than MINI_FLOOR, and the most never below the least."""
+    most_w, most_h = mini_most(work, scale)
+    least_w = round(MINI_LEAST[0] * scale) if ratio >= WIDE else round(MINI_LEAST[1] * scale * ratio)
+    least_w = max(least_w, round(MINI_FLOOR * scale))
+    least = (least_w, round(least_w / ratio))
+    big_w = most_w if ratio >= WIDE else round(most_h * ratio)
+    if big_w <= least_w:
+        return least, least
+    return least, (big_w, round(big_w / ratio))
+
+
+def anchored(rect: Rect, size: tuple[int, int], work: Rect) -> Rect:
+    """`rect` made `size` big, keeping the corner or edge it is nearest in the work area `work`:
+    the right edge when its middle is in the right half, else the left; the same below and above."""
+    x, y, width, height = rect
+    left, top, work_w, work_h = work
+    new_w, new_h = size
+    if x + width / 2 > left + work_w / 2:
+        x += width - new_w
+    if y + height / 2 > top + work_h / 2:
+        y += height - new_h
+    return (x, y, new_w, new_h)
+
+
 def mini_shape(
     size: tuple[int, int],
     before: tuple[int, int],
     least: tuple[int, int],
     most: tuple[int, int] | None = None,
+    ratio: float = WIDE,
 ) -> tuple[int, int]:
-    """A resized mini player back to 16:9, from the side that changed more since `before`
-    (the width when both did as much), at least `least` and at most `most`."""
+    """A resized mini player back to shape `ratio` (16:9 unless a video says otherwise), from the
+    side that changed more since `before` (the width when both did as much), at least `least`
+    and at most `most` (both in that shape: `mini_limits`)."""
     width, height = size
     if abs(height - before[1]) > abs(width - before[0]):
-        width = round(height * 16 / 9)
+        width = round(height * ratio)
     else:
-        height = round(width * 9 / 16)
+        height = round(width / ratio)
     if width < least[0] or height < least[1]:
         return least
     if most is not None and (width > most[0] or height > most[1]):

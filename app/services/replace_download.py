@@ -26,7 +26,7 @@ from typing import Protocol
 
 from app.i18n import t
 from app.models import DownloadEntry, DownloadsOverview, DownloadState, GrabTarget, ListedDownload
-from app.services.stuck_downloads import StuckWatch
+from app.services.stuck_downloads import StuckWatch, say
 
 log = logging.getLogger(__name__)
 
@@ -80,11 +80,12 @@ class DownloadReplacer:
         self,
         status: Status,
         watch: StuckWatch,
-        told: Callable[[str], object] = lambda _title: None,
+        told: Callable[[DownloadEntry], object] = lambda _entry: None,
         flagged: Callable[[DownloadEntry], bool] = lambda _entry: False,
         swap: Callable[[DownloadEntry], object] = lambda _entry: None,
     ) -> None:
-        """`told`: the replaced download's title, for the notices (`stuck_swapped`). `flagged`:
+        """`told`: the replaced download, for the notices (`stuck_swapped`; may be async, see
+        `stuck_downloads.say`). `flagged`:
         what it downloaded starts in another language (journey.py): then there is nothing to take
         out, the new release is sent and `swap` asked for: once MediaForge has sorted the new copy
         and it isn't in another language too, it takes the old file's place by itself
@@ -135,5 +136,5 @@ class DownloadReplacer:
             return problem
         self._watch.removed(entry)
         log.info("Replaced a download by hand (grab %s)", entry.record.id)
-        self._told(entry.title)
+        await say(self._told, entry, log)
         return None

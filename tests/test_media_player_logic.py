@@ -17,11 +17,14 @@ from app.media_player_logic import (
     fill_aspect,
     is_close_key,
     is_mini_key,
+    anchored,
+    mini_limits,
     mini_most,
     mini_shape,
     next_speed,
     pick_track,
     played_to_the_end,
+    shape_ratio,
     signed_ms,
     speed_text,
     tucked,
@@ -292,6 +295,54 @@ class MiniTests(unittest.TestCase):
         self.assertEqual(mini_shape((1500, 700), (720, 405), least, most), most)
         self.assertEqual(mini_shape((900, 900), (900, 506), least, most), most)
         self.assertEqual(mini_shape((1000, 500), (720, 405), least, most), (1000, 562))
+
+    def test_mini_shape_in_another_shape(self) -> None:
+        wide = 2.39
+        least, most = (400, 167), (800, 335)
+        self.assertEqual(mini_shape((600, 300), (500, 300), least, most, wide), (600, 251))  # the width led
+        self.assertEqual(mini_shape((600, 200), (600, 300), least, most, wide), (478, 200))  # the height led
+        self.assertEqual(mini_shape((300, 100), (600, 300), least, most, wide), least)
+        self.assertEqual(mini_shape((2000, 900), (600, 300), least, most, wide), most)
+        self.assertEqual(mini_shape((500, 400), (400, 400), (300, 225), (600, 450), 4 / 3), (500, 375))
+        self.assertEqual(mini_shape((500, 400), (500, 300), (300, 225), (600, 450), 4 / 3), (533, 400))
+        self.assertEqual(mini_shape((640, 400), (600, 400), (300, 225), (600, 450), 4 / 3), (600, 450))
+
+    def test_the_shape_of_a_video(self) -> None:
+        self.assertEqual(shape_ratio((0, 0)), 16 / 9)  # not known yet, or sound alone
+        self.assertEqual(shape_ratio((1920, 1080)), 1920 / 1080)
+        self.assertAlmostEqual(shape_ratio((1920, 804)), 2.388, places=2)
+        self.assertEqual(shape_ratio((640, 480)), 4 / 3)
+        self.assertEqual(shape_ratio((1920, 0)), 16 / 9)
+        self.assertEqual(shape_ratio((1920, 1080), "4:3"), 4 / 3)  # the person's picture shape counts
+        self.assertEqual(shape_ratio((0, 0), "21:9"), 21 / 9)
+        for odd in ("", "x", "16:0", "16:", ":9", "-1:2"):
+            self.assertEqual(shape_ratio((1920, 1080), odd), 1920 / 1080, odd)
+        self.assertEqual(shape_ratio((10000, 100)), 3.0)  # a broken size makes no sliver
+        self.assertEqual(shape_ratio((100, 10000)), 0.5)
+
+    def test_mini_limits_by_width_for_wide_pictures_by_height_for_tall_ones(self) -> None:
+        work = (0, 0, 2560, 1552)
+        self.assertEqual(mini_limits(16 / 9, work, 1.0), ((400, 225), (800, 450)))  # as before
+        self.assertEqual(mini_limits(16 / 9, work, 1.5), ((600, 338), (1200, 675)))
+        least, most = mini_limits(2.39, work, 1.0)
+        self.assertEqual((least, most), ((400, 167), (800, 335)))  # not squeezed to 400 x 225
+        self.assertEqual(mini_limits(4 / 3, work, 1.0), ((300, 225), (600, 450)))
+        least, most = mini_limits(1.0, work, 1.0)
+        self.assertEqual((least, most), ((300, 300), (450, 450)))
+        # Narrow: never narrower than the floor, and the most never below the least.
+        self.assertEqual(mini_limits(0.5, work, 1.0), ((300, 600), (300, 600)))
+        # A small screen: half its width.
+        self.assertEqual(mini_limits(2.39, (0, 0, 1366, 728), 1.0)[1], (683, 286))
+
+    def test_anchored_keeps_the_nearest_corner(self) -> None:
+        work = (0, 0, 1920, 1040)
+        corner = (1424, 750, 480, 270)  # bottom right
+        self.assertEqual(anchored(corner, (480, 201), work), (1424, 819, 480, 201))
+        self.assertEqual(anchored(corner, (360, 270), work), (1544, 750, 360, 270))
+        top_left = (20, 20, 480, 270)
+        self.assertEqual(anchored(top_left, (480, 201), work), (20, 20, 480, 201))
+        top_right = (1424, 20, 480, 270)
+        self.assertEqual(anchored(top_right, (600, 450), work), (1304, 20, 600, 450))
 
     def test_mini_most(self) -> None:
         self.assertEqual(mini_most(self.WORK, 1.5), (1200, 675))  # MINI_MOST at 150 %

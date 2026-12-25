@@ -10,7 +10,6 @@ name as before. Logs nothing: titles and file names stay private."""
 
 from __future__ import annotations
 
-import unicodedata
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
@@ -29,9 +28,8 @@ ShowTmdbId = Callable[[Show], Awaitable[int | None]]
 
 
 def _plain(name: str) -> str:
-    """`normalize` without accents: a show "Shōgun" is the file "Shogun"."""
-    decomposed = unicodedata.normalize("NFKD", name)
-    return normalize("".join(c for c in decomposed if not unicodedata.combining(c)))
+    """`normalize`, which folds accents and special letters: a show "Shōgun" is the file "Shogun"."""
+    return normalize(name)
 
 
 def _of_episode(record: DownloadRecord, season: int, episode: int) -> bool:

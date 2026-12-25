@@ -12,13 +12,14 @@ from collections.abc import Iterable, Sequence
 from pathlib import Path, PureWindowsPath
 
 from app.forge.db.history import HistoryRepo
+from app.text_fold import fold_letters
 from app.forge.models.history import Operation, RunSummary
 
 
 def _folded(text: str) -> str:
-    """`text` as a search compares it: no capitals, no accents ("Amélie" is found as "amelie")."""
-    decomposed = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).casefold()
+    """`text` as a search compares it: no capitals, no accents ("Amélie" is found as "amelie"),
+    the letters Unicode doesn't split spelled out ("Æon" as "aeon", `app/text_fold.py`)."""
+    return fold_letters(unicodedata.normalize("NFKD", text)).casefold()
 
 
 def _searched_text(paths: Iterable[str | None]) -> str:

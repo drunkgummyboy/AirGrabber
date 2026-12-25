@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from app.models import DownloadRecord, MediaType
+from app.text_fold import fold_letters
 
 VIDEO_EXTENSIONS = frozenset(
     {
@@ -84,9 +85,11 @@ class GrabFiles:
 
 def normalize(name: str) -> str:
     """Lowercase words separated by single spaces: "[site]" tags, apostrophes and punctuation
-    go, "&" reads "and". "Marvel's.Agents.of.S.H.I.E.L.D" -> "marvels agents of s h i e l d"."""
+    go, "&" reads "and", accents and special letters are folded (`app/text_fold.py`: "Æon" is
+    "aeon", "Amélie" "amelie"; other scripts leave nothing). "Marvel's.Agents.of.S.H.I.E.L.D" ->
+    "marvels agents of s h i e l d"."""
     text = _SITE_PREFIX_RE.sub("", name)
-    text = _TAG_RE.sub(" ", text).lower().replace("&", " and ")
+    text = fold_letters(_TAG_RE.sub(" ", text).lower()).replace("&", " and ")
     text = re.sub(r"['’`]", "", text)
     return " ".join(re.sub(r"[^0-9a-z]+", " ", text).split())
 

@@ -34,6 +34,7 @@ from app.models import (
     ProwlarrSetupResult,
     Settings,
 )
+from app.services.notice_ids import title_values
 from app.services.phone.server import Handler, Reply, Request, bad_request
 from app.update_guard import WentBack
 
@@ -127,18 +128,32 @@ def _with_key(values: dict[str, NoticeValue], key: str | None) -> dict[str, Noti
     return values if key is None else {**values, "given_key": key}
 
 
+def _show_ids(event: AutoDownloaded | AutoGaveUp) -> dict[str, NoticeValue]:
+    return dict(title_values(
+        "tv", tmdb_id=event.tmdb_id, show_id=event.show_id, season=event.season,
+        episode=event.episode, poster=event.poster,
+    ))
+
+
+def _film_ids(event: AutoMovieDownloaded | AutoMovieGaveUp) -> dict[str, NoticeValue]:
+    return dict(title_values("movie", tmdb_id=event.tmdb_id, poster=event.poster))
+
+
 def auto_values(event: AutoEvent) -> tuple[str, dict[str, NoticeValue]]:
-    """An automatic download's event as a notice's kind and values."""
+    """An automatic download's event as a notice's kind and values. All but the error say which title
+    it is (`media`, `tmdb_id`, `show_id`, `season`, `episode`, `poster`; app/services/notice_ids.py)."""
     if isinstance(event, AutoDownloaded):
-        return "auto_downloaded", {"label": event.label, "quality": event.quality}
+        return "auto_downloaded", {"label": event.label, "quality": event.quality, **_show_ids(event)}
     if isinstance(event, AutoGaveUp):
         # `given_key`: what `/v1/releases` takes as `{"kind": "given_up", "key": …}` (the apps'
         # "Choose yourself…"); beside the label, omitted when the event has none.
-        return "auto_gave_up", _with_key({"label": event.label}, event.key)
+        return "auto_gave_up", _with_key({"label": event.label, **_show_ids(event)}, event.key)
     if isinstance(event, AutoMovieDownloaded):
-        return "auto_movie_downloaded", {"title": event.title, "quality": event.quality}
+        return "auto_movie_downloaded", {
+            "title": event.title, "quality": event.quality, **_film_ids(event)
+        }
     if isinstance(event, AutoMovieGaveUp):
-        return "auto_movie_gave_up", _with_key({"title": event.title}, event.key)
+        return "auto_movie_gave_up", _with_key({"title": event.title, **_film_ids(event)}, event.key)
     assert isinstance(event, AutoError)
     return "auto_error", {"message": event.message}
 
@@ -174,6 +189,10 @@ class Notices:
         **values: NoticeValue,
     ) -> Notice:
         return self._add(kind, values, for_person, for_managers)
+
+    def post_values(self, kind: str, values: Mapping[str, NoticeValue]) -> Notice:
+        """`post` for values already gathered in one mapping (notice_ids.py)."""
+        return self._add(kind, values)
 
     def _add(
         self,

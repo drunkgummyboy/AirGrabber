@@ -1451,6 +1451,19 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.2.1 (app/whats_new.py)
+    "Cards in the corner show your downloads, MediaForge's work and what's ready to watch.":
+        "Kaarten in de hoek tonen je downloads, het werk van MediaForge en wat klaar is om te kijken.",
+    "Library: one Filters button for quality, watched, years, length and rating, which you can combine.":
+        "Bibliotheek: één knop Filters voor kwaliteit, bekeken, jaren, lengte en beoordeling, die je kunt combineren.",
+    "A better version you pick yourself replaces the old one, which moves to the Duplicates folder.":
+        "Een betere versie die je zelf kiest vervangt de oude, en die gaat naar de map Duplicates.",
+    "Episodes and films you already have can be downloaded again, and download cards show the file's name.":
+        "Afleveringen en films die je al hebt kun je opnieuw downloaden, en downloadkaarten tonen de bestandsnaam.",
+    "People & devices shows a card per person, with their devices and which ones are on now.":
+        "Personen en apparaten toont een kaart per persoon, met hun apparaten en welke nu aan staan.",
+    "Beam: the mini player keeps the film's shape as you resize it, and a right-click opens a menu.":
+        "Beam: de minispeler houdt de vorm van de film als je hem groter of kleiner maakt, en rechtsklikken opent een menu.",
     # What's new in 4.2.0 (app/whats_new.py)
     "News for what you follow": "Nieuws over wat je volgt",
     "Headlines about the shows and films you follow, read and matched on your own PC.":
@@ -2597,8 +2610,27 @@ NL: dict[str, str] = {
     "copies go first.":
         "Je bibliotheekmap is de bovenste map van een schijf of share, dus kies eerst op de pc "
         "waar vervangen exemplaren heen gaan.",
-    "Left this download alone. The one in your library stays.":
-        "Deze download wordt met rust gelaten. Die in je bibliotheek blijft.",
+    "Moved this download to the Duplicates folder. The one in your library stays. Undo on the PC "
+    "puts it back.":
+        "Deze download is naar de map Duplicates verplaatst. Die in je bibliotheek blijft. "
+        "Ongedaan maken op de pc zet hem terug.",
+    "Moved this download to the folder chosen on the PC. The one in your library stays. Undo on "
+    "the PC puts it back.":
+        "Deze download is naar de map verplaatst die op de pc is gekozen. Die in je bibliotheek "
+        "blijft. Ongedaan maken op de pc zet hem terug.",
+    "Left this download alone, because it couldn't go to the Duplicates folder. The one in your "
+    "library stays.":
+        "Deze download wordt met rust gelaten, omdat hij niet naar de map Duplicates kon. Die in "
+        "je bibliotheek blijft.",
+    "Left this download alone: your library folder is the top of a drive or share, so choose on "
+    "the PC where Duplicates go first. The one in your library stays.":
+        "Deze download wordt met rust gelaten: je bibliotheekmap is de bovenkant van een schijf "
+        "of share, dus kies eerst op de pc waar Duplicates naartoe gaan. Die in je bibliotheek "
+        "blijft.",
+    "Couldn't move this download to the Duplicates folder, so it stays where it is. Sort it out "
+    "on the PC.":
+        "Deze download naar de map Duplicates verplaatsen lukte niet, dus hij blijft waar hij is. "
+        "Los het op op de pc.",
     "Couldn't leave this download alone, so sort it out on the PC.":
         "Deze download met rust laten lukte niet, dus los het op op de pc.",
     "TMDB can't be reached just now, so try again in a moment.":
@@ -3119,6 +3151,7 @@ NL: dict[str, str] = {
     "AirGrabber found damage in its database. Restart it and it is repaired.": "AirGrabber vond schade in de database. Start het opnieuw op, dan wordt die hersteld.",
     "AirGrabber found damage in its database and repaired it. Nothing you made was lost.": "AirGrabber vond schade in de database en heeft die hersteld. Er is niets van jou verloren gegaan.",
     "AirGrabber found damage in its database and repaired it. Some episode lists are being fetched again.": "AirGrabber vond schade in de database en heeft die hersteld. Sommige afleveringslijsten worden opnieuw opgehaald.",
+    "Paired phones were forgotten for safety: pair them again, and check under People who may do what.": "Gekoppelde telefoons zijn voor de veiligheid vergeten: koppel ze opnieuw en controleer onder Personen wie wat mag.",
     "AirGrabber found damage in its database and put back its newest backup. What changed since then may be missing.": "AirGrabber vond schade in de database en heeft de nieuwste back-up teruggezet. Wat sindsdien is veranderd, kan ontbreken.",
     "AirGrabber found damage in its database that it couldn't repair, so it started a new one. The damaged file is kept beside it.": "AirGrabber vond schade in de database die niet te herstellen was, dus is er een nieuwe gemaakt. Het beschadigde bestand blijft ernaast bewaard.",
     "The old download couldn't be removed, so remove it yourself.":

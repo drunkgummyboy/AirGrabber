@@ -617,6 +617,12 @@ class AutoDownloaded(DomainModel):
 
     label: str  # "Severance S02E04"
     quality: str | None = None  # the release's resolution ("1080p"), when its title says
+    # Which title it is, for the apps' pop-up cards (notice_ids.py); what isn't known is None.
+    show_id: int | None = None  # TVMaze's
+    tmdb_id: int | None = None  # the show's
+    season: int | None = None
+    episode: int | None = None  # None for a season pack
+    poster: str | None = None
 
 
 class AutoGaveUp(DomainModel):
@@ -625,6 +631,11 @@ class AutoGaveUp(DomainModel):
 
     label: str  # "Severance S02E04"
     key: str | None = None  # "episode:<episode id>": what the release chooser takes (given-up routes)
+    show_id: int | None = None  # which title it is, as `AutoDownloaded`'s
+    tmdb_id: int | None = None
+    season: int | None = None
+    episode: int | None = None
+    poster: str | None = None
 
 
 class AutoError(DomainModel):
@@ -638,6 +649,8 @@ class AutoMovieDownloaded(DomainModel):
 
     title: str  # "Dune: Part Three"
     quality: str | None = None  # the release's resolution ("1080p"), when its title says
+    tmdb_id: int | None = None  # which film it is, for the apps' pop-up cards (notice_ids.py)
+    poster: str | None = None
 
 
 class AutoMovieGaveUp(DomainModel):
@@ -646,6 +659,8 @@ class AutoMovieGaveUp(DomainModel):
 
     title: str  # "Dune: Part Three"
     key: str | None = None  # "movie:<TMDB id>": what the release chooser takes (given-up routes)
+    tmdb_id: int | None = None
+    poster: str | None = None
 
 
 AutoEvent: TypeAlias = (

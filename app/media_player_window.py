@@ -120,6 +120,7 @@ from app.media_player import (
     Tick,
     TrackLists,
     VideoEnded,
+    VideoSize,
     is_link,
     load_settings,
     read_input,
@@ -150,9 +151,11 @@ from app.media_player_logic import (
     JUMP_BACK_MS,
     JUMP_FORWARD_MS,
     KEYS,
-    MINI_LEAST,
+    MINI_FLOOR,
     OFF,
     SHAPES,
+    SPEEDS,
+    WIDE,
     SUBTITLES_OFF,
     SYNC_STEP_MS,
     Track,
@@ -162,14 +165,17 @@ from app.media_player_logic import (
     first_geometry,
     first_mini,
     intro_button,
+    anchored,
     is_close_key,
     is_mini_key,
     language_key,
+    mini_limits,
     mini_most,
     mini_shape,
     next_speed,
     pick_track,
     played_to_the_end,
+    shape_ratio,
     signed_ms,
     speed_text,
     tucked,
@@ -874,11 +880,13 @@ class PlayerWindow(ctk.CTkToplevel):
         # player's last place ([x, y, width, height] as `geometry` is saved).
         self._mini = False
         self._normal_geometry = ""
-        self._mini_place = _saved_place(settings.get("mini"), MINI_LEAST)
+        self._mini_place = _saved_place(settings.get("mini"), (MINI_FLOOR, 100))
         self._work_area = work_area
         self._on_screen = on_screen
         self._button_down = button_down
         self._mini_size: tuple[int, int] | None = None  # its last shape put right (pixels)
+        self._video_size = (0, 0)  # the picture's size as libVLC told it ((0, 0): not known)
+        self._ratio = WIDE  # the shape the mini player keeps (`shape_ratio`)
         self._press: tuple[int, int] | None = None  # a press on its picture (a drag to come?)
         self._last_activity = now()
         self._last_pointer: tuple[int, int] | None = None
@@ -886,6 +894,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self._notice = ""
         self._notice_until = 0.0
         self._menu: PopupMenu | None = None
+        self._menu_point: tuple[int, int] | None = None  # a right-click menu's place: its sub-menus open there too
         self._native: borderless.Native | None = None
         self._win32 = False  # the real borderless window (tests' stand-in: no Win32 calls here)
 
@@ -917,6 +926,7 @@ class PlayerWindow(ctk.CTkToplevel):
         self.video.bind("<ButtonPress-1>", self._on_video_press, add="+")
         self.video.bind("<B1-Motion>", self._on_video_drag, add="+")
         self.video.bind("<ButtonRelease-1>", self._on_video_release, add="+")
+        self.video.bind("<ButtonPress-3>", self._on_context, add="+")  # the picture only, not the controls
         self._accept_drops()
         self._take_media_keys()
         self._watch_sound()
@@ -1686,6 +1696,11 @@ class PlayerWindow(ctk.CTkToplevel):
             self._unschedule("click")
             self._schedule("click", CLICK_WAIT_MS, self._on_click)
 
+    def _on_context(self, event: Any) -> str:
+        """A right-click on the picture: the menu at the pointer (`open_context_menu`). No drag, no play / pause."""
+        self.open_context_menu((int(event.x_root), int(event.y_root)))
+        return "break"
+
     def _on_click(self) -> None:
         self._jobs.pop("click", None)
         if self._started and not self._prompt:
@@ -1757,10 +1772,52 @@ class PlayerWindow(ctk.CTkToplevel):
         except tk.TclError:
             return
         scale = self._scale()
-        least = (round(MINI_LEAST[0] * scale), round(MINI_LEAST[1] * scale))
-        width, height = mini_shape(size, self._mini_size or size, least, self._mini_most())
+        least, most = self._mini_limits()
+        width, height = mini_shape(size, self._mini_size or size, least, most, self._ratio)
         if abs(width - size[0]) > 1 or abs(height - size[1]) > 1:
             self.geometry(f"{round(width / scale)}x{round(height / scale)}")
+        self._mini_size = (width, height)
+
+    def _on_video_size(self, event: VideoSize) -> None:
+        """libVLC says how big the picture is (or, with 0 x 0, that there is none): the mini player
+        takes its shape (`_use_shape`)."""
+        if event.generation != self._generation:
+            return
+        self._video_size = (event.width, event.height)
+        self._use_shape()
+
+    def _use_shape(self) -> None:
+        """The shape the mini player keeps follows the picture the person chose, else the video's own (16:9
+        until it is known): another shape reshapes the mini player once, its corner or edge kept."""
+        ratio = shape_ratio(self._video_size, self._shape)
+        if abs(ratio - self._ratio) < 0.005:
+            return
+        self._ratio = ratio
+        if self._mini and not self._closed:
+            self._limit_mini()
+            self._reshape_for_video()
+
+    def _reshape_for_video(self) -> None:
+        """The mini player made the new shape, keeping its width where the limits allow: the picture's rectangle
+        `anchored` to the corner or edge it is nearest, `tucked` where it was flush (its own maths on what was
+        measured before: Tk hasn't moved the window yet)."""
+        try:
+            self.update_idletasks()
+            place = _place_of(self.geometry())
+            size = (self.winfo_width(), self.winfo_height())
+            video = self.video
+            shown = (video.winfo_rootx(), video.winfo_rooty(), video.winfo_width(), video.winfo_height())
+        except tk.TclError:
+            return
+        if place is None:
+            return
+        scale = self._scale()
+        least, most = self._mini_limits()
+        width, height = mini_shape(size, size, least, most, self._ratio)
+        work = self._work_area()
+        target = tucked(anchored(shown, (width, height), work), work, scale)  # the picture fills the mini player
+        x, y = place[0] + target[0] - shown[0], place[1] + target[1] - shown[1]
+        self.geometry(f"{round(width / scale)}x{round(height / scale)}+{x}+{y}")
         self._mini_size = (width, height)
 
     # -- the queue -----------------------------------------------------------------------------
@@ -1791,6 +1848,8 @@ class PlayerWindow(ctk.CTkToplevel):
             self._on_tick(event)
         elif isinstance(event, TrackLists):
             self._on_tracks(event)
+        elif isinstance(event, VideoSize):
+            self._on_video_size(event)
         elif isinstance(event, VideoEnded):
             self._on_ended(event.generation)
         elif isinstance(event, PreviewFrame):
@@ -2412,7 +2471,12 @@ class PlayerWindow(ctk.CTkToplevel):
         """[ / ] (`step` -1 / 1) through SPEEDS; = (`step` 0) back to 1×."""
         if self._play is None:
             return
-        rate = 1.0 if step == 0 else next_speed(self._rate, step)
+        self.set_speed(1.0 if step == 0 else next_speed(self._rate, step))
+
+    def set_speed(self, rate: float) -> None:
+        """The speed `rate` (one of SPEEDS) for this and the next videos."""
+        if self._play is None:
+            return
         self._rate = rate
         self.worker.submit(lambda engine: engine.set_rate(rate))
         speed = speed_text(rate, self.look.decimal_mark)
@@ -2869,6 +2933,7 @@ class PlayerWindow(ctk.CTkToplevel):
             self._fill = False
             self._apply_fill()
         self._shape = shape
+        self._use_shape()
         self.worker.submit(lambda engine: engine.set_aspect(shape))
         self.show_notice(
             self.look.text("shape_notice", shape=self.shape_name(shape)), seconds=QUICK_NOTICE_S
@@ -3216,11 +3281,66 @@ class PlayerWindow(ctk.CTkToplevel):
         self._open_menu(self.subtitles_button, entries)
 
     def open_audio_menu(self) -> None:
+        self._menu_point = None
         self._open_menu(self.audio_button, self.audio_menu_entries())
 
     def open_subtitle_menu(self) -> None:
+        self._menu_point = None
         self._open_menu(self.subtitles_button, self.subtitle_menu_entries())
 
+    def speed_menu_entries(self) -> list[MenuEntry]:
+        mark = self.look.decimal_mark
+        return [
+            MenuEntry(
+                speed_text(rate, mark) + "×",
+                functools.partial(self.set_speed, rate),
+                checked=abs(rate - self._rate) < 1e-9,
+            )
+            for rate in SPEEDS
+        ]
+
+    def context_menu_entries(self) -> list[MenuEntry]:
+        """The right-click menu on the picture (window, full screen and mini player alike): Subtitles, the sound
+        track (when there is more than one), Speed, what ⋯ holds, then the window's own ways: the mini player or
+        back to the window, full screen, close. A ▸ marks an entry that opens another menu."""
+        look = self.look
+        more = self.more_menu_entries()
+        while more and (more[-1].separator or more[-1].action == self.toggle_shortcuts):
+            more.pop()  # the keys' list stays in ⋯
+        speed = speed_text(self._rate, look.decimal_mark)
+        entries = [
+            MenuEntry(look.text("subtitles") + " ▸", self._sub_menu(self.subtitle_menu_entries)),
+        ]
+        if len(self._audio) > 1:
+            entries.append(MenuEntry(look.text("audio") + " ▸", self._sub_menu(self.audio_menu_entries)))
+        entries.append(
+            MenuEntry(look.text("speed", speed=speed) + " ▸", self._sub_menu(self.speed_menu_entries))
+        )
+        entries.append(MenuEntry("", None, separator=True))
+        entries += more
+        entries.append(MenuEntry("", None, separator=True))
+        entries.append(
+            MenuEntry(look.text("back_to_window_tip" if self._mini else "mini_tip"), self.toggle_mini)
+        )
+        entries.append(
+            MenuEntry(
+                look.text("window_tip" if self._full_screen else "full_screen_tip"), self.toggle_full_screen
+            )
+        )
+        entries.append(MenuEntry(look.text("close_tip"), self.close))
+        return entries
+
+    def context_menu_labels(self) -> list[str]:
+        return [entry.label for entry in self.context_menu_entries() if not entry.separator]
+
+    def _sub_menu(self, entries: Callable[[], list[MenuEntry]]) -> Callable[[], None]:
+        """An entry that opens `entries`' menu where the right-click menu was."""
+        return lambda: self._open_menu(self.more_button, entries())
+
+    def open_context_menu(self, point: tuple[int, int]) -> None:
+        """The right-click menu at `point` (screen pixels); its sub-menus open there too."""
+        self._menu_point = point
+        self._open_menu(self.more_button, self.context_menu_entries())
     def more_menu_entries(self) -> list[MenuEntry]:
         """⋯: the picture, Fit / Fill, the chapters (when the video has them), the sleep timer and
         the keys' list."""
@@ -3251,6 +3371,7 @@ class PlayerWindow(ctk.CTkToplevel):
         return [entry.label for entry in self.more_menu_entries() if not entry.separator]
 
     def open_more_menu(self) -> None:
+        self._menu_point = None
         self._open_menu(self.more_button, self.more_menu_entries())
 
     def _open_picture_menu(self) -> None:
@@ -3310,7 +3431,9 @@ class PlayerWindow(ctk.CTkToplevel):
         self.activity()
         # Upwards first, kept on the screen: the controls are a strip at the video's bottom,
         # often the screen's (a long list of subtitles went off it, downwards).
-        self._menu = PopupMenu(anchor, entries, bounds=self._work_area(), above=True)
+        self._menu = PopupMenu(
+            anchor, entries, bounds=self._work_area(), above=True, point=self._menu_point
+        )
         self._beam_menu(self._menu)
 
     def _beam_menu(self, menu: PopupMenu) -> None:
@@ -3405,14 +3528,20 @@ class PlayerWindow(ctk.CTkToplevel):
             self._hide_episodes()
             self._normal_geometry = self.geometry()
             self._mini = True
-            self.minsize(*MINI_LEAST)
             self._limit_mini()
-            self.geometry(self._mini_geometry())
+            geometry = self._mini_geometry()
+            self.geometry(geometry)
+            place = _place_of(geometry)
+            if place is not None:  # what it was made, not what Tk has measured yet (still the window's size)
+                scale = self._scale()
+                self._mini_size = (round(place[2] * scale), round(place[3] * scale))
         else:
             self._mini_place = _place_of(self.geometry())
             self._mini = False
             self.minsize(MIN_WIDTH, MIN_HEIGHT)
             self.maxsize(*NO_MOST)
+            if self._native is not None:
+                self._native.hold_shape(self.winfo_id(), None)  # any shape in the window again
             if self._normal_geometry:
                 self.geometry(self._normal_geometry)
         try:
@@ -3421,8 +3550,6 @@ class PlayerWindow(ctk.CTkToplevel):
         except tk.TclError:
             pass
         self._topmost(self._mini or self._on_top)
-        if self._mini:
-            self._mini_size = (self.winfo_width(), self.winfo_height())
         self._place_video()
         self._layout_controls()
         self._follow_later()
@@ -3432,25 +3559,41 @@ class PlayerWindow(ctk.CTkToplevel):
         """The mini player's largest size here, in pixels (`mini_most`)."""
         return mini_most(self._work_area(), self._scale())
 
+    def _mini_limits(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        """The mini player's smallest and largest size here in its shape, in pixels (`mini_limits`)."""
+        return mini_limits(self._ratio, self._work_area(), self._scale())
+
     def _limit_mini(self) -> None:
-        """Windows' own resize stops at the mini player's largest size (owner, 2026-11-29)."""
+        """Windows' own resize stops at the mini player's smallest and largest size (owner, 2026-11-29), and
+        holds its shape while an edge is dragged (borderless's WM_SIZING; elsewhere `reshape` puts it right)."""
         scale = self._scale()
-        width, height = self._mini_most()
-        self.maxsize(round(width / scale), round(height / scale))
+        least, most = self._mini_limits()
+        self.minsize(round(least[0] / scale), round(least[1] / scale))
+        self.maxsize(round(most[0] / scale), round(most[1] / scale))
+        if self._native is not None:
+            self._native.hold_shape(self.winfo_id(), borderless.Shape(self._ratio, least, most))
 
     def _mini_geometry(self) -> str:
         """Where the mini player was last left, while that is on a screen (no larger than
         `mini_most`); else in the bottom right corner of the work area (`first_mini`)."""
         scale = self._scale()
+        least, most = self._mini_limits()
+
+        def shaped(width: int, height: int) -> tuple[int, int]:
+            """A size in pixels made the mini player's shape, from its width, within its limits."""
+            wide, high = mini_shape((width, height), (width, height), least, most, self._ratio)
+            return round(wide / scale), round(high / scale)
+
         if self._mini_place is not None:
             x, y, width, height = self._mini_place
-            most_w, most_h = self._mini_most()
-            if round(width * scale) > most_w or round(height * scale) > most_h:
-                width, height = round(most_w / scale), round(most_h / scale)
+            width, height = shaped(round(width * scale), round(height * scale))
             if self._on_screen((x, y, round(width * scale), round(height * scale))):
                 return f"{width}x{height}+{x}+{y}"
-        x, y, width, height = first_mini(self._work_area(), scale)
-        return f"{round(width / scale)}x{round(height / scale)}+{x}+{y}"
+        work = self._work_area()
+        first = first_mini(work, scale)
+        wide, high = mini_shape(first[2:], first[2:], least, most, self._ratio)
+        x, y, wide, high = anchored(first, (wide, high), work)  # still in the corner
+        return f"{round(wide / scale)}x{round(high / scale)}+{x}+{y}"
 
     def press(self, keysym: str) -> None:
         """A key, as in VLC (`KEYS`)."""

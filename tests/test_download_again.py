@@ -138,8 +138,8 @@ class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
             self.downloads,
             DownloadAgain(self.queue, no_film),
             hours=lambda: self.hours,
-            told=self.told.append,
-            gave_up=self.gave_up.append,
+            told=lambda one: self.told.append(one.title),
+            gave_up=lambda one: self.gave_up.append(one.title),
             watch=StuckWatch(now=lambda: self.now),
         )
         self.swaps.start()
@@ -176,6 +176,50 @@ class StuckSwapsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outlook.swap_never, "tried_enough")
         await self.hear(self.stuck_one())
         self.assertEqual(self.gave_up, ["Show S01E01"])  # once
+
+    async def test_the_callbacks_get_the_entry_and_may_be_async(self) -> None:
+        heard: list[tuple[str, int | None]] = []
+
+        async def told(one: DownloadEntry) -> None:
+            await asyncio.sleep(0)
+            heard.append(("swapped", one.record.id))
+
+        async def gave_up(one: DownloadEntry) -> None:
+            heard.append(("gave_up", one.record.id))
+
+        await self.swaps.aclose()  # this test's own, the setUp's is out of it
+        swaps = StuckSwaps(
+            self.overviews, self.downloads, DownloadAgain(self.queue, film_request_never),
+            hours=lambda: self.hours, told=told, gave_up=gave_up,
+            watch=StuckWatch(now=lambda: self.now),
+        )
+        swaps.start()
+        self.addAsyncCleanup(swaps.aclose)
+        self.downloads.tried_enough_already = True
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=6)
+        await self.hear(self.stuck_one())
+        self.downloads.tried_enough_already = False
+        self.assertEqual(heard, [("gave_up", 1)])
+
+    async def test_a_callback_that_fails_never_stops_the_swap(self) -> None:
+        def told(one: DownloadEntry) -> None:
+            raise RuntimeError("the notice failed")
+
+        await self.swaps.aclose()  # this test's own, the setUp's is out of it
+        queue = FakeQueue()
+        swaps = StuckSwaps(
+            self.overviews, self.downloads, DownloadAgain(queue, film_request_never),
+            hours=lambda: self.hours, told=told, watch=StuckWatch(now=lambda: self.now),
+        )
+        swaps.start()
+        self.addAsyncCleanup(swaps.aclose)
+        await self.hear(self.stuck_one())
+        self.now += timedelta(hours=6)
+        with self.assertLogs("app.services.download_again", "WARNING") as logged:
+            await self.hear(self.stuck_one())
+        self.assertEqual(len(queue.items), 1)  # still queued again
+        self.assertNotIn("the notice failed", "\n".join(logged.output))
 
     async def test_one_that_cant_be_removed_isnt_queued(self) -> None:
         self.overviews.problem = "Download Station didn't answer"

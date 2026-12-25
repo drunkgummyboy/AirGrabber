@@ -524,6 +524,11 @@ class QueueRowsTests(ForgeTestCase):
         )  # no Forge this: it would make a second copy
         self.assertEqual(band.quiet, (EXPLORER_ACTION, "choose"))
         self.assertEqual(
+            dict(band.tips)["ignore"],
+            "The new download moves to the Duplicates folder. Nothing is deleted; Undo puts it "
+            "back.",
+        )
+        self.assertEqual(
             dict(band.tips)[REPLACE_ACTION],
             "The one in your library moves to the Duplicates folder. Nothing is deleted; Undo "
             "puts both back.",

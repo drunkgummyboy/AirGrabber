@@ -131,6 +131,11 @@ class PhoneApp:
         """Hello's `app_from_pc`."""
         return self.current.version_code if self.current is not None else None
 
+    @property
+    def version_name(self) -> str | None:
+        """The offered app's versionName (`GET /v1/devices`' `update_waiting`)."""
+        return self.current.version_name if self.current is not None else None
+
     async def refresh(self) -> PhoneAppOffer | None:
         """The folder looked at again."""
         self.current = await asyncio.to_thread(self._look)

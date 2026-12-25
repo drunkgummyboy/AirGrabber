@@ -36,6 +36,7 @@ from app.media_player import (
     Incoming,
     Look,
     OutputLost,
+    VideoSize,
     parse_options,
     text_arguments,
 )
@@ -47,6 +48,7 @@ from app.media_player_logic import (
     Track,
     first_geometry,
     first_mini,
+    mini_limits,
     mini_most,
 )
 from app.media_protocol import (
@@ -88,6 +90,7 @@ class FakeEngine:
         self.chapter_list: list[tuple[int, str]] = []
         self.outputs: list[tuple[str, str]] = [("{0.1}", "Speakers"), ("{0.2}", "Headphones")]
         self.snapshot_ok = True
+        self.size = (0, 0)  # the picture's size, once "known"
         self.hang: threading.Event | None = None
         self.hanging = threading.Event()
         # False: a seek is recorded but the position stays (libVLC that hasn't applied it yet).
@@ -192,6 +195,9 @@ class FakeEngine:
     def snapshot(self, path: str) -> bool:
         self.calls.append(("snapshot", path))
         return self.snapshot_ok
+
+    def video_size(self) -> tuple[int, int]:
+        return self.size
 
 
 class FakeStdin:
@@ -2214,22 +2220,35 @@ class MiniTests(PlayerTestCase):
     def test_shape_back_to_16_9(self) -> None:
         window = self.start(button_down=lambda: False)
         self.ctrl_h(window)
-        # Above MINI_LEAST at 150 % too (600 x 337), below MINI_MOST at 100 % (800 x 450).
-        self.resized(window, 720, 400)
+        # The width changed most (the mini player began 720 wide): 16:9 from it. Within MINI_LEAST and
+        # MINI_MOST at 100 % and 150 % (800 x 450).
+        self.resized(window, 800, 400)
         window.reshape()
         self.root.update()
-        self.assertNear((window.winfo_width(), window.winfo_height()), (720, 405))
+        self.assertNear((window.winfo_width(), window.winfo_height()), (800, 450))
 
+    def test_shape_follows_the_side_that_changed(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.ctrl_h(window)
+        scale = self.scale(window)
+        self.assertEqual(window._mini_size, (round(480 * scale), round(270 * scale)))  # known at once
+        self.resized(window, 720, 450)  # the height changed most
+        window.reshape()
+        self.root.update()
+        self.assertNear((window.winfo_width(), window.winfo_height()), (800, 450))
     def test_shape_waits_for_the_button(self) -> None:
         down = [True]
         window = self.start(button_down=lambda: down[0])
         self.ctrl_h(window)
-        self.resized(window, 720, 400)
+        self.resized(window, 800, 400)
         window.reshape()
         self.root.update()
-        self.assertNear((window.winfo_width(), window.winfo_height()), (720, 400))
+        self.assertNear((window.winfo_width(), window.winfo_height()), (800, 400))
+        self.assertIn("shape", window._jobs)  # it looks again
         down[0] = False
-        self.pump(lambda: abs(window.winfo_height() - 405) <= 1, "the shape once let go")
+        window.reshape()  # what that timer does, without waiting for the clock
+        self.root.update()
+        self.assertNear((window.winfo_width(), window.winfo_height()), (800, 450))
 
     def test_mini_never_larger_than_its_most(self) -> None:
         window = self.start(button_down=lambda: False)
@@ -2254,6 +2273,200 @@ class MiniTests(PlayerTestCase):
         self.ctrl_h(window)
         most = mini_most(WORK, self.scale(window))
         self.assertNear((window.winfo_width(), window.winfo_height()), most)
+
+    def video_size(self, window: Any, width: int, height: int) -> None:
+        """libVLC tells the picture's size (the engine thread's poll, here by hand)."""
+        window.handle(VideoSize(window._generation, width, height))
+        self.root.update()
+
+    def test_the_mini_player_takes_the_videos_shape(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        scale = self.scale(window)
+        _x, _y, width, height = self.place(window)
+        self.assertNear((width, height), (round(480 * scale), round(270 * scale)))  # 16:9 until it is known
+        self.video_size(window, 1920, 804)  # a 2.39:1 film
+        least, most = mini_limits(1920 / 804, WORK, scale)
+        self.assertNear((window.winfo_width(), window.winfo_height()), (width, round(width / (1920 / 804))))
+        video = window.video  # its corner stays: the bottom right one, flush with the work area as it was dropped
+        self.assertNear(
+            (video.winfo_rootx() + video.winfo_width(), video.winfo_rooty() + video.winfo_height()),
+            (WORK[2], WORK[3]),
+        )
+        self.assertNear(window.wm_minsize(), least)  # not squeezed to 400 x 225 (at this scale)
+        self.assertLess(least[1], round(225 * scale))
+        self.assertNear(window.wm_maxsize(), most)
+        self.video_size(window, 1920, 804)  # the same news again: nothing moves
+        self.assertNear((window.winfo_width(), window.winfo_height()), (width, round(width / (1920 / 804))))
+
+    def test_another_video_another_shape_once(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        self.video_size(window, 1920, 804)
+        self.video_size(window, 640, 480)  # a 4:3 show
+        self.assertNear(
+            (window.winfo_width(), window.winfo_height()),
+            (window.winfo_width(), round(window.winfo_width() * 3 / 4)),
+        )
+        self.video_size(window, 0, 0)  # sound alone: 16:9
+        self.assertNear(
+            (window.winfo_width(), window.winfo_height()),
+            (window.winfo_width(), round(window.winfo_width() * 9 / 16)),
+        )
+
+    def test_the_shape_the_person_chose_counts(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        self.video_size(window, 1920, 1080)
+        window.set_shape("4:3")
+        self.root.update()
+        self.assertNear(
+            (window.winfo_width(), window.winfo_height()),
+            (window.winfo_width(), round(window.winfo_width() * 3 / 4)),
+        )
+        window.set_shape("")  # the video's own again
+        self.root.update()
+        self.assertNear(
+            (window.winfo_width(), window.winfo_height()),
+            (window.winfo_width(), round(window.winfo_width() * 9 / 16)),
+        )
+
+    def test_news_from_an_old_video_is_ignored(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        before = (window.winfo_width(), window.winfo_height())
+        window.handle(VideoSize(window._generation + 1, 1920, 804))
+        self.root.update()
+        self.assertEqual((window.winfo_width(), window.winfo_height()), before)
+
+    def test_the_window_holds_the_mini_players_shape_while_an_edge_is_dragged(self) -> None:
+        window = self.start(button_down=lambda: False)
+        native = SimpleNamespace(shapes=[])
+        native.hold_shape = lambda window_id, shape: native.shapes.append(shape)
+        window._native = native
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        self.video_size(window, 1920, 804)
+        scale = self.scale(window)
+        shape = native.shapes[-1]
+        self.assertAlmostEqual(shape.ratio, 1920 / 804)
+        self.assertEqual((shape.least, shape.most), mini_limits(1920 / 804, WORK, scale))
+        self.ctrl_h(window)  # back to the window: any shape
+        self.assertIsNone(native.shapes[-1])
+
+    def test_a_remembered_mini_comes_back_in_the_videos_shape(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        self.video_size(window, 1920, 804)
+        window._mini_place = [100, 100, 600, 338]
+        self.ctrl_h(window)
+        self.assertNear(
+            (window.winfo_width(), window.winfo_height()),
+            (round(600 * self.scale(window)), round(600 * self.scale(window) / (1920 / 804))),
+        )
+
+    WINDOW_LABELS = [
+        "Subtitles ▸",
+        "Speed 1× ▸",
+        "Picture: Normal (L)",
+        "Fill the window (A)",
+        "Picture shape: The video's own",
+        "Repeat this video (R)",
+        "Sound output…",
+        "Stay on top",
+        "Sleep timer: Off (T)",
+        "Screenshot (S)",
+        "Mini player (Ctrl+H)",
+        "Full screen (F)",
+        "Close (Ctrl+W)",
+    ]
+
+    def test_the_right_click_menu_per_mode(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        self.assertEqual(window.context_menu_labels(), self.WINDOW_LABELS)
+        self.ctrl_h(window)  # the mini player: always on top, a way back
+        mini = [label for label in self.WINDOW_LABELS if label not in ("Stay on top", "Mini player (Ctrl+H)")]
+        mini.insert(mini.index("Full screen (F)"), "Back to the window (Ctrl+H)")
+        self.assertEqual(window.context_menu_labels(), mini)
+        self.ctrl_h(window)
+        window.toggle_full_screen()  # full screen: no Stay on top, a way out
+        full = [label for label in self.WINDOW_LABELS if label != "Stay on top"]
+        full[full.index("Full screen (F)")] = "Leave full screen (Esc)"
+        self.assertEqual(window.context_menu_labels(), full)
+
+    def test_the_right_click_menu_has_the_sound_track_only_with_more_than_one(self) -> None:
+        window = self.start()
+        self.engine.audio = [Track(1, "eng", "English")]
+        self.playing(window, at=1_000)
+        self.pump(lambda: window._audio != (), "the tracks")
+        self.assertNotIn("Audio ▸", window.context_menu_labels())
+        self.engine.audio = [Track(1, "eng", "English"), Track(2, "dut", "Dutch")]
+        self.pump(lambda: len(window._audio) == 2, "two tracks")
+        labels = window.context_menu_labels()
+        self.assertEqual(labels[:3], ["Subtitles ▸", "Audio ▸", "Speed 1× ▸"])
+
+    def test_a_right_click_on_the_picture_opens_it_without_a_drag_or_a_pause(self) -> None:
+        window = self.start(button_down=lambda: False)
+        self.playing(window, at=1_000)
+        self.ctrl_h(window)
+        self.engine.calls.clear()
+        window.video.event_generate("<ButtonPress-3>", x=10, y=10)
+        window.video.event_generate("<ButtonRelease-3>", x=10, y=10)
+        self.root.update()
+        self.assertTrue(window._menu_open())
+        self.assertEqual(window._menu.labels, tuple(window.context_menu_labels()))
+        self.assertIsNone(window._press)  # no drag to come
+        self.assertIsNone(window._click_from)
+        self.root.update()
+        time.sleep(0.4)  # past CLICK_WAIT_MS
+        self.root.update()
+        self.assertNotIn(("pause",), self.engine.calls)
+        window._close_menu()
+
+    def test_the_sub_menus_open_where_the_right_click_was(self) -> None:
+        window = self.start()
+        self.engine.subtitles = [Track(3, "eng", "English")]
+        self.playing(window, at=1_000)
+        self.pump(lambda: bool(window._subtitles), "the subtitle track")
+        window.open_context_menu((300, 300))
+        self.assertEqual(window._menu_point, (300, 300))
+        subtitles = window._menu.buttons[0]
+        subtitles.invoke()
+        self.root.update()
+        self.assertTrue(window._menu_open())
+        self.assertIn("English", window._menu.labels)
+        self.assertIn("Off", window._menu.labels)
+        self.assertEqual(window._menu_point, (300, 300))
+        window._close_menu()
+        window.open_subtitle_menu()  # from its button: under it again
+        self.assertIsNone(window._menu_point)
+        window._close_menu()
+
+    def test_the_speed_menu_sets_the_speed(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        self.assertEqual(
+            [entry.label for entry in window.speed_menu_entries()], ["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"]
+        )
+        self.assertEqual([entry.checked for entry in window.speed_menu_entries()][2], True)
+        window.speed_menu_entries()[4].action()
+        self.pump(self.called("set_rate", 1.5), "the speed")
+        self.assertEqual(window.context_menu_labels()[1], "Speed 1.5× ▸")
+
+    def test_a_menu_in_full_screen_keeps_the_controls(self) -> None:
+        window = self.start()
+        self.playing(window, at=1_000)
+        window.toggle_full_screen()
+        window.open_context_menu((300, 300))
+        self.clock.now += 60  # long past the controls' idle time
+        window.refresh_controls()
+        self.assertTrue(window.controls_visible)
+        window._close_menu()
 
     def test_wheel_turns_the_volume(self) -> None:
         window = self.start()
@@ -2654,6 +2867,57 @@ class RoundFiveTests(PlayerTestCase):
                 except queue.Empty:
                     pass
         self.assertTrue(any(isinstance(e, OutputLost) for e in seen))
+
+    def worker_sees(self, engine: FakeEngine, kind: type, *, polls: int = 0, wait: float = 3.0) -> list[Any]:
+        events: queue.Queue[Event] = queue.Queue()
+        worker = EngineWorker(engine, events, poll_s=0.01)
+        worker.start()
+        self.addCleanup(worker.stop)
+        with mock.patch.object(media_player, "SIZE_WAIT_POLLS", polls or media_player.SIZE_WAIT_POLLS):
+            worker.watch(1)
+            deadline = time.monotonic() + wait
+            seen: list[Any] = []
+            while time.monotonic() < deadline and not any(isinstance(e, kind) for e in seen):
+                try:
+                    seen.append(events.get(timeout=0.05))
+                except queue.Empty:
+                    pass
+            time.sleep(0.1)  # a second one would show
+            while True:
+                try:
+                    seen.append(events.get_nowait())
+                except queue.Empty:
+                    break
+        return [e for e in seen if isinstance(e, kind)]
+
+    def test_the_worker_tells_the_pictures_size_once(self) -> None:
+        engine = FakeEngine()
+        engine.size = (1920, 804)
+        sizes = self.worker_sees(engine, VideoSize)
+        self.assertEqual([(e.generation, e.width, e.height) for e in sizes], [(1, 1920, 804)])
+
+    def test_the_worker_calls_a_video_with_no_picture_sound_alone(self) -> None:
+        engine = FakeEngine()  # no size ever
+        sizes = self.worker_sees(engine, VideoSize, polls=3)
+        self.assertEqual([(e.width, e.height) for e in sizes], [(0, 0)])
+
+    def test_the_worker_says_the_size_again_when_it_changes(self) -> None:
+        engine = FakeEngine()
+        engine.size = (1920, 1080)
+        events: queue.Queue[Event] = queue.Queue()
+        worker = EngineWorker(engine, events, poll_s=0.01)
+        worker.start()
+        self.addCleanup(worker.stop)
+        worker.watch(1)
+        time.sleep(0.2)
+        engine.size = (640, 480)
+        time.sleep(0.2)
+        seen = []
+        while not events.empty():
+            event = events.get_nowait()
+            if isinstance(event, VideoSize):
+                seen.append((event.width, event.height))
+        self.assertEqual(seen, [(1920, 1080), (640, 480)])
 
     def test_a_picture_shape_replaces_fill_and_fill_replaces_it(self) -> None:
         window = self.start()

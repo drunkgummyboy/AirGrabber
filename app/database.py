@@ -2833,6 +2833,15 @@ class FolderRepository:
         (and rows that don't read) left out."""
         return await _titles_by_key(self._db, "folder", keys)
 
+    async def film_poster_path(self, tmdb_id: int) -> str | None:
+        """TMDB's poster path ("/abc.jpg") the last check stored for a film of the folders (its
+        TMDB id), None when it has none."""
+        row = await self._db.fetch_one(
+            "SELECT thumb FROM folder_titles WHERE kind = 'movie' AND rating_key = ?",
+            (f"folder:movie:{tmdb_id}",),
+        )
+        return None if row is None else row["thumb"]
+
     async def checked_at(self) -> datetime | None:
         """When the last check stored its result (None: never)."""
         row = await self._db.fetch_one("SELECT checked_at FROM folder_state WHERE id = 1")

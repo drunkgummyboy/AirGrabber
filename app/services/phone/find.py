@@ -188,12 +188,16 @@ class FoundFilm:
 class _Newest(Generic[T]):
     """What was found, by TMDB id; the newest FOUND_KEEP are kept."""
 
-    def __init__(self) -> None:
+    def __init__(self, heard: Callable[[T], object] | None = None) -> None:
+        """`heard`: told of each item kept."""
+        self._heard = heard
         self._items: OrderedDict[int, T] = OrderedDict()
 
     def keep(self, id: int, item: T) -> None:
         self._items.pop(id, None)  # found again: the newest
         self._items[id] = item
+        if self._heard is not None:
+            self._heard(item)
         while len(self._items) > FOUND_KEEP:
             self._items.popitem(last=False)
 
@@ -339,8 +343,10 @@ class PhoneFind:
         files: LibraryFileRepository,
         status: DownloadStatusService,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+        on_film: Callable[[Movie], object] | None = None,
     ) -> None:
-        """`plex`, `files`: what Plex and the folders have of a series the shows cache doesn't
+        """`on_film`: told of each film found (its poster is known from then on; FilmPosters.learn).
+        `plex`, `files`: what Plex and the folders have of a series the shows cache doesn't
         know. `status`: the Downloads page, only its `latest` read (`progress`). `now`: an aware
         instant, whose time zone decides which day "today" is; for tests."""
         self._settings = settings
@@ -354,7 +360,7 @@ class PhoneFind:
         self._profiles = profiles
         self._suggestions = suggestions
         self._now = now
-        self._films: _Newest[Movie] = _Newest()
+        self._films: _Newest[Movie] = _Newest(on_film)
         self._shows: _Newest[DiscoverShow] = _Newest()
         # Series the tracking pages handed out this run (My shows, the week, a show's page): their
         # TMDB id → TVMaze id, so /v1/follow can follow one again after an unfollow (2026-11-29).

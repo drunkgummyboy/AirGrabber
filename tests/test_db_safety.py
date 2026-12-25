@@ -26,8 +26,16 @@ from tests.test_db_guard import DAY, damage_leaf_with, make_database
 MALFORMED = sqlite3.DatabaseError("database disk image is malformed")
 
 
-def repair(how: str = "salvage", lost: int = 0, resync: bool = True, name: str = "airgrabber.db") -> db_guard.Repair:
-    return db_guard.Repair(name=name, how=how, lost=lost, refilled=0, resync=resync)
+def repair(
+    how: str = "salvage",
+    lost: int = 0,
+    resync: bool = True,
+    name: str = "airgrabber.db",
+    forgot_access: bool = False,
+) -> db_guard.Repair:
+    return db_guard.Repair(
+        name=name, how=how, lost=lost, refilled=0, resync=resync, forgot_access=forgot_access
+    )
 
 
 class SafetyCase(unittest.IsolatedAsyncioTestCase):
@@ -80,6 +88,26 @@ class WordsTests(unittest.TestCase):
         set_language(Language.NL)
         self.assertIn("hersteld", repaired_words([repair()]))
 
+    def test_forgotten_access_is_said_after_whatever_else_happened(self) -> None:
+        said = repaired_words([repair("backup", forgot_access=True)])
+        self.assertIn("newest backup", said)
+        self.assertTrue(
+            said.endswith(
+                "Paired phones were forgotten for safety: pair them again, and check under People who may do what."
+            )
+        )
+        self.assertIn("pair them again", repaired_words([repair(forgot_access=True)]))
+
+    def test_it_is_not_nothing_lost_when_access_was_forgotten(self) -> None:
+        self.assertFalse(db_guard.lost_nothing([repair(forgot_access=True)]))
+        self.assertNotIn("Nothing you made was lost", repaired_words([repair(forgot_access=True)]))
+
+    def test_access_forgotten_in_dutch(self) -> None:
+        set_language(Language.NL)
+        said = repaired_words([repair(forgot_access=True)])
+        self.assertIn("Gekoppelde telefoons zijn voor de veiligheid vergeten", said)
+        self.assertNotIn("Paired phones", said)
+
 
 class PostingTests(SafetyCase):
     def posted(self) -> list[tuple[str, dict[str, object]]]:
@@ -89,8 +117,18 @@ class PostingTests(SafetyCase):
         self.safety.post_repaired([repair(lost=2)])
         self.assertEqual(
             self.posted(),
-            [("database_repaired", {"nothing_lost": 0, "resync": 1, "from_backup": 0, "fresh": 0, "forge": 0})],
+            [
+                (
+                    "database_repaired",
+                    {"nothing_lost": 0, "resync": 1, "from_backup": 0, "fresh": 0, "forge": 0, "access_forgotten": 0},
+                )
+            ],
         )
+
+    async def test_forgotten_access_is_in_the_notice(self) -> None:
+        self.safety.post_repaired([repair("backup", forgot_access=True)])
+        (_, values), = self.posted()
+        self.assertEqual((values["access_forgotten"], values["from_backup"]), (1, 1))
 
     async def test_a_forge_repair_says_so(self) -> None:
         self.safety.post_repaired([repair(name="forge.db", resync=False)])

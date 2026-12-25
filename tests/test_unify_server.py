@@ -30,19 +30,20 @@ class BellKeepsWhatCanBeSwitchedTests(unittest.TestCase):
         notices.post_auto(AutoMovieGaveUp(title="Dune", key="movie:438631"))
         episode, movie = notices.after(0)
         self.assertEqual(
-            (episode.kind, dict(episode.values)),
-            ("auto_gave_up", {"label": "Gold Rush S17E08", "given_key": "episode:1708"}),
+            (episode.kind, episode.values["label"], episode.values["given_key"]),
+            ("auto_gave_up", "Gold Rush S17E08", "episode:1708"),
         )
         self.assertEqual(
-            (movie.kind, dict(movie.values)),
-            ("auto_movie_gave_up", {"title": "Dune", "given_key": "movie:438631"}),
+            (movie.kind, movie.values["title"], movie.values["given_key"]),
+            ("auto_movie_gave_up", "Dune", "movie:438631"),
         )
 
     def test_without_a_key_nothing_extra_is_sent(self) -> None:
         notices = Notices()
         notices.post_auto(AutoGaveUp(label="Gold Rush S17E08"))
         (only,) = notices.after(0)
-        self.assertEqual(dict(only.values), {"label": "Gold Rush S17E08"})
+        self.assertEqual(only.values["label"], "Gold Rush S17E08")
+        self.assertNotIn("given_key", only.values)
 
 
 class ForgeWordsGoToTheForgeRightTests(unittest.TestCase):

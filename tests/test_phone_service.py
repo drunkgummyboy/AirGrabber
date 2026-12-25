@@ -256,6 +256,7 @@ class PairingTests(ServiceCase):
                 "requests": True,
                 "devices": True,  # `/v1/devices…` (manage.py)
                 "invites": True,  # typed invite codes (invites.py)
+                "device_facts": True,  # kind, app_version, last_seen, update_waiting (devices.py)
                 "finder_any": True,  # the finder answers `AGC? *` while an invite works
                 "shortlist_keys": True,  # one row per film, `keys` per item (shortlist.py)
                 "report_send": True,  # "Send to the developer…" (report_send.py)
@@ -279,6 +280,7 @@ class PairingTests(ServiceCase):
                 "calendar_films": True,  # the calendar's films (calendar_films.py)
                 "calendar_on_its_way": True,  # `on_its_way` beside `note: "downloaded"` (coming_up.py)
                 "journey": True,  # `/v1/downloads/journey` (journey.py)
+                "journey_release": True,  # `release` on a journey title and its downloads
                 "releases_early": True,  # `/v1/releases` `early` / `search_id`, answers' `searching`
                 "stop_looking": True,  # `DELETE /v1/downloads/looking/{key}`, titles' `stop_looking`
                 "other_audio": True,  # titles' `other_audio`, `DELETE /v1/downloads/audio/{row}`
@@ -309,6 +311,7 @@ class PairingTests(ServiceCase):
                 "title_more": True,  # the info windows' keys, dates, sites and ★ (title, releases)
                 "title_similar": True,  # `similar` in `GET /v1/title` (title.py)
                 "library_genres": True,  # `genre` / `genres` on `GET /v1/library-page`
+                "library_filters": True,  # `quality`, `watched`, `years`, … and `count` on it
                 "find_by_id": True,  # a title the run forgot is asked of TMDB by its id (find.py)
                 "episode_have": True,  # `have`, `counts`, `summary` on a series' episodes (find.py)
                 "calendar_needs_you": True,  # `needs_you` on a Coming up episode (coming_up.py)
@@ -326,6 +329,7 @@ class PairingTests(ServiceCase):
                 "for_you_coming_back": True,
                 "for_you_hidden_gems": True,
                 "store_python_move": True,  # "Try moving again" off the Store's Python (store_move.py)
+                "notice_ids": True,  # the pop-up cards: ids and a poster on the automatic / stuck notices
                 "reinstall": False,  # "Install AirGrabber again" (reinstall.py): off without the service
                 "discover_hide": True,  # `/v1/settings`' hidden languages and genres
                 "pc_settings": True,  # the rest of the PC's Settings (pc_settings.py)

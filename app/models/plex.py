@@ -219,6 +219,15 @@ class PlexFilmFile(DomainModel):
     container: str = ""
 
 
+class PlexCopy(DomainModel):
+    """One file of a film or episode as Plex has it (every version; the old-copy lookup,
+    app/services/old_copies.py): the file as the server sees it (never logged) and that
+    version's own picture quality ("4K", "1080p", "720p", "SD"; None when Plex says none)."""
+
+    file: str
+    quality: str | None = None
+
+
 class PlexPin(DomainModel):
     """The code the user enters at plex.tv/link, and until when it works."""
 
@@ -427,3 +436,6 @@ class PlexScan(DomainModel):
     # a show's episodes, a film 1 of 1. Plex's own account's, as Continue watching is. Never stored
     # either: PlexService hands it to whoever subscribed (`subscribe_watched`, the WatchBook).
     watched: dict[str, tuple[int, int, int | None]] = Field(default_factory=dict)
+    # Each film's length in minutes by its key (Plex's section listing): the Library page's Length filter's
+    # (app/services/phone/library_facts.py); never stored either (`PlexService.subscribe_lengths`).
+    lengths: dict[str, int] = Field(default_factory=dict)

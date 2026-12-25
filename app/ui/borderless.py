@@ -53,6 +53,10 @@ from inside a Python callback, which _tkinter can't take. The window's content i
 once the button is let go. For the same reason the window procedure (a ctypes callback that
 Tk's own code calls) only ever calls Win32, never tkinter.
 
+A window can be held to a shape while its edges are dragged (`Native.hold_shape`, Beam's mini player): the
+window procedure answers WM_SIZING with the rectangle put right (`keep_shape`, pure), the side the pointer
+isn't on following it; Win32 only, never tkinter.
+
 The Win32 / DWM calls sit behind `Native` (`set_native`): tests use a fake, the real one
 (`WindowsNative`) only runs in the app.
 """
@@ -102,6 +106,73 @@ def clearance(pad: int) -> int:
 # -- the Win32 / DWM seam ------------------------------------------------------------------------
 
 
+Box = tuple[int, int, int, int]  # left, top, right, bottom (screen pixels, a window's outer rectangle)
+Size = tuple[int, int]  # width, height (pixels)
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """A shape a window is held to while it is resized: its client area's width / height `ratio`, between
+    the client sizes `least` and `most` (pixels, both in that shape)."""
+
+    ratio: float
+    least: Size
+    most: Size
+
+
+# The edge or corner being dragged (WM_SIZING's wParam).
+WMSZ_LEFT, WMSZ_RIGHT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT = 1, 2, 3, 4, 5
+WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_BOTTOMRIGHT = 6, 7, 8
+_LEFT_EDGES = (WMSZ_LEFT, WMSZ_TOPLEFT, WMSZ_BOTTOMLEFT)
+_TOP_EDGES = (WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT)
+_SIDE_EDGES = (WMSZ_LEFT, WMSZ_RIGHT)
+_UPRIGHT_EDGES = (WMSZ_TOP, WMSZ_BOTTOM)
+
+
+def fit_shape(width: int, height: int, shape: Shape, *, by_width: bool) -> Size:
+    """A client size in `shape`: from `width` (`by_width`) or `height`, then kept between its least and most."""
+    ratio = shape.ratio
+    if not by_width:
+        width = round(height * ratio)
+    height = round(width / ratio)
+    least, most = shape.least, shape.most
+    if width < least[0] or height < least[1]:
+        return least
+    if width > most[0] or height > most[1]:
+        return most
+    return (width, height)
+
+
+def keep_shape(edge: int, box: Box, before: Box, extra: Size, shape: Shape) -> Box:
+    """The window rectangle `box` (what the pointer asks for while `edge` is dragged) put in `shape`.
+    `before`: the rectangle now; `extra`: the window's width and height beyond its client area. The side
+    that follows: a left or right edge leaves the height to follow (the bottom moves), a top or bottom
+    edge the width (the right side moves), a corner the side that changed more (the width when both did
+    as much). What the pointer isn't on stays where it is: a left / top edge drags its own side, and
+    the opposite one holds."""
+    left, top, right, bottom = box
+    width, height = right - left - extra[0], bottom - top - extra[1]
+    if edge in _SIDE_EDGES:
+        by_width = True
+    elif edge in _UPRIGHT_EDGES:
+        by_width = False
+    else:
+        moved_w = abs(right - left - (before[2] - before[0]))
+        moved_h = abs(bottom - top - (before[3] - before[1]))
+        by_width = moved_h <= moved_w
+    width, height = fit_shape(width, height, shape, by_width=by_width)
+    outer_w, outer_h = width + extra[0], height + extra[1]
+    if edge in _LEFT_EDGES:
+        left = right - outer_w
+    else:
+        right = left + outer_w
+    if edge in _TOP_EDGES:
+        top = bottom - outer_h
+    else:
+        bottom = top + outer_h
+    return (left, top, right, bottom)
+
+
 class Native(Protocol):
     """What the window system does for a borderless window. `window_id` is the Tk window's own
     id (`winfo_id()`), which stays the same for as long as the window exists."""
@@ -116,6 +187,10 @@ class Native(Protocol):
 
     def set_dark(self, window_id: int, dark: bool) -> None:
         """Give the window's border its dark or light look."""
+        ...
+
+    def hold_shape(self, window_id: int, shape: Shape | None) -> None:
+        """Keep the window in `shape` while its edges are dragged (None: any shape again)."""
         ...
 
 
@@ -454,6 +529,7 @@ WM_WINDOWPOSCHANGED = 0x0047
 WM_NCDESTROY = 0x0082
 WM_NCCALCSIZE = 0x0083
 WM_NCLBUTTONDOWN = 0x00A1
+WM_SIZING = 0x0214
 WM_ENTERSIZEMOVE = 0x0231
 WM_EXITSIZEMOVE = 0x0232
 HTCAPTION = 2
@@ -504,6 +580,7 @@ class _Wrapper:
     dark: bool
     quiet: bool = False  # keep WM_WINDOWPOSCHANGED from Tk (our own size change)
     title_bar: int = 0  # the height taken off (the title bar and the border above it)
+    shape: Shape | None = None  # held while an edge is dragged (WM_SIZING)
 
 
 class WindowsNative:
@@ -594,6 +671,11 @@ class WindowsNative:
         finally:
             self._dragging = 0
 
+    def hold_shape(self, window_id: int, shape: Shape | None) -> None:
+        frame = self._wrappers.get(int(self._user32.GetParent(window_id) or 0))
+        if frame is not None:
+            frame.shape = shape
+
     def set_dark(self, window_id: int, dark: bool) -> None:
         wrapper = int(self._user32.GetParent(window_id) or 0)
         frame = self._wrappers.get(wrapper)
@@ -615,6 +697,8 @@ class WindowsNative:
                 return self._calc_size(wrapper, frame, wparam, lparam)
             if msg == WM_GETMINMAXINFO:
                 return self._limits(wrapper, frame, wparam, lparam)
+            if msg == WM_SIZING and frame.shape is not None:
+                return self._sizing(wrapper, frame, wparam, lparam)
             if msg == WM_NCDESTROY:
                 return self._destroyed(wrapper, frame, msg, wparam, lparam)
             if (msg == WM_WINDOWPOSCHANGED and frame.quiet) or (
@@ -643,6 +727,27 @@ class WindowsNative:
         zoomed = bool(self._user32.IsZoomed(wrapper))
         rect.top = caption_free_top(top, left, int(rect.left), zoomed=zoomed)
         return 0
+
+    def _sizing(self, wrapper: int, frame: _Wrapper, wparam: int, lparam: int) -> int:
+        """An edge or corner dragged: Tk's own answer first, then the rectangle put in the held shape
+        (`keep_shape`). The window's room beyond its client area is read now, so a different border
+        (another monitor's scaling) is counted."""
+        result = int(self._user32.CallWindowProcW(frame.original, wrapper, WM_SIZING, wparam, lparam))
+        shape = frame.shape
+        if shape is None or self._user32.IsZoomed(wrapper) or self._user32.IsIconic(wrapper):
+            return result
+        window, client = self._wintypes.RECT(), self._wintypes.RECT()
+        self._user32.GetWindowRect(wrapper, ctypes.byref(window))
+        self._user32.GetClientRect(wrapper, ctypes.byref(client))
+        extra = (
+            int(window.right - window.left) - int(client.right - client.left),
+            int(window.bottom - window.top) - int(client.bottom - client.top),
+        )
+        rect = self._wintypes.RECT.from_address(lparam)
+        before = (int(window.left), int(window.top), int(window.right), int(window.bottom))
+        asked = (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        rect.left, rect.top, rect.right, rect.bottom = keep_shape(int(wparam), asked, before, extra, shape)
+        return 1
 
     def _limits(self, wrapper: int, frame: _Wrapper, wparam: int, lparam: int) -> int:
         """Tk's size limits, where it pinned them, fitted to the window without a title bar
@@ -678,7 +783,8 @@ class WindowsNative:
             if user32.IsWindow(frame.window_id):
                 new = int(user32.GetParent(frame.window_id) or 0)
                 if new and new != wrapper and self._is_wrapper(new):
-                    self._attach(new, frame.window_id, dark=frame.dark)
+                    if self._attach(new, frame.window_id, dark=frame.dark):
+                        self._wrappers[new].shape = frame.shape
         except Exception:  # never out of a window procedure
             log.exception("Borderless window: couldn't follow Tk's new wrapper")
         return result

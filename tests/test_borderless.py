@@ -19,12 +19,22 @@ from app.ui.borderless import (
     CLOSE_INSET,
     CLOSE_ROOM,
     CLOSE_SIZE,
+    WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT,
+    WMSZ_BOTTOMRIGHT,
+    WMSZ_LEFT,
+    WMSZ_RIGHT,
+    WMSZ_TOP,
+    WMSZ_TOPLEFT,
+    WMSZ_TOPRIGHT,
     Borderless,
     CloseButton,
+    Shape,
     caption_free_top,
     clearance,
     fitted_height,
     make_borderless,
+    keep_shape,
     point_lparam,
     starts_drag,
 )
@@ -41,6 +51,7 @@ class FakeNative:
         self.attached: list[tuple[int, bool]] = []
         self.drags: list[int] = []
         self.dark: list[tuple[int, bool]] = []
+        self.shapes: list[tuple[int, Any]] = []
 
     def attach(self, window_id: int, *, dark: bool) -> bool:
         self.attached.append((window_id, dark))
@@ -51,6 +62,83 @@ class FakeNative:
 
     def set_dark(self, window_id: int, dark: bool) -> None:
         self.dark.append((window_id, dark))
+
+    def hold_shape(self, window_id: int, shape: Any) -> None:
+        self.shapes.append((window_id, shape))
+
+
+class KeepShapeTests(unittest.TestCase):
+    """A window held in a shape while an edge is dragged (WM_SIZING's rectangle put right)."""
+
+    EXTRA = (16, 8)  # the window's room beyond its client area
+    SHAPE = Shape(2.0, (400, 200), (800, 400))  # client sizes
+    BEFORE = (100, 100, 100 + 600 + 16, 100 + 300 + 8)  # a client of 600 x 300
+
+    def box(self, client_w: int, client_h: int) -> tuple[int, int, int, int]:
+        return (100, 100, 100 + client_w + self.EXTRA[0], 100 + client_h + self.EXTRA[1])
+
+    def kept(self, edge: int, box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+        return keep_shape(edge, box, self.BEFORE, self.EXTRA, self.SHAPE)
+
+    def client(self, box: tuple[int, int, int, int]) -> tuple[int, int]:
+        return (box[2] - box[0] - self.EXTRA[0], box[3] - box[1] - self.EXTRA[1])
+
+    def test_the_right_edge_leaves_the_height_to_follow_the_bottom_moves(self) -> None:
+        kept = self.kept(WMSZ_RIGHT, self.box(700, 300))
+        self.assertEqual(self.client(kept), (700, 350))
+        self.assertEqual((kept[0], kept[1]), (100, 100))  # left and top stay
+
+    def test_the_left_edge_drags_its_own_side_the_right_holds(self) -> None:
+        asked = (60, 100, self.BEFORE[2], self.BEFORE[3])  # 40 wider to the left
+        kept = self.kept(WMSZ_LEFT, asked)
+        self.assertEqual(self.client(kept), (640, 320))
+        self.assertEqual((kept[0], kept[2], kept[1]), (self.BEFORE[2] - 656, self.BEFORE[2], 100))
+
+    def test_the_bottom_edge_leaves_the_width_to_follow_the_right_moves(self) -> None:
+        kept = self.kept(WMSZ_BOTTOM, self.box(600, 400))
+        self.assertEqual(self.client(kept), (800, 400))
+        self.assertEqual(kept[0], 100)
+
+    def test_the_top_edge_drags_its_own_side_the_bottom_holds(self) -> None:
+        asked = (100, 50, self.BEFORE[2], self.BEFORE[3])  # 50 taller upwards
+        kept = self.kept(WMSZ_TOP, asked)
+        self.assertEqual(self.client(kept), (700, 350))
+        self.assertEqual((kept[3], kept[1]), (self.BEFORE[3], self.BEFORE[3] - 358))
+
+    def test_a_corner_follows_the_side_that_changed_more(self) -> None:
+        wider = self.kept(WMSZ_BOTTOMRIGHT, self.box(700, 320))  # 100 wide, 20 high
+        self.assertEqual(self.client(wider), (700, 350))
+        taller = self.kept(WMSZ_BOTTOMRIGHT, self.box(620, 380))  # 20 wide, 80 high
+        self.assertEqual(self.client(taller), (760, 380))
+        tie = self.kept(WMSZ_BOTTOMRIGHT, self.box(650, 350))
+        self.assertEqual(self.client(tie), (650, 325))  # the width when both did as much
+
+    def test_a_corner_holds_the_opposite_corner(self) -> None:
+        asked = (50, 70, self.BEFORE[2], self.BEFORE[3])  # up and left
+        kept = self.kept(WMSZ_TOPLEFT, asked)
+        self.assertEqual((kept[2], kept[3]), (self.BEFORE[2], self.BEFORE[3]))
+        self.assertEqual(self.client(kept), (650, 325))
+        up_right = self.kept(WMSZ_TOPRIGHT, (100, 60, 100 + 716, self.BEFORE[3]))
+        self.assertEqual((up_right[0], up_right[3]), (100, self.BEFORE[3]))
+        down_left = self.kept(WMSZ_BOTTOMLEFT, (40, 100, self.BEFORE[2], 100 + 340))
+        self.assertEqual((down_left[2], down_left[1]), (self.BEFORE[2], 100))
+
+    def test_never_smaller_or_larger_than_its_limits(self) -> None:
+        small = self.kept(WMSZ_RIGHT, self.box(250, 125))
+        self.assertEqual(self.client(small), (400, 200))
+        big = self.kept(WMSZ_RIGHT, self.box(1500, 750))
+        self.assertEqual(self.client(big), (800, 400))
+        small_left = self.kept(WMSZ_LEFT, (500, 100, self.BEFORE[2], self.BEFORE[3]))
+        self.assertEqual((small_left[2], self.client(small_left)), (self.BEFORE[2], (400, 200)))
+
+    def test_a_shape_that_already_holds_isnt_moved(self) -> None:
+        self.assertEqual(self.kept(WMSZ_BOTTOMRIGHT, self.BEFORE), self.BEFORE)
+
+    def test_a_window_is_told_its_shape(self) -> None:
+        native = FakeNative()
+        native.hold_shape(7, self.SHAPE)
+        native.hold_shape(7, None)
+        self.assertEqual(native.shapes, [(7, self.SHAPE), (7, None)])
 
 
 class PureTests(unittest.TestCase):

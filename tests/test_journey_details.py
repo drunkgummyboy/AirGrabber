@@ -13,6 +13,7 @@ from app.models import DownloadEntry, DownloadState, MediaType, QueuedItem, Remo
 from app.models.downloads import MovedTo, QueueState
 from app.services import qbittorrent, synology, transmission
 from app.services.download_status import moved_to
+from app.services.journey import Download
 from app.services.release_quality import quality_words
 from tests.on_windows import WINDOWS_ONLY
 from tests.test_download_status import move
@@ -121,6 +122,21 @@ class GrabFactsTests(JourneyCase):
         self.assertIsNone(title.downloaded_at)
         self.assertEqual(title.sorted_to, ())
 
+    async def test_a_grab_says_the_name_of_the_release_it_was(self) -> None:
+        entry = grab(when=STARTED)
+        title = await self.one(entry)
+        self.assertEqual(title.release, entry.record.release_title)
+        self.assertEqual(title.release, "Gold.Rush.S17E08.1080p.WEB.h264-EDITH")
+
+    async def test_every_download_of_a_title_with_several_says_its_own_release(self) -> None:
+        old = grab(1, DownloadState.DOWNLOADING, when=STARTED, release="Gold.Rush.S17E08.WRONG")
+        new = grab(2, DownloadState.DOWNLOADING, when=STARTED + timedelta(hours=1))
+        title = await self.one(old, new)
+        self.assertEqual(
+            [one.release for one in title.downloads],
+            ["Gold.Rush.S17E08.1080p.WEB.h264-EDITH", "Gold.Rush.S17E08.WRONG"],
+        )
+
     async def test_what_the_program_does_not_say_stays_out(self) -> None:
         title = await self.one(grab(when=STARTED))  # a task with no size or speed
         self.assertEqual(
@@ -180,7 +196,7 @@ class GrabFactsTests(JourneyCase):
                                   label="Glass Harbour (2026)", state=QueueState.RUNNING)]
         title = await self.one()
         for field in ("quality", "size_bytes", "downloaded_bytes", "speed_bps", "found_at",
-                      "downloaded_at", "sorted_at"):
+                      "downloaded_at", "sorted_at", "release"):
             self.assertIsNone(getattr(title, field), field)
 
 
@@ -222,8 +238,26 @@ class RouteFactsTests(unittest.IsolatedAsyncioTestCase):
                     "downloaded_at", "sorted_at", "sorted_to"):
             self.assertNotIn(key, title)
 
-    async def test_no_release_name_reaches_the_phone(self) -> None:
+    async def test_a_release_is_named_as_it_was_grabbed_and_nothing_more(self) -> None:
+        name = "12.Monkeys.S01E08.1080p.WEB.H264-GRP"
+        self.journey.title = replace(
+            TITLE, quality="1080p WEB", release=name,
+            downloads=(
+                Download(row="grab:1", grab_id=1, state="downloading", progress=0.1,
+                         found_at=STARTED, release=name),
+                Download(row="grab:2", grab_id=2, state="downloading", progress=0.2,
+                         found_at=STARTED),
+            ),
+        )
+        [title] = (await self.get())["titles"]
+        self.assertEqual(title["release"], name)
+        self.assertEqual(title["downloads"][0]["release"], name)
+        self.assertNotIn("release", title["downloads"][1])  # not said: no key
+        for link in ("http", "magnet", "btih", "\\", "/"):
+            self.assertNotIn(link, title["release"])
+
+    async def test_a_title_with_no_release_has_no_key(self) -> None:
         self.journey.title = replace(TITLE, quality="1080p WEB")
         [title] = (await self.get())["titles"]
-        self.assertNotIn("Gold.Rush", repr(title))
+        self.assertNotIn("release", title)
 

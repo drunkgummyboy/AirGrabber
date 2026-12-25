@@ -799,6 +799,7 @@ class PhoneServer:
             phone = self._devices.find(token) if token is not None else None
             if phone is None:
                 return _Answer(_as_http(_not_paired()), _announced_size(headers))
+            await self._devices.saw(phone.id)  # when it was last seen (devices.py: in memory)
         if found is None:
             return _Answer(_as_http(_not_found()), _announced_size(headers))
         pattern, handler, path_values = found

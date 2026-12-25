@@ -489,6 +489,15 @@ class MatchingTest(ForgeTestCase):
         self.assertEqual(matching_operations("copper amelie", ops), {})  # one file holds them all
         self.assertEqual(matching_operations("  ", ops), {})
 
+    def test_letters_nfd_leaves_whole_are_found_by_their_plain_spelling(self) -> None:
+        ops = [
+            (1, 10, None, r"M:\Æon Flux (2005)\Æon Flux (2005).mkv"),
+            (2, 11, None, r"M:\Straße (1999)\Straße (1999).mkv"),
+        ]
+        self.assertEqual(matching_operations("aeon flux", ops), {1: {10}})
+        self.assertEqual(matching_operations("Æon", ops), {1: {10}})
+        self.assertEqual(matching_operations("strasse", ops), {2: {11}})
+
     def test_folders_higher_up_are_not_searched(self) -> None:
         ops = [(1, 10, r"D:\Downloads\Heat\heat.mkv", r"S:\Library\Heat\heat.mkv")]
         self.assertEqual(matching_operations("downloads", ops), {})

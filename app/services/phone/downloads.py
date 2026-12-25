@@ -382,6 +382,7 @@ class PhoneDownloads:
                 reply = _tap_reply(title.label, result)
             else:
                 grab = await self._downloads.grab(release, title.target)
+                self._downloads.picked(title.target)
                 reply = _outcome("grabbed", f"{title.label} · {grab.message}")
         except (GrabError, RemoteError) as exc:
             return _grab_failed(exc)
@@ -519,6 +520,7 @@ class PhoneDownloads:
         except (GrabError, RemoteError) as exc:
             self._kept[ref] = kept
             return _grab_failed(exc)
+        self._downloads.picked(kept.target)  # a chosen release: the person's own pick
         log.info("Phone: chosen download for %s: %s", kept.label, grab.outcome.value)
         return await self._replaced(
             replacing, _outcome("grabbed", f"{kept.label} · {grab.message}")

@@ -45,6 +45,11 @@ class WatchBook:
             for key, (viewed, total, last) in counts.items()
         }
 
+    @property
+    def known(self) -> bool:
+        """Plex has told its marks (a check since the start, Plex still connected)."""
+        return bool(self._counts)
+
     def of(self, title: PlexTitle) -> WatchCount | None:
         """The title's count, or None when Plex hasn't said (yet)."""
         return self._counts.get(title.key)

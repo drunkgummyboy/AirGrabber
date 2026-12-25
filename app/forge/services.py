@@ -77,7 +77,7 @@ from app.forge.core.rules import watched_folders
 from app.forge.core.rules_service import RuleService
 from app.forge.core.run_progress import RunProgress
 from app.forge.core.settings import ForgeSettingsService
-from app.forge.core.folders_carry import carry_library_folders
+from app.forge.core.folders_carry import carry_library_folders, same_folder
 from app.forge.core.library import carry_move_option
 from app.forge.core.leave_alone import LeaveAlone
 from app.forge.core.library_tools import LibraryTools
@@ -313,6 +313,8 @@ class ForgeServices:
             activity=self.activity,
             progress=self.run_progress,
         )
+        # An upgrade's quality when no name or lookup says it: the file's own picture (ffprobe).
+        self.auto.use_picture(self.file_check)
         # A change in Settings never lands inside a look's commit (held only a few DB writes long).
         self.rules.hold_looks_with(self.auto.hold_looks)
         # The watched downloads waiting for the owner and their "Move now", for the app (the
@@ -521,17 +523,41 @@ class ForgeServices:
             self.auto.start()
             self.airgrabber_folders.start()
 
+    def _library_of_kind(self, destination: str, field: str) -> list[Path]:
+        """One kind's library folders: MediaForge's destination (where sorted files go) first,
+        then the folders of that kind listed on Settings › Folders (AirGrabber's `field`), each
+        once. A destination left empty doesn't make a listed folder disappear: the Folders page
+        marks a destination in its list, and a list without a mark is still the library."""
+        folders: list[str] = [destination] if destination.strip() else []
+        try:
+            listed = getattr(self.airgrabber_settings.current, field)
+        except Exception:  # noqa: BLE001 - AirGrabber's settings aren't readable (a stand-in)
+            listed = ()
+        if isinstance(listed, (tuple, list)):
+            folders += [f for f in listed if isinstance(f, str) and f.strip()]
+        found: list[str] = []
+        for folder in folders:
+            if not any(same_folder(folder, seen) for seen in found):
+                found.append(folder)
+        return [Path(folder) for folder in found]
+
+    def series_library(self) -> list[Path]:
+        """The Series library folders (see `_library_of_kind`)."""
+        return self._library_of_kind(self.settings.current.series_folder, "series_folders")
+
+    def movies_library(self) -> list[Path]:
+        """The Movies library folders (see `_library_of_kind`)."""
+        return self._library_of_kind(self.settings.current.movies_folder, "film_folders")
+
     def library_folders(self) -> list[Path]:
-        """The Series and Movies folders marked on Settings › Folders (those set)."""
-        current = self.settings.current
-        return [Path(folder) for folder in (current.series_folder, current.movies_folder) if folder]
+        """The Series and Movies folders marked on Settings › Folders: Series, then Movies."""
+        return [*self.series_library(), *self.movies_library()]
 
     async def find_duplicates(self) -> list[Duplicate]:
         """The episodes and films found twice in the library folders (read in a thread)."""
-        current = self.settings.current
-        series = Path(current.series_folder) if current.series_folder else None
-        movies = Path(current.movies_folder) if current.movies_folder else None
-        found = await asyncio.to_thread(find_duplicates, series, movies)
+        found = await asyncio.to_thread(
+            find_duplicates, self.series_library(), self.movies_library()
+        )
         log.info("Found %d duplicate(s) in the library folders", len(found))
         return found
 

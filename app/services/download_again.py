@@ -33,7 +33,7 @@ from app.models import (
 )
 from app.services.download_queue import QueuedDownload, RequestSource
 from app.services.search import episode_request, season_request
-from app.services.stuck_downloads import StuckWatch
+from app.services.stuck_downloads import StuckWatch, say
 
 log = logging.getLogger(__name__)
 
@@ -108,12 +108,13 @@ class StuckSwaps:
         again: DownloadAgain,
         hours: Callable[[], int],
         *,
-        told: Callable[[str], object] = lambda _title: None,
-        gave_up: Callable[[str], object] = lambda _title: None,
+        told: Callable[[DownloadEntry], object] = lambda _entry: None,
+        gave_up: Callable[[DownloadEntry], object] = lambda _entry: None,
         watch: StuckWatch | None = None,
     ) -> None:
-        """`hours`: Settings' `stuck_swap_hours` (0: never). `told`: a swap's title, for the
-        notices; `gave_up`: the title of a download that is left alone because it was swapped enough."""
+        """`hours`: Settings' `stuck_swap_hours` (0: never). `told`: the swapped download, for the
+        notices; `gave_up`: a download that is left alone because it was swapped enough (each may
+        be async: it is awaited, and a failing one is only logged: app/services/notice_ids.py)."""
         self._overviews = overviews
         self._downloads = downloads
         self._again = again
@@ -149,7 +150,7 @@ class StuckSwaps:
             if await self._downloads.tried_enough(entry.record):
                 self._watch.gave_up(entry)
                 log.info("A stuck download (grab %s) isn't swapped again: tried enough", entry.record.id)
-                self._gave_up(entry.title)
+                await say(self._gave_up, entry, log)
                 return
             avoid = await self._downloads.avoided(entry.record)
             problem = await self._overviews.remove(entry)
@@ -160,7 +161,7 @@ class StuckSwaps:
             removed = True
             self._watch.removed(entry)
             log.info("Swapping a stuck download (grab %s)", entry.record.id)
-            self._told(entry.title)
+            await say(self._told, entry, log)
             self._again.entry(entry, avoid=avoid)
         except Exception:
             if not removed:

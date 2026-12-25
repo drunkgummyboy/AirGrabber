@@ -22,12 +22,28 @@ itself. Nothing here logs a release title.
 
 from __future__ import annotations
 
+import inspect
+import logging
 from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 
 from app.models import DownloadEntry, DownloadRecord, DownloadsOverview, DownloadState, MediaType
+
+
+async def say(
+    told: Callable[[DownloadEntry], object], entry: DownloadEntry, log: logging.Logger
+) -> None:
+    """Tell a notice callback about `entry`: awaited when it is async (it may look up the title's ids).
+    A callback that fails is logged by its type only and never undoes what it tells."""
+    try:
+        done = told(entry)
+        if inspect.isawaitable(done):
+            await done
+    except Exception as exc:
+        log.warning("A notice about a download couldn't be made (%s)", type(exc).__name__)
+
 
 MOVED = 0.002  # progress (0.2 % of the size) that counts as moving
 MAX_SWAPS = 2  # swaps of one title per run

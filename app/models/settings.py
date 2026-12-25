@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from enum import StrEnum
 from pathlib import Path
 from datetime import datetime
@@ -383,6 +384,22 @@ def _own_library_view(value: object) -> object:
     return value if value in tuple(LibraryViewChoice) else None
 
 
+# What a paired device is (it says so at /v1/pair and /v1/hello; docs/companion/2026-12-24-device-facts-contract.md).
+DEVICE_KINDS = ("phone", "foldable", "tablet", "pc", "tv")
+DeviceKind = Literal["phone", "foldable", "tablet", "pc", "tv"]
+# A version name as an app says it: short, from a safe set (the phone app's version.json uses the same).
+VERSION_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
+
+
+def _own_kind(value: object) -> object:
+    """A kind this version knows; one a newer version stored is None, never a lost device."""
+    return value if isinstance(value, str) and value in DEVICE_KINDS else None
+
+
+def _own_version(value: object) -> object:
+    return value if isinstance(value, str) and VERSION_NAME.fullmatch(value) else None
+
+
 class PairedPhone(BaseModel):
     """A phone paired with the phone connection (app/services/phone/devices.py). Only its
     token's hash is kept: the token itself went to the phone once."""
@@ -407,6 +424,12 @@ class PairedPhone(BaseModel):
     library_view: Annotated[
         LibraryViewChoice | None, BeforeValidator(_own_library_view)
     ] = None
+    # What the device said about itself (None: unknown, or an older app that sends nothing), and
+    # when it last asked anything (UTC; kept in memory and saved every 10 minutes, so it can be a
+    # little behind). Optional on purpose: an older version reading the file ignores them.
+    kind: Annotated[DeviceKind | None, BeforeValidator(_own_kind)] = None
+    app_version: Annotated[str | None, BeforeValidator(_own_version)] = None
+    last_seen: UtcDatetime | None = None
 
     @property
     def one_list(self) -> bool | None:

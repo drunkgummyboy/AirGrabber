@@ -26,6 +26,7 @@ from pydantic import BaseModel
 from app.forge.core import fsops
 from app.forge.core.matcher import Resolution, match_key
 from app.forge.core.parser import is_video, parse_filename
+from app.forge.core.upgrade import OldCopy
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia, TypeHint
 from app.forge.models.plan import PlanInput
 from app.forge.models.rules import Rule
@@ -68,6 +69,9 @@ class QueueItem:
     run_id: int | None = None  # the run that renamed it
     match_problem: bool = False  # while HELD: held because the match is missing or wrong
     in_library: bool = False  # while HELD: the film or episode is in the library already
+    # While HELD as in the library: the copies there (where they are, which library folder), for
+    # "Use this one instead" and the question that names the folder (app/forge/core/upgrade.py).
+    old_copies: tuple[OldCopy, ...] = ()
     rule: Rule | None = None  # the rule for watched folders that took it, as it was then
     manual: bool = False  # taken as Manual once (a fresh rule's or an un-pause's first look)
     rule_changed: bool = False  # its rule was edited or deleted since it took the file

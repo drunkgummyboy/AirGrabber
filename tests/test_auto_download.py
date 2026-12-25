@@ -684,7 +684,9 @@ class RunTests(DatabaseTestCase):
             name="Severance",
         )
         report = await self.service.run_once()
-        expected = AutoDownloaded(label="Severance S02E04", quality="1080p")
+        expected = AutoDownloaded(
+            label="Severance S02E04", quality="1080p", show_id=44933, season=2, episode=4
+        )
         self.assertEqual(report, AutoDownloadReport(downloaded=(expected,)))
         self.assertEqual(self.events, [expected])
         [(request, target)] = self.quick.calls
@@ -697,6 +699,54 @@ class RunTests(DatabaseTestCase):
         self.assertEqual(await self.service.run_once(), AutoDownloadReport())
         self.assertEqual(len(self.quick.calls), 1)
         self.assertEqual(self.events, [expected])
+
+    async def test_the_events_name_the_title_for_the_pop_up_cards(self) -> None:
+        asked: list[int] = []
+
+        async def tmdb_id_of(show: Show) -> int | None:
+            asked.append(show.id)
+            return 95396
+
+        service = AutoDownloadService(
+            self.db.library, self.quick, SettingsService(self.db.settings, Settings()),
+            clock=lambda: self.now, tmdb_id_of=tmdb_id_of,
+        )
+        heard: list[AutoEvent] = []
+        service.subscribe(heard.append)
+        shown = Show(id=44933, name="Severance", premiered="2022-02-18", poster_url="https://static.tvmaze.com/p.jpg")
+        await self.db.library.save_show(
+            shown, [episode(1, 44933, NOW - timedelta(hours=3), season=2, number=4)]
+        )
+        await self.db.library.track(44933, profile_id=1)
+        await self.db.library.set_auto_download(44933, True, since=WEEK_AGO, profile_id=1)
+        await service.run_once()
+        self.assertEqual(
+            heard,
+            [
+                AutoDownloaded(
+                    label="Severance S02E04", quality="1080p", show_id=44933, tmdb_id=95396,
+                    season=2, episode=4, poster="https://static.tvmaze.com/p.jpg",
+                )
+            ],
+        )
+        self.assertEqual(asked, [44933])
+
+    async def test_a_tmdb_that_fails_never_holds_a_download_back(self) -> None:
+        async def failing(show: Show) -> int | None:
+            raise RuntimeError("TMDB is down")
+
+        service = AutoDownloadService(
+            self.db.library, self.quick, SettingsService(self.db.settings, Settings()),
+            clock=lambda: self.now, tmdb_id_of=failing,
+        )
+        heard: list[AutoEvent] = []
+        service.subscribe(heard.append)
+        await self.add_show(1, [episode(11, 1, NOW - timedelta(hours=3), number=1)], name="Lost")
+        with self.assertLogs("app.services.notice_ids", "INFO"):
+            await service.run_once()
+        (event,) = heard
+        assert isinstance(event, AutoDownloaded)
+        self.assertEqual((event.show_id, event.tmdb_id, event.season, event.episode), (1, None, 1, 1))
 
     async def test_the_wait_after_airing_follows_the_setting(self) -> None:
         await self.add_show(1, [episode(11, 1, NOW - timedelta(hours=3), number=1)], name="Lost")
@@ -890,20 +940,23 @@ class RunTests(DatabaseTestCase):
         )
         self.quick.outcomes["Lost S01E01"] = NOTHING
         await self.service.run_once()
-        self.assertEqual(self.events, [AutoDownloaded(label="Lost S01E02", quality="1080p")])
+        self.assertEqual(
+            self.events,
+            [AutoDownloaded(label="Lost S01E02", quality="1080p", show_id=1, season=1, episode=2)],
+        )
 
         self.now = aired + GIVE_UP_AFTER + timedelta(seconds=1)
         self.events.clear()
         calls = len(self.quick.calls)
         report = await self.service.run_once()
         self.assertEqual(report, AutoDownloadReport(gave_up=("Lost S01E01",)))
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11", show_id=1, season=1, episode=1)])
         self.assertEqual(len(self.quick.calls), calls)  # not searched again
         self.assertEqual(await self.attempt(11), (1, NOW.isoformat(), 1))
 
         self.now += timedelta(minutes=30)
         self.assertEqual(await self.service.run_once(), AutoDownloadReport())
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11", show_id=1, season=1, episode=1)])
 
     async def test_an_episode_missed_while_closed_is_searched_before_it_is_given_up(self) -> None:
         await self.add_show(1, [episode(11, 1, NOW - timedelta(days=4), number=1)], name="Lost")
@@ -916,7 +969,7 @@ class RunTests(DatabaseTestCase):
         self.now += timedelta(minutes=30)
         report = await self.service.run_once()
         self.assertEqual(report, AutoDownloadReport(gave_up=("Lost S01E01",)))
-        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11")])  # only the new give-up
+        self.assertEqual(self.events, [AutoGaveUp(label="Lost S01E01", key="episode:11", show_id=1, season=1, episode=1)])  # only the new give-up
         self.assertEqual(len(self.quick.calls), 1)
 
     async def test_an_episode_missed_while_closed_can_still_be_downloaded(self) -> None:

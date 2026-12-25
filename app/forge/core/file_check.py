@@ -230,6 +230,12 @@ class FileCheck:
             return None
         return read_probe(output.decode("utf-8", "replace"))
 
+    async def picture_height(self, video: Path) -> int | None:
+        """The picture height of `video` as `read_probe` counts it (a wide 1920×800 film is 1080);
+        None when it can't be read. For an upgrade's quality (app/forge/core/upgrade.py)."""
+        probe = await self.probe(video)
+        return None if probe is None else probe.height
+
     async def sound(self, video: Path) -> tuple[str | None, bool] | None:
         """How `video`'s sound starts, as `foreign_audio` says it; None when it can't be read.
         Nobody is told (`subscribe`'s listeners are for renamed videos): this is for a download

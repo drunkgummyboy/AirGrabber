@@ -16,6 +16,7 @@ import customtkinter as ctk
 
 from app.models import (
     Episode,
+    MediaType,
     GrabOutcome,
     GrabResult,
     GrabTarget,
@@ -296,7 +297,11 @@ class FakeDownloads:
     def __init__(self) -> None:
         self.release = asyncio.Event()
         self.grabbed: list[str] = []
+        self.picks: list[GrabTarget] = []  # what the person picked (by-hand memory)
         self.cancelled = False
+
+    def picked(self, target: GrabTarget) -> None:
+        self.picks.append(target)
 
     async def grab(self, item: TorrentRelease, target: GrabTarget) -> GrabResult:
         self.grabbed.append(item.title)
@@ -676,6 +681,7 @@ class PanelTests(TkTestCase):
         self.assertEqual(bar._download_button.cget("state"), "disabled")
         downloads.release.set()
         await self.settle()
+        self.assertEqual(downloads.picks, [GrabTarget(media_type=MediaType.MOVIE, media_id=FILM.id)])  # by hand
         self.assertEqual(bar._download_button.cget("text"), "✓ Saved")
         self.assertEqual(bar._tree.set(release_id(big), "action"), "✓")
 

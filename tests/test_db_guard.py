@@ -5,6 +5,7 @@ real user's file."""
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import sqlite3
@@ -288,6 +289,244 @@ class RepairTests(GuardCase):
     def test_nothing_in_the_check_raises(self) -> None:
         with mock.patch.object(db_guard, "reconcile", side_effect=RuntimeError("boom")):
             self.assertEqual(db_guard.at_start(self.root, [self.database], DAY), ())
+
+
+ACCESS_SCHEMA = """
+CREATE TABLE person_rights (profile_id INTEGER PRIMARY KEY, rights TEXT NOT NULL) STRICT;
+CREATE TABLE approval_requests (id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL, thing TEXT NOT NULL) STRICT;
+"""
+TWO_DEVICES = '[{"id": "a"}, {"id": "b"}]'
+ONE_DEVICE = '[{"id": "a"}]'
+
+
+def add_access(path: Path, *, devices: str = TWO_DEVICES, people: int = 2) -> None:
+    """Who may do what, as the real tables hold it: the paired devices (one settings value), each person's rights, and
+    a waiting request."""
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(ACCESS_SCHEMA)
+        connection.execute("INSERT OR IGNORE INTO profiles VALUES (2, 'Sam')")
+        connection.execute("INSERT INTO settings VALUES ('phone_devices', ?)", (devices,))
+        for person in range(1, people + 1):
+            connection.execute("INSERT INTO person_rights VALUES (?, '{}')", (person,))
+        connection.execute("INSERT INTO approval_requests VALUES (1, 2, 'a film')")
+        connection.commit()
+    finally:
+        connection.close()
+
+
+LEAST = '{"download":"ask","follow":"ask","tonight_add":true,"tonight_remove":"own","downloads":false,"forge":false,"settings":false}'
+
+
+def rights_of(path: Path) -> dict[int, str]:
+    connection = sqlite3.connect(path)
+    try:
+        return {int(row[0]): str(row[1]) for row in connection.execute("SELECT profile_id, rights FROM person_rights")}
+    finally:
+        connection.close()
+
+
+def value_of(path: Path, key: str) -> str | None:
+    connection = sqlite3.connect(path)
+    try:
+        row = connection.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return None if row is None else str(row[0])
+    finally:
+        connection.close()
+
+
+class AccessIsNeverBroughtBackTests(GuardCase):
+    """A repair that uses a backup (up to a day old, or older) must not bring back who may do what: a device removed or a
+    person demoted after that backup would be let in again (security review of 4.2.0; owner 2026-12-23: "pair again")."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        add_access(self.database)
+        db_guard.backup_now(self.root, [self.database], DAY - timedelta(days=1))
+
+    def live(self, sql: str) -> None:
+        connection = sqlite3.connect(self.database)
+        try:
+            connection.execute("PRAGMA foreign_keys = OFF")
+            connection.execute(sql)
+            connection.commit()
+        finally:
+            connection.close()
+
+    def test_a_removed_person_and_their_rights_stay_gone_after_the_salvage_but_the_lists_stay(self) -> None:
+        self.live("DELETE FROM person_rights WHERE profile_id = 2")
+        self.live("DELETE FROM approval_requests")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(done.how, "salvage")
+        self.assertEqual(rights_of(self.database), {1: "{}", 2: LEAST})  # Sam's old rights aren't put back
+        self.assertEqual(count(self.database, "approval_requests"), 0)
+        self.assertEqual(count(self.database, "profiles"), 2)  # a person keeps their lists
+        self.assertEqual(count(self.database, "episodes"), EPISODES)  # the rest is filled as before
+
+    def test_a_device_list_the_salvage_lost_is_not_filled_from_the_backup(self) -> None:
+        self.live("DELETE FROM settings WHERE key = 'phone_devices'")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertIsNone(value_of(self.database, "phone_devices"))
+
+    def test_other_settings_are_still_filled_from_the_backup(self) -> None:
+        connection = sqlite3.connect(self.root / "backups" / "airgrabber-2026-12-17.db")
+        connection.execute("INSERT INTO settings VALUES ('theme', 'dark')")
+        connection.commit()
+        connection.close()
+        self.live("DELETE FROM settings WHERE key = 'phone_devices'")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(value_of(self.database, "theme"), "dark")
+        self.assertIsNone(value_of(self.database, "phone_devices"))
+
+    def test_a_device_list_that_survived_is_left_as_it_is(self) -> None:
+        self.live(f"UPDATE settings SET value = '{ONE_DEVICE}' WHERE key = 'phone_devices'")  # b was removed
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(value_of(self.database, "phone_devices"), ONE_DEVICE)
+
+    def test_the_whole_backup_comes_back_without_devices_rights_or_requests(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(done.how, "backup")
+        self.assertIsNone(value_of(self.database, "phone_devices"))
+        self.assertEqual(rights_of(self.database), {1: LEAST, 2: LEAST})  # nobody keeps what the backup said
+        self.assertEqual(count(self.database, "approval_requests"), 0)
+        self.assertEqual(count(self.database, "profiles"), 2)  # people stay: their lists hang on them
+        self.assertEqual(count(self.database, "tracked_shows"), 3)
+        self.assertEqual(value_of(self.database, "language"), "nl")
+        self.assertEqual(count(self.database, "episodes"), EPISODES)
+        self.assertTrue(db_guard.is_sound(self.database))
+
+    def test_a_person_a_repair_brings_back_has_a_family_s_rights_not_the_old_migration_s(self) -> None:
+        self.live("DELETE FROM profiles WHERE id = 2")
+        self.live("DELETE FROM person_rights WHERE profile_id = 2")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(count(self.database, "profiles"), 2)  # back, with their lists
+        self.assertEqual(rights_of(self.database)[2], LEAST)  # asks first; never a manager, never download = yes
+
+    def test_devices_tied_to_a_person_a_repair_brings_back_are_unpaired(self) -> None:
+        devices = '[{"id": "a", "profile_id": 1}, {"id": "b", "profile_id": 2}]'
+        self.live(f"UPDATE settings SET value = '{devices}' WHERE key = 'phone_devices'")
+        db_guard.backup_now(self.root, [self.database], DAY - timedelta(days=1))  # a newer backup, same devices
+        self.live("DELETE FROM profiles WHERE id = 2")
+        self.live("DELETE FROM person_rights WHERE profile_id = 2")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(json.loads(value_of(self.database, "phone_devices") or "[]"), [{"id": "a", "profile_id": 1}])
+        self.assertTrue(done.forgot_access)
+
+    def test_devices_of_people_who_stayed_are_left_alone(self) -> None:
+        devices = '[{"id": "a", "profile_id": 1}, {"id": "b", "profile_id": 2}]'
+        self.live(f"UPDATE settings SET value = '{devices}' WHERE key = 'phone_devices'")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(json.loads(value_of(self.database, "phone_devices") or "[]"), json.loads(devices))
+
+    def test_a_device_list_that_cannot_be_read_goes_when_a_person_comes_back(self) -> None:
+        self.live("UPDATE settings SET value = 'not json' WHERE key = 'phone_devices'")
+        self.live("DELETE FROM profiles WHERE id = 2")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        db_guard.at_start(self.root, [self.database], DAY)
+        self.assertIsNone(value_of(self.database, "phone_devices"))
+
+    def test_those_rights_are_what_a_new_person_starts_with(self) -> None:
+        from app.models.rights import FAMILY
+
+        self.assertEqual(json.loads(LEAST), json.loads(FAMILY.model_dump_json()))
+        self.assertEqual(db_guard.LEAST_RIGHTS, LEAST)
+
+    def test_a_backup_is_never_at_the_live_path_before_it_is_cleaned(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        real = db_guard._forget_access
+        seen: list[bool] = []
+
+        def watched(path: Path) -> bool:
+            seen.append(self.database.exists())
+            return real(path)
+
+        with mock.patch.object(db_guard, "_forget_access", watched):
+            db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(seen, [False])
+
+    def test_a_cleaning_that_fails_leaves_no_database_rather_than_an_unclean_one(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        with mock.patch.object(db_guard, "_forget_access", side_effect=sqlite3.OperationalError("boom")):
+            (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual((done.how, done.forgot_access), ("new", False))
+        self.assertFalse(self.database.exists())
+        self.assertEqual(list(self.root.glob("airgrabber.db.rebuilding*")), [])
+        self.assertEqual(value_of(self.root / "backups" / "airgrabber-2026-12-17.db", "phone_devices"), TWO_DEVICES)
+
+    def test_a_top_up_that_cannot_give_the_rest_rights_fails_instead_of_leaving_them_open(self) -> None:
+        damage_leaf_with(self.database, b"Episode number 00700")
+        with mock.patch.object(db_guard, "_least_rights_for_the_rest", side_effect=sqlite3.OperationalError("boom")):
+            with self.assertRaises(sqlite3.OperationalError):
+                db_guard.fill_from(self.database, self.root / "backups" / "airgrabber-2026-12-17.db")
+
+    def test_the_backup_itself_is_never_changed(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        db_guard.at_start(self.root, [self.database], DAY)
+        kept = self.root / "backups" / "airgrabber-2026-12-17.db"
+        self.assertEqual(value_of(kept, "phone_devices"), TWO_DEVICES)
+        self.assertEqual(count(kept, "person_rights"), 2)
+
+    def test_the_person_is_told_when_access_was_forgotten(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertTrue(done.forgot_access)
+        (told,) = db_guard.take_report(self.root)
+        self.assertTrue(told.forgot_access)  # through the report file, to the notice
+
+    def test_a_salvage_that_holds_back_a_device_list_says_so_too(self) -> None:
+        self.live("DELETE FROM settings WHERE key = 'phone_devices'")
+        damage_leaf_with(self.database, b"Episode number 00700")
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertTrue(done.forgot_access)
+
+    def test_a_repair_with_no_access_to_forget_says_nothing(self) -> None:
+        for path in (self.root / "backups").glob("airgrabber-*.db"):
+            path.unlink()
+        self.live("DELETE FROM person_rights")
+        self.live("DELETE FROM approval_requests")
+        self.live("UPDATE settings SET value = '[]' WHERE key = 'phone_devices'")
+        db_guard.backup_now(self.root, [self.database], DAY - timedelta(days=1))  # a backup with nothing to hold back
+        damage_leaf_with(self.database, b"Episode number 00700")
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(done.how, "salvage")
+        self.assertFalse(done.forgot_access)
+
+    def test_a_backup_with_empty_access_forgets_nothing(self) -> None:
+        for path in (self.root / "backups").glob("airgrabber-*.db"):
+            path.unlink()
+        for stem in ("person_rights", "approval_requests"):
+            self.live(f"DELETE FROM {stem}")
+        self.live("UPDATE settings SET value = '[]' WHERE key = 'phone_devices'")
+        db_guard.backup_now(self.root, [self.database], DAY - timedelta(days=1))
+        self.database.write_bytes(b"garbage" * 2000)
+        (done,) = db_guard.at_start(self.root, [self.database], DAY)
+        self.assertEqual(done.how, "backup")
+        self.assertFalse(done.forgot_access)
+
+    def test_a_database_without_those_tables_is_repaired_as_before(self) -> None:
+        other = self.root / "forge.db"
+        make_database(other)
+        db_guard.backup_now(self.root, [other], DAY - timedelta(days=1))
+        other.write_bytes(b"garbage" * 2000)
+        (done,) = db_guard.at_start(self.root, [other], DAY)
+        self.assertEqual((done.how, done.forgot_access), ("backup", False))
+        self.assertEqual(count(other, "episodes"), EPISODES)
+
+    def test_the_log_still_gives_no_row(self) -> None:
+        self.database.write_bytes(b"garbage" * 2000)
+        with self.assertLogs("app.db_guard", logging.INFO) as logs:
+            db_guard.at_start(self.root, [self.database], DAY)
+        text = "\n".join(logs.output)
+        self.assertNotIn('"id": "a"', text)
+        self.assertNotIn("Sam", text)
 
 
 class OneSetOfFilesTests(GuardCase):

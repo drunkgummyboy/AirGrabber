@@ -25,6 +25,9 @@ class InertNative:
     def set_dark(self, window_id: int, dark: bool) -> None:
         pass
 
+    def hold_shape(self, window_id: int, shape: Any) -> None:
+        pass
+
 
 borderless.set_native(InertNative())
 file_drops.set_native(file_drops.InertNative())

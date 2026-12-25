@@ -50,6 +50,7 @@ from app.models import (
     TorrentRelease,
 )
 from app.services.settings import SettingsService
+from app.text_fold import fold_special
 
 log = logging.getLogger(__name__)
 
@@ -162,7 +163,7 @@ def build_queries(
 def normalize_text(text: str) -> str:
     """Accent-folded, case-folded, apostrophe-free text with single spaces between words. Also
     the phone's actor page's (app/services/phone/person.py): its name match and self filter."""
-    folded = unicodedata.normalize("NFKD", text.casefold())
+    folded = unicodedata.normalize("NFKD", fold_special(text).casefold())
     folded = "".join(char for char in folded if not unicodedata.combining(char))
     return _SEPARATORS.sub(" ", _APOSTROPHES.sub("", folded)).strip()
 
@@ -228,6 +229,9 @@ class _Matcher:
     required: tuple[re.Pattern[str], ...]  # at least one must match
     forbidden: tuple[re.Pattern[str], ...]  # none may match
     years: frozenset[str]  # MOVIE: the accepted release years; empty when the year is unknown
+    # A show named with numbers only ("12 12 12", "24", "9-1-1"): its words are too common to be
+    # found among others, so the release must carry exactly that name (`_whole_number_name`).
+    numeric: bool = False
 
     def matches(self, title: str) -> bool:
         text = normalize_text(title)
@@ -237,9 +241,23 @@ class _Matcher:
             return False
         if self.kind is SearchKind.MOVIE and not self._starts_with_title(title):
             return False
+        if self.numeric and self.kind is not SearchKind.MOVIE:
+            return self._whole_number_name(title)
         if _title_matches(self.title_words, _words(text)):
             return True
         return _mostly_overlap(self.title_words, self._series_words(text))
+
+    def _whole_number_name(self, title: str) -> bool:
+        """The release's series part (what comes before its season / episode marker, without a
+        site or bracketed tag in front, a year that isn't the title, "the" and the like) is the
+        title's words in order and nothing else: "12.12.12.S01E08" is "12 12 12", "12.Monkeys.S01E08"
+        and "24.Legacy.S01E01" are not "12 12 12" and "24"; "911" is "9-1-1" written together."""
+        rest, previous = title, None
+        while rest != previous:
+            previous = rest
+            rest = _LEADING_SITE.sub("", _LEADING_TAG.sub("", rest))
+        series = self._series_words(normalize_text(rest))
+        return series == list(self.title_words) or "".join(series) == "".join(self.title_words)
 
     def _starts_with_title(self, title: str) -> bool:
         """A film's release name starts with the film's title (after bracketed tags and a site):
@@ -329,7 +347,8 @@ def _matcher(request: SearchRequest) -> _Matcher:
             years = frozenset(str(request.year + delta) for delta in (-1, 0, 1))
             required.append(_word("|".join(sorted(years))))
         forbidden.append(_ANY_EPISODE)
-    return _Matcher(request.kind, title_words, tuple(required), tuple(forbidden), years)
+    numeric = bool(title_words) and all(word.isdigit() for word in title_words)
+    return _Matcher(request.kind, title_words, tuple(required), tuple(forbidden), years, numeric)
 
 
 def is_relevant(release: TorrentRelease, request: SearchRequest) -> bool:

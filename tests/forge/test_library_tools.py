@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 from app.forge.core.duplicates import Duplicate
+from app.forge.services import ForgeServices
 from app.forge.core.library_tools import (
     NO_FOLDERS,
     NONE_FOUND,
@@ -19,6 +20,7 @@ from app.forge.core.library_tools import (
     LibraryTools,
 )
 from app.i18n import t
+from app.models import Settings
 from tests.forge.base import ForgeAsyncTestCase
 from tests.forge.core.test_duplicates import video
 from tests.forge.test_services import _Parts
@@ -115,6 +117,89 @@ class DuplicatesTest(LibraryToolsCase):
         text = "\n".join(logs.output)
         self.assertNotIn("Dune", text)
         self.assertNotIn(str(self.data_dir), text)
+
+
+class ListedFoldersTest(ForgeAsyncTestCase):
+    """Library ▾ reads the folders marked on Settings › Folders (AirGrabber's lists), not only
+    MediaForge's old destination fields: the owner's Series and Movies folders are listed, while
+    `series_folder` / `movies_folder` stay empty (2026-12-25, Nightwatch)."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.library = self.data_dir / "Library"
+        self.movies = self.library / "Movies"
+        self.series = self.library / "Series"
+        self.more_movies = self.library / "Films 2"
+        for folder in (self.movies, self.series, self.more_movies):
+            folder.mkdir(parents=True)
+
+    async def services_with(
+        self,
+        series: tuple[Path, ...] = (),
+        films: tuple[Path, ...] = (),
+        destinations: tuple[str, str] = ("", ""),
+    ) -> ForgeServices:
+        parts = _Parts(self.data_dir)
+        self.addAsyncCleanup(parts.http.aclose)
+        parts.settings.current = Settings(  # type: ignore[misc]
+            series_folders=tuple(map(str, series)), film_folders=tuple(map(str, films))
+        )
+        services = await parts.create()
+        self.addAsyncCleanup(services.aclose)
+        await services.settings.update(series_folder=destinations[0], movies_folder=destinations[1])
+        return services
+
+    async def test_listed_folders_are_the_library_when_no_destination_is_marked(self) -> None:
+        services = await self.services_with((self.series,), (self.movies,))
+        self.assertEqual(services.library_folders(), [self.series, self.movies])
+        video(self.movies / "Dune (2021)" / "Dune (2021).mkv", 10)
+        outcome = await services.library_tools.fix_library()
+        self.assertEqual((outcome.problem, outcome.added), (False, 1))
+
+    async def test_duplicates_are_found_in_the_listed_folders(self) -> None:
+        services = await self.services_with((self.series,), (self.movies,))
+        video(self.movies / "Dune (2021)" / "Dune (2021).mkv", 900)
+        video(self.movies / "Old" / "Dune (2021) 720p.mkv", 300)
+        found = await services.library_tools.find_duplicates()
+        self.assertTrue(found.found)
+        [dune] = found.duplicates
+        self.assertEqual(dune.label, "Dune (2021)")
+
+    async def test_a_destination_and_the_same_folder_listed_count_once(self) -> None:
+        services = await self.services_with(
+            (self.series,), (self.movies,), (str(self.series).upper(), str(self.movies))
+        )
+        self.assertEqual(len(services.library_folders()), 2)
+
+    async def test_the_destination_comes_first_and_the_other_listed_folders_follow(self) -> None:
+        services = await self.services_with(
+            (self.series,), (self.more_movies, self.movies), ("", str(self.movies))
+        )
+        self.assertEqual(services.library_folders(), [self.series, self.movies, self.more_movies])
+
+    async def test_a_film_twice_in_two_listed_folders_is_a_duplicate(self) -> None:
+        services = await self.services_with((), (self.movies, self.more_movies))
+        keep = video(self.movies / "Dune (2021)" / "Dune (2021).mkv", 900)
+        extra = video(self.more_movies / "Dune (2021)" / "Dune (2021) 720p.mkv", 300)
+        found = await services.library_tools.find_duplicates()
+        [dune] = found.duplicates
+        self.assertEqual([c.name for c in dune.extra], [extra.name])
+        moved = await services.library_tools.move_aside(found.scan)
+        self.assertEqual(moved.moved, 1)
+        self.assertTrue(keep.exists())
+        self.assertTrue(any((self.library / "Duplicates").rglob(extra.name)))  # beside its own
+
+    async def test_nothing_marked_anywhere_asks_for_a_folder(self) -> None:
+        services = await self.services_with()
+        outcome = await services.library_tools.fix_library()
+        self.assertEqual((outcome.problem, outcome.message), (True, t(NO_FOLDERS)))
+        found = await services.library_tools.find_duplicates()
+        self.assertEqual((found.found, found.message), (False, t(NO_FOLDERS)))
+
+    async def test_only_one_kind_marked_is_enough(self) -> None:
+        services = await self.services_with((), (self.movies,))
+        outcome = await services.library_tools.fix_library()
+        self.assertFalse(outcome.problem)
 
 
 class AsleepLibrary:
