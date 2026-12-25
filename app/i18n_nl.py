@@ -1451,6 +1451,13 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.2.2 (app/whats_new.py)
+    "Fixed: AirGrabber stays clickable while a card shows in the corner.":
+        "Opgelost: AirGrabber blijft klikbaar terwijl er een kaart in de hoek staat.",
+    "The empty space around and between the cards no longer catches your clicks.":
+        "De lege ruimte rond en tussen de kaarten vangt je klikken niet meer op.",
+    "Cards still stay on top, and you can click them, drag them away or right-click them.":
+        "Kaarten blijven bovenop, en je kunt ze aanklikken, wegslepen of met rechts aanklikken.",
     # What's new in 4.2.1 (app/whats_new.py)
     "Cards in the corner show your downloads, MediaForge's work and what's ready to watch.":
         "Kaarten in de hoek tonen je downloads, het werk van MediaForge en wat klaar is om te kijken.",

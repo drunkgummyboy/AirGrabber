@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.2.2": (
+        N_("Fixed: AirGrabber stays clickable while a card shows in the corner."),
+        N_("The empty space around and between the cards no longer catches your clicks."),
+        N_("Cards still stay on top, and you can click them, drag them away or right-click them."),
+    ),
     "4.2.1": (
         N_("Cards in the corner show your downloads, MediaForge's work and what's ready to watch."),
         N_("Library: one Filters button for quality, watched, years, length and rating, which you can combine."),

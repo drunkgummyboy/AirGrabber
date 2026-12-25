@@ -1037,9 +1037,8 @@ class FetchTests(ServiceCase):
         self.github.data = self.data
         self.clock.now += module.FETCH_RETRY_S
         await self.service._reconcile()
-        await self.settle()
+        await self.until(lambda: self.service.status().state == "running")  # a check in a thread comes first
         self.assertEqual(self.github.downloads, 2)
-        self.assertEqual(self.service.status().state, "running")
 
     async def test_on_a_laptops_battery_the_fetch_waits_for_the_charger(self) -> None:
         self.battery.return_value = True
