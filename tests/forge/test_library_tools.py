@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import Sequence
 from pathlib import Path
 from unittest import mock
@@ -166,9 +167,9 @@ class ListedFoldersTest(ForgeAsyncTestCase):
         self.assertEqual(dune.label, "Dune (2021)")
 
     async def test_a_destination_and_the_same_folder_listed_count_once(self) -> None:
-        services = await self.services_with(
-            (self.series,), (self.movies,), (str(self.series).upper(), str(self.movies))
-        )
+        # Written another way: Windows doesn't look at the case, Linux does (a slash at the end is no difference there).
+        again = str(self.series).upper() if sys.platform == "win32" else f"{self.series}/"
+        services = await self.services_with((self.series,), (self.movies,), (again, str(self.movies)))
         self.assertEqual(len(services.library_folders()), 2)
 
     async def test_the_destination_comes_first_and_the_other_listed_folders_follow(self) -> None:

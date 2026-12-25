@@ -2232,10 +2232,12 @@ class MiniTests(PlayerTestCase):
         self.ctrl_h(window)
         scale = self.scale(window)
         self.assertEqual(window._mini_size, (round(480 * scale), round(270 * scale)))  # known at once
-        self.resized(window, 720, 450)  # the height changed most
+        tall = round(300 * scale)
+        self.resized(window, round(480 * scale), tall)  # only the height changed, at any scale
         window.reshape()
         self.root.update()
-        self.assertNear((window.winfo_width(), window.winfo_height()), (800, 450))
+        self.assertNear((window.winfo_width(), window.winfo_height()), (round(tall * 16 / 9), tall))
+
     def test_shape_waits_for_the_button(self) -> None:
         down = [True]
         window = self.start(button_down=lambda: down[0])

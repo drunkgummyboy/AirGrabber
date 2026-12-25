@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 # tools/ has no __init__.py: loaded by name, as tests/test_phone_release_tool.py does (mypy sees one module).
 quiet_run: Any = importlib.import_module("tools.quiet_run")
@@ -55,6 +56,14 @@ class ParseTests(unittest.TestCase):
         self.assertIn('"print(\'a b\')"', line)
 
     def test_a_program_in_the_current_folder_is_found(self) -> None:
+        # With and without Windows being told not to search that folder by itself (GitHub's runners aren't).
+        for told in ({"NoDefaultCurrentDirectoryInExePath": "1"}, {}):
+            with self.subTest(told=bool(told)), mock.patch.dict(os.environ):
+                os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+                os.environ.update(told)
+                self.found_here()
+
+    def found_here(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             wrapper = os.path.join(folder, "gradlew.bat")
             open(wrapper, "w").close()

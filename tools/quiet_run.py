@@ -66,7 +66,7 @@ def _program(name: str) -> str:
     `gradlew.bat`; Windows is told not to search that folder by itself)."""
     found = shutil.which(name)
     if found:
-        return found
+        return os.path.abspath(found)  # a hit in the current folder comes back as ".\\name"
     for suffix in ("", ".exe", ".bat", ".cmd"):
         here = os.path.join(os.getcwd(), name + suffix)
         if os.path.isfile(here):
