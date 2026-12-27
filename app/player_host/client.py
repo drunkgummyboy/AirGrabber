@@ -30,6 +30,11 @@ import httpx
 
 ANSWER_TIMEOUT_S = 15.0  # a GET waits for Plex's markers (5 s) and a share (10 s) at most
 CERT_TIMEOUT_S = 10.0
+# Said on every request, as the apps do: it plays from the folder library too. Without it a PC with folders and no
+# Plex refuses every Play as if Plex were needed (`knows_folders` in app/services/phone/server.py; a friend's PC,
+# 2026-12-27).
+CAPABILITY_HEADER = "X-Companion-Can"
+KNOWS_FOLDERS = "folder-library"
 
 PlayState = Literal["playing", "paused", "stopped"]
 ProblemKind = Literal[
@@ -225,7 +230,7 @@ class PlayServer:
     ) -> None:
         self._client = httpx.AsyncClient(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {token}"},
+            headers={"Authorization": f"Bearer {token}", CAPABILITY_HEADER: KNOWS_FOLDERS},
             verify=verify,
             transport=transport,
             timeout=ANSWER_TIMEOUT_S,

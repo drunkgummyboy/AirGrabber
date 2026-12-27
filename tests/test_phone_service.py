@@ -23,11 +23,14 @@ from typing import Any, cast
 from unittest import mock
 
 
+import httpx
+
 from app import __version__
 from app.config import AppPaths
 from app.database import Database
 from app.i18n import t
 from app.models import FAMILY, MANAGER, VIEWER_BEFORE, ProfileColour
+from app.player_host.client import PlayServer
 from app.services import SettingsService
 from app.services.backup import settings_for_backup
 from app.services.phone.certificate import ensure_certificate
@@ -682,6 +685,22 @@ class LibraryGateTests(ServiceCase):
         # Any case, among other capabilities.
         status, _ = await self.thing({"X-Companion-Can": "later-thing, Folder-Library"})
         self.assertEqual(status, 200)
+
+    async def test_the_players_own_requests_reach_the_folder_library(self) -> None:
+        # Beam's host with folders and no Plex (a friend's PC, 2026-12-27): it never said it knows the
+        # folders, so every Play was refused as if Plex were needed. What it really sends, asked here.
+        sent: list[dict[str, str]] = []
+
+        def keep(request: httpx.Request) -> httpx.Response:
+            sent.append(dict(request.headers))
+            return httpx.Response(204)
+
+        player = PlayServer("https://127.0.0.1", self.token, transport=httpx.MockTransport(keep))
+        await player.progress("episode:1399:1:2", "playing", 0, 100)
+        await player.aclose()
+        said = {name: value for name, value in sent[0].items() if name.startswith("x-companion-")}
+        await self.use_folders()
+        self.assertEqual(await self.thing(said), (200, {"ok": True}))
 
     async def test_no_library_at_all(self) -> None:
         await self.settings.update(plex_token="", folder_library_on=False)

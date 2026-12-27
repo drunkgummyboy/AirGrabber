@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.2.3": (
+        N_("Fixed: Play now works when you use your own folders without Plex."),
+        N_("Beam remembers your place in those videos and goes on to the next episode."),
+        N_("Find subtitles in Beam works for them too."),
+    ),
     "4.2.2": (
         N_("Fixed: AirGrabber stays clickable while a card shows in the corner."),
         N_("The empty space around and between the cards no longer catches your clicks."),

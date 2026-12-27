@@ -1451,6 +1451,13 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.2.3 (app/whats_new.py)
+    "Fixed: Play now works when you use your own folders without Plex.":
+        "Opgelost: Afspelen werkt nu ook als je je eigen mappen gebruikt zonder Plex.",
+    "Beam remembers your place in those videos and goes on to the next episode.":
+        "Beam onthoudt waar je was in die video's en gaat door met de volgende aflevering.",
+    "Find subtitles in Beam works for them too.":
+        "Ondertitels zoeken in Beam werkt er ook voor.",
     # What's new in 4.2.2 (app/whats_new.py)
     "Fixed: AirGrabber stays clickable while a card shows in the corner.":
         "Opgelost: AirGrabber blijft klikbaar terwijl er een kaart in de hoek staat.",
