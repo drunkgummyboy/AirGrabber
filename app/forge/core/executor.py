@@ -295,16 +295,20 @@ class Executor:
         kinds: Collection[MediaKind] = (),
         media: Mapping[int, ResolvedMedia] | None = None,
         check_files: bool = True,
+        same_volume: bool = False,
     ) -> RunResult:
         """Carry out `plan`. `media` (by item id) is what each file is, for the move records;
         without it a file moved into a library folder is recorded with that folder's kind.
-        `check_files`: read the renamed videos (False: duplicates moved aside)."""
+        `check_files`: read the renamed videos (False: duplicates moved aside). `same_volume`: a
+        rename or nothing, never a copy between drives (a file that would need one fails)."""
         history = self._history
         result = RunResult()
         run_id = await history.start_run(source, preset_name, kinds=kinds)
         try:
             await self._clean(run_id, plan, result)
-            succeeded = await self._files(run_id, plan, result, on_progress, cancel, media or {})
+            succeeded = await self._files(
+                run_id, plan, result, on_progress, cancel, media or {}, same_volume
+            )
             if not result.cancelled:
                 await self._fetch_subtitles(run_id, plan, result, succeeded, cancel)
                 if check_files:
@@ -428,6 +432,7 @@ class Executor:
         on_progress: Callable[[ProgressEvent], None],
         cancel: asyncio.Event,
         media: Mapping[int, ResolvedMedia],
+        same_volume: bool = False,
     ) -> set[int]:
         """Rename every file; returns the item ids now in their final place."""
         succeeded: set[int] = set()
@@ -488,6 +493,7 @@ class Executor:
                     planned.target,
                     progress=heard,
                     stop=cancel.is_set,  # read on the copy's thread: a flag, never changed there
+                    copy_ok=not same_volume,
                 )
                 await self._journaled(op, move, move=note)
             except asyncio.CancelledError:  # the window closed: the library keeps its copy

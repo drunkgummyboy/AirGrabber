@@ -380,7 +380,11 @@ class FolderPlayingTests(FolderTestCase):
             (place.watched, place.position_ms, place.duration_ms), (True, 0, 3_000_000)
         )
         self.assertEqual(place.updated_at, before.updated_at)  # taken off, not watched again
-        self.assertEqual(await self.playing.continue_watching(profile_id=1), [])
+        # Nothing to resume in it, but the series goes on (next up, as Plex's does): E3.
+        self.assertEqual(
+            [item.video.key for item in await self.playing.continue_watching(profile_id=1)],
+            [f"episode:{SEVERANCE_ID}:1:3"],
+        )
         # Unwatched with a place: back to the start, still unwatched.
         film = f"movie:{ARRIVAL_ID}"
         await self.playing.report(PlexVideo(key=film, file=""), 600_000, 7_000_000, profile_id=1)
@@ -407,6 +411,133 @@ class FolderPlayingTests(FolderTestCase):
         self.assertFalse(page.available)
         self.assertEqual(await page.continue_watching(), [])
         self.assertEqual((await page.contents(profile_id=1)).films, ())
+
+
+class NextUpTests(FolderTestCase):
+    """A series only in the person's own folders goes on to its next episode once one is seen, as
+    Plex's Continue watching does (Severance: S01E01, S01E02, S01E03-E04, S02E01)."""
+
+    def key(self, season: int, episode: int) -> str:
+        return f"episode:{SEVERANCE_ID}:{season}:{episode}"
+
+    async def watch(self, season: int, episode: int, person: int = 1) -> None:
+        self.later()
+        await self.playing.mark_watched(
+            PlexVideo(key=self.key(season, episode), file=""), profile_id=person
+        )
+
+    async def row(self, person: int = 1) -> list[str]:
+        return [item.video.key for item in await self.playing.continue_watching(profile_id=person)]
+
+    async def test_a_seen_episode_offers_the_next_one_there_is(self) -> None:
+        self.assertEqual(await self.row(), [])  # nothing seen: nothing to go on from
+        await self.watch(1, 1)
+        (item,) = await self.playing.continue_watching(profile_id=1)
+        self.assertEqual(item.title, SEVERANCE)
+        video = item.video
+        self.assertEqual((video.key, video.season, video.episode), (self.key(1, 2), 1, 2))
+        self.assertEqual(video.file, str(self.episodes[1, 2]))
+        # Nothing to resume: from the start, like a Plex card that is next up.
+        self.assertEqual((video.view_offset_ms, video.duration_ms, video.watched), (0, 0, False))
+        self.assertEqual(video.last_viewed_at, int(self.now.timestamp()))  # when the person saw E1
+        await self.watch(1, 2)
+        self.assertEqual(await self.row(), [self.key(1, 3)])  # a double episode is one video
+        await self.watch(1, 3)
+        self.assertEqual(await self.row(), [self.key(2, 1)])  # on into the next season
+        await self.watch(2, 1)
+        self.assertEqual(await self.row(), [])  # the last one seen: nothing
+
+    async def test_it_goes_on_after_the_last_one_seen_and_skips_what_was_seen(self) -> None:
+        await self.watch(1, 1)
+        await self.watch(1, 3)
+        self.assertEqual(await self.row(), [self.key(2, 1)])  # E2 was skipped: after E3
+        await self.watch(1, 1)  # watching E1 again: the series goes on from there
+        self.assertEqual(await self.row(), [self.key(1, 2)])
+        await self.watch(1, 2)
+        self.assertEqual(await self.row(), [self.key(2, 1)])  # E3 was seen already
+
+    async def test_an_episode_halfway_is_the_card_and_nothing_is_added(self) -> None:
+        await self.watch(1, 1)
+        self.later()
+        video = PlexVideo(key=self.key(1, 2), file="")
+        await self.playing.report(video, 300_000, 3_000_000, profile_id=1)
+        items = await self.playing.continue_watching(profile_id=1)
+        self.assertEqual([(i.video.key, i.video.view_offset_ms) for i in items], [(self.key(1, 2), 300_000)])
+
+    async def test_an_episode_that_is_not_in_the_folders_is_not_offered(self) -> None:
+        await self.db.library_files.remove([str(self.episodes[1, 2])])
+        await self.watch(1, 1)
+        self.assertEqual(await self.row(), [self.key(1, 3)])
+
+    async def test_each_person_goes_on_from_their_own_marks(self) -> None:
+        await self.watch(1, 1)
+        await self.watch(1, 2, person=2)
+        self.assertEqual(await self.row(1), [self.key(1, 2)])
+        self.assertEqual(await self.row(2), [self.key(1, 3)])
+        self.assertEqual(await self.row(3), [])
+
+    async def test_the_row_is_newest_first_with_the_films_halfway(self) -> None:
+        arrival = await self.playing.film_video(ARRIVAL, profile_id=1)
+        assert arrival is not None
+        self.later()
+        await self.playing.report(arrival, 600_000, 7_000_000, profile_id=1)
+        await self.watch(1, 1)
+        self.assertEqual(await self.row(), [self.key(1, 2), f"movie:{ARRIVAL_ID}"])
+        await self.watch(1, 2)
+        self.later()
+        await self.playing.report(arrival, 700_000, 7_000_000, profile_id=1)
+        self.assertEqual(await self.row(), [f"movie:{ARRIVAL_ID}", self.key(1, 3)])
+
+    async def test_a_special_is_never_offered_after_a_regular_episode(self) -> None:
+        special = self.series / "Severance (2022)" / "Season 00" / "Severance.S00E01.mkv"
+        special.parent.mkdir(parents=True)
+        special.write_bytes(b"video")
+        await self.db.library_files.replace_folder(
+            str(special.parent),
+            [LibraryFile(path=str(special), size=1, mtime=1.0, kind="episode", tmdb_id=SEVERANCE_ID,
+                         season=0, episode=1, quality="1080p", recognised=True)],
+        )
+        for season, episode in ((1, 1), (1, 2), (1, 3)):
+            await self.watch(season, episode)
+        await self.watch(2, 1)
+        self.assertEqual(await self.row(), [])  # the specials are not "next"
+        await self.watch(0, 1)  # a special seen: no special after it
+        self.assertEqual(await self.row(), [])
+
+    async def test_taking_the_card_off_keeps_the_series_off_until_another_is_seen(self) -> None:
+        await self.watch(1, 1)
+        self.later()
+        await self.playing.clear_place(self.key(1, 2), profile_id=1)  # "Remove" on the card
+        self.assertEqual(await self.row(), [])
+        self.assertEqual(await self.row(2), [])
+        await self.watch(1, 2)
+        self.assertEqual(await self.row(), [self.key(1, 3)])
+        # Removing the next-up card again, after a neutral row exists for it: still off.
+        self.later()
+        await self.playing.clear_place(self.key(1, 3), profile_id=1)
+        self.assertEqual(await self.row(), [])
+        await self.watch(1, 3)
+        self.assertEqual(await self.row(), [self.key(2, 1)])
+
+    async def test_marking_the_card_watched_goes_on_to_the_one_after(self) -> None:
+        await self.watch(1, 1)
+        (card,) = await self.playing.continue_watching(profile_id=1)
+        self.later()
+        await self.playing.mark_watched(card.video, profile_id=1)
+        self.assertEqual(await self.row(), [self.key(1, 3)])
+
+    async def test_a_title_gone_from_the_library_drops_out(self) -> None:
+        await self.watch(1, 1)
+        await self.db.folders.replace(PlexScan(titles=(DUNE, ARRIVAL)), NOW)
+        self.assertEqual(await self.row(), [])
+
+    async def test_no_path_or_title_is_logged(self) -> None:
+        await self.watch(1, 1)
+        with self.assertLogs("app.services.folder_library.playing", "INFO") as logs:
+            await self.row()
+        text = "\n".join(logs.output)
+        for secret in ("Severance", self.root.name, str(SEVERANCE_ID)):
+            self.assertNotIn(secret, text)
 
 
 class EveryFileTests(FolderTestCase):

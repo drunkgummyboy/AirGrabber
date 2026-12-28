@@ -117,6 +117,7 @@ from app.services.folder_library.playing import is_folder_video, logged_key
 from app.services.local_files import episode_code as file_code
 from app.services.local_files import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, next_file, video_names
 from app.services.playback import Located, PlayOutcome, episode_name
+from app.services.playing_now import PlayingNow
 from app.services.plex import Markers, PlayState, PlexError
 from app.services.vlc_engine import Engine, EngineProblem, engine_problem, find_engine
 # A file from Explorer's identity, shared with the server's file Find subtitles (app/services/subtitle_identity.py).
@@ -323,8 +324,8 @@ def exit_text(code: int | None) -> str:
 
 def subtitle_file(video: str, language: str) -> str | None:
     """The subtitle in `language` beside `video`: "<stem>.<lang>.srt" (what MediaForge saves),
-    else a variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass"; None when there is none.
-    Blocking: called through `asyncio.to_thread`."""
+    else a variant such as "<stem>.<lang>.sdh.srt" / ".<lang>.ass"; a forced one ("<stem>.<lang>.forced.srt": foreign
+    speech only) only when no other is there; None when there is none. Blocking: called through `asyncio.to_thread`."""
     path = Path(video)
     exact = path.with_name(f"{path.stem}.{language}.srt")
     if exact.is_file():
@@ -334,10 +335,18 @@ def subtitle_file(video: str, language: str) -> str | None:
         names = sorted(os.listdir(path.parent))
     except OSError:
         return None
-    for name in names:
-        if name.casefold().startswith(prefix) and Path(name).suffix.casefold() in SUBTITLE_SUFFIXES:
-            return str(path.parent / name)
-    return None
+    variants = [
+        name for name in names
+        if name.casefold().startswith(prefix) and Path(name).suffix.casefold() in SUBTITLE_SUFFIXES
+    ]
+    plain = [name for name in variants if not _is_forced(name)]
+    chosen = plain or variants
+    return str(path.parent / chosen[0]) if chosen else None
+
+
+def _is_forced(name: str) -> bool:
+    """Whether a subtitle file's name says it is a forced one ("Film.nl.forced.srt", any case)."""
+    return "forced" in Path(name).stem.casefold().split(".")[1:]
 
 
 def next_in_show(video: PlexVideo, episodes: Sequence[PlexVideo]) -> PlexVideo | None:
@@ -433,8 +442,10 @@ class MediaPlayerHost:
         places: Places | None = None,
         folders: FolderPlaces | None = None,
         person: Callable[[], int] | None = None,
+        playing: PlayingNow | None = None,
     ) -> None:
-        """`starter`: None starts the real process (`start_player_process`); `find_engine` and
+        """`playing`: told which video plays, pauses or stops (app/services/playing_now.py), so "Move to …" never
+        moves a file from under this window. `starter`: None starts the real process (`start_player_process`); `find_engine` and
         `engine_problem` run in a thread, the first once per run. `on_status` hears the status
         bar's lines (it can be set later, too); `on_idle` that no player window is open any more
         (it closed, or a file from Explorer opened elsewhere or not at all); `on_stopped` that Plex
@@ -448,6 +459,7 @@ class MediaPlayerHost:
         self._places = places
         self._folders = folders
         self._person = person or (lambda: FIRST_PROFILE_ID)
+        self._playing = playing
         self._playback = playback
         self._plex = plex
         self._settings = settings
@@ -1069,6 +1081,9 @@ class MediaPlayerHost:
         """Where `session` is: Plex's timeline (raises PlexError), or the person's place in the
         folder library (a failure, a database error say, is logged by its type only and never
         stops the player's closing: it isn't Plex's, so nothing on screen)."""
+        if self._playing is not None:
+            video = session.video.key
+            self._playing.heard(video if session.folder else f"plex:{video}", state)
         if not session.folder:
             await self._plex.report(session.video.key, state, ms, duration_ms)
         elif self._folders is not None:

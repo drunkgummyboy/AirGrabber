@@ -20,6 +20,14 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.3.0": (
+        N_("Move a film, show, season or episode to your library with a right-click, and undo it if you change your mind."),
+        N_("Delete video files from the Library page: they can be put back for 30 days. Only library managers can."),
+        N_("Paste a magnet link on the Downloads page to add it to your downloads."),
+        N_("After an update AirGrabber checks itself, repairs what is missing, and asks first when that is VLC."),
+        N_("Finished downloads leave qBittorrent once their video is in your library; the video stays."),
+        N_("Check now on the Library page looks in your folders and Plex, and films can leave your list once they are ready."),
+    ),
     "4.2.4": (
         N_("Fixed: AirGrabber no longer downloads another show whose name only starts the same."),
         N_("Searching works again when an old Prowlarr on this PC has stopped: after a day AirGrabber uses its own."),

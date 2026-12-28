@@ -96,6 +96,27 @@ class GenreBook:
             return ()
         return self._genres.get((title.kind, title.tmdb_id), ())
 
+    def known(self, kind: LibraryKind, tmdb_id: int | None, plex_key: str | None = None) -> tuple[str, ...]:
+        """The genres of a title known by its kind and TMDB id (and its Plex key, whose tags come first), as far as
+        they are known; never asks anybody (a card's, card_details.py)."""
+        if plex_key is not None and plex_key in self._plex:
+            return self._plex[plex_key]
+        return self._genres.get((kind, tmdb_id), ()) if tmdb_id is not None else ()
+
+    def ask(self, titles: Iterable[tuple[LibraryKind, int, str | None]]) -> None:
+        """Start the TMDB lookups these (kind, TMDB id, Plex key) still need; never waits. A title Plex has tags
+        for needs none, and without a key nothing is asked."""
+        if not self._available():
+            return
+        for kind, tmdb_id, plex_key in titles:
+            title = (kind, tmdb_id)
+            if (plex_key is not None and plex_key in self._plex) or title in self._genres:
+                continue
+            if title not in self._looking:
+                task = asyncio.create_task(self._look_up_one(title))
+                self._looking[title] = task
+                task.add_done_callback(functools.partial(self._looked_up, title))
+
     def _asked_of_tmdb(self, title: PlexTitle) -> Title | None:
         """The TMDB lookup this title still needs, if any: one Plex has tags for needs none."""
         if title.key in self._plex or title.tmdb_id is None:

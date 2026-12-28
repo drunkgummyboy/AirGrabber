@@ -300,6 +300,11 @@ class LibraryService:
         """The stored episodes of a show, by season and number (specials have no number)."""
         return await self._library.episodes(show_id)
 
+    async def deleted_films(self) -> frozenset[int]:
+        """TMDB ids of the films the person had deleted on purpose (never fetched again by themselves, never asked for
+        again by a try-again list)."""
+        return await self._library.deleted_films()
+
     async def plex_films(self) -> PlexFilms:
         """The films had, in Plex or in the folders (Movies' "Hide what I already have", the
         cards' library mark, the phone); none without a library. Beside Plex its
@@ -402,7 +407,9 @@ class LibraryService:
         in_plex, in_folders = (
             await self._had_ids(show.id) if marked else (frozenset[int](), frozenset[int]())
         )
-        had = in_plex | in_folders
+        # What was deleted on purpose is not missing and not new (it has no have cue either: `in_plex` / `in_folders`
+        # below stay what is had).
+        had = in_plex | in_folders | (await self._library.deleted_ids(show.id) if marked else frozenset[int]())
         missing = (
             missing_episodes(episodes, downloaded=downloaded, in_plex=had, now=now)
             if marked
@@ -444,10 +451,11 @@ class LibraryService:
         episodes = await self._library.episodes(show_id)
         downloaded = downloaded_ids(episodes, await self._history.show_grabs(show_id))
         in_plex, in_folders = await self._had_ids(show_id)
+        deleted = await self._library.deleted_ids(show_id)  # deleted on purpose: not missing
         return [
             CalendarEntry(show=entry.show, episode=episode, is_tracked=True)
             for episode in missing_episodes(
-                episodes, downloaded=downloaded, in_plex=in_plex | in_folders, now=now
+                episodes, downloaded=downloaded, in_plex=in_plex | in_folders | deleted, now=now
             )
         ]
 

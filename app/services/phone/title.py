@@ -150,6 +150,13 @@ def _cast(extras: TitleExtras | None) -> list[dict[str, Any]]:
     ]
 
 
+def _age_of(details: MovieDetails | TVDetails | None) -> tuple[str, str] | None:
+    """(the Dutch or Belgian age mark, its country) of a title's details, when it has one."""
+    if details is None or details.age is None or details.age_country is None:
+        return None
+    return details.age, details.age_country
+
+
 def _page(
     item: dict[str, Any],
     extras: TitleExtras | None,
@@ -159,6 +166,7 @@ def _page(
     seasons: int | None,
     network: str | None,
     certification: str | None,
+    age: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     """`item` (find's) with the page's details; the extras' info first, else the English one."""
     info = extras.info if extras is not None else english
@@ -175,6 +183,9 @@ def _page(
         "seasons": seasons,
         "network": network,
         "certification": certification or None,
+        # the Dutch age mark, else the Belgian one (the TV; hello's `age_mark`); the US certification stays
+        "age": age[0] if age else None,
+        "age_country": age[1] if age else None,
         "trailer": _video(extras.trailer if extras is not None else None),
         "trailers": _trailers(extras),
         "cast": _cast(extras),
@@ -269,6 +280,7 @@ class PhoneTitle:
             seasons=None,
             network=None,
             certification=details.certification if details is not None else None,
+            age=_age_of(details),
         )
         imdb_id = details.imdb_id if details is not None else None
         digital = details.digital_release if details is not None else None
@@ -335,6 +347,7 @@ class PhoneTitle:
             seasons=seasons,
             network=networks[0] if networks else None,
             certification=None,
+            age=_age_of(details),
         )
         page.update(
             imdb_id=details.imdb_id if details is not None else None,

@@ -35,7 +35,7 @@ QUIET_S = 600  # untouched for 10 minutes
 TEMP_SUFFIXES = (
     ".part", ".!qb", ".!ut", ".crdownload", ".tmp", ".partial", ".download", ".aria2"
 )
-SKIP_FOLDERS = frozenset({"@eadir", "#recycle", "#snapshot", "$recycle.bin"})
+SKIP_FOLDERS = frozenset({"@eadir", "#recycle", "#snapshot", "$recycle.bin", "deleted"})  # "Deleted": app/forge/core/deleted.py
 # "sample" as a word of its own: "-sample", ".Sample.", "_sample" (not "Samples.Of.Life").
 _SAMPLE = re.compile(r"(?<![a-z0-9])sample(?![a-z0-9])", re.IGNORECASE)
 # Extras that come with a release: never the movie or the episode itself.

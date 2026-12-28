@@ -78,6 +78,7 @@ from app.models.downloads import (
 )
 from app.models.profiles import FIRST_PROFILE_ID, Profile, ProfileColour
 from app.models.rights import (
+    tv_rights,
     unpicked_rights,
     FAMILY,
     MANAGER,
@@ -102,6 +103,7 @@ from app.models.settings import (
     PhoneContents,
     PhoneItem,
     PhoneOrder,
+    MovePlace,
     LibraryViewChoice,
     PlayIn,
     ShortItem,
@@ -171,6 +173,7 @@ __all__ = [
     "PhoneContents",
     "PhoneItem",
     "PhoneOrder",
+    "MovePlace",
     "LibraryViewChoice",
     "PlayIn",
     "ShortItem",
@@ -185,6 +188,7 @@ __all__ = [
     "MANAGER",
     "FAMILY",
     "VIEWER_BEFORE",
+    "tv_rights",
     "unpicked_rights",
     "ProwlarrSetupResult",
     "QBittorrentInstallResult",

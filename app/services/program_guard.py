@@ -43,7 +43,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from app.health import RECORD
 from app.database import HistoryRepository
@@ -63,6 +63,9 @@ from app.services.remote import FilesUnknown, RemoteError
 from app.services.remote_downloads import RemoteDownloads
 from app.services.settings import SettingsService
 from app.services.torrent_files import program_suffix
+
+if TYPE_CHECKING:
+    from app.services.magnet_paste import PastedMagnets
 
 log = logging.getLogger(__name__)
 
@@ -157,6 +160,12 @@ class ProgramGuard:
         self._listeners: list[Callable[[CaughtProgram], None]] = []
         self._wake = asyncio.Event()
         self._unreachable = False  # the program couldn't be reached at the last check
+        self._pasted: PastedMagnets | None = None
+
+    def use_pasted(self, pasted: PastedMagnets | None) -> None:
+        """Hand over the magnets people pasted in the last day (app/services/magnet_paste.py): they have no grab in
+        the history, so a restart picks them up from here."""
+        self._pasted = pasted
 
     # -- listeners ------------------------------------------------------------------------------
 
@@ -238,6 +247,10 @@ class ProgramGuard:
         refused = set(settings.refused_hashes)
         now = self._now()
         count = 0
+        for pasted_hash, pasted_at in self._pasted.recent() if self._pasted is not None else ():
+            if pasted_hash not in refused and pasted_hash not in self._watches:
+                self._watches[pasted_hash] = _Watch(pasted_hash, min(pasted_at, now), now)
+                count += 1
         for record in await self._history.recent(RESTART_LIMIT):
             if now - record.downloaded_at >= WATCH_FOR:
                 break  # newest first: the rest is older still

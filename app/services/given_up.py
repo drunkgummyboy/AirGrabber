@@ -69,10 +69,11 @@ class GivenUpService:
         films = await self._watchlist.given_up()
         if films:
             plex = await self._library.plex_films()  # none without Plex
+            deleted = await self._library.deleted_films()  # deleted on purpose: not asked for any more
             items += [
                 GivenUp(label=film_label(film.movie), tried_at=film.last_try, movie=film.movie)
                 for film in films
-                if not plex.has(film.movie_id, film.imdb_id)
+                if not plex.has(film.movie_id, film.imdb_id) and film.movie_id not in deleted
             ]
         items.sort(key=_newest_first)
         return tuple(items[:limit])

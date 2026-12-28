@@ -37,6 +37,7 @@ from urllib.parse import urlsplit
 
 from app.i18n import t
 from app.models import ShortItem
+from app.services.phone.card_details import CardDetails
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.models.rights import Removal
 from app.services.phone.server import (
@@ -140,6 +141,11 @@ class Shortlist:
         self._plex_film = plex_film
         self._now = now
         self._lock = asyncio.Lock()
+        self._details: CardDetails | None = None
+
+    def use_details(self, details: CardDetails) -> None:
+        """What `details=1` adds to the rows (card_details.py); set once the books are made."""
+        self._details = details
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -151,16 +157,13 @@ class Shortlist:
 
     def _answer(self, request: Request) -> Reply:
         current = self._settings.current
-        return Reply(
-            200,
-            {
-                "version": current.phone_shortlist_version,
-                "items": [
-                    _shown(item) | {"can_remove": _may_remove(request, item)}
-                    for item in current.phone_shortlist
-                ],
-            },
-        )
+        items = [
+            _shown(item) | {"can_remove": _may_remove(request, item)}
+            for item in current.phone_shortlist
+        ]
+        if self._details is not None and request.query.get("details") == "1":
+            self._details.add(items)
+        return Reply(200, {"version": current.phone_shortlist_version, "items": items})
 
     async def _film_of(self, item: ShortItem) -> int | None:
         """The row's film's TMDB id (see the module docstring); None for a series."""

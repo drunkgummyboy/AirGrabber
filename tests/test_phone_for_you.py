@@ -5,6 +5,7 @@ folders' places are fakes. Watched state is the device's own person's (the folde
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, date, datetime, timedelta
@@ -483,3 +484,43 @@ class RouteTests(ForYouCase):
         text = " ".join(logs.output)
         self.assertNotIn("Secret", text)
         self.assertIn("1 item", text)
+
+
+class DetailsTests(ForYouCase):
+    """`details=1`: every row's items carry story, scene picture, genres, rating and length."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        from app.services.phone.card_details import CardDetails
+        from app.services.phone.genre_book import GenreBook
+        from app.services.phone.library_facts import FactBook
+        from tests.test_library_facts import FakeTMDB
+
+        self.facts_tmdb = FakeTMDB()
+        self.facts_tmdb.films[14] = (101, 7.5, 80)
+        self.facts_tmdb.stories[14] = ("A story", "/f14.jpg")
+        facts = FactBook(self.facts_tmdb, lambda: True)  # type: ignore[arg-type]
+        genres = GenreBook(self.facts_tmdb, lambda: True)  # type: ignore[arg-type]
+        self.addAsyncCleanup(facts.aclose)
+        self.addAsyncCleanup(genres.aclose)
+        self.for_you._details = CardDetails(facts, genres)
+        self.plex_library.titles["plex"] = [film_title("4", "A Film", tmdb=14, added=1)]
+        self.plex_watched(k4=(0, 1, None))
+
+    async def waiting(self, query: dict[str, str]) -> dict[str, Any]:
+        request = Request("GET", "/v1/for-you", query, {}, self.phone)
+        reply: Reply = await self.for_you.routes()[("GET", "/v1/for-you")](request)
+        json.dumps(reply.body)
+        [item] = next(row for row in reply.body["rows"] if row["key"] == "waiting")["items"]
+        found: dict[str, Any] = item
+        return found
+
+    async def test_the_items_have_details_only_when_asked(self) -> None:
+        plain = await self.waiting({})
+        self.assertFalse({"overview", "backdrop_url", "genres", "length_min"} & plain.keys())
+        first = await self.waiting({"details": "1"})
+        self.assertIsNone(first["overview"])  # not waited for
+        await asyncio.sleep(0.05)
+        second = await self.waiting({"details": "1"})
+        self.assertEqual((second["overview"], second["length_min"], second["rating"]), ("A story", 101, 7.5))
+        self.assertEqual(second["title"], "A Film")

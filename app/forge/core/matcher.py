@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 from pydantic import BaseModel
 
@@ -38,8 +38,23 @@ _NOT_WORD = re.compile(r"[^\w\s]")
 _SPACES = re.compile(r"\s+")
 
 
-# The TMDB id AirGrabber grabbed this file as; None when it didn't, or can't tell.
-type GrabLookup = Callable[[ParsedMedia], Awaitable[int | None]]
+# Why a grab did or didn't name a file (logged once per file, kinds only): the lookup may say it
+# with a `GrabAnswer`; a bare id is "matched", None is "no grab fits".
+GRAB_MATCHED = "matched"
+GRAB_NONE = "no grab fits"
+GRAB_NO_TMDB_ID = "the show has no TMDB id"
+GRAB_TWO = "two grabs fit"
+LOGGED_GRABS = 300  # how many files' last answer is remembered, so a look isn't logged again
+
+
+class GrabAnswer(NamedTuple):
+    tmdb_id: int | None
+    reason: str = GRAB_MATCHED  # one of the GRAB_* words when `tmdb_id` is None
+
+
+# The TMDB id AirGrabber grabbed this file as (None when it didn't, or can't tell), or a
+# `GrabAnswer` that also says why not.
+type GrabLookup = Callable[[ParsedMedia], Awaitable[int | GrabAnswer | None]]
 
 
 class TmdbLike(Protocol):
@@ -101,6 +116,7 @@ class Resolver:
         grabbed: GrabLookup | None = None,
     ) -> None:
         self._grabbed = grabbed
+        self._grab_logged: dict[str, str] = {}  # file name → the reason last logged for it
         self._tmdb = tmdb
         self._matches = matches
         self._say = say_to(activity)  # the Activity strip, next to each English log line
@@ -156,10 +172,14 @@ class Resolver:
         if self._grabbed is None:
             return None
         try:
-            tmdb_id = await self._grabbed(parsed)
+            answer = await self._grabbed(parsed)
         except Exception as exc:  # noqa: BLE001 - a help only: never in the way of the match
             log.warning("Couldn't look up a download's grab (%s)", type(exc).__name__)
             return None
+        if not isinstance(answer, GrabAnswer):
+            answer = GrabAnswer(answer, GRAB_MATCHED if answer is not None else GRAB_NONE)
+        self._say_grab(parsed, answer.reason if answer.tmdb_id is None else GRAB_MATCHED)
+        tmdb_id = answer.tmdb_id
         if tmdb_id is None:
             return None
         try:
@@ -172,11 +192,37 @@ class Resolver:
         media = await self._build(parsed, details, MatchState.CONFIDENT)
         return Resolution(media=media, candidates=(details,))
 
+    def _say_grab(self, parsed: ParsedMedia, reason: str) -> None:
+        """One INFO line per file (again only when the answer changes): what the grab said, never
+        a title or file name."""
+        if self._grab_logged.get(parsed.source_name) == reason:
+            return
+        if len(self._grab_logged) >= LOGGED_GRABS:
+            self._grab_logged.pop(next(iter(self._grab_logged)))
+        self._grab_logged[parsed.source_name] = reason
+        log.info("A download's grab: %s", reason)
+
     @staticmethod
     async def _search(tmdb: TmdbLike, parsed: ParsedMedia, query: str) -> list[TMDBTitle]:
         if parsed.kind is MediaKind.EPISODE:
             return await tmdb.search_tv(query, parsed.year)
         return await tmdb.search_movie(query, parsed.year)
+
+    async def resolve_id(self, parsed: ParsedMedia, tmdb_id: int) -> ResolvedMedia | None:
+        """`parsed` as TMDB's title `tmdb_id` (a file whose title the caller knows: nothing is
+        searched or remembered); None without TMDB, or when TMDB has no such title, or can't be
+        asked. Never raises for TMDB's own failures."""
+        tmdb = self._online()
+        if tmdb is None:
+            return None
+        try:
+            details = await tmdb.details(parsed.kind, tmdb_id)
+            if details is None:
+                return None
+            return await self._build(parsed, details, MatchState.CONFIDENT)
+        except TmdbError as exc:
+            log.warning("TMDB lookup of a known title failed (%s)", type(exc).__name__)
+            return None
 
     async def apply_choice(
         self, parsed: ParsedMedia, chosen: TMDBTitle | None, *, remember: bool = True

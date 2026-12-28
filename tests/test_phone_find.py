@@ -35,6 +35,7 @@ from app.services.discovery import DiscoveryService
 from app.services.download_status import DownloadStatusService
 from app.services.downloads import GrabError
 from app.services.phone.find import FIND_LIMIT, FOUND_KEEP, PhoneFind
+from app.services.phone.play_keys import EpisodeWatch, Watching
 from app.services.phone.server import Reply, Request
 from app.services.plex import PlexService, PlexUnreachable
 from app.services.tmdb import (
@@ -607,7 +608,10 @@ class EpisodeListTests(FindCase):
         def new(number: int, name: str, out: bool, days: int) -> dict[str, Any]:
             day = (TODAY + timedelta(days=days)).isoformat()
             return {"number": number, "name": name, "out": out, "state": "new", "date": day,
-                    "play_key": None}  # no library here: nothing to play (2026-11-30)
+                    "play_key": None,  # no library here: nothing to play (2026-11-30)
+                    # The TV's extras (2026-12-26): nothing is known without a library.
+                    "still_url": None, "length_min": None, "seen": None, "position_ms": None,
+                    "seen_in": None, "watch_key": None}
 
         self.assertEqual(
             reply.body,
@@ -623,6 +627,10 @@ class EpisodeListTests(FindCase):
                 "play_key": None,
                 "plex_key": None,
                 "folder_key": None,
+                # The TV's extras (2026-12-26): the specials the copies hold, and whether Plex's
+                # side of the seen marks was read.
+                "specials": [],
+                "watch_complete": False,
                 "seasons": [
                     {
                         "number": 1,
@@ -1621,3 +1629,144 @@ class ClientTests(FindCase):
         self.assertEqual(asked[0].path, "/3/search/tv")
         self.assertEqual(asked[0].params["query"], "one")
         self.assertEqual(asked[0].params["include_adult"], "false")
+
+
+class FakeKeys:
+    """PlayKeys as `PhoneFind` asks it: the keys by (season, episode), and what the copies say."""
+
+    def __init__(self, keys: dict[tuple[int, int], str], watching: Watching) -> None:
+        self.keys, self.watched = keys, watching
+        self.asked: list[tuple[str, int | None]] = []
+
+    async def episodes(self, show: Show, person: int | None = None) -> dict[tuple[int, int], str]:
+        self.asked.append(("episodes", person))
+        return self.keys
+
+    async def series(self, show: Show, person: int | None = None) -> dict[str, str | None]:
+        return {"play_key": None, "plex_key": None, "folder_key": None}
+
+    async def watching(self, show: Show, person: int | None = None) -> Watching:
+        self.asked.append(("watching", person))
+        return self.watched
+
+
+def watch(key: str, *, seen: bool = False, at: int | None = None, length: int | None = None,
+          where: str = "folders", name: str = "") -> EpisodeWatch:
+    return EpisodeWatch(key=key, seen=seen, position_ms=at, length_ms=length,
+                        where=cast(Any, where), name=name)
+
+
+class EpisodeWatchTests(FindCase):
+    """S4 (docs/companion/2026-12-26-tv-episodes-contract.md): each episode's picture, length, seen mark
+    and place for the asking person, and the specials; all from what the PC already holds."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.shows_found(tmdb_show())
+        await self.found()
+        day = TODAY - timedelta(days=400)
+        self.tvmaze.get_show_with_episodes.return_value = (
+            tvmaze_show(),
+            [
+                Episode(id=11, show_id=TVMAZE_SEVERANCE, season=1, number=1, air_date=day,
+                        name="Good News About Hell", runtime=55, image_url="https://img/e11.jpg"),
+                Episode(id=12, show_id=TVMAZE_SEVERANCE, season=1, number=2, air_date=day,
+                        name="Half Loop", runtime=50),
+                Episode(id=13, show_id=TVMAZE_SEVERANCE, season=1, number=None, air_date=day,
+                        name="Inside Lumon", type="significant_special", runtime=12,
+                        image_url="https://img/e13.jpg"),
+                Episode(id=21, show_id=TVMAZE_SEVERANCE, season=2, number=1, air_date=day, name="Hello"),
+            ],
+        )
+        self.keys = FakeKeys(
+            {(1, 1): "plex:900", (1, 2): "episode:1:1:2", (0, 1): "plex:905", (0, 2): "plex:906"},
+            Watching(
+                {
+                    (1, 1): watch("plex:900", seen=True, length=3_300_000, where="plex"),
+                    (1, 2): watch("plex:901", at=600_000, length=None, where="plex"),
+                    (0, 1): watch("plex:905", at=30_000, length=700_000, where="plex",
+                                  name="Inside Lumon"),
+                    (0, 2): watch("plex:906", seen=True, length=100_000, where="plex", name="Cast talk"),
+                },
+                complete=True,
+            ),
+        )
+        self.find.episode_keys = cast(Any, self.keys)
+
+    async def body(self) -> dict[str, Any]:
+        reply = await self.episodes(TMDB_SEVERANCE)
+        self.assertEqual(reply.status, 200, reply.body)
+        body: dict[str, Any] = reply.body
+        return body
+
+    @staticmethod
+    def episode_of(body: dict[str, Any], season: int, number: int) -> dict[str, Any]:
+        one = next(s for s in body["seasons"] if s["number"] == season)
+        found: dict[str, Any] = next(e for e in one["episodes"] if e["number"] == number)
+        return found
+
+    async def test_a_picture_a_length_the_seen_mark_and_the_place(self) -> None:
+        body = await self.body()
+        first = self.episode_of(body, 1, 1)
+        self.assertEqual(first["still_url"], "https://img/e11.jpg")
+        self.assertEqual(first["length_min"], 55)  # the copy's own: 3 300 000 ms
+        self.assertEqual((first["seen"], first["position_ms"], first["seen_in"]), (True, None, "plex"))
+        self.assertEqual(first["watch_key"], "plex:900")
+        second = self.episode_of(body, 1, 2)
+        self.assertEqual(second["play_key"], "episode:1:1:2")  # today's field, as it was
+        self.assertEqual(second["watch_key"], "plex:901")  # the copy watched last
+        self.assertEqual((second["seen"], second["position_ms"]), (False, 600_000))
+        self.assertEqual(second["length_min"], 50)  # TVMaze's, the copy having none
+        self.assertIsNone(second["still_url"])  # TVMaze has no picture of it
+        self.assertEqual(self.keys.asked, [("episodes", self.person), ("watching", self.person)])
+
+    async def test_an_episode_nobody_has_is_not_known_not_unseen(self) -> None:
+        body = await self.body()
+        far = self.episode_of(body, 2, 1)
+        self.assertEqual(
+            (far["seen"], far["position_ms"], far["seen_in"], far["watch_key"], far["length_min"]),
+            (None, None, None, None, None),
+        )
+
+    async def test_the_specials_the_copies_hold(self) -> None:
+        body = await self.body()
+        self.assertEqual(
+            body["specials"],
+            [
+                {
+                    "number": 1, "name": "Inside Lumon", "date": (TODAY - timedelta(days=400)).isoformat(),
+                    "play_key": "plex:905", "watch_key": "plex:905", "still_url": "https://img/e13.jpg",
+                    "length_min": 12, "seen": False, "position_ms": 30_000, "seen_in": "plex",
+                },
+                {
+                    "number": 2, "name": "Cast talk", "date": None, "play_key": "plex:906",
+                    "watch_key": "plex:906", "still_url": None, "length_min": 2, "seen": True,
+                    "position_ms": None, "seen_in": "plex",
+                },
+            ],
+        )
+        for one in body["seasons"]:  # none of them among the numbered episodes
+            self.assertNotIn(None, [e["number"] for e in one["episodes"]])
+
+    async def test_plex_not_read_is_said_and_marks_stay_unknown_for_what_is_missing(self) -> None:
+        self.keys.watched = Watching({(1, 2): watch("episode:1:1:2")}, complete=False)
+        body = await self.body()
+        self.assertFalse(body["watch_complete"])
+        self.assertEqual(self.episode_of(body, 1, 2)["seen"], False)
+        self.assertIsNone(self.episode_of(body, 1, 1)["seen"])
+        self.assertEqual(body["specials"], [])
+
+    async def test_nothing_is_added_that_the_old_apps_read_differently(self) -> None:
+        body = await self.body()
+        episode = self.episode_of(body, 1, 2)
+        self.assertEqual(
+            {key: episode[key] for key in ("number", "name", "out", "state", "date", "play_key")},
+            {"number": 2, "name": "Half Loop", "out": True, "state": "new",
+             "date": (TODAY - timedelta(days=400)).isoformat(), "play_key": "episode:1:1:2"},
+        )
+        self.assertTrue(body["watch_complete"])
+
+    async def test_the_log_names_no_title(self) -> None:
+        with self.assertLogs("app.services.phone.find", "INFO") as logs:
+            await self.body()
+        self.assertNotIn("Inside Lumon", "\n".join(logs.output))

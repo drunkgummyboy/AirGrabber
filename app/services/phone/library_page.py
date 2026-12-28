@@ -64,6 +64,7 @@ from app.services.folder_library.playing import film_item, from_folders, is_fold
 from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import person_gone
 from app.services.phone.genre_book import GenreBook, distinct
+from app.services.phone.library_check import LibraryCheck
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -82,6 +83,7 @@ from app.services.library_filters import (
     passes_show,
     watch_state,
 )
+from app.services.phone.card_details import CardDetails
 from app.services.phone.library_facts import FactBook
 from app.services.plex import PlexError, poster_url
 from app.services.plex_library import (
@@ -256,16 +258,21 @@ class PhoneLibraryPage:
         facts: FactBook | None = None,
         watched: WatchBook | None = None,
         marks: Marks | None = None,
+        details: CardDetails | None = None,
+        check: LibraryCheck | None = None,
     ) -> None:
-        """`genres`: TMDB's genres of the titles (None: none known, the genre filter keeps nothing). `facts`: their
+        """`check`: the Library page's "Check now" (library_check.py): `checking` on the answer. `genres`: TMDB's genres of the titles (None: none known, the genre filter keeps nothing). `facts`: their
         lengths and ratings (None: none known). `watched`: Plex's marks, `marks`: the folder library's, the
-        device's person's (None: none known)."""
+        device's person's (None: none known). `details`: the cards' story, scene picture, genres, rating and length
+        for `details=1` (card_details.py)."""
         self._library = library
         self._profiles = profiles
         self._genres = genres
         self._facts = facts
         self._watched = watched
         self._marks = marks
+        self._details = details
+        self._check = check
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {
@@ -350,19 +357,24 @@ class PhoneLibraryPage:
             count, items = len(kept), [film_card(one, twins) for one in kept]
         if asked.count_only:
             items = []
+        elif self._details is not None and request.query.get("details") == "1":
+            self._details.add(items, default_kind=kind.value)
         log.info(
             "Library page: %d cards, %d genres, %d filter group(s)",
             count,
             len(genres),
             _groups(asked),
         )
+        answered = shelf if shelf is not None else (shelves[0] if shelves else None)
         return Reply(
             200,
             {
                 "shelves": list(shelves),
                 "view": view,
-                "shelf": shelf if shelf is not None else (shelves[0] if shelves else None),
+                "shelf": answered,
                 "checked_at": _when(contents.checked_at),
+                # A check of this shelf is running (library_check.py): the page event says when it flips.
+                "checking": self._check.checking(answered) if self._check is not None else False,
                 "counts": {"shows": shows, "films": films},
                 "genres": genres,
                 "genres_complete": complete,
@@ -433,7 +445,10 @@ class PhoneLibraryPage:
         except PlexError as exc:  # the window hides the row then (one quiet line)
             log.info("Library page: Continue watching didn't read (%s)", type(exc).__name__)
             items = []
-        return Reply(200, {"items": [continue_card(item) for item in items]})
+        cards = [continue_card(item) for item in items]
+        if self._details is not None and request.query.get("details") == "1":
+            self._details.add(cards)
+        return Reply(200, {"items": cards})
 
     async def _fix_match(self, request: Request) -> Reply:
         """Plex's Fix match for a Plex film card, to the TMDB film the owner picked."""

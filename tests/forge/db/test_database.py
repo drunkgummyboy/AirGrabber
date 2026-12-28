@@ -114,7 +114,7 @@ async def _schema(path: Path) -> list[tuple[object, ...]]:
 class DatabaseTest(ForgeDbTestCase):
     async def test_open_sets_wal_and_version(self) -> None:
         assert await self.scalar("PRAGMA journal_mode") == "wal"
-        assert await self.scalar("PRAGMA user_version") == SCHEMA_VERSION == 5
+        assert await self.scalar("PRAGMA user_version") == SCHEMA_VERSION == 6
         assert await self.scalar("PRAGMA foreign_keys") == 1
 
     async def test_open_twice_is_idempotent(self) -> None:
@@ -214,7 +214,7 @@ class MediaForgeFileTest(ForgeDbTestCase):
 
         db = await Database.open(path)
         try:
-            assert (await db.fetch_one("PRAGMA user_version") or [None])[0] == SCHEMA_VERSION == 5
+            assert (await db.fetch_one("PRAGMA user_version") or [None])[0] == SCHEMA_VERSION == 6
             assert (await db.fetch_one("SELECT COUNT(*) FROM moves") or [None])[0] == 0
 
             settings = await SettingsRepo(db).load()
@@ -261,6 +261,14 @@ class MediaForgeFileTest(ForgeDbTestCase):
             ("index", "sqlite_autoindex_ignored_1"),  # its primary key
             ("table", "rules"),  # v5
             ("index", "rules_airgrabber"),
+            ("table", "deleted_groups"),  # v6
+            ("table", "deleted_files"),
+            ("index", "deleted_files_group"),
+            ("index", "deleted_files_op"),
+            ("table", "deleted_areas"),
+            ("index", "sqlite_autoindex_deleted_areas_1"),
+            ("table", "deleted_meta"),
+            ("index", "sqlite_autoindex_deleted_meta_1"),
         }
 
     async def test_a_new_forge_db_has_the_same_schema_as_a_migrated_one(self) -> None:
@@ -287,7 +295,7 @@ class MediaForgeFileTest(ForgeDbTestCase):
 
         db = await Database.open(path)
         try:
-            assert (await db.fetch_one("PRAGMA user_version") or [None])[0] == 5
+            assert (await db.fetch_one("PRAGMA user_version") or [None])[0] == 6
             assert (await db.fetch_one("SELECT COUNT(*) FROM ignored") or [None])[0] == 1
             assert (await db.fetch_one("SELECT COUNT(*) FROM rules") or [None])[0] == 0
         finally:
@@ -295,7 +303,20 @@ class MediaForgeFileTest(ForgeDbTestCase):
         after = await _schema(path)
         assert set(before) <= set(after)  # settings, presets, moves, ignored … unchanged
         added = {(kind, name) for kind, name, _, _ in set(after) - set(before)}
-        assert added == {("table", "rules"), ("index", "rules_airgrabber")}
+        assert {a for a in added if "deleted" not in str(a[1])} == {
+            ("table", "rules"),
+            ("index", "rules_airgrabber"),
+        }
+        assert {a for a in added if "deleted" in str(a[1])} == {  # v6: only the Deleted record, added
+            ("table", "deleted_groups"),
+            ("table", "deleted_files"),
+            ("index", "deleted_files_group"),
+            ("index", "deleted_files_op"),
+            ("table", "deleted_areas"),
+            ("index", "sqlite_autoindex_deleted_areas_1"),
+            ("table", "deleted_meta"),
+            ("index", "sqlite_autoindex_deleted_meta_1"),
+        }
         unchanged = {"settings", "presets", "moves", "ignored"}
         assert {row for row in before if row[2] in unchanged} == {
             row for row in after if row[2] in unchanged

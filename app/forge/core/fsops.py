@@ -25,6 +25,7 @@ from app.i18n import N_
 # (away from Windows, or without CopyFile2). The seam tests replace with a fake.
 native_copy: NativeCopy | None = win_copy.copier()
 _ERROR_NOT_SAME_DEVICE = 17  # Windows' code for a move across drives or shares
+OTHER_DRIVE = N_("It isn't on the same drive as its Deleted folder")  # an OSError's text: t() it
 NAME_TAKEN = N_("Something already has this name")  # an OSError's text: t() it where shown
 PARTIAL_SUFFIX = ".mediaforge-partial"  # a copy between shares that isn't whole yet
 _PREFIX = "\\\\?\\"
@@ -81,13 +82,19 @@ def _cross_device(exc: OSError) -> bool:
 
 
 def move_file(
-    src: Path, dst: Path, *, progress: Progress | None = None, stop: Stop | None = None
+    src: Path,
+    dst: Path,
+    *,
+    progress: Progress | None = None,
+    stop: Stop | None = None,
+    copy_ok: bool = True,
 ) -> None:
     """Move src to dst. Raises FileExistsError rather than replacing anything.
 
     Between shares or drives the file is copied: `progress(copied, size)` hears how far (on
     this thread) and `stop()` true ends it (CopyCancelled, the source left as it was), both
-    only with the native copy (CopyFile2)."""
+    only with the native copy (CopyFile2). `copy_ok` False: a rename or nothing; between drives
+    it raises OSError(EXDEV, OTHER_DRIVE) and the file stays (the Deleted folder's moves)."""
     if os.path.lexists(long_path(dst)) and not _same_file_name(src, dst):
         raise FileExistsError(errno.EEXIST, NAME_TAKEN, str(dst))
     try:
@@ -95,6 +102,8 @@ def move_file(
     except OSError as exc:
         if not _cross_device(exc):
             raise
+        if not copy_ok:
+            raise OSError(errno.EXDEV, OTHER_DRIVE, str(dst)) from None
         _copy_then_delete(src, dst, progress, stop)
 
 

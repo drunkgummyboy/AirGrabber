@@ -27,7 +27,8 @@ KEPT_KINDS = frozenset({
     "auto_error", "program_caught", "title_ready", "request_created", "request_approved", "request_declined",
     "went_back", "prowlarr_setup", "report_received", "video_tools_blocked", "stuck_swapped", "stuck_given_up",
     "database_repaired", "database_damaged",
-    "forge", "update_ready", "update_available",
+    "forge", "update_ready", "update_available", "moved_to",
+    "files_deleted", "self_check_missing",
 })
 
 

@@ -35,6 +35,7 @@ from app.services.phone.copies import (
     STALE_DAYS,
     PhoneCopies,
     SourceInfo,
+    _Job,
     _logged,
     device_args,
     ffmpeg_args,
@@ -883,6 +884,27 @@ class JobTests(CopiesCase):
         await copies._clean()
         self.assertEqual(list(self.folder.iterdir()), [])
         self.assertEqual((await self.ask(copies, "GET", "/v1/phone-copies/501")).status, 404)
+
+
+class WorkingOnTests(CopiesCase):
+    """`working_on`: a copy being fetched or converted holds its film's file open ("Move to …" never moves it)."""
+
+    async def test_only_a_job_at_work_on_that_film_counts(self) -> None:
+        copies = self.copies()
+        for state in ("fetching", "converting"):
+            copies._jobs["501"] = _Job("501", state=state)
+            self.assertTrue(copies.working_on(["plex:501", "501"]), state)
+        copies._jobs["501"] = _Job("501", state="ready")
+        self.assertFalse(copies.working_on(["501"]))
+        copies._jobs["501"] = _Job("501", state="waiting")
+        self.assertFalse(copies.working_on(["501"]))
+
+    async def test_a_folder_film_by_its_item_key_and_other_films_not(self) -> None:
+        copies = self.copies()
+        copies._jobs["movie:603"] = _Job("movie:603", state="converting")
+        self.assertTrue(copies.working_on(["movie:603"]))
+        self.assertFalse(copies.working_on(["movie:604", "502", "episode:1:1:1"]))
+        self.assertFalse(copies.working_on([]))
 
 
 class OwnFileTests(unittest.IsolatedAsyncioTestCase):

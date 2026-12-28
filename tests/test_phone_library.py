@@ -562,6 +562,31 @@ class FileTests(LibraryCase):
             (reply.status, reply.body), (404, {"error": "no_longer_there", "message": t(GONE)})
         )
 
+    async def test_a_file_that_is_gone_makes_the_folders_check_again_but_a_silent_share_does_not(self) -> None:
+        gone: list[str] = []
+        self.library.on_file_gone = lambda: gone.append("gone")
+        self.best.unlink()
+        self.other.unlink()
+        for route, query in (
+            (FILE, {"key": "movie:438631"}),
+            (SUBTITLES, {"key": "movie:438631"}),
+        ):
+            reply = await self.call(route, query)
+            assert isinstance(reply, Reply), reply
+            self.assertEqual((reply.status, reply.body["error"]), (404, "no_longer_there"))
+        self.assertEqual(gone, ["gone", "gone"])
+
+        def timed_out(_path: Path) -> int:
+            error = OSError(None, "The semaphore timeout period has expired")
+            error.winerror = 121  # Windows' ERROR_SEM_TIMEOUT
+            raise error
+
+        with mock.patch.object(library_module, "_size_of", timed_out):
+            reply = await self.call(FILE, {"key": "movie:438631"})
+        assert isinstance(reply, Reply), reply
+        self.assertEqual(reply.body["error"], "folder_timeout")
+        self.assertEqual(gone, ["gone", "gone"])  # a share that didn't answer: its titles stay
+
     async def test_a_range_resumes(self) -> None:
         self.best.unlink()
         reply = await self.file({"range": "bytes=5-"})

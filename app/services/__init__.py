@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
-from collections.abc import Sequence
+import logging
+import sys
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -50,6 +52,14 @@ from app.services.builtin_prowlarr import BuiltInProwlarr
 from app.services.media_tools import MediaTools, tools_folder
 from app.services.news import NewsService
 from app.services.notice_ids import NoticeIds
+from app.services.move_files import FilesOf, Unit, What
+from app.services.delete_files import DeleteService, DeletedLook
+from app.services.delete_forge import forge_deleter
+from app.services.deleted_marks import DeletedMarks
+from app.services.move_forge import forge_engine, forge_rules
+from app.services.move_places import MovePlaces
+from app.services.file_jobs import Job
+from app.services.move_to import MoveToService
 from app.services.notices import Notices, folder_notices, version_notices
 from app.services.away.service import AwayService
 from app.services.phone.accounts import PhoneAccounts
@@ -57,8 +67,12 @@ from app.services.phone.away import PhoneAway
 from app.services.phone.setup import PhoneSetup, welcome_open
 from app.services.phone.setup_shows import PhoneSetupShows
 from app.services.phone.backup_page import PhoneBackup
-from app.services.phone.cast_stream import CastStreams
+from app.services.phone.cast_stream import CastStreams, Probed
+from app.services.phone.add_magnet import PhoneAddMagnet
+from app.services.phone.delete_files import PhoneDeleteFiles
+from app.services.phone.move_to import PhoneMoveTo
 from app.services.phone.now_playing import NowPlaying
+from app.services.playing_now import PlayingNow
 from app.services.phone.calendar_films import CalendarFilms
 from app.services.phone.collection import FilmSeries
 from app.services.library_source import folders_on, folders_only
@@ -88,6 +102,7 @@ from app.services.notice_store import NoticeStore
 from app.services.phone.bell import PhoneBell
 from app.services.phone.journey import PhoneJourney, forge_sorting
 from app.services.phone.search_all import LibraryTitle, PhoneSearchAll
+from app.services.ready_films import ReadyFilms
 from app.services.ready_watch import ReadyWatch
 from app.services.phone.downloads import PhoneDownloads
 from app.services.phone.find import PhoneFind
@@ -102,6 +117,7 @@ from app.services.phone.pc_library import PhoneLibrarySetup
 from app.services.phone.report_send import PhoneReportSend
 from app.services.phone.requests_api import PhoneRequests
 from app.services.phone.play_keys import PlayKeys
+from app.services.phone.library_check import LibraryCheck
 from app.services.phone.library_page import PhoneLibraryPage
 from app.services.phone.forge_activity import PhoneForgeActivity
 from app.services.phone.forge_extras import PhoneForgeExtras
@@ -111,6 +127,13 @@ from app.services.phone.forge_run import NoticeThrottle, PhoneForgeRun
 from app.services.phone.forge_pages import PhoneForgePages
 from app.services.phone.genre_book import GENRES_FILE, GenreBook
 from app.services.phone.library_facts import FACTS_FILE, FactBook
+from app.services.phone.track_book import TRACKS_FILE, TrackBook
+from app.services.magnet_paste import FILE as PASTED_FILE
+from app.services.magnet_paste import MagnetPaste, PastedMagnets
+from app.services.move_to import FILE as MOVE_TO_FILE
+from app.services.delete_files import FILE as DELETE_FILES_FILE
+from app.services.plex_scans import AFTER_SCAN_CHECK_S
+from app.models.deleted import DeletedMark
 from app.services.phone.library import TIMED_OUT, PhoneLibrary, find_copy, reachable_copy
 from app.services.phone.pc_status import PhonePc
 from app.services.phone.people import PhonePeople
@@ -131,6 +154,7 @@ from app.services.phone.server import Route
 from app.services.phone.server_control import ServerControl, start_command
 from app.services.phone.service import PhoneService, this_pcs_addresses
 from app.services.phone.settings import PhoneSettings
+from app.services.phone.card_details import CardDetails
 from app.services.phone.shortlist import Shortlist
 from app.services.phone.shows import PhoneShows
 from app.services.phone.shows_tools import PhoneShowsTools
@@ -139,6 +163,8 @@ from app.services.phone.way_back import WayBack
 from app.services.local_files import PLACES_FILE, LocalPlaces
 from app.services.problem_report import ProblemReports
 from app.services.server_move import ServerMoveService
+from app.services.moved_cleanup import FILE as MOVED_CLEANUP_FILE
+from app.services.moved_cleanup import MovedCleanup, TakenOut
 from app.services.program_guard import ProgramGuard
 from app.services.playback import (
     PlaybackService,
@@ -158,6 +184,8 @@ from app.services.qbittorrent_setup import QBittorrentSetup
 from app.services.qbittorrent_theme import ThemeFolder
 from app.services.quick_download import QuickDownloadService
 from app.services.reinstall import ReinstallService
+from app.services.self_check import FILE as SELF_CHECK_FILE
+from app.services.self_check import SelfCheck
 from app.services.release_dates import RELEASE_DATES_FILE
 from app.services.remote import RemoteError
 from app.services.release_groups import block_group
@@ -186,6 +214,9 @@ if TYPE_CHECKING:
 USER_AGENT = f"{APP_NAME}/{__version__} (+https://github.com/drunkgummyboy/AirGrabber)"
 
 
+log = logging.getLogger(__name__)
+
+
 class Services:
     """Composition root, built once at startup inside the event loop and closed on exit.
 
@@ -196,10 +227,21 @@ class Services:
         "db_safety",
         "_forge_activity",
         "_phone_library",
+        "_library_check",
         "_genre_book",
         "_fact_book",
+        "_track_book",
         "_watch_book",
         "playback",
+        "playing_now",
+        "move_places",
+        "move_to",
+        "deleted_marks",
+        "delete_files",
+        "deleted_look",
+        "self_check",
+        "_delete_scans",
+        "magnet_paste",
         "local_places",
         "problem_reports",
         "report_drop",
@@ -216,6 +258,7 @@ class Services:
         "notice_ids",
         "notice_store",
         "ready_watch",
+        "ready_films",
         "backup",
         "discovery",
         "folder_library",
@@ -255,6 +298,7 @@ class Services:
         "phone_sends",
         "plex",
         "profiles",
+        "moved_cleanup",
         "program_guard",
         "prowlarr_setup",
         "quick_download",
@@ -414,6 +458,11 @@ class Services:
                 )
             )
         )
+        # A download MediaForge moved into the library is taken out of qBittorrent (files kept); the
+        # Downloads page goes on showing it as finished (app/services/moved_cleanup.py).
+        self.moved_cleanup = MovedCleanup(
+            remote, settings, db.history, forge_moves(forge), TakenOut(paths.root / MOVED_CLEANUP_FILE)
+        )
         self.download_status = DownloadStatusService(
             db.history,
             settings,
@@ -421,6 +470,7 @@ class Services:
             show=db.library.get_show,
             forge=forge_moves(forge),
             known=functools.partial(_known_titles, db),
+            taken_out=self.moved_cleanup.took_out,
         )
         downloads.subscribe(self.download_status.after_grab)
         # A person's own click is stopped only by a grab still on that page (quick_download).
@@ -436,6 +486,8 @@ class Services:
             )
         )
         self.watchlist.subscribe(self.notices.post_watchlist_changed)
+        # A film taken off the list of a person who isn't the one selected here is told too (ready_films.py).
+        self.watchlist.subscribe_elsewhere(self.notices.post_watchlist_changed)
         self.news.subscribe(self.notices.post_news_changed)
         # The magnet guard: every magnet sent to the torrent program is watched until its files
         # are known; one holding a program is removed and refused (`run` from the UI, which
@@ -444,6 +496,11 @@ class Services:
             remote, settings, db.history, downloads, show=db.library.get_show
         )
         downloads.subscribe_magnets(self.program_guard.watch)
+        # Paste a magnet link on the Downloads page (magnet_paste.py): the guard watches it like any magnet, and the
+        # hashes of the last day are kept so that a restart doesn't end the watch.
+        pasted = PastedMagnets(paths.root / PASTED_FILE)
+        self.program_guard.use_pasted(pasted)
+        self.magnet_paste = MagnetPaste(downloads, settings, remote, pasted)
         # MediaForge inside AirGrabber: off until something awaits `forge.start()` (the delayed
         # start after the main window shows, or MediaForge's page opened earlier).
         self.forge = forge
@@ -633,6 +690,8 @@ class Services:
         # PC (a folder video's as the copies' own file); served by the play link server under /c/.
         # What plays on a TV, for every app's remote (now_playing.py); a cast sound stream keeps its note alive.
         playing = NowPlaying(self.notices.post_now_playing_changed)
+        # Which video a player says it plays (the window's, a phone's, Beam), for "Move to …" (playing_now.py).
+        self.playing_now = PlayingNow()
         cast = CastStreams(
             self.plex,
             self.playback,
@@ -670,6 +729,10 @@ class Services:
         self.reinstall = ReinstallService(
             settings, self.updates, self.server_control.stop_soon, lambda: self.server_control.offered
         )
+        # The check after an update (`app/services/self_check.py`, contract docs/companion/2026-12-28-check-after-update-contract.md):
+        # once per version, a minute after the first start, on Windows' installed copies only (the owner's test copy
+        # looks only at VLC and qBittorrent: it shares its shortcuts and registry names with the real one).
+        self.self_check = self._make_self_check(settings, forge, paths)
         # The desktop app (stage 5): fetched for the version this release names, put in place
         # while it is closed (app/services/desktop_app.py); an update fetches its own first.
         self.desktop_app = DesktopAppService(http, INSTALL_DIR, paths.root, server_start=start_command)
@@ -756,6 +819,14 @@ class Services:
         # What Plex says was watched of each title, for the "For you" rows (in memory only).
         self._watch_book = WatchBook()
         self.plex.subscribe_watched(self._watch_book.use_plex)
+        # What look A shows on a card: story, scene picture, genres, rating, length (`details=1`).
+        card_details = CardDetails(self._fact_book, self._genre_book)
+        shortlist.use_details(card_details)
+        # "Check now" on the Library page, and the folders read again when a folder video's file is gone.
+        self._library_check = LibraryCheck(
+            self.plex, self.folder_library, self.notices.post_library_page
+        )
+        phone_library.on_file_gone = self._library_check.file_gone
         phone_library_page = PhoneLibraryPage(
             self.plex_library,
             self.profiles,
@@ -763,6 +834,8 @@ class Services:
             facts=self._fact_book,
             watched=self._watch_book,
             marks=self.folder_playing,
+            details=card_details,
+            check=self._library_check,
         )
         # "Ask first" (approvals.py): what a person who may only ask would do waits on the PC
         # until a manager approves it, from a device or the window.
@@ -854,8 +927,86 @@ class Services:
             **shows.missing_routes(),
         }
         phone_routes = {**phone_routes, **copies.routes(), **cast.routes(), **playing.routes()}
+        # Move to …: a film, show, season or episode to another place of the person's (move_to.py): the places
+        # (the first filled from MediaForge's rules), which files, and MediaForge's own move behind it.
+        self.move_places = MovePlaces(settings, forge_rules(forge), self.playback)
+
+        def held(unit: Unit) -> bool:
+            """A player, a cast, a play link or a phone copy holds one of the unit's files."""
+            paths = [copy.path for copy in unit.copies]
+            return (
+                self.playing_now.playing(unit.keys)
+                or not playing.videos().isdisjoint(unit.keys)
+                or play_links.in_use(paths)
+                or cast.in_use(paths)
+                or copies.working_on(unit.keys)
+            )
+
+        async def moved_title(what: What) -> str:
+            if what.kind == "movie":
+                found = await self.playback.film(what.tmdb_id)
+                return found.title if found is not None else ""
+            wanted = [one for one in await self.playback.plex_titles() if one.kind == "show" and one.tmdb_id == what.tmdb_id]
+            return wanted[0].title if wanted else ""
+
+        def moved_notice(job: Job, person: int) -> None:
+            self.notices.post(
+                "moved_to", for_person=person, state=job.state, moved=job.moved, title=job.title, place=job.place
+            )
+
+        def moved_something() -> None:
+            self.folder_library.check_soon()
+            self.notices.post_library_changed("folders")
+
+        self.move_to = MoveToService(
+            self.move_places,
+            FilesOf(self.folder_playing, self.plex, self.playback),
+            forge_engine(forge),
+            held,
+            title_of=moved_title,
+            on_finished=moved_notice,
+            after_move=moved_something,
+            ledger=paths.root / MOVE_TO_FILE,
+        )
+        phone_routes.update(PhoneMoveTo(self.move_places, self.move_to).routes())
+        # Delete files (delete_files.py): a title's files from the downloads, Plex or both, into MediaForge's Deleted
+        # folder for 30 days (put back, or ended for good). The "deleted on purpose" marks keep every automatic
+        # download from fetching it again (deleted_marks.py); a put-back, History's Undo too, takes them away.
+        self.deleted_marks = DeletedMarks(db.library)
+        self.downloads.use_picked(self.deleted_marks.picked)  # the person's own Download click ends a title's marks
+        self._delete_scans: set[asyncio.Task[None]] = set()
+
+        def deleted_notice(job: Job, person: int) -> None:
+            if job.moved:
+                self.notices.post(
+                    "files_deleted", for_managers=True, title=job.title, count=job.moved, bytes=job.bytes
+                )
+
+        def deleted_something(left: tuple[str, ...]) -> None:
+            self.notices.post("deleted_changed")
+            self.folder_library.check_soon()
+            self.notices.post_library_changed("folders")
+            if left:
+                task = asyncio.get_running_loop().create_task(self._plex_scan_after_delete(left))
+                self._delete_scans.add(task)
+                task.add_done_callback(self._delete_scans.discard)
+
+        self.delete_files = DeleteService(
+            FilesOf(self.folder_playing, self.plex, self.playback),
+            forge_deleter(forge),
+            held,
+            self.deleted_marks,
+            title_of=moved_title,
+            on_finished=deleted_notice,
+            after_change=deleted_something,
+            ledger=paths.root / DELETE_FILES_FILE,
+        )
+        self.deleted_look = DeletedLook(self.delete_files)
+        forge.when_ready(lambda started: setattr(started.deleted, "on_put_back", self._forge_put_back))
+        phone_routes.update(PhoneDeleteFiles(self.delete_files).routes())
         # Stage 4: what a device's player plays (its file or a play link, where to start, the
         # show's episodes) and where it got to (Plex's timeline, the folders' places).
+        self._track_book = TrackBook(cast.quick_streams, path=paths.root / TRACKS_FILE)
         play = PhonePlay(
             lambda: settings.current,
             self.plex,
@@ -868,7 +1019,14 @@ class Services:
             # The standalone player's file mode: this run's secret from this-pc.json (this_pc.py).
             file_secret_ok=lambda secret: self.phone.file_secret_ok(secret),
             addresses=this_pcs_addresses,
+            # A folder episode's length by ffprobe, to take its Plex twin's intro / credits times.
+            length_of=functools.partial(_file_length_ms, cast.quick_probe),
+            # A folder video's own sound and subtitle languages, read in the background for the title page.
+            track_book=self._track_book,
+            playing=self.playing_now,
         )
+        play.on_file_gone = self._library_check.file_gone
+        phone_routes.update(self._library_check.routes())
         phone_routes.update(play.routes())
         # Settings in the app, page 2: the built-in sites, Prowlarr, words and groups to skip.
         # Quality & sources' sites, and its Prowlarr panel (status and Install).
@@ -929,6 +1087,22 @@ class Services:
         self.notices.subscribe(
             lambda notice: ready.heard() if notice.kind == "library_changed" else None
         )
+        # A film leaves its person's followed list once it is really ready (when they ask: Settings'
+        # `remove_ready_films`), heard from the same news; the journey's own "ready" decides.
+        self.ready_films = ReadyFilms(
+            titles,
+            lambda: self.download_status.latest,
+            people=lambda: settings.current.remove_ready_films,
+            lists=lambda person: db.watchlist.entries(profile_id=person),
+            remove=lambda movie_id, person: self.watchlist.remove(movie_id, profile_id=person),
+            exists=lambda person: self.profiles.get(person) is not None,
+            has_library=lambda: library.has_library,
+        )
+        self.download_status.subscribe(self.ready_films.heard)
+        self.notices.subscribe(
+            lambda notice: self.ready_films.heard() if notice.kind == "library_changed" else None
+        )
+        settings.subscribe(self.ready_films.on_settings)
         bell = PhoneBell(
             self.notice_store,
             waiting=self.approvals.waiting,
@@ -991,6 +1165,8 @@ class Services:
                 **phone_folders.routes(),
                 **download_program.routes(),
                 **downloads_page.routes(),
+                # Paste a magnet link on the Downloads page (add_magnet.py): no library needed.
+                **PhoneAddMagnet(self.magnet_paste).routes(),
                 **journey.routes(),
                 **bell.routes(),
                 **self.server_control.routes(),
@@ -1003,7 +1179,11 @@ class Services:
                 **torrent_app_routes.routes(),
                 **PhonePhoneConnection(lambda: self.phone).routes(),
                 **PhoneWindows(
-                    settings, forge, restart=self.server_control.restart_soon, reinstall=self.reinstall
+                    settings,
+                    forge,
+                    restart=self.server_control.restart_soon,
+                    reinstall=self.reinstall,
+                    check=self.self_check,
                 ).routes(),
                 **PhoneSubtitleQuota(forge).routes(),
                 # The window's Discover and Movies shelves (discover.py), for the desktop app.
@@ -1022,6 +1202,7 @@ class Services:
                     find,
                     self.profiles,
                     tmdb_id_of=find.remembering(discovery.show_tmdb_id),
+                    details=card_details,
                 ).routes(),
                 **PhonePc(
                     self.updates, settings, self.server_control, lambda: self.phone.run_mode
@@ -1082,6 +1263,9 @@ class Services:
         # them (`change_phone`; added now the service is there: its routes are read at a start).
         self.phone.server_control = self.server_control
         self.phone.reinstall = self.reinstall
+        self.phone.self_check = self.self_check
+        self.phone.magnets = self.magnet_paste
+        self.phone.delete_available = lambda: self.delete_files.available
         # `DesktopApp` set during this run (a first start): the phone server answers the desktop app
         # at once (127.0.0.1, this-pc.json), no restart needed.
         self.desktop_app.on_marked = self.phone.desktop_app_marked
@@ -1236,6 +1420,58 @@ class Services:
         """Every change of a CC ▾ request's rows becomes a `forge_subtitles` notice (forge_more.py)."""
         started.subtitle_requests.subscribe(self.notices.post_forge_subtitles)
 
+    def _make_self_check(self, settings: SettingsService, forge: ForgeRuntime, paths: AppPaths) -> SelfCheck:
+        """The check after an update, with its real Windows ports (`self_check_windows.py`, imported only here)."""
+        from app import config, identity
+        from app.services import updates
+        from app.services.self_check_windows import WindowsPorts
+
+        def applies() -> bool:
+            """Windows, an installed copy (not the image, not a folder with `tests/`), and this PC does its own work."""
+            return (
+                sys.platform == "win32"
+                and not config.in_image()
+                and not updates.is_development_copy(INSTALL_DIR)
+                and not settings.current.client_only
+            )
+
+        def told(items: list[str]) -> None:
+            self.notices.post("self_check_missing", for_managers=True, items=",".join(items), count=len(items))
+
+        def changed() -> None:
+            self.notices.post("self_check_changed")
+
+        return SelfCheck(
+            paths.root / SELF_CHECK_FILE,
+            __version__,
+            WindowsPorts(lambda: settings.current, self.torrent_app, forge),
+            applies,
+            quiet=lambda: not identity.TEST_COPY,
+            told=told,
+            changed=changed,
+        )
+
+    def _forge_put_back(self, titles: Any) -> None:
+        """MediaForge put files back by a road of its own (History's Undo): their "deleted on purpose" marks end."""
+        marks = tuple(
+            DeletedMark(
+                kind="movie" if title.kind.value == "movie" else "episode", tmdb_id=title.tmdb_id,
+                season=title.season, episode=title.episode, episode_end=title.episode_end,
+            )
+            for title in titles
+        )
+        self.delete_files.put_back_by_forge(marks)
+
+    async def _plex_scan_after_delete(self, folders: tuple[str, ...]) -> None:
+        """Plex is asked to scan the library folders a delete left files out of, then checked again (as after a move)."""
+        try:
+            asked = await self.plex.scan_folders(folders)
+        except Exception as exc:  # the type only: a message could hold a path
+            log.warning("Asking Plex to scan after a delete failed (%s)", type(exc).__name__)
+            return
+        if asked:
+            self.plex.check_later(AFTER_SCAN_CHECK_S)
+
     def _forge_ready_for_folders(self, started: ForgeServices) -> None:
         """Forge started: the folder library hears its moves."""
         self.folder_library.attach(started.moves)
@@ -1245,6 +1481,12 @@ class Services:
         self._stop_tools_notice()
         self._tools_notices.close()
         try:
+            await self.move_to.aclose()  # a move under way is asked to stop (each file stays whole)
+            await self.self_check.aclose()  # a check or a repair under way is stopped
+            await self.delete_files.aclose()  # a delete under way is asked to stop (what went aside stays there)
+            for scan in list(self._delete_scans):
+                scan.cancel()
+            await self.deleted_marks.aclose()
             # What still waits (or runs) is written down for the next start.
             await self.download_queue.aclose()
             await self.away.aclose()  # its helper stops before the door it comes in by
@@ -1252,6 +1494,7 @@ class Services:
             await self.builtin_prowlarr.aclose()  # its Prowlarr ends with AirGrabber
             await self.phone.aclose()  # no phone is answered from here on
             await self.ready_watch.aclose()
+            await self.ready_films.aclose()
             await self.notice_store.flush()  # what was posted is in the database before it closes
         finally:
             try:
@@ -1259,8 +1502,10 @@ class Services:
             finally:
                 try:
                     await self._phone_library.aclose()  # the one list's genre lookups
+                    await self._library_check.aclose()  # a Plex check it started
                     await self._genre_book.aclose()  # the Library page's genre lookups
                     await self._fact_book.aclose()  # and its lengths' and ratings'
+                    await self._track_book.aclose()  # a folder video's tracks being read
                     await self.phone_plex.aclose()  # a code waited for, a check it started
                     await self.phone_shows_tools.aclose()  # a check now, an import
                 finally:
@@ -1335,6 +1580,16 @@ async def _own_file(playing: FolderPlaying, key: str) -> Path | None:
         return None
     found = await reachable_copy(await playing.copies_of(key))
     return found[0] if found is not None else None
+
+
+async def _file_length_ms(
+    probe: Callable[[Path], Awaitable[Probed | None]], path: Path
+) -> int | None:
+    """A video file's length in milliseconds by a quick ffprobe; None when it can't say."""
+    probed = await probe(path)
+    if probed is None or not probed.duration_s or probed.duration_s <= 0:
+        return None
+    return round(probed.duration_s * 1000)
 
 
 async def _own_cast_file(playing: FolderPlaying, key: str) -> Path | Literal["timed_out"] | None:

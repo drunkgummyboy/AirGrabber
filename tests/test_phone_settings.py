@@ -136,6 +136,7 @@ class ReadTests(SettingsCase):
                 "library_view": "pc",
                 "library_view_choices": ["pc", "two", "one"],
                 "calendar_only_watchlist": False,
+                "remove_ready_films": False,
             },
         )
 
@@ -407,6 +408,70 @@ class PhoneTests(SettingsCase):
                 )
                 self.assertEqual((status, body["error"]), (400, "bad_request"))
         self.assertEqual(self.settings.current.calendar_only_watchlist, (mine,))
+
+    async def test_remove_ready_films_is_the_persons_own_too(self) -> None:
+        """Any phone, for the person it follows; the other switch and the other people stay."""
+        mine = self.stored_phone(self.viewer_id).profile_id
+        for on, stored in ((True, (mine,)), (True, (mine,)), (False, ())):
+            status, body = await self.change(self.viewer, {"phone": {"remove_ready_films": on}})
+            self.assertEqual((status, body["phone"]["remove_ready_films"]), (200, on))
+            self.assertEqual(self.settings.current.remove_ready_films, stored)
+        await self.change(self.viewer, {"phone": {"remove_ready_films": True}})
+        _, managers = await self.read(self.manager)
+        self.assertIs(managers["phone"]["remove_ready_films"], False)
+        self.assertEqual(self.settings.current.calendar_only_watchlist, ())  # a switch of its own
+        await self.change(self.manager, {"phone": {"remove_ready_films": True}})
+        self.assertEqual(
+            self.settings.current.remove_ready_films,
+            tuple(sorted((mine, self.stored_phone(self.manager_id).profile_id))),
+        )
+        for wrong in (1, "yes", None, [True]):
+            with self.subTest(wrong=wrong):
+                status, body = await self.change(
+                    self.viewer, {"phone": {"remove_ready_films": wrong}}
+                )
+                if wrong is None:
+                    self.assertEqual(status, 200)  # as the others: not sent is not changed
+                else:
+                    self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertIn(mine, self.settings.current.remove_ready_films)
+
+    async def test_both_switches_in_one_body(self) -> None:
+        mine = self.stored_phone(self.viewer_id).profile_id
+        status, body = await self.change(
+            self.viewer,
+            {"phone": {"calendar_only_watchlist": True, "remove_ready_films": True}},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            (body["phone"]["calendar_only_watchlist"], body["phone"]["remove_ready_films"]),
+            (True, True),
+        )
+        self.assertEqual(self.settings.current.calendar_only_watchlist, (mine,))
+        self.assertEqual(self.settings.current.remove_ready_films, (mine,))
+
+    async def test_a_bad_remove_switch_changes_nothing_else_in_the_body(self) -> None:
+        status, _ = await self.change(
+            self.viewer,
+            {"phone": {"calendar_only_watchlist": True, "remove_ready_films": "yes"}},
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(self.settings.current.calendar_only_watchlist, ())
+
+    async def test_an_echoed_remove_switch_stays_with_the_person_it_was_shown_for(self) -> None:
+        kim = await self.profiles.add("Kim", self.profiles.current.colour)
+        mine = self.stored_phone(self.manager_id).profile_id
+        status, body = await self.change(
+            self.manager, {"phone": {"profile_id": kim.id, "remove_ready_films": True}}
+        )
+        self.assertEqual((status, body["phone"]["remove_ready_films"]), (200, False))
+        self.assertEqual(self.settings.current.remove_ready_films, (mine,))
+
+    async def test_a_removed_persons_remove_switch_goes_with_them(self) -> None:
+        kim = await self.profiles.add("Kim", self.profiles.current.colour)
+        await self.settings.update(remove_ready_films=(kim.id,))
+        await self.profiles.remove(kim.id)
+        self.assertEqual(self.settings.current.remove_ready_films, ())
 
     async def test_an_echoed_switch_stays_with_the_person_it_was_shown_for(self) -> None:
         kim = await self.profiles.add("Kim", self.profiles.current.colour)

@@ -72,6 +72,7 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeGuard, TypeVar
 from app.i18n import N_, t
 from app.models import (
     DiscoverShow,
+    Episode,
     GrabTarget,
     MediaType,
     Movie,
@@ -109,6 +110,7 @@ from app.services.phone.suggestions import (
     no_lookup,
 )
 from app.services.plex import PlexError, PlexService, plex_connected
+from app.services.search import normalize_text
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
 from app.services.tmdb import TMDBAuthError, TMDBError, TMDBNotConfigured, TMDBNotFound
@@ -116,7 +118,7 @@ from app.services.tvmaze import TVMazeError, TVMazeNotFound
 from app.services.watchlist import WatchlistService, is_out
 
 if TYPE_CHECKING:
-    from app.services.phone.play_keys import PlayKeys
+    from app.services.phone.play_keys import EpisodeWatch, PlayKeys
 
 log = logging.getLogger(__name__)
 
@@ -203,6 +205,59 @@ class _Newest(Generic[T]):
 
     def get(self, id: int) -> T | None:
         return self._items.get(id)
+
+
+def _minutes(milliseconds: int | None) -> int | None:
+    """A length in whole minutes (at least one); None when it isn't known."""
+    return max(1, (milliseconds + 30_000) // 60_000) if milliseconds else None
+
+
+def _watch_fields(episode: Episode | None, watch: EpisodeWatch | None) -> dict[str, Any]:
+    """The TV's extras of an episode or a special (docs/companion/2026-12-26-tv-episodes-contract.md):
+    its picture (TVMaze's, when it has one), its length (the copy that counts, else TVMaze's runtime),
+    the seen mark and the place of that copy. Without a copy there is nothing to say, and nothing said
+    is *not known* (null), never unseen."""
+    length = _minutes(watch.length_ms) if watch is not None else None
+    if length is None and episode is not None and episode.runtime:
+        length = episode.runtime
+    return {
+        "still_url": safe_poster(episode.image_url) if episode is not None else None,
+        "length_min": length,
+        "seen": watch.seen if watch is not None else None,
+        "position_ms": watch.position_ms if watch is not None else None,
+        "seen_in": watch.where if watch is not None else None,
+        "watch_key": watch.key if watch is not None else None,
+    }
+
+
+def _specials(
+    episodes: Sequence[Episode],
+    watching: Mapping[tuple[int, int], EpisodeWatch],
+    keys: Mapping[tuple[int, int], str],
+) -> list[dict[str, Any]]:
+    """The specials the copies hold (Plex's and the folders' season 0), by number: what the TV
+    lists as its Specials. TVMaze's own specials (no number) lend their date and picture to the one
+    with the same name; one the library has no copy of isn't listed (nothing to play)."""
+    named = {
+        normalize_text(one.name): one for one in episodes if one.number is None and one.name
+    }
+    numbered = {one.number for one in episodes if one.season == 0 and one.number is not None}
+    found: list[dict[str, Any]] = []
+    for (season, number), watch in sorted(watching.items()):
+        if season != 0 or number in numbered:
+            continue
+        folded = normalize_text(watch.name)
+        lent = named.get(folded) if folded else None
+        found.append(
+            {
+                "number": number,
+                "name": watch.name,
+                "date": lent.air_date.isoformat() if lent is not None and lent.air_date else None,
+                "play_key": keys.get((0, number)),
+                **_watch_fields(lent, watch),
+            }
+        )
+    return found
 
 
 def _whole_number(value: object) -> TypeGuard[int]:
@@ -750,9 +805,14 @@ class PhoneFind:
         person = request.phone.profile_id
         keys: dict[tuple[int, int], str] = {}
         series_keys: dict[str, str | None] = {"play_key": None, "plex_key": None, "folder_key": None}
+        watching: Mapping[tuple[int, int], EpisodeWatch] = {}
+        watch_complete = False
         if self.episode_keys is not None:  # the device's person's marks (2026-12-01)
             keys = await self.episode_keys.episodes(details.show, person)
             series_keys = await self.episode_keys.series(details.show, person)
+            # What the list just read says of each copy; nothing more is read (2026-12-26).
+            known = await self.episode_keys.watching(details.show, person)
+            watching, watch_complete = known.episodes, known.complete
         now = self._now()
         progress = progress_now(self._status)
         seasons: dict[int, list[dict[str, Any]]] = {}
@@ -783,6 +843,7 @@ class PhoneFind:
                 "state": state,
                 "date": episode.air_date.isoformat() if episode.air_date else None,
                 "play_key": keys.get((episode.season, number)),
+                **_watch_fields(episode, watching.get((episode.season, number))),
             }
             if have is not None:
                 item["have"] = have  # added 2026-12-20; only when there is one
@@ -803,6 +864,10 @@ class PhoneFind:
                 "auto_download": details.auto_download if details.tracked else None,
                 # The top ▶ Play's episode and Send to phone's title keys (play_keys.py; 2026-12-01).
                 **series_keys,
+                # The TV's extras (2026-12-26): the specials the copies hold, and whether Plex's side
+                # of the seen marks was read (false: not known, whatever the folders said).
+                "specials": _specials(details.episodes, watching, keys),
+                "watch_complete": watch_complete,
                 "seasons": [
                     {
                         "number": number,

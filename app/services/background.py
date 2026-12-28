@@ -36,6 +36,7 @@ TASK_NAMES = (
     "away",
     "download-status",
     "program-guard",
+    "moved-cleanup",
     "poster-prune",
     "media-tools",
     "prowlarr",
@@ -46,6 +47,8 @@ TASK_NAMES = (
     "report-drop",
     "health",
     "db-backup",
+    "deleted-look",
+    "self-check",
 )
 
 
@@ -73,6 +76,9 @@ def background_work(
         # Magnets sent to the torrent program, watched until their files are known (those of
         # the last 24 hours picked up again first).
         ("program-guard", services.program_guard.run()),
+        # A download MediaForge moved into the library is taken out of qBittorrent (its files stay); nothing
+        # for another program or while MediaForge is off.
+        ("moved-cleanup", services.moved_cleanup.run()),
         # Posters not used for six months go; at the start, then once a day.
         ("poster-prune", services.images.run_pruning()),
         # The video tools (ffmpeg, yt-dlp) when this copy lacks them: fetched in the background,
@@ -101,6 +107,10 @@ def background_work(
         # The databases, once a day through SQLite's backup, kept only when the copy passes its
         # check (the last 7 in <data>/backups; app/db_guard.py).
         ("db-backup", services.db_safety.run()),
+        # Deleted files: 10 minutes after the start, then once a day MediaForge ends what has been in Deleted
+        # for 30 days and the "deleted on purpose" marks are made to match; nothing while MediaForge is off.
+        ("deleted-look", services.deleted_look.run()),
+        ("self-check", services.self_check.run()),
     ]
 
 

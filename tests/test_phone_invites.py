@@ -154,6 +154,8 @@ class DevicesCase(ServiceCase):
         head = f"{method} {path} HTTP/1.1\r\nContent-Length: {len(data)}\r\n"
         if token is not None:
             head += f"Authorization: Bearer {token}\r\n"
+        for name, value in (headers or {}).items():
+            head += f"{name}: {value}\r\n"
         writer.write(head.encode() + b"\r\n" + data)
         await writer.drain()
         raw = await asyncio.wait_for(reader.read(), 5)

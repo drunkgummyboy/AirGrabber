@@ -444,6 +444,7 @@ class WindowsTests(ServiceCase):
                 "start_with_windows": False,
                 "open_with": {"on": True, "available": True},  # on by default
                 "store_python": None,
+                "check": None,  # the check after an update: not given to this fixture (test_phone_self_check.py)
             },
         )
         reply = await call(

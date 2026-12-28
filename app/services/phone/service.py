@@ -94,7 +94,14 @@ from app.services.phone.cast_stream import CastStreams
 from app.services.phone.certificate import ensure_certificate
 from app.services.phone.companion_app import app_update
 from app.services.phone.copies import PhoneCopies
-from app.services.phone.devices import DeviceStore, PairingCode, is_older, rights_of
+from app.services.phone.devices import (
+    DeviceStore,
+    PairingCode,
+    clean_kind,
+    is_older,
+    rights_of,
+)
+from app.services.phone.tv_people import acting_phone, may_become_a_tv, named
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.invites import MAX_WRONG as MAX_WRONG_INVITES
 from app.services.phone.invites import InviteCode, fingerprint_short, server_proof
@@ -104,8 +111,10 @@ from app.services.phone.play_links import PLAY_PORTS, PlayLinks
 from app.services.phone.plex_address import phone_plex_address
 from app.services.phone.sends import PhoneSends
 from app.services.phone.server import (
+    KIND_HEADER,
     LOOPBACK,
     PORTS,
+    VERSION_HEADER,
     AnyReply,
     PhoneServer,
     Reply,
@@ -117,7 +126,9 @@ from app.services.phone.server import (
     knows_folders,
 )
 from app.services.phone.server_control import ServerControl
+from app.services.magnet_paste import MagnetPaste
 from app.services.reinstall import ReinstallService
+from app.services.self_check import SelfCheck
 from app.services.phone.this_pc import ThisPcHandover, desktop_app_installed
 from app.services.library_source import LibrarySource, folders_on, library_shown, library_source
 from app.services.phone_app import PhoneApp
@@ -202,6 +213,7 @@ NO_LIBRARY_TEXT = N_(
     "Settings → Plex & library or Settings → Folders."
 )
 PHONE_NAME_TEXT = N_("Phone")
+ME_TEXT = N_("Me")  # a person with no name yet, as /v1/people says it (people.py)
 THIS_PC_NAME_TEXT = N_("This PC")  # the desktop app on this PC, paired by its local code
 PAIRING_FILE = "pairing-code.txt"  # in the data folder, in the Docker image (`_first_device_code`)
 # The file's second line: a file, like the log, so English (CLAUDE.md).
@@ -310,11 +322,16 @@ def _delete_pairing_file(target: Path) -> None:
 
 
 def _said(request: Request) -> tuple[object, object]:
-    """What a device says about itself (`kind`, `app_version`): in the body of a POST, or in the
-    query of a GET (`/v1/hello?kind=phone&app_version=0.17.2`); the body first. Not yet checked
+    """What a device says about itself (`kind`, `app_version`): in the body of the pair POST, in
+    a query (`/v1/hello?kind=phone&app_version=0.17.2`), or in the two headers every request of
+    the apps carries (`X-Companion-Kind`, `X-Companion-Version`: all that GET /v1/hello of an app
+    holds, its pair body being the only one with the facts); in that order. Not yet checked
     (devices.py's `clean_kind`, `clean_version`)."""
-    body, query = request.body, request.query
-    return body.get("kind", query.get("kind")), body.get("app_version", query.get("app_version"))
+    body, query, headers = request.body, request.query, request.headers
+    return (
+        body.get("kind", query.get("kind", headers.get(KIND_HEADER))),
+        body.get("app_version", query.get("app_version", headers.get(VERSION_HEADER))),
+    )
 
 
 def _clean_name(name: str) -> str:
@@ -406,6 +423,11 @@ class PhoneService:
         self.server_control: ServerControl | None = None
         # "Install AirGrabber again" (reinstall.py; set by the wiring): hello's `reinstall` says whether it is offered.
         self.reinstall: ReinstallService | None = None
+        self.self_check: SelfCheck | None = None  # the check after an update (self_check.py)
+        # Paste a magnet link on the Downloads page (magnet_paste.py; set by the wiring): hello's `add_magnet`.
+        self.magnets: MagnetPaste | None = None
+        # Delete files (delete_files.py; set by the wiring): hello's `delete_files` says whether MediaForge's side runs.
+        self.delete_available: Callable[[], bool] | None = None
         # Hello's `desktop_update` (app/services/desktop_app.py; set by the wiring): a version
         # of the desktop app waiting for its Restart.
         self.desktop_update: Callable[[], dict[str, Any] | None] | None = None
@@ -737,7 +759,9 @@ class PhoneService:
             key: self._needs_library(handler) for key, handler in self._routes_factory().items()
         }
         routes = {**others, **self._library_free_routes(), **self._own_routes()}
-        server = PhoneServer(routes, self._devices, cert, key, rights_of=self.rights_of)
+        server = PhoneServer(
+            routes, self._devices, cert, key, rights_of=self.rights_of, acting=self.acting_phone
+        )
         remembered = self._settings.current.phone_port
         ports = self._ports
         if remembered > 0:  # the one it got last time first: the phones know it
@@ -881,6 +905,10 @@ class PhoneService:
         """What a paired device may do now (devices.py)."""
         return rights_of(phone, self._profiles)
 
+    def acting_phone(self, phone: PairedPhone, headers: Mapping[str, str]) -> PairedPhone | Reply:
+        """`phone` as one request asks to be answered: a TV that names a person (tv_people.py)."""
+        return acting_phone(phone, headers, self._profiles)
+
     async def disconnect(self, id: str, *, keep_a_manager: bool = False) -> None:
         """This phone's token stops working at once. `keep_a_manager`: without a window, raise
         LastManager (devices.py) instead when it is the last manager's device (with a window the
@@ -1002,6 +1030,10 @@ class PhoneService:
             profile_id, unpicked = self._profiles.current_id, True
         manager = not unpicked and self._profiles.rights(profile_id).settings
         kind, version = _said(request)
+        if clean_kind(kind) == "tv" and not may_become_a_tv(
+            profile_id, unpicked=unpicked, profiles=self._profiles
+        ):
+            kind = None  # kind is only what a device says: a TV of someone who asks first isn't
         return await self._devices.add(
             _clean_name(name), profile_id, manager=manager, unpicked=unpicked,
             kind=kind, app_version=version,
@@ -1080,9 +1112,26 @@ class PhoneService:
     async def _hello(self, request: Request) -> Reply:
         assert request.phone is not None  # the server lets only paired phones through
         kind, version = _said(request)
-        await self._devices.describe(request.phone.id, kind=kind, app_version=version)
+        known = request.phone
+        if clean_kind(kind) == "tv" and known.kind != "tv" and (
+            known.kind is not None
+            or not may_become_a_tv(known.profile_id, unpicked=known.unpicked, profiles=self._profiles)
+        ):
+            kind = None  # saying it is a TV counts only where nothing is gained (tv_people.py)
+        await self._devices.describe(known.id, kind=kind, app_version=version)
         await self._look_for_phone_app()
-        return Reply(200, self._about(request.phone))
+        # the device as it is now (it may just have said it is a TV), asking as the request says
+        phone = next((one for one in self.phones() if one.id == known.id), known)
+        phone = phone.model_copy(update={"profile_id": known.profile_id})
+        about = self._about(phone)
+        if phone.kind == "tv":
+            person = self._profiles.get(phone.profile_id)
+            about["tv_person"] = {
+                "id": phone.profile_id,
+                "name": (person.name if person is not None else None) or t(ME_TEXT),
+                "asked": not phone.unpicked and named(request.headers) is not None,
+            }
+        return Reply(200, about)
 
     async def _look_for_phone_app(self) -> None:
         if self.phone_app is not None:
@@ -1131,6 +1180,12 @@ class PhoneService:
             # `kind` and `app_version` at `/v1/pair` and `/v1/hello`; `kind`, `app_version`, `last_seen`
             # and `update_waiting` in `GET /v1/devices` (devices.py, manage.py)
             "device_facts": True,
+            # A device the PC holds as a TV may name the person it asks for (`X-Companion-Person`),
+            # and a TV's hello says `tv_person` (tv_people.py, 2026-12-27)
+            "tv_people": True,
+            # `details=1` on `/v1/library-page`, `…/continue`, `/v1/shortlist` and `/v1/for-you` adds each
+            # card's `backdrop_url`, `overview`, `genres`, `rating`, `length_min` (card_details.py, 2026-12-27)
+            "card_details": True,
             # The finder also answers `AGC? *` while a typed invite works (Type a code, design 6a)
             "finder_any": True,
             # `/v1/shortlist` keeps one row per film; each item says every key it answers to (`keys`)
@@ -1188,6 +1243,8 @@ class PhoneService:
             "shows_undo": True,
             # `/v1/library-page…` (library_page.py): the window's Library page, Continue watching
             "library_page": True,
+            # `POST /v1/library/check` and `checking` on `GET /v1/library-page` (library_check.py)
+            "library_check": True,
             # `POST /v1/library-page/continue/watched` and `…/continue/remove`, notice
             # `continue_changed`: a Continue watching card's Mark as watched / Remove (library_page.py)
             "continue_actions": True,
@@ -1227,6 +1284,18 @@ class PhoneService:
             "video_tools": True,
             # `/v1/title`'s keys and dates, `/v1/releases`' sites and ★, episodes' play keys
             "title_more": True,
+            # `age` / `age_country` in `GET /v1/title`: the Dutch age mark, else the Belgian one (title.py, 2026-12-27)
+            "age_mark": True,
+            # `GET /v1/play/{key}/tracks`: the copy's sound and subtitle languages (play_tracks.py, 2026-12-27)
+            "play_tracks": True,
+            # `phone.remove_ready_films` on `/v1/settings`: a film leaves the person's list once it is really
+            # ready (ready_films.py, 2026-12-28)
+            "remove_ready_films": True,
+            # `GET|PUT /v1/move-places`, `/v1/move-to…` and the `moved_to` notice (move_to.py, 2026-12-28)
+            "move_to": True,
+            # `POST /v1/downloads/magnet`: paste a magnet link (add_magnet.py, 2026-12-28); only where this copy can
+            # send a magnet somewhere (a torrent program set up, or Windows' own in APP mode)
+            "add_magnet": self.magnets is not None and self.magnets.available,
             # `similar` in `GET /v1/title` (title.py): TMDB's recommendations, find-shaped items
             "title_similar": True,
             # `genre` and `genres` / `genres_complete` on `GET /v1/library-page` (library_page.py)
@@ -1237,6 +1306,9 @@ class PhoneService:
             # `have` on a series' episode, `counts` and `summary` on its seasons (find.py,
             # 2026-12-20): where an episode is (Plex, the folders, or left them lately)
             "episode_have": True,
+            # `still_url`, `length_min`, `seen`, `position_ms`, `seen_in`, `watch_key` on a series' episodes,
+            # and `specials` / `watch_complete` on it (find.py, 2026-12-26; the TV app's episode list)
+            "episode_watch": True,
             # a title this run no longer remembers (a restart) is asked of TMDB by its id, so a page
             # the app already had still opens, follows and downloads (find.py, 2026-12-21)
             "find_by_id": True,
@@ -1272,6 +1344,12 @@ class PhoneService:
             "notice_ids": True,
             # `POST /v1/windows/reinstall` ("Install AirGrabber again", this PC only): true where this copy can
             "reinstall": self.reinstall is not None and self.reinstall.available,
+            # `POST /v1/windows/check…` and `GET /v1/windows`' `check` (self_check.py, 2026-12-28): true where this copy
+            # checks itself after an update (Windows' installed copies); notice `self_check_missing` (kept)
+            "self_check": self.self_check is not None and self.self_check.available,
+            # `POST /v1/delete…`, `GET|DELETE /v1/deleted…` (delete_files.py, 2026-12-28): only to a person with the
+            # Settings right, and only while MediaForge's deleted-files seam runs
+            "delete_files": rights.settings and self.delete_available is not None and self.delete_available(),
             # `/v1/settings`' `discover_hide_*`: languages and genres left out of the discovery lists
             "discover_hide": True,
             # `/v1/torrent-app`, `/v1/phone-connection`, `/v1/windows…`, `/v1/subtitles/quota`

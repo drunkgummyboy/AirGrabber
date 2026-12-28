@@ -841,6 +841,31 @@ class SubtitleTests(HostTestCase):
         self.assertEqual((identity.kind, identity.tmdb_id, identity.season), ("movie", 693134, None))
 
 
+class SubtitleBesideTests(TestCase):
+    """`subtitle_file`: the plain subtitle beside a video, a forced one ("<stem>.<lang>.forced.srt": foreign speech
+    only) only when no other is there."""
+
+    def beside(self, *names: str) -> str | None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+            for name in names:
+                (Path(folder) / name).write_text("1", encoding="utf-8")
+            found = media_player.subtitle_file(str(Path(folder) / "Film.mkv"), "nl")
+            return Path(found).name if found else None
+
+    def test_the_plain_srt_wins(self) -> None:
+        self.assertEqual(self.beside("Film.nl.forced.srt", "Film.nl.srt"), "Film.nl.srt")
+
+    def test_a_plain_variant_wins_over_a_forced_file_that_sorts_first(self) -> None:
+        self.assertEqual(self.beside("Film.nl.forced.srt", "Film.nl.sdh.srt"), "Film.nl.sdh.srt")
+        self.assertEqual(self.beside("Film.nl.FORCED.srt", "Film.nl.ass"), "Film.nl.ass")
+
+    def test_a_forced_file_alone_is_still_better_than_nothing(self) -> None:
+        self.assertEqual(self.beside("Film.nl.forced.srt"), "Film.nl.forced.srt")
+
+    def test_nothing_beside_is_none(self) -> None:
+        self.assertIsNone(self.beside("Film.en.srt"))
+
+
 class LocalFileTests(HostTestCase):
     """A video from Explorer's "Open with" (`play_file`): no Plex at all; its place on this PC
     (LocalPlaces), the next file of its folder, Find subtitles by its name (3.31.0)."""

@@ -728,10 +728,55 @@ class SubtitleTests(HostCase):
     async def test_a_linked_video_loads_the_servers_file_in_its_language(self) -> None:
         self.fake.answers["3001"] = {**DUNE, "source": {"url": LINK}, "always_subtitles": "nld"}
         process = await self.play("3001")
-        self.assertEqual(self.loaded(process), [LoadSubtitle(path=LINK + ".srt", language="nl")])
+        self.assertEqual(self.loaded(process), [LoadSubtitle(path=LINK + ".srt", language="nl", name="Dutch")])
         await self.find(process, "nl")  # Find subtitles takes it too, without asking the server
         self.assertEqual(self.fake.subtitle_asks, [])
-        self.assertEqual(self.loaded(process)[-1], LoadSubtitle(path=LINK + ".srt"))
+        self.assertEqual(self.loaded(process)[-1], LoadSubtitle(path=LINK + ".srt", name="Dutch"))
+
+    def dune_with(self, *subtitles: dict[str, Any]) -> None:
+        self.fake.answers["3001"] = {
+            **DUNE, "source": {"url": LINK}, "always_subtitles": "nl", "subtitles": list(subtitles)
+        }
+
+    FORCED = {"id": "0", "language": "nl", "label": "Dutch", "forced": True, "url": LINK + ".forced.vtt"}
+    PLAIN = {"id": "1", "language": "nl", "label": "Dutch", "forced": False, "url": LINK + ".plain.vtt"}
+
+    async def test_the_plain_subtitle_wins_over_the_forced_one_in_any_order(self) -> None:
+        for order in ((self.FORCED, self.PLAIN), (self.PLAIN, self.FORCED)):
+            with self.subTest(order[0]["id"]):
+                self.dune_with(*order)
+                process = await self.play("3001")
+                self.assertEqual(  # the process is the same one each time: its last load is this video's
+                    self.loaded(process)[-1], LoadSubtitle(path=LINK + ".plain.vtt", language="nl", name="Dutch")
+                )
+
+    async def test_a_forced_subtitle_alone_is_loaded_and_named_so(self) -> None:
+        self.dune_with(self.FORCED)  # the PC window's rule: something beats nothing
+        process = await self.play("3001")
+        self.assertEqual(
+            self.loaded(process),
+            [LoadSubtitle(path=LINK + ".forced.vtt", language="nl", name="Dutch (forced)")],
+        )
+
+    async def test_a_subtitle_without_the_flag_is_a_plain_one(self) -> None:
+        older = {"id": "0", "language": "nl", "label": "Dutch", "url": LINK + ".old.vtt"}
+        self.dune_with(self.FORCED, older)  # an older server: missing = false
+        process = await self.play("3001")
+        self.assertEqual(self.loaded(process)[0].path, LINK + ".old.vtt")
+
+    async def test_find_subtitles_takes_a_plain_file_beside_the_video(self) -> None:
+        self.dune_with(self.FORCED, self.PLAIN)
+        process = await self.play("3001")
+        await self.find(process, "nl")
+        self.assertEqual(self.fake.subtitle_asks, [])
+        self.assertEqual(self.loaded(process)[-1].path, LINK + ".plain.vtt")
+
+    async def test_find_subtitles_isnt_answered_by_a_forced_file_alone(self) -> None:
+        self.dune_with(self.FORCED)
+        self.fake.subtitle_answers["3001"] = SAVED
+        process = await self.play("3001")
+        await self.find(process, "nl")
+        self.assertEqual(self.fake.subtitle_asks, [("3001", {"language": "nl"})])  # the server is asked
 
     async def test_subtitles_off_or_another_language_loads_none(self) -> None:
         for always in ("off", "", "de"):
@@ -753,7 +798,7 @@ class SubtitleTests(HostCase):
         process.say(WantNext(by_hand=True))
         await until(lambda: len(process.plays()) == 2)
         await self.host.settled()
-        self.assertEqual(self.loaded(process), [LoadSubtitle(path=SUB_LINK, language="nl")])
+        self.assertEqual(self.loaded(process), [LoadSubtitle(path=SUB_LINK, language="nl", name="Dutch")])
 
     async def test_outcomes_in_plain_words(self) -> None:
         cases: dict[str, dict[str, Any]] = {
@@ -866,6 +911,7 @@ class ClientTests(IsolatedAsyncioTestCase):
         self.assertEqual(info.key, "episode:1399:1:2")  # the key asked for
         self.assertEqual((info.title, info.line, info.link), ("Dune: Part Two", "2024", None))
         self.assertEqual([one.language for one in info.subtitles], ["nl"])
+        self.assertEqual([one.forced for one in info.subtitles], [False])  # missing: an older PC
         self.assertEqual(fake.paths[0], "/v1/play/episode:1399:1:2")
         self.assertEqual(
             fake.progress[0][1], {"state": "paused", "position_ms": 0, "duration_ms": 100, "watched": True}

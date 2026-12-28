@@ -34,6 +34,7 @@ from app.services.remote import (
     RemoteError,
     RemoteStatusClient,
     RemoteTaskActions,
+    RemoteTaskFilePaths,
     RemoteTaskFiles,
 )
 from app.services.settings import SettingsService
@@ -161,6 +162,19 @@ class RemoteDownloads:
         """Remove these tasks with what they downloaded (see RemoteTaskFiles). Raises
         RemoteError."""
         return await self._files().remove_with_files(task_ids)
+
+    async def file_paths(self, task: RemoteTask) -> tuple[str, ...] | None:
+        """The files of `task` with their whole paths (qBittorrent only; see RemoteTaskFilePaths).
+        Raises RemoteError (FilesUnknown: this program can't tell)."""
+        client = self.client()
+        if not isinstance(client, RemoteTaskFilePaths):
+            raise FilesUnknown(
+                t(
+                    "AirGrabber can't read the files of {program}'s downloads.",
+                    program=client.kind.program,
+                )
+            )
+        return await client.file_paths(task)
 
     def _files(self) -> RemoteTaskFiles:
         client = self.client()

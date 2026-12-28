@@ -2,7 +2,9 @@
 (docs/companion/2026-11-21-phone-settings-contract.md; `/v1/hello` says `"settings": true`).
 
 `phone.calendar_only_watchlist` is the choice of the phone's person (any phone, for the person it
-follows): their calendar shows their watchlist films only (calendar_films.py).
+follows): their calendar shows their watchlist films only (calendar_films.py). `phone.remove_ready_films`
+is a choice of the same kind: their followed films leave their list by themselves once they are really
+ready (ready_films.py; docs/companion/2026-12-28-remove-ready-films-contract.md).
 
 `shared` is a few of AirGrabber's own `Settings` fields, by their own names: the subtitle
 languages, the two "download automatically" switches, the tray menu's pause and the two
@@ -133,7 +135,11 @@ _LIBRARY_VIEWS = frozenset(choice.value for choice in LibraryViewChoice)
 _CODE_LETTERS = frozenset("abcdefghijklmnopqrstuvwxyz-_")
 _HIDDEN_GENRES = frozenset({"discover_hide_film_genres", "discover_hide_show_genres"})
 _MOST_HIDDEN = 100  # far more than there are to choose from
-_PHONE_FIELDS = frozenset({"name", "profile_id", "library_view", "calendar_only_watchlist"})
+_PHONE_FIELDS = frozenset(
+    {"name", "profile_id", "library_view", "calendar_only_watchlist", "remove_ready_films"}
+)
+# The person's own switches: Settings fields holding the ids of the people who have them on.
+_PERSON_SWITCHES = ("calendar_only_watchlist", "remove_ready_films")
 _PHONE_SHOWN = frozenset({"profiles", "manager", "library_view_choices"})
 # A device's own "Show my library as": "pc" is the same as the PC.
 _OWN_VIEWS = ("pc", *(choice.value for choice in LibraryViewChoice))
@@ -329,6 +335,8 @@ class PhoneSettings:
             # The person's, not this phone's: their calendar without the popular new films.
             "calendar_only_watchlist": phone.profile_id
             in self._settings.current.calendar_only_watchlist,
+            # Added 2026-12-28: their followed films go once they are really ready (default off).
+            "remove_ready_films": phone.profile_id in self._settings.current.remove_ready_films,
             "library_view_choices": list(_OWN_VIEWS),
         }
 
@@ -358,9 +366,13 @@ class PhoneSettings:
                 raise _Refused(not_manager(), "not a manager's phone")
             changes = self._checked(shared, wanted)
             name, profile_id, view = self._own_changes(own)
-            only = own.get("calendar_only_watchlist")
-            if only is not None and not isinstance(only, bool):
-                raise _bad("calendar_only_watchlist not true or false")
+            switches: dict[str, bool] = {}
+            for field in _PERSON_SWITCHES:
+                chosen = own.get(field)
+                if chosen is not None and not isinstance(chosen, bool):
+                    raise _bad(f"{field} not true or false")
+                if chosen is not None:
+                    switches[field] = chosen
         except _Refused as refused:
             log.info("A phone's settings change was refused (%s): phone %s", refused.kind, phone.id)
             return refused.reply
@@ -388,23 +400,23 @@ class PhoneSettings:
                 return error_reply(409, "last_manager", t(LAST_MANAGER_DEVICE_TEXT))
         # For the person the phone followed as it asked: a body that also moves it to another
         # person and echoes the old one's switch must not give it to the new one.
-        if only is not None and await self._choose_only_watchlist(phone.profile_id, only):
-            changes["calendar_only_watchlist"] = only
+        for field, chosen in switches.items():
+            if await self._choose_for_person(field, phone.profile_id, chosen):
+                changes[field] = chosen
         mine = (("name", name), ("profile_id", profile_id), ("library_view", view))
         fields = sorted([*changes, *(key for key, value in mine if value is not None)])
         if fields:
             log.info("Phone %s changed settings: %s", phone.id, ", ".join(fields))
         return self._answer(self._as_stored(phone))
 
-    async def _choose_only_watchlist(self, person: int, on: bool) -> bool:
-        """Store a person's "Only my watchlist"; False when it was so already."""
-        chosen = self._settings.current.calendar_only_watchlist
+    async def _choose_for_person(self, field: str, person: int, on: bool) -> bool:
+        """Store a person's own switch (`_PERSON_SWITCHES`: "Only my watchlist", "Take films off my
+        list once they are ready"); False when it was so already."""
+        chosen: tuple[int, ...] = getattr(self._settings.current, field)
         if (person in chosen) is on or self._profiles.get(person) is None:
             return False
         others = [one for one in chosen if one != person]
-        await self._settings.update(
-            calendar_only_watchlist=tuple(sorted([*others, person] if on else others))
-        )
+        await self._settings.update(**{field: tuple(sorted([*others, person] if on else others))})
         return True
 
     # -- checking --------------------------------------------------------------------------------

@@ -69,10 +69,12 @@ class Play:
 @dataclass(frozen=True)
 class LoadSubtitle:
     """Load the subtitle `path` (a file, or from the standalone host a play link) and show it. `language`: its
-    language when the app knows it (the standalone host's); "" the one Find subtitles asked for."""
+    language when the app knows it (the standalone host's); "" the one Find subtitles asked for. `name`: what the
+    track is called in the Subtitles list ("Dutch (forced)" for a forced file); "" the player numbers it."""
 
     path: str
     language: str = ""
+    name: str = ""
 
 
 @dataclass(frozen=True)

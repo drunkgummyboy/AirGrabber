@@ -132,6 +132,10 @@ class ReleaseError(GrabError):
 RELEASE_FAILURES: tuple[type[Exception], ...] = (ReleaseError, ReleaseRefused)
 
 
+class NoTorrentProgram(GrabError):
+    """A pasted magnet link (`DownloadService.send_magnet`) has nowhere to go: no torrent program is set up."""
+
+
 class ProgramInTorrent(ReleaseError):
     """A release's .torrent holds a program (app/services/torrent_files.py): malware dressed up as
     a video. It is never handed on; a one-click download tries the next best release. Its info
@@ -166,6 +170,11 @@ class DownloadService:
         self._grab_listeners: list[GrabListener] = []
         self._magnet_listeners: list[MagnetListener] = []
         self._by_hand: ByHand | None = None
+        self._on_picked: Callable[[GrabTarget], None] | None = None
+
+    def use_picked(self, listener: Callable[[GrabTarget], None] | None) -> None:
+        """`listener` hears each pick of the person's own (deleted_marks.py: a title they had deleted is wanted again)."""
+        self._on_picked = listener
 
     def use_by_hand(self, by_hand: ByHand | None) -> None:
         """Hand over the memory of which titles the person picked (app/services/by_hand.py)."""
@@ -177,6 +186,8 @@ class DownloadService:
         Automatic downloads and a stuck download's swap never call this."""
         if self._by_hand is not None:
             self._by_hand.mark(target)
+        if self._on_picked is not None:
+            self._on_picked(target)
 
     def subscribe(self, listener: DownloadListener) -> Callable[[], None]:
         """Call `listener` after every successful grab. Returns a function that unsubscribes it."""
@@ -227,6 +238,9 @@ class DownloadService:
                 grab_listener(target)
             except Exception:
                 log.exception("Grab listener %r failed", grab_listener)
+        self._tell_listeners()
+
+    def _tell_listeners(self) -> None:
         for listener in list(self._listeners):
             try:
                 listener()
@@ -306,6 +320,30 @@ class DownloadService:
         await self.learn_groups()
         self._notify(target)
         return result
+
+    async def send_magnet(self, magnet: str, info_hash: str, *, movie: bool = False) -> None:
+        """Send a magnet link the person pasted (app/services/magnet_paste.py has checked it): the way a grab's
+        magnet goes, but with no release, no history row and no grab listeners (nothing is known of a show or
+        film). The page's listeners hear of it, and in REMOTE and FOLDER mode the magnet guard watches `info_hash`.
+        Raises NoTorrentProgram, GrabError, RemoteError. Never logs `magnet`."""
+        if self._settings.current.download_mode is DownloadMode.APP:
+            app = await asyncio.to_thread(self._find_app)
+            if app is None:
+                raise NoTorrentProgram(t(NO_TORRENT_APP))
+            await self._open(magnet, app)
+            log.info("Pasted magnet: opened in %s", app.name)
+        else:
+            if not self._remote.configured:
+                raise NoTorrentProgram(_remote_not_set_up(self._remote.kind))
+            client = self._remote.client()
+            await client.add_magnet(magnet, movie=movie)
+            log.info("Pasted magnet: sent to %s", client.kind.program)
+            for magnet_listener in list(self._magnet_listeners):
+                try:
+                    magnet_listener(info_hash)
+                except Exception:
+                    log.exception("Magnet listener %r failed", magnet_listener)
+        self._tell_listeners()
 
     async def avoided(self, record: DownloadRecord) -> tuple[str, ...]:
         """What swapping `record` (a stuck download) leaves out: every release fetched for its

@@ -317,6 +317,7 @@ class AwayService:
         """Wait for what a click started (tests)."""
         while self._jobs:
             await asyncio.gather(*self._jobs, return_exceptions=True)
+            await asyncio.sleep(0)  # one that just ended leaves the list now, not never
 
     async def _install_app(self) -> None:
         try:

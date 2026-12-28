@@ -92,6 +92,59 @@ class LinksCase(unittest.IsolatedAsyncioTestCase):
         return await fetch(self.port, method, path, headers)
 
 
+class InUseTests(LinksCase):
+    """`in_use`: is a video behind a live link being watched (or about to be) - "Move to …" never
+    moves it from under a TV."""
+
+    async def test_a_fresh_link_counts_then_an_unused_one_stops(self) -> None:
+        self.links.make(self.video, [])
+        self.assertTrue(self.links.in_use([str(self.video)]))
+        self.now += timedelta(seconds=play_links_module.FRESH_LINK_S + 1)
+        self.assertFalse(self.links.in_use([str(self.video)]))
+
+    async def test_a_video_served_lately_counts_for_a_minute(self) -> None:
+        token, _ = self.links.make(self.video, [])
+        self.now += timedelta(hours=1)
+        self.assertFalse(self.links.in_use([str(self.video)]))
+        await self.get(f"/p/{token}/video.mkv", "Range: bytes=0-3\r\n")
+        self.assertTrue(self.links.in_use([str(self.video)]))
+        self.now += timedelta(seconds=play_links_module.SERVED_LATELY_S + 1)
+        self.assertFalse(self.links.in_use([str(self.video)]))
+
+    async def test_another_file_or_a_link_that_ran_out_is_not_it(self) -> None:
+        self.links.make(self.video, [])
+        other = self.root / "other.mkv"
+        self.assertFalse(self.links.in_use([str(other)]))
+        self.assertFalse(self.links.in_use([]))
+        self.now += timedelta(hours=PLAY_LINK_HOURS, seconds=1)
+        self.assertFalse(self.links.in_use([str(self.video)]))
+
+    async def test_a_file_written_another_way_is_the_same_file(self) -> None:
+        self.links.make(self.video, [])
+        self.assertTrue(self.links.in_use([str(self.video).upper().replace("/", "\\")]))
+
+    async def test_a_connection_still_sending_counts_however_long(self) -> None:
+        big = self.root / "big.mkv"
+        with big.open("wb") as out:
+            out.truncate(48 * 1024 * 1024)
+        token, _ = self.links.make(big, [])
+        reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            writer.write(f"GET /p/{token}/video.mkv HTTP/1.1\r\nHost: pc\r\n\r\n".encode())
+            await writer.drain()
+            await reader.readuntil(b"\r\n\r\n")  # the head; the body is not read: the TV is "buffering"
+            await asyncio.sleep(0.3)
+            self.now += timedelta(hours=1)
+            self.assertTrue(self.links.in_use([str(big)]))
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+        await asyncio.sleep(0.3)
+        self.now += timedelta(seconds=play_links_module.SERVED_LATELY_S + 1)  # it ended: only "lately" is left
+        self.assertFalse(self.links.in_use([str(big)]))
+
+
 class ServingTests(LinksCase):
     async def test_ranges_as_tvs_ask_them(self) -> None:
         token, _ = self.links.make(self.video, [])

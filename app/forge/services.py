@@ -63,6 +63,8 @@ from app.forge.core.history_service import HistoryService
 from app.forge.core.matcher import GrabLookup, Resolver
 from app.forge.core.ignored import IgnoreService
 from app.forge.core.matches_service import MatchService
+from app.forge.core.deleted import DeletedFiles
+from app.forge.core.move_to import MoveTo
 from app.forge.core.moves import ForgeMoveService
 from app.forge.core.naming_page import NamingService
 from app.forge.core.owner_waits import OwnerWaits
@@ -86,6 +88,7 @@ from app.forge.core.subtitles import ForgeSubtitles, carry_subtitles
 from app.forge.core.undo import UndoService
 from app.forge.db.cache import CacheRepo
 from app.forge.db.database import Database, db_path
+from app.forge.db.deleted import DeletedRepo
 from app.forge.db.history import HistoryRepo
 from app.forge.models.history import RunSource
 from app.forge.db.ignored import IgnoredRepo
@@ -315,6 +318,12 @@ class ForgeServices:
         )
         # An upgrade's quality when no name or lookup says it: the file's own picture (ffprobe).
         self.auto.use_picture(self.file_check)
+        # "Move to …": a title goes to a place of the owner's in one journaled run (the Server's routes).
+        self.move_to = MoveTo(self.auto, self.resolver, aside_place=lambda: self.aside_place)
+        # "Delete files": a video moves to a Deleted folder, can be put back for 30 days, then is gone.
+        self.deleted = DeletedFiles(
+            DeletedRepo(db), history_repo, self.executor, self.undo, self.run_lock
+        )
         # A change in Settings never lands inside a look's commit (held only a few DB writes long).
         self.rules.hold_looks_with(self.auto.hold_looks)
         # The watched downloads waiting for the owner and their "Move now", for the app (the

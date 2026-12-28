@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from typing import cast
 
 from app.bootstrap import version_tuple
-from app.models import MANAGER, LibraryViewChoice, PairedPhone, Rights, unpicked_rights
+from app.models import MANAGER, LibraryViewChoice, PairedPhone, Rights, tv_rights, unpicked_rights
 from app.models.settings import DEVICE_KINDS, VERSION_NAME, DeviceKind
 from app.services.profiles import ProfileService
 from app.services.settings import SettingsService
@@ -65,10 +65,13 @@ def _same(left: str, right: str) -> bool:
 
 def rights_of(phone: PairedPhone, profiles: ProfileService) -> Rights:
     """What a device may do: its person's rights; everything for this PC's desktop app; for one
-    nobody picked a person for, no more than a viewer's phone."""
+    nobody picked a person for, no more than a viewer's phone; for a TV, never Settings, MediaForge
+    or the Downloads page (`tv_rights`: its person is the one it names, tv_people.py)."""
     if phone.this_pc:
         return MANAGER
     person = profiles.rights(phone.profile_id)
+    if phone.kind == "tv":
+        person = tv_rights(person)
     return unpicked_rights(person) if phone.unpicked else person
 
 
@@ -77,7 +80,8 @@ class LastManager(Exception):
 
 
 def _has_a_manager(phones: tuple[PairedPhone, ...]) -> bool:
-    return any(phone.manager for phone in phones)
+    """A TV never manages (`tv_rights`), so it is nobody's way into Settings."""
+    return any(phone.manager and phone.kind != "tv" for phone in phones)
 
 
 class DeviceStore:

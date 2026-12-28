@@ -22,7 +22,6 @@ from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
-
 import httpx
 
 from app import __version__
@@ -260,6 +259,13 @@ class PairingTests(ServiceCase):
                 "devices": True,  # `/v1/devices…` (manage.py)
                 "invites": True,  # typed invite codes (invites.py)
                 "device_facts": True,  # kind, app_version, last_seen, update_waiting (devices.py)
+                "tv_people": True,  # X-Companion-Person, tv_person (tv_people.py, 2026-12-27)
+                "card_details": True,  # `details=1` on the cards (card_details.py)
+                "age_mark": True,  # `age` / `age_country` on /v1/title
+                "play_tracks": True,  # GET /v1/play/{key}/tracks
+                "remove_ready_films": True,  # phone.remove_ready_films on /v1/settings (2026-12-28)
+                "move_to": True,  # "Move to …": /v1/move-places, /v1/move-to… (2026-12-28)
+                "add_magnet": False,  # POST /v1/downloads/magnet: only where a magnet can go somewhere (add_magnet.py)
                 "finder_any": True,  # the finder answers `AGC? *` while an invite works
                 "shortlist_keys": True,  # one row per film, `keys` per item (shortlist.py)
                 "report_send": True,  # "Send to the developer…" (report_send.py)
@@ -294,6 +300,7 @@ class PairingTests(ServiceCase):
                 "live": True,  # `POST /v1/downloads/watching`, notice `downloads_changed` (downloads_live.py)
                 "shows_undo": True,  # Undo after "Remove show" (shows.py)
                 "library_page": True,  # the window's Library page (library_page.py)
+                "library_check": True,  # Check now: POST /v1/library/check, `checking` (library_check.py)
                 "continue_actions": True,  # Continue watching's Mark as watched / Remove
                 "plex_fix_match": True,  # Plex films Plex got wrong: their look and Fix match
                 "downloads_more": True,  # the Downloads page's meta line, Choose…, the folder
@@ -319,6 +326,7 @@ class PairingTests(ServiceCase):
                 "library_filters": True,  # `quality`, `watched`, `years`, … and `count` on it
                 "find_by_id": True,  # a title the run forgot is asked of TMDB by its id (find.py)
                 "episode_have": True,  # `have`, `counts`, `summary` on a series' episodes (find.py)
+                "episode_watch": True,  # `seen`, `position_ms`, `still_url` … and `specials` (find.py)
                 "calendar_needs_you": True,  # `needs_you` on a Coming up episode (coming_up.py)
                 "upgrade_folders": True,  # Upgrade for a folder-only film (upgrade.py)
                 "forge_page_choices": True,  # MediaForge's page choices (forge_rows.py)
@@ -336,6 +344,8 @@ class PairingTests(ServiceCase):
                 "store_python_move": True,  # "Try moving again" off the Store's Python (store_move.py)
                 "notice_ids": True,  # the pop-up cards: ids and a poster on the automatic / stuck notices
                 "reinstall": False,  # "Install AirGrabber again" (reinstall.py): off without the service
+                "self_check": False,  # the check after an update (self_check.py): off without the service
+                "delete_files": False,  # Delete files (delete_files.py): off without MediaForge's side
                 "discover_hide": True,  # `/v1/settings`' hidden languages and genres
                 "pc_settings": True,  # the rest of the PC's Settings (pc_settings.py)
                 "upgrade": True,  # Library's Upgrade through /v1/releases (upgrade.py)
@@ -619,6 +629,32 @@ class PhoneAppHelloTests(ServiceCase):
         self.service.reinstall = SimpleNamespace(available=True)  # type: ignore[assignment]
         _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
         self.assertIs(hello["reinstall"], True)
+
+    async def test_hello_says_whether_this_copy_checks_itself_after_an_update(self) -> None:
+        await self.settings.update(**PLEX)
+        await self.service.set_on(True)
+        _, paired = await self.pair()
+        self.service.self_check = SimpleNamespace(available=False)  # type: ignore[assignment]
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["self_check"], False)
+        self.service.self_check = SimpleNamespace(available=True)  # type: ignore[assignment]
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["self_check"], True)
+
+    async def test_hello_offers_delete_files_to_the_settings_right_while_mediaforge_runs(self) -> None:
+        await self.settings.update(**PLEX)
+        await self.service.set_on(True)
+        _, paired = await self.pair()  # the first device is a manager
+        self.service.delete_available = lambda: False
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["delete_files"], False)
+        self.service.delete_available = lambda: True
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["delete_files"], True)
+        other = await self.profiles.add("Sam", ProfileColour.GREEN)
+        _, family = await self.pair("Sam's phone", other.id)  # no Settings right
+        _, hello = await self.ask("GET", "/v1/hello", token=family["token"])
+        self.assertIs(hello["delete_files"], False)
 
     async def test_the_route_answers_over_the_connection_with_no_library(self) -> None:
         folder = self.paths.phone_app

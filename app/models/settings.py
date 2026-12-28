@@ -459,6 +459,20 @@ class ShortItem(BaseModel):
     added_by_id: int | None = None  # the person who added it (None: a row from before, nobody's)
 
 
+class MovePlace(BaseModel):
+    """A place "Move to …" sends a film, show, season or episode to (app/services/move_places.py;
+    contract docs/companion/2026-12-28-move-to-contract.md): a name, and a folder for shows and one for
+    films (an empty one: this place takes none of that kind; at least one is set). `id` is the number
+    the apps name it by, kept for as long as the place is there."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    id: int
+    name: str
+    shows_folder: str = ""
+    films_folder: str = ""
+
+
 class PhoneOrder(BaseModel):
     """What AirGrabber wants a phone to do with one Plex item (app/services/phone/sends.py):
     `take` it along (copy it from Plex) or `remove` it. `key`: the episode's or film's Plex
@@ -580,6 +594,10 @@ class Settings(BaseModel):
     # The people whose calendar shows their watchlist films only, without the popular new releases
     # (app/services/phone/calendar_films.py; each sets it on their own device).
     calendar_only_watchlist: tuple[int, ...] = ()
+    # The people whose followed films leave their list by themselves once they are really ready
+    # (downloaded, sorted and in the library: app/services/ready_films.py). Off for everyone at first;
+    # each sets it on their own device, as the one above.
+    remove_ready_films: tuple[int, ...] = ()
     # The cards' size on every page, the calendar too (app/ui/card_scale.py). A stored size
     # stays as it is.
     card_size: CardSize = CardSize.M
@@ -770,6 +788,11 @@ class Settings(BaseModel):
     phone_shortlist_version: int = 0  # moves with every change to it
     phone_orders: tuple[PhoneOrder, ...] = ()  # sent to a phone from the PC, not done yet
     phone_contents: tuple[PhoneContents, ...] = ()  # each phone's last word on what it holds
+    # "Move to …" (app/services/move_places.py): the places things can be moved to, and whether the
+    # first one, "Library", was filled in already (once; an emptied list stays empty). This PC's own
+    # folders, never in a backup.
+    move_places: tuple[MovePlace, ...] = ()
+    move_places_filled: bool = False
     # "Move to a server…" (app/services/server_move.py): this PC's background work (the syncs,
     # automatic downloads, checks, MediaForge's watching) moved to the server; the window still
     # opens for the player and Explorer's extras. Read at the start. This PC's own, never in a

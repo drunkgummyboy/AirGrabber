@@ -266,7 +266,9 @@ class RequestShapeTests(TMDBTestCase):
         server = FakeTMDB(ok({"id": 123542}))
         await self.client(server).tv_details(123542)
         [request] = server.requests
-        self.assert_request(request, "/tv/123542", {"append_to_response": "external_ids"})
+        self.assert_request(
+            request, "/tv/123542", {"append_to_response": "external_ids,content_ratings"}
+        )
 
     async def test_language_and_region_options(self) -> None:
         server = FakeTMDB(ok(page()))
@@ -598,6 +600,50 @@ class DetailsParsingTests(TMDBTestCase):
             with self.subTest(expected=expected):
                 details = await self.details(movie_with_releases("US", *releases))
                 self.assertEqual(details.certification, expected)
+
+    async def test_the_age_mark_is_dutch_first_then_belgian_never_the_regions(self) -> None:
+        def film(*countries: tuple[str, str]) -> dict[str, Any]:
+            return {
+                "id": 1,
+                "release_dates": {"results": [
+                    {"iso_3166_1": code, "release_dates": [release(3, "2026-01-01", mark)]}
+                    for code, mark in countries
+                ]},
+            }
+
+        cases = [
+            ((("US", "PG-13"), ("NL", "12"), ("BE", "16")), ("12", "NL")),
+            ((("US", "PG-13"), ("BE", "KT/EA")), ("KT/EA", "BE")),
+            ((("US", "PG-13"), ("NL", " "), ("BE", "14")), ("14", "BE")),
+            ((("US", "PG-13"), ("GB", "12A")), (None, None)),
+            ((("NL", "A" * 40),), (None, None)),  # not a mark
+            ((), (None, None)),
+        ]
+        for countries, expected in cases:
+            with self.subTest(countries=countries):
+                for region in ("US", "NL"):  # whatever the PC's region is, the age is the same
+                    details = await self.details(film(*countries), region)
+                    self.assertEqual((details.age, details.age_country), expected)
+        us = await self.details(film(("US", "PG-13"), ("NL", "12")))
+        self.assertEqual(us.certification, "PG-13")  # the other apps' mark is as it was
+
+    async def test_a_series_age_mark_from_its_content_ratings(self) -> None:
+        def ratings(*rows: tuple[str, str]) -> dict[str, Any]:
+            return {"id": 7, "content_ratings": {"results": [
+                {"iso_3166_1": code, "rating": mark, "descriptors": []} for code, mark in rows
+            ]}}
+
+        for rows, expected in (
+            ((("US", "TV-MA"), ("NL", "16")), ("16", "NL")),
+            ((("US", "TV-MA"), ("BE", "12")), ("12", "BE")),
+            ((("US", "TV-MA"),), (None, None)),
+            ((("NL", ""),), (None, None)),
+        ):
+            with self.subTest(rows=rows):
+                details = await self.client(FakeTMDB(ok(ratings(*rows)))).tv_details(7)
+                self.assertEqual((details.age, details.age_country), expected)
+        bare = await self.client(FakeTMDB(ok({"id": 7}))).tv_details(7)
+        self.assertEqual((bare.age, bare.age_country), (None, None))
 
     async def test_tv_details_fixture(self) -> None:
         details = await self.client(FakeTMDB(ok(load("tv_details.json")))).tv_details(123542)

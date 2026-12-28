@@ -86,6 +86,12 @@ def unpicked_rights(person: Rights) -> Rights:
     )
 
 
+def tv_rights(person: Rights) -> Rights:
+    """What a TV may do for a person: theirs, but never Settings, MediaForge or the Downloads page,
+    whoever is picked (a TV sits in the living room: anyone on the sofa can pick any name)."""
+    return person.model_copy(update={"downloads": False, "forge": False, "settings": False})
+
+
 class Subject(BaseModel):
     """What a request is about, so an app can say "Waiting for approval" on that film, episode
     or show: whichever of these is known."""

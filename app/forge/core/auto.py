@@ -726,6 +726,36 @@ def replace_runs(
     )
 
 
+def move_runs(
+    items: Sequence[QueueItem],
+    routes: Mapping[int, Route | None],
+    exists: Callable[[Path], bool] = fsops.exists,
+    *,
+    roots: Sequence[Path],
+    replace: bool,
+    clean_downloads: bool,
+    place: Path | None = None,
+    elsewhere: Mapping[int, Sequence[OldCopy]] | None = None,
+) -> list[LibraryRun]:
+    """The runs of "Move to …" (app/forge/core/move_to.py): `items` are files of a library folder
+    that go to the folder of their `routes` (the chosen place), named by that route's preset. A
+    taken name holds the file as already there (`LibraryRun.in_library`, with every old copy in
+    `LibraryRun.old`: `elsewhere` are those found in other folders), unless `replace`: then each
+    old copy moves aside first, beside its own library folder (`place` for a share or drive root)."""
+    return _runs(
+        items,
+        routes,
+        exists,
+        roots=roots,
+        hold_taken=not replace,
+        clean_downloads=clean_downloads,
+        replace=replace,
+        place=place,
+        watched=(),
+        elsewhere=elsewhere,
+    )
+
+
 class KeepResult(NamedTuple):
     """What "Keep the one I have" did (`AutoRenamer.keep_mine`)."""
 
@@ -1858,6 +1888,16 @@ class AutoRenamer:
             return 0
         run = await self._run(movers, RunSource.AUTOMATIC, owner=False, generation=generation)
         return run.renamed + await self._swap_taken() + await self._upgrade_taken()
+
+    @property
+    def parts(self) -> RenamerParts:
+        """What the renamer works with now (for "Move to …": the same run lock, executor and
+        lookup of old copies, whatever was handed in later)."""
+        return self._parts
+
+    def current_rules(self) -> tuple[Rule, ...]:
+        """The rules for watched folders now."""
+        return self._rules()
 
     def use_swap(self, swap: SwapLike | None) -> None:
         """Hand the renamer AirGrabber's swap once it exists (the renamer is built before it)."""

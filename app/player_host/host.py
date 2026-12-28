@@ -128,6 +128,7 @@ SERVER_ODD_TEXT = N_("AirGrabber's answer couldn't be read. Update AirGrabber an
 NOT_YET_TEXT = N_("This player can't do that yet.")
 NOT_A_VIDEO_TEXT = N_("That isn't a video file.")
 SUBTITLE_FILE_TEXT = N_("Subtitles added from the file.")
+FORCED_NAME_TEXT = N_("{name} (forced)")  # a forced subtitle file's name in the Subtitles list
 PLEX_NOT_ANSWERING_TEXT = N_("Plex didn't answer, so this can't play right now. Try again in a moment.")
 # Find subtitles' outcomes, as the PC window says them (app/ui/media_player.py, app/forge/core/subtitles.py).
 FORGE_OFF_TEXT = N_("MediaForge is off, so subtitles can't be found.")
@@ -178,12 +179,27 @@ def subtitle_text(found: FoundSubtitle) -> str:
     return t(SUBTITLE_TEXTS.get(found.outcome, SUBTITLES_FAILED_TEXT))
 
 
-def subtitle_in(language: str, subtitles: Sequence[SubtitleItem]) -> SubtitleItem | None:
-    """The first of `subtitles` in `language` (a code, "nl"; their own may be "dut", "nl-NL"), else None."""
+def subtitle_in(
+    language: str, subtitles: Sequence[SubtitleItem], *, forced_too: bool = True
+) -> SubtitleItem | None:
+    """The first plain one of `subtitles` in `language` (a code, "nl"; their own may be "dut", "nl-NL"). A forced
+    file ("Film.nl.forced.srt": foreign speech only) never beats a plain one, whatever their order; with no plain
+    one it is taken when `forced_too` (something beats nothing, as for a track inside the file and the PC window's
+    own lookup), else None."""
     key = language_key(language)
     if not key:
         return None
-    return next((one for one in subtitles if language_key(one.language) == key), None)
+    mine = [one for one in subtitles if language_key(one.language) == key]
+    plain = next((one for one in mine if not one.forced), None)
+    if plain is not None or not forced_too:
+        return plain
+    return mine[0] if mine else None
+
+
+def subtitle_name(item: SubtitleItem) -> str:
+    """What `item` is called in the Subtitles list: the server's label ("Dutch"), a forced file's with "(forced)"."""
+    name = item.label.strip() or item.language.strip().upper()
+    return t(FORCED_NAME_TEXT, name=name) if item.forced and name else name
 
 
 # -- the player's process (as app/ui/media_player.py's; tests pass fakes) ----------------------------------------
@@ -549,7 +565,10 @@ class StandaloneHost:
             beside = subtitle_in(wanted, info.subtitles)
             if beside is not None:
                 log.info("Player: the server's subtitle in the language that applies loaded")
-                await _send(window.process, LoadSubtitle(path=beside.url, language=language_key(wanted)))
+                await _send(
+                    window.process,
+                    LoadSubtitle(path=beside.url, language=language_key(wanted), name=subtitle_name(beside)),
+                )
         self._emit("playing", key=info.key)
 
     async def _in_vlc(self, info: PlayInfo, place: str) -> bool:
@@ -1033,11 +1052,14 @@ class StandaloneHost:
     async def _find_subtitles(self, window: _Window, session: _Session, language: str) -> None:
         """Find subtitles: the server's file beside a linked video first, else MediaForge's on the server."""
         found: str | None = None
+        name = ""
         text: str | None = None
-        beside = subtitle_in(language, session.info.subtitles) if session.from_link else None
+        # Only a plain file answers: a forced one alone is what the video started with, a person asking again wants more.
+        beside = subtitle_in(language, session.info.subtitles, forced_too=False) if session.from_link else None
         if beside is not None:
             log.info("Player: subtitles from the server's files beside the video")
             found = beside.url
+            name = subtitle_name(beside)
         else:
             try:
                 answer = await self._server.subtitles(session.key, language)
@@ -1051,11 +1073,12 @@ class StandaloneHost:
                         found = answer.path
                     elif answer.subtitle is not None:
                         found = answer.subtitle.url
+                        name = subtitle_name(answer.subtitle) if answer.subtitle.forced else ""
                 text = None if found else subtitle_text(answer)
         if window.closing or not window.sessions or window.sessions[-1] is not session:
             return  # another video by now
         if found is not None:
-            await _send(window.process, LoadSubtitle(path=found))
+            await _send(window.process, LoadSubtitle(path=found, name=name))
         elif text:
             await _send(window.process, Notice(text=text))
 

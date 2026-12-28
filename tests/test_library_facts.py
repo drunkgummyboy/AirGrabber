@@ -11,7 +11,7 @@ from pathlib import Path
 
 from app.models.domain import TitleInfo
 from app.models.plex import PlexTitle
-from app.services.phone.library_facts import STALE_DAYS, FactBook
+from app.services.phone.library_facts import STALE_DAYS, CardFacts, FactBook
 from app.services.tmdb import TMDBError, TMDBNotFound
 
 
@@ -33,6 +33,11 @@ class FakeTMDB:
             3: (0, 0.0, 0),  # no votes, no runtime
         }
         self.shows: dict[int, tuple[int | None, float, int]] = {10: (None, 8.46, 400)}
+        # id -> (the story, the scene picture's path)
+        self.stories: dict[int, tuple[str, str | None]] = {
+            1: ("The story of film one.", "/b1.jpg"),
+            10: ("The story of a show.", "/s10.jpg"),
+        }
         self.asked: list[tuple[str, int, str | None]] = []
         self.failing: set[int] = set()
         self.unknown: set[int] = set()
@@ -48,7 +53,11 @@ class FakeTMDB:
             raise TMDBError("SECRET")
         table = self.films if kind == "movie" else self.shows
         runtime, average, votes = table.get(id, (None, 0.0, 0))
-        return TitleInfo(id=id, runtime=runtime or None, vote_average=average, vote_count=votes)
+        story, picture = self.stories.get(id, ("", None))
+        return TitleInfo(
+            id=id, runtime=runtime or None, vote_average=average, vote_count=votes,
+            overview=story, backdrop_path=picture,
+        )
 
     async def movie_info(self, id: int, *, language: str | None = None) -> TitleInfo:
         return await self._info("movie", id, language)
@@ -145,6 +154,80 @@ class LookupTests(FactBookCase):
         self.tmdb.gate.set()
 
 
+class CardFactsTests(FactBookCase):
+    """What a card shows of a title, read from what is known: never a request of its own."""
+
+    async def test_the_story_and_the_scene_picture_come_with_the_same_lookup(self) -> None:
+        await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
+        self.assertEqual(
+            self.book.card_facts("movie", 1),
+            CardFacts(length=136, rating=8.2, overview="The story of film one.", backdrop_path="/b1.jpg"),
+        )
+        self.assertEqual(self.tmdb.asked, [("movie", 1, "en-US")])  # nothing more than the rating's ask
+
+    async def test_a_title_with_no_story_or_picture_has_none(self) -> None:
+        await self.book.settle([film("b", 2)], length=True, rating=True, wait=True)
+        self.assertEqual(
+            self.book.card_facts("movie", 2),
+            CardFacts(length=95, rating=7.0, overview=None, backdrop_path=None),
+        )
+
+    async def test_what_is_not_known_is_nothing_and_asks_nobody(self) -> None:
+        self.assertIsNone(self.book.card_facts("movie", 1))
+        self.assertIsNone(self.book.card_facts("show", 1))
+        self.assertEqual(self.tmdb.asked, [])
+
+    async def test_plexs_length_counts_for_a_film_before_tmdb_was_asked(self) -> None:
+        self.book.use_plex({"a": 140})
+        self.assertEqual(
+            self.book.card_facts("movie", 1, plex_key="a"),
+            CardFacts(length=140, rating=None, overview=None, backdrop_path=None),
+        )
+        self.assertIsNone(self.book.card_facts("movie", 1, plex_key="other"))
+
+    async def test_a_show_has_no_length(self) -> None:
+        await self.book.settle([show("s", 10)], length=True, rating=True, wait=True)
+        facts = self.book.card_facts("show", 10)
+        assert facts is not None
+        self.assertEqual((facts.length, facts.rating, facts.overview), (None, 8.5, "The story of a show."))
+
+    async def test_a_long_story_is_cut_at_a_word_with_an_ellipsis(self) -> None:
+        self.tmdb.stories[1] = ("word " * 400, "/b1.jpg")
+        await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
+        facts = self.book.card_facts("movie", 1)
+        assert facts is not None and facts.overview is not None
+        self.assertLessEqual(len(facts.overview), 600)
+        self.assertTrue(facts.overview.endswith("word…"), facts.overview[-12:])
+
+    async def test_a_story_is_one_line(self) -> None:
+        self.tmdb.stories[1] = ("First  line.\r\n\r\nSecond\tline. ", "/b1.jpg")
+        await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
+        facts = self.book.card_facts("movie", 1)
+        assert facts is not None
+        self.assertEqual(facts.overview, "First line. Second line.")
+
+    async def test_ask_starts_the_lookups_and_never_waits(self) -> None:
+        self.tmdb.gate = asyncio.Event()
+        self.book.ask([("movie", 1), ("show", 10), ("movie", 1)])
+        self.assertIsNone(self.book.card_facts("movie", 1))
+        self.tmdb.gate.set()
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.tmdb.asked), 2)  # each title once
+        facts = self.book.card_facts("show", 10)
+        assert facts is not None
+        self.assertEqual(facts.backdrop_path, "/s10.jpg")
+
+    async def test_ask_does_nothing_without_a_key_or_for_what_is_known(self) -> None:
+        self.key = False
+        self.book.ask([("movie", 1)])
+        self.key = True
+        await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
+        before = len(self.tmdb.asked)
+        self.book.ask([("movie", 1)])
+        await asyncio.sleep(0.02)
+        self.assertEqual(len(self.tmdb.asked), before)
+
+
 class FileTests(FactBookCase):
     async def test_a_restart_does_not_ask_again_and_old_entries_are_asked_in_the_background(self) -> None:
         await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
@@ -165,6 +248,40 @@ class FileTests(FactBookCase):
         self.tmdb.gate.set()
         await asyncio.sleep(0.05)
         self.assertEqual(later.rating_of(title), 9.0)
+
+    async def test_the_story_is_kept_across_a_restart_without_asking_again(self) -> None:
+        await self.book.settle([film("a", 1)], length=True, rating=True, wait=True)
+        await self.book.aclose()
+        again = self.new()
+        facts = again.card_facts("movie", 1)
+        assert facts is not None
+        self.assertEqual((facts.overview, facts.backdrop_path), ("The story of film one.", "/b1.jpg"))
+        await again.settle([film("a", 1)], length=True, rating=True, wait=True)
+        self.assertEqual(len(self.tmdb.asked), 1)
+
+    async def test_an_entry_from_before_the_story_is_asked_again_once(self) -> None:
+        old = {"version": 1, "tmdb": {"movie:1": [136, 8.2, int(self.today)]}, "plex": {}}
+        self.file.write_text(json.dumps(old), encoding="utf-8")
+        book = self.new()
+        facts = book.card_facts("movie", 1)
+        assert facts is not None
+        self.assertEqual((facts.length, facts.rating, facts.overview), (136, 8.2, None))  # still there
+        await book.settle([film("a", 1)], length=False, rating=False, wait=False)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.tmdb.asked), 1)  # fresh, but without a story: once more
+        again = book.card_facts("movie", 1)
+        assert again is not None
+        self.assertEqual(again.overview, "The story of film one.")
+        await book.settle([film("a", 1)], length=False, rating=False, wait=False)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(self.tmdb.asked), 1)
+
+    async def test_a_story_with_no_picture_path_of_a_known_shape_is_dropped(self) -> None:
+        bad = {"version": 1, "tmdb": {"movie:1": [136, 8.2, int(self.today), "A story", "http://x/y?k=1"]}}
+        self.file.write_text(json.dumps(bad), encoding="utf-8")
+        facts = self.new().card_facts("movie", 1)
+        assert facts is not None
+        self.assertEqual((facts.overview, facts.backdrop_path), ("A story", None))
 
     async def test_the_file_holds_numbers_only_and_plexs_lengths_go_when_it_is_disconnected(self) -> None:
         self.book.use_plex({"a": 140})

@@ -97,6 +97,7 @@ from app.models.plex import (
     PlexContinue,
     PlexCopy,
     PlexEpisode,
+    PlexFiles,
     PlexFilmFile,
     PlexItemReply,
     PlexLibrary,
@@ -112,8 +113,12 @@ from app.models.plex import (
     PlexServer,
     PlexTitle,
     PlexStatus,
+    PlexStreamReply,
+    PlexTrack,
+    PlexTracks,
     PlexVideo,
 )
+from app.language_codes import base_language
 from app.models import Settings
 from app.models.domain import TMDB_IMAGE_BASE
 from app.services.settings import SettingsService
@@ -1024,6 +1029,20 @@ def best_version(
     return None if best is None else (best[1], best[2])
 
 
+def part_tracks(part: PlexPartReply) -> PlexTracks:
+    """A part's sound and subtitle tracks (languages only) and its size."""
+
+    def track(stream: PlexStreamReply) -> PlexTrack:
+        language = base_language(stream.language_tag) or base_language(stream.language_code)
+        return PlexTrack(language=language, default=stream.default, forced=stream.forced)
+
+    return PlexTracks(
+        audio=tuple(track(one) for one in part.streams if one.stream_type == 2),
+        subtitles=tuple(track(one) for one in part.streams if one.stream_type == 3),
+        size=part.size if part.size and part.size > 0 else None,
+    )
+
+
 def _copies(item: PlexItemReply) -> list[PlexCopy]:
     """Each version's files of a film or episode reply, with that version's quality."""
     return [
@@ -1186,6 +1205,7 @@ class PlexPlayItem(NamedTuple):
     show_key: str | None
     show_title: str
     year: int | None
+    tracks: PlexTracks = PlexTracks()  # the part's sound and subtitle languages and its size
 
 
 class PlexService:
@@ -1708,6 +1728,46 @@ class PlexService:
                     found.setdefault(copy.file, copy)
         return list(found.values())
 
+    async def film_copies(self, key: str) -> PlexFiles | None:
+        """A film's Plex key, whether Plex has it watched and every version's file ("Move to …");
+        None without Plex or a known server, or when the server doesn't have it. Raises PlexError
+        (PlexUnreachable when it didn't answer)."""
+        uri = self._settings.current.plex_server_uri
+        if not _ITEM_KEY.fullmatch(key):
+            raise PlexError("A title's key that doesn't read")
+        if not self.connected or not uri:
+            return None
+        item = await self._on_screen(
+            "title",
+            lambda at, token: self._client.metadata(at, token, key, timeout=SCREEN_TIMEOUT),
+        )
+        if item is None:
+            return None
+        return PlexFiles(key=key, watched=bool(item.view_count), copies=tuple(_copies(item)))
+
+    async def episode_copies(self, show: PlexTitle) -> list[PlexFiles]:
+        """Every episode of a show with its Plex key, its mark and every version's file, from one
+        read of the show ("Move to …"); an episode without a file is left out, none without Plex
+        or a known server. Raises PlexError (PlexUnreachable when it didn't answer)."""
+        uri = self._settings.current.plex_server_uri
+        if not self.connected or not uri or show.kind != "show":
+            return []
+        replies = await self._on_screen(
+            "episodes",
+            lambda at, token: self._client.episodes(at, token, show.key, timeout=SCREEN_TIMEOUT),
+        )
+        return [
+            PlexFiles(
+                key=reply.rating_key,
+                season=reply.parent_index,
+                episode=reply.index,
+                watched=bool(reply.view_count),
+                copies=tuple(_copies(reply)),
+            )
+            for reply in replies
+            if reply.rating_key and _ITEM_KEY.fullmatch(reply.rating_key) and _copies(reply)
+        ]
+
     async def play_item(self, key: str) -> PlexPlayItem | None:
         """A film's or an episode's video for a device's player (app/services/phone/play.py:
         `GET /v1/play/plex:<key>`), with its markers (asked at once), its show (an episode's)
@@ -1740,6 +1800,7 @@ class PlexService:
             show_key=item.grandparent_rating_key if episode else None,
             show_title=item.grandparent_title.strip() if episode else "",
             year=None if episode else item.year,
+            tracks=part_tracks(best[1]),
         )
 
     async def cast_video(
@@ -1909,6 +1970,19 @@ class PlexService:
                 lambda at, token: self._client.locations(at, token, timeout=SCREEN_TIMEOUT),
             )
         return list(self._locations)
+
+    async def library_folders(self, kind: LibraryKind) -> list[str]:
+        """The folders of the server's libraries of one kind, as the server names them (the first place of
+        "Move to …"); none without Plex or a known server. Raises PlexError."""
+        uri = self._settings.current.plex_server_uri
+        if not self.connected or not uri:
+            return []
+        libraries, folders = await self._on_screen(
+            "libraries",
+            lambda at, token: self._client.libraries(at, token, timeout=SCREEN_TIMEOUT),
+        )
+        keys = {library.key for library in libraries if library.kind == kind}
+        return [path for key, path in folders if key in keys]
 
     async def scan_folders(self, folders: Iterable[str]) -> int:
         """Ask Plex to scan these folders (where MediaForge just moved files): how many scans

@@ -858,6 +858,8 @@ class PlayerWindow(ctk.CTkToplevel):
         self._shortcuts: ctk.CTkFrame | None = None
         self._loaded_subtitle: str | None = None  # Find subtitles' file (opened again by `_restyle`)
         self._loaded_id: int | None = None
+        self._loaded_name = ""  # what the host called the file being loaded ("Dutch (forced)")
+        self._track_names: dict[int, str] = {}  # such a name per subtitle track it became
         self._shape = ""  # the picture's shape for this video (SHAPES; "": its own)
         self._loop = False  # R: this video plays again when it ends
 
@@ -1992,7 +1994,7 @@ class PlayerWindow(ctk.CTkToplevel):
         if isinstance(message, Play):
             self.play(message)
         elif isinstance(message, LoadSubtitle):
-            self._load_subtitle(message.path, message.language)
+            self._load_subtitle(message.path, message.language, message.name)
         elif isinstance(message, Notice):
             self.show_notice(message.text)
 
@@ -2026,6 +2028,8 @@ class PlayerWindow(ctk.CTkToplevel):
         self._cut = None
         self._chapters = ()
         self._loaded_subtitle = self._loaded_id = None
+        self._loaded_name = ""
+        self._track_names.clear()
         self._loop = False  # repeating and the picture's shape are for one video, as the speed is
         if self._shape:
             self._shape = ""
@@ -2520,6 +2524,8 @@ class PlayerWindow(ctk.CTkToplevel):
             added = [track.id for track in self._subtitles if track.id not in before]
             if added:
                 self._subtitle_id = self._loaded_id = added[-1]
+                if self._loaded_name:
+                    self._track_names[added[-1]] = self._loaded_name
                 self._new_subtitle = False
         self._apply_tracks()
 
@@ -2631,12 +2637,13 @@ class PlayerWindow(ctk.CTkToplevel):
         self._finding = language
         self.show_notice(self.look.text("looking"), seconds=LOOKING_S)
 
-    def _load_subtitle(self, path: str, language: str = "") -> None:
+    def _load_subtitle(self, path: str, language: str = "", name: str = "") -> None:
         self.hide_notice()
         if self._play is None:
             return
         self.worker.submit(lambda engine: engine.add_subtitle(path))
         self._loaded_subtitle = path
+        self._loaded_name = name.strip()
         self._applied.add("subtitles")
         self._new_subtitle = True
         self._picked_subtitles = language or self._finding
@@ -2652,6 +2659,8 @@ class PlayerWindow(ctk.CTkToplevel):
         return ""
 
     def _track_label(self, track: Track) -> str:
+        if track.id in self._track_names and track in self._subtitles:
+            return self._track_names[track.id]
         if track.name.strip():
             return track.name.strip()
         number = next((i for i, t in enumerate(self._all_tracks(track), 1) if t == track), 1)

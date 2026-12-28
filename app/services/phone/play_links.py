@@ -39,7 +39,7 @@ import mimetypes
 import re
 import secrets
 import stat
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.client import responses
@@ -51,6 +51,7 @@ from app import identity
 from app.i18n import N_, t
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.folder_library.sidecars import VTT_TYPE, srt_to_vtt, subtitle_text
+from app.services.move_paths import same
 from app.services.phone.copies import COPY_TYPE
 from app.services.phone.proxy_line import PROXY_ACK, is_tailnet_address, parse_proxy_line
 from app.services.phone.server import (
@@ -89,6 +90,10 @@ TOKEN_BYTES = 24
 MAX_SUBTITLE_BYTES = 5 * 1024 * 1024  # a subtitle file bigger than this isn't one
 # A TV that has enough buffered stops reading for a while: that long, its connection stays.
 PAUSE_S = 300.0
+# "Is it being watched" (`PlayLinks.in_use`, for "Move to …"): a link made this lately is about to be, one served
+# this lately is being (a TV that paused keeps asking now and then; its open connection counts however long).
+FRESH_LINK_S = 120
+SERVED_LATELY_S = 60
 _MAX_HEAD = 16 * 1024
 _SUBTITLE = re.compile(r"(0|[1-9][0-9]{0,5})\.vtt")
 _VIDEO_TYPES = {".mkv": COPY_TYPE}  # what Python's own table doesn't know
@@ -125,6 +130,7 @@ class _Answer(NamedTuple):
     body: bytes = b""
     file: FileReply | None = None  # sent after the head, in pieces
     stream: Stream | None = None  # run after the head (and writes its own)
+    token: str | None = None  # the link a video was asked for through (`in_use`)
 
 
 def play_url_host(local_address: str) -> str | None:
@@ -278,6 +284,28 @@ class PlayLinks:
         self.ingress_port: int | None = None
         self._connections: set[asyncio.Task[None]] = set()
         self._next_warning: dict[str, float] = {}
+        self._served: dict[str, datetime] = {}  # a link's token -> when its video was last asked for
+        self._sending: dict[str, int] = {}  # a link's token -> video answers being sent now
+
+    def in_use(self, videos: Collection[str]) -> bool:
+        """One of `videos` (paths as this PC has them) is behind a link that is being watched or about to be:
+        made in the last FRESH_LINK_S, asked for in the last SERVED_LATELY_S, or being sent now. Never says
+        which; nothing is logged."""
+        if not videos:
+            return False
+        now = self._now()
+        for token, link in self._links.items():
+            if link.expires <= now or not any(same(link.video, one) for one in videos):
+                continue
+            made = link.expires - timedelta(hours=PLAY_LINK_HOURS)
+            served = self._served.get(token)
+            if (
+                now - made <= timedelta(seconds=FRESH_LINK_S)
+                or (served is not None and now - served <= timedelta(seconds=SERVED_LATELY_S))
+                or self._sending.get(token, 0) > 0
+            ):
+                return True
+        return False
 
     @property
     def running(self) -> bool:
@@ -414,11 +442,20 @@ class PlayLinks:
         try:
             answer = await self._answer(reader, tailnet=tailnet)
             if answer is not None:
-                async with asyncio.timeout(READ_TIMEOUT):
-                    writer.write(answer.head + answer.body)
-                    await writer.drain()
-                if answer.file is not None:
-                    await send_file(writer, answer.file, send_timeout=PAUSE_S)
+                token = answer.token
+                if token is not None:
+                    self._served[token] = self._now()
+                    self._sending[token] = self._sending.get(token, 0) + 1
+                try:
+                    async with asyncio.timeout(READ_TIMEOUT):
+                        writer.write(answer.head + answer.body)
+                        await writer.drain()
+                    if answer.file is not None:
+                        await send_file(writer, answer.file, send_timeout=PAUSE_S)
+                finally:
+                    if token is not None:
+                        self._sending[token] -= 1
+                        self._served[token] = self._now()
                 if answer.stream is not None:
                     await answer.stream(reader, writer)
         except OSError:  # a timeout is one too
@@ -460,7 +497,7 @@ class PlayLinks:
         if len(name) == 1:
             if name[0].casefold() != f"video{link.video.suffix}".casefold():
                 return _plain(404)
-            return await self._video(link.video, headers, with_body=with_body)
+            return (await self._video(link.video, headers, with_body=with_body))._replace(token=parts[2])
         matched = _SUBTITLE.fullmatch(name[1]) if name[0] == "sub" else None
         if matched is None or int(matched[1]) >= len(link.subtitles):
             return _plain(404)

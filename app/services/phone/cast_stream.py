@@ -51,7 +51,7 @@ import re
 import secrets
 import subprocess
 import sys
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -63,6 +63,7 @@ from app.models.plex import LibraryKind, PlexTitle, PlexVideo
 from app.services.folder_library.playing import canonical_item, logged_key
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.folder_library.sidecars import Sidecar, sidecars
+from app.services.move_paths import same
 from app.services.media_tools import (
     FFMPEG,
     FFPROBE,
@@ -649,9 +650,27 @@ class CastStreams:
             return None
         return await self._probed(path, QUICK_PROBE_S, "Play link")
 
+    async def quick_streams(self, path: Path) -> dict[str, Any] | None:
+        """ffprobe's streams of the file within QUICK_PROBE_S as it printed them (the title page's sound and
+        subtitle languages, track_book.py); None without the video tools, or when it couldn't say in time."""
+        if blocked() or not self._ffprobe.is_file():
+            return None
+        found = await self._json_of(path, QUICK_PROBE_S, "Tracks")
+        return found[1] if found is not None else None
+
     async def _probed(self, path: Path, timeout_s: float, what: str) -> Probed | None:
         """ffprobe's word on the file within `timeout_s`; None when it has none (its output
         holds the file's path: never logged)."""
+        found = await self._json_of(path, timeout_s, what)
+        probed = read_probe(found[1]) if found is not None else None
+        if found is not None and probed is None:
+            log.info("%s: ffprobe couldn't read the file (%d)", what, found[0])
+        return probed
+
+    async def _json_of(
+        self, path: Path, timeout_s: float, what: str
+    ) -> tuple[int, dict[str, Any]] | None:
+        """(ffprobe's exit code, what it printed as JSON); None when it didn't start, failed or printed none."""
         args = [
             str(self._ffprobe), "-v", "error", "-print_format", "json",
             "-show_streams", "-show_format", str(path),
@@ -662,14 +681,15 @@ class CastStreams:
             log.warning("%s: ffprobe didn't start (%s)", what, type(exc).__name__)
             return None
         note_exit(code)
-        probed: Probed | None = None
+        found: dict[str, Any] | None = None
         if code == 0:
             with contextlib.suppress(ValueError):
                 data = json.loads(out)
-                probed = read_probe(data) if isinstance(data, dict) else None
-        if probed is None:
+                found = data if isinstance(data, dict) else None
+        if found is None:
             log.info("%s: ffprobe couldn't read the file (%d)", what, code)
-        return probed
+            return None
+        return code, found
 
     # -- the stream (the play link server's /c/…) ------------------------------------------------
 
@@ -799,6 +819,13 @@ class CastStreams:
             log.info("Cast stream for %s ended (%d MB sent)", link.logged, megabytes)
         else:  # no last chunk: the TV sees it was cut short
             log.warning("Cast stream for %s: ffmpeg ended with %s", link.logged, code)
+
+    def in_use(self, videos: Collection[str]) -> bool:
+        """A sound stream of one of these files (paths as this PC has them) is running now: "Move to …"."""
+        return any(
+            running.token in self._links and any(same(self._links[running.token].path, one) for one in videos)
+            for running in self._running
+        )
 
     def _tell(self, video: str, open_now: bool) -> None:
         if self._streaming is not None:

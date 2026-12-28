@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import NamedTuple, Protocol
 
 from app.forge.core import fsops
-from app.forge.core.duplicates import QUARANTINE, _EPISODE, _NOT_A_COPY
+from app.forge.core.duplicates import DELETED, QUARANTINE, _EPISODE, _NOT_A_COPY
 from app.forge.core.library import inside
 from app.forge.core.parser import VIDEO_EXTENSIONS
 from app.forge.models.media import MediaKind
@@ -130,7 +130,7 @@ def usable(
     exists: Callable[[Path], bool],
 ) -> tuple[OldCopy, ...]:
     """The old copies that can be replaced: never the download itself, a file in a watched
-    folder or one already in a Duplicates folder; each once; only what is still there."""
+    folder or one already in a Duplicates or Deleted folder; each once; only what is still there."""
     found: dict[str, OldCopy] = {}
     for copy in copies:
         key = _key(copy.path)
@@ -138,7 +138,7 @@ def usable(
             continue
         if any(inside(copy.path, folder) for folder in watched):
             continue
-        if any(part.casefold() == QUARANTINE.casefold() for part in copy.path.parts):
+        if any(part.casefold() in (QUARANTINE.casefold(), DELETED.casefold()) for part in copy.path.parts):
             continue
         if not exists(copy.path):
             continue

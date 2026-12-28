@@ -48,6 +48,8 @@ PAGE_KEYS = (
     "backdrop_url", "tagline", "genres", "rating", "runtime", "seasons", "network",
     "certification", "trailer", "trailers", "cast",
 )
+# Added 2026-12-27 (hello's `age_mark`): the Dutch age mark, else the Belgian one, else null.
+AGE_KEYS = ("age", "age_country")
 # Added 2026-11-30 (hello's `title_more`): a film has all five, a series the first two.
 MORE_KEYS = ("imdb_id", "status", "digital_release", "play_key", "plex_key")
 
@@ -97,7 +99,8 @@ class TitleCase(FindCase):
             vote_count=18000,
         )
         self.film_details = MovieDetails(
-            id=ARRIVAL, runtime=116, certification="PG-13", digital_release=OUT_LAST_YEAR
+            id=ARRIVAL, runtime=116, certification="PG-13", digital_release=OUT_LAST_YEAR,
+            age="12", age_country="NL",
         )
         self.film_cast: tuple[CastMember, ...] = (
             actor(1, id=501), actor(2, id=502, photo=False), actor(3)
@@ -124,7 +127,8 @@ class TitleCase(FindCase):
         self.tmdb.tv_info = mock.AsyncMock(side_effect=lambda id, language=None: self.show_info)
         self.tmdb.cast = mock.AsyncMock(return_value=[actor(7, id=707), actor(8)])
         self.tmdb.tv_details.side_effect = lambda id: TVDetails(
-            id=id, number_of_seasons=2, imdb_id="tt1", networks=("Apple TV+", "Other")
+            id=id, number_of_seasons=2, imdb_id="tt1", networks=("Apple TV+", "Other"),
+            age="16", age_country="BE",
         )
         self.title = PhoneTitle(self.find, self.discovery, self.tmdb, self.profiles)
 
@@ -192,6 +196,8 @@ class FilmPageTests(TitleCase):
                 "seasons": None,
                 "network": None,
                 "certification": "PG-13",
+                "age": "12",
+                "age_country": "NL",
                 "trailer": {"youtube_key": "yt-arrival", "name": "Official Trailer"},
                 "trailers": [{"youtube_key": "yt-arrival", "name": "Official Trailer"}],
                 "cast": [
@@ -209,7 +215,7 @@ class FilmPageTests(TitleCase):
         [found] = await self.found()
         title = await self.film_page_now()
         self.assertEqual(
-            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS},
+            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS + AGE_KEYS},
             found | {"overview": self.film_info.overview},
         )
 
@@ -350,6 +356,8 @@ class SeriesPageTests(TitleCase):
                 "seasons": 2,
                 "network": "Apple TV+",
                 "certification": None,
+                "age": "16",
+                "age_country": "BE",
                 "trailer": None,
                 "trailers": [],
                 "cast": [
@@ -367,7 +375,7 @@ class SeriesPageTests(TitleCase):
         title = await self.series_page_now()
         self.assertEqual(found["state"], "following")  # the phone's person follows Severance
         self.assertEqual(
-            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS},
+            {key: value for key, value in title.items() if key not in PAGE_KEYS + MORE_KEYS + AGE_KEYS},
             found | {"overview": self.show_info.overview},
         )
 
@@ -401,6 +409,20 @@ class OptionalPartsTests(TitleCase):
         self.assertEqual(title["genres"], [])
         self.assertEqual(title["tagline"], "Why are they here?")  # the extras'
 
+    async def test_the_age_mark_is_its_own_field_and_the_us_certification_stays(self) -> None:
+        title = await self.film_page_now()
+        self.assertEqual((title["certification"], title["age"], title["age_country"]), ("PG-13", "12", "NL"))
+        series = await self.series_page_now()
+        self.assertEqual((series["certification"], series["age"], series["age_country"]), (None, "16", "BE"))
+
+    async def test_no_age_mark_is_null(self) -> None:
+        self.film_details = self.film_details.model_copy(update={"age": None, "age_country": None})
+        title = await self.film_page_now()
+        self.assertEqual((title["age"], title["age_country"]), (None, None))
+        self.tmdb.tv_details.side_effect = TMDBError("down")
+        series = await self.series_page_now()
+        self.assertEqual((series["age"], series["age_country"]), (None, None))
+
     async def test_no_details_leaves_no_certification(self) -> None:
         self.discovery.clear_cache()
         with mock.patch.object(
@@ -421,6 +443,7 @@ class OptionalPartsTests(TitleCase):
              "runtime": None, "seasons": None, "network": None, "certification": None,
              "trailer": None, "trailers": [], "cast": []},
         )
+        self.assertEqual((title["age"], title["age_country"]), (None, None))
         self.assertEqual(title["overview"], "Work.")
 
     async def test_a_key_refused_by_an_optional_part_is_still_a_409(self) -> None:

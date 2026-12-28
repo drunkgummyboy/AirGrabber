@@ -385,6 +385,18 @@ class TorrentFilesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((request.method, request.url.params["hash"]), ("GET", "a" * 40))
         self.assertNotIn(PASSWORD, str(request.url))
 
+    async def test_the_whole_paths_of_a_torrents_files(self) -> None:
+        self.server.listed["a" * 40] = [
+            {"name": "Gold Rush S17/Gold Rush S17E01.mkv", "size": 4096, "progress": 1},
+            {"name": "Gold Rush S17/Subs/English.srt", "size": 10, "progress": 1},
+            {"size": 5},  # no name: left out
+        ]
+        paths = await self.client.file_paths(self.task())
+        self.assertEqual(paths, ("Gold Rush S17/Gold Rush S17E01.mkv", "Gold Rush S17/Subs/English.srt"))
+        self.server.listed["b" * 40] = []
+        self.assertIsNone(await self.client.file_paths(self.task("b" * 40)))  # no metadata yet
+        self.assertIsNone(await self.client.file_paths(self.task("c" * 40)))  # 404
+
     async def test_no_metadata_yet_or_gone_is_not_known(self) -> None:
         self.server.listed["a" * 40] = []  # a magnet still fetching its metadata
         self.assertIsNone(await self.client.file_names(self.task()))

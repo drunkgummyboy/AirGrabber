@@ -63,6 +63,13 @@ class NowPlayingTests(unittest.IsolatedAsyncioTestCase):
         assert isinstance(items, list)
         return items
 
+    async def test_videos_names_the_casts_that_are_alive(self) -> None:
+        self.assertEqual(self.playing.videos(), frozenset())
+        await self.put()
+        self.assertEqual(self.playing.videos(), {FILM})
+        self.later(TTL_S + 1)
+        self.assertEqual(self.playing.videos(), frozenset())
+
     async def test_nothing_plays_at_first(self) -> None:
         self.assertEqual(await self.listing(), [])
 

@@ -206,6 +206,14 @@ class ForgeServicesTest(ForgeAsyncTestCase):
         services = await self.open()
         self.assertIs(services.auto._parts.picture, services.file_check)
 
+    async def test_move_to_shares_the_renamers_run_lock_and_the_asides_place(self) -> None:
+        services = await self.open()
+        self.assertIs(services.move_to.auto, services.auto)
+        self.assertIs(services.move_to.auto.parts.run_lock, services.run_lock)
+        place = self.data_dir / "elsewhere"
+        services.aside_place = place
+        self.assertEqual(services.move_to._aside_place(), place)
+
     async def test_the_trailer_tools_come_by_themselves(self) -> None:
         services = await self.open()
         with mock.patch.object(

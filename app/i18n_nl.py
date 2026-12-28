@@ -1457,6 +1457,19 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.3.0 (app/whats_new.py)
+    "Move a film, show, season or episode to your library with a right-click, and undo it if you change your mind.":
+        "Verplaats een film, serie, seizoen of aflevering met een rechtsklik naar je bibliotheek, en maak het zo ongedaan.",
+    "Delete video files from the Library page: they can be put back for 30 days. Only library managers can.":
+        "Verwijder videobestanden op de pagina Bibliotheek: 30 dagen terug te zetten. Alleen bibliotheekbeheerders kunnen dit.",
+    "Paste a magnet link on the Downloads page to add it to your downloads.":
+        "Plak een magnetlink op de pagina Downloads om die aan je downloads toe te voegen.",
+    "After an update AirGrabber checks itself, repairs what is missing, and asks first when that is VLC.":
+        "Na een update controleert AirGrabber zichzelf en herstelt wat ontbreekt; voor VLC vraagt het dat eerst.",
+    "Finished downloads leave qBittorrent once their video is in your library; the video stays.":
+        "Klare downloads verdwijnen uit qBittorrent zodra de video in je bibliotheek staat; de video blijft.",
+    "Check now on the Library page looks in your folders and Plex, and films can leave your list once they are ready.":
+        "Nu controleren kijkt echt in je mappen en Plex, en films kunnen van je lijst verdwijnen zodra ze klaar zijn.",
     # What's new in 4.2.4 (app/whats_new.py)
     "Fixed: AirGrabber no longer downloads another show whose name only starts the same.":
         "Opgelost: AirGrabber downloadt geen andere serie meer waarvan de naam alleen hetzelfde begint.",
@@ -2743,6 +2756,7 @@ NL: dict[str, str] = {
     "{player} needs VLC installed (64-bit).":
         "{player} heeft VLC (64-bit) nodig.",
     "Opened in VLC.": "Geopend in VLC.",
+    "{name} (forced)": "{name} (geforceerd)",
     "VLC isn't installed, so this plays in {player}.":
         "VLC is niet geïnstalleerd, dus dit speelt af in {player}.",
     "This video isn't on this PC, so it plays in {player}.":
@@ -3234,4 +3248,102 @@ NL: dict[str, str] = {
     "Close the video player first, then install AirGrabber again.": "Sluit eerst de videospeler en installeer AirGrabber dan opnieuw.",
     "The installer window couldn't be opened, so nothing was changed.":
         "Het venster van het installatieprogramma kon niet worden geopend, dus er is niets veranderd.",
+    "That person isn't in AirGrabber any more, so ask who is watching again.":
+        "Die persoon staat niet meer in AirGrabber, dus vraag opnieuw wie er kijkt.",
+    "Give the place a name.":
+        "Geef de plek een naam.",
+    "Two places have the same name, so give one of them another name.":
+        "Twee plekken hebben dezelfde naam, dus geef een van beide een andere naam.",
+    "Choose a folder for shows or for films.":
+        "Kies een map voor series of voor films.",
+    "MediaForge watches that folder, so what is moved there would be found again. Choose another one.":
+        "MediaForge houdt die map in de gaten, dus wat daarheen gaat wordt opnieuw gevonden. Kies een andere.",
+    "That's too many places, so remove one first.":
+        "Dat zijn te veel plekken, dus haal er eerst een weg.",
+    "AirGrabber can't read those places, so update the app and try again.":
+        "AirGrabber kan die plekken niet lezen, dus werk de app bij en probeer het opnieuw.",
+    "It is all in {place} already.":
+        "Alles staat al in {place}.",
+    "You haven't watched any of it yet, so there is nothing to move.":
+        "Je hebt er nog niets van gezien, dus er is niets om te verplaatsen.",
+    "AirGrabber has no files of this to move.":
+        "AirGrabber heeft hier geen bestanden van om te verplaatsen.",
+    "{place} has no folder for shows.":
+        "{place} heeft geen map voor series.",
+    "{place} has no folder for films.":
+        "{place} heeft geen map voor films.",
+    "There was nothing AirGrabber could move.":
+        "AirGrabber kon niets verplaatsen.",
+    "It was stopped. What was already moved stays moved, and History can undo it.":
+        "Het is gestopt. Wat al verplaatst was blijft verplaatst, en in Geschiedenis kun je het ongedaan maken.",
+    "AirGrabber was closed while it moved. What was moved is in History.":
+        "AirGrabber werd gesloten tijdens het verplaatsen. Wat verplaatst is staat in Geschiedenis.",
+    "MediaForge is busy with something else, so try again in a moment.":
+        "MediaForge is met iets anders bezig, dus probeer het zo nog eens.",
+    "A folder didn't answer in time, so nothing was moved. Try again in a moment.":
+        "Een map antwoordde niet op tijd, dus er is niets verplaatst. Probeer het zo nog eens.",
+    "Something went wrong while moving, so check History for what was moved.":
+        "Er ging iets mis tijdens het verplaatsen, dus kijk in Geschiedenis wat er verplaatst is.",
+    "That place isn't in the list any more, so choose another one.":
+        "Die plek staat niet meer in de lijst, dus kies een andere.",
+    "Something of it is playing right now, so wait until it has stopped.":
+        "Er wordt nu iets van afgespeeld, dus wacht tot het gestopt is.",
+    "Another move is going, so wait until it has finished.":
+        "Er loopt al een andere verplaatsing, dus wacht tot die klaar is.",
+    "Some of it is in that place already, so choose what to do with those.":
+        "Een deel staat al op die plek, dus kies wat je daarmee wilt doen.",
+    "MediaForge is still starting, so try again in a moment.":
+        "MediaForge is nog aan het starten, dus probeer het zo nog eens.",
+    "Plex doesn't answer, so try again in a moment.":
+        "Plex antwoordt niet, dus probeer het zo nog eens.",
+    "AirGrabber doesn't know that move any more.":
+        "AirGrabber kent die verplaatsing niet meer.",
+    "That isn't a magnet link AirGrabber can use, so paste a link that starts with magnet:.":
+        "Dat is geen magneetlink die AirGrabber kan gebruiken, dus plak een link die met magnet: begint.",
+    "{program} already has that download.":
+        "{program} heeft die download al.",
+    "{program} doesn't answer, so try again in a moment.":
+        "{program} antwoordt niet, dus probeer het zo nog eens.",
+    "{program} turned that link down, so check that it is a whole magnet link.":
+        "{program} wees die link af, dus controleer of het een complete magneetlink is.",
+    "AirGrabber couldn't hand that link to your torrent program, so try again.":
+        "AirGrabber kon die link niet aan je torrentprogramma geven, dus probeer het opnieuw.",
+    # app/services/delete_files.py, app/services/phone/delete_files.py (Delete files, 2026-12-28)
+    "AirGrabber has no files of this to delete.":
+        "AirGrabber heeft hier geen bestanden van om te verwijderen.",
+    "None of its files can be reached from this PC, so there is nothing to delete.":
+        "Geen enkel bestand ervan is vanaf deze pc te bereiken, dus er is niets om te verwijderen.",
+    "You haven't watched any of it yet, so there is nothing to delete.":
+        "Je hebt er nog niets van gezien, dus er is niets om te verwijderen.",
+    "There was nothing AirGrabber could delete.":
+        "AirGrabber had niets om te verwijderen.",
+    "These files aren't on the same drive as their Deleted folder, so AirGrabber can't delete them safely.":
+        "Deze bestanden staan niet op dezelfde schijf als hun map Verwijderd, dus AirGrabber kan ze niet veilig verwijderen.",
+    "It was stopped. What was already deleted stays in Deleted, and you can put it back.":
+        "Het is gestopt. Wat al verwijderd was blijft in Verwijderd staan, en je kunt het terugzetten.",
+    "AirGrabber was closed while it deleted. What was deleted is in Deleted files.":
+        "AirGrabber werd afgesloten tijdens het verwijderen. Wat verwijderd is, staat in Verwijderde bestanden.",
+    "A folder didn't answer in time, so nothing was deleted. Try again in a moment.":
+        "Een map antwoordde niet op tijd, dus er is niets verwijderd. Probeer het zo meteen opnieuw.",
+    "Something went wrong while deleting, so check Deleted files for what was deleted.":
+        "Er ging iets mis tijdens het verwijderen, dus kijk in Verwijderde bestanden wat er verwijderd is.",
+    "Nothing was deleted.": "Er is niets verwijderd.",
+    "Season {number}": "Seizoen {number}",
+    "A title from your library": "Een titel uit je bibliotheek",
+    "Another delete or move is going, so wait until it has finished.":
+        "Er loopt al een verwijdering of verplaatsing, dus wacht tot die klaar is.",
+    "AirGrabber doesn't know that any more.": "AirGrabber kent dat niet meer.",
+    "Something else has their names now, so nothing was put back. They are still in Deleted.":
+        "Iets anders heeft hun namen nu, dus er is niets teruggezet. Ze staan nog in Verwijderd.",
+    "This AirGrabber doesn't check itself after an update.":
+        "Deze AirGrabber controleert zichzelf niet na een update.",
+    "AirGrabber is still checking or repairing, so try again in a moment.":
+        "AirGrabber is nog aan het controleren of herstellen, dus probeer het zo nog eens.",
+    "That isn't missing any more.": "Dat ontbreekt niet meer.",
+    "It didn't work. Try Install AirGrabber again…, which sets everything up once more.":
+        "Het is niet gelukt. Probeer AirGrabber opnieuw installeren…, dat zet alles nog een keer klaar.",
+    "Windows didn't get permission, so nothing was installed. Try Repair again and say yes.":
+        "Windows kreeg geen toestemming, dus er is niets geïnstalleerd. Probeer Herstellen nog eens en zeg ja.",
+    "Windows' app installer (winget) isn't available here, so install it yourself or use Install AirGrabber again….":
+        "Het installatieprogramma van Windows (winget) is hier niet beschikbaar, dus installeer het zelf of gebruik AirGrabber opnieuw installeren….",
 }

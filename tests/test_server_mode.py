@@ -204,6 +204,7 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         server_control=ServerControl(),
         download_again=SimpleNamespace(entry=lambda entry, avoid=(): True),
         program_guard=FakeGuard(loop_for("program-guard")),
+        moved_cleanup=SimpleNamespace(run=loop_for("moved-cleanup")),
         images=SimpleNamespace(run_pruning=loop_for("poster-prune")),
         media_tools=SimpleNamespace(run=loop_for("media-tools")),
         desktop_app=SimpleNamespace(run=loop_for("desktop-app")),
@@ -223,6 +224,8 @@ def _fake_services(*, started: list[str] | None = None) -> SimpleNamespace:
         db_safety=SimpleNamespace(
             run=loop_for("db-backup"), take_repair=lambda: (), post_repaired=lambda repairs: None
         ),
+        deleted_look=SimpleNamespace(run=loop_for("deleted-look")),
+        self_check=SimpleNamespace(run=loop_for("self-check")),
         updates=SimpleNamespace(take_went_back=lambda: None, register_install=_registered),
     )
 

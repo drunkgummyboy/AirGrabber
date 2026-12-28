@@ -91,6 +91,7 @@ class FilmPosters:
         """Wait until no lookup is running (for tests and quitting)."""
         while self._running:
             await asyncio.gather(*self._running.values(), return_exceptions=True)
+            await asyncio.sleep(0)  # one that just ended leaves the list now, not never
 
     def _keep(self, tmdb_id: int, url: str) -> None:
         self._known.pop(tmdb_id, None)

@@ -143,6 +143,7 @@ class WatchlistService:
         self._profile_id = FIRST_PROFILE_ID  # whose list is in memory
         self._entries: dict[int, WatchlistEntry] = {}
         self._listeners: list[WatchlistListener] = []
+        self._elsewhere: list[WatchlistListener] = []
         downloads.subscribe_grabs(self._on_grab)
 
     # -- listeners -------------------------------------------------------------------------------
@@ -162,8 +163,24 @@ class WatchlistService:
 
         return unsubscribe
 
+    def subscribe_elsewhere(self, listener: WatchlistListener) -> Callable[[], None]:
+        """Call `listener` when a film was taken off the list of a person who is not the one in
+        memory (the apps follow their own person, whoever is selected on the PC; the pages the
+        other listeners repaint show the selected person's list and stay as they are). Returns a
+        function that unsubscribes it."""
+        self._elsewhere.append(listener)
+
+        def unsubscribe() -> None:
+            if listener in self._elsewhere:
+                self._elsewhere.remove(listener)
+
+        return unsubscribe
+
     def _notify(self) -> None:
-        for listener in list(self._listeners):
+        self._tell(self._listeners)
+
+    def _tell(self, listeners: list[WatchlistListener]) -> None:
+        for listener in list(listeners):
             try:
                 listener()
             except Exception:
@@ -256,7 +273,9 @@ class WatchlistService:
         if not await self._repository.remove(movie_id, profile_id=profile_id):
             return
         log.info("Watchlist of person %d: removed TMDB id %d", profile_id, movie_id)
-        if profile_id == self._profile_id and self._entries.pop(movie_id, None) is not None:
+        if profile_id != self._profile_id:
+            self._tell(self._elsewhere)
+        elif self._entries.pop(movie_id, None) is not None:
             self._notify()
 
     async def set_auto_download(self, movie_id: int, on: bool, *, profile_id: int) -> None:

@@ -1273,6 +1273,11 @@ class WiringTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsInstance(services.torrent_app, TorrentAppService)
             # The magnet guard hears every magnet sent to the remote program.
             self.assertIn(services.program_guard.watch, services.downloads._magnet_listeners)
+            # Paste a magnet link: the same guard, a route that needs no library, and hello's key says it is there.
+            self.assertIs(services.phone.magnets, services.magnet_paste)
+            self.assertIs(services.program_guard._pasted, services.magnet_paste._pasted)
+            routes = services.phone._library_free_routes()
+            self.assertIn(("POST", "/v1/downloads/magnet"), routes)
         finally:
             await services.aclose()
 

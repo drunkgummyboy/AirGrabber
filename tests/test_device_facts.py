@@ -283,8 +283,8 @@ class PairingTests(FactsCase):
         row = (await self.listing())["Odd"]
         self.assertEqual((row["kind"], row["app_version"]), (None, None))
 
-    async def test_a_typed_invite_takes_the_facts_too(self) -> None:
-        code = (await self.invite(self.boss["token"]))["code"]
+    async def typed_tv(self, person: int | None) -> dict[str, Any]:
+        code = (await self.invite(self.boss["token"], person))["code"]
         status, _ = await self.ask(
             "POST",
             "/v1/pair",
@@ -296,8 +296,20 @@ class PairingTests(FactsCase):
             },
         )
         self.assertEqual(status, 200)
-        row = (await self.listing())["Den TV"]
+        return (await self.listing())["Den TV"]
+
+    async def test_a_typed_invite_takes_the_facts_too(self) -> None:
+        # made for a person who manages: a TV of theirs may name anybody (tv_people.may_become_a_tv)
+        row = await self.typed_tv(self.profiles.current_id)
         self.assertEqual((row["kind"], row["app_version"]), ("tv", "1.2.0"))
+
+    async def test_a_typed_invite_for_nobody_is_no_tv_but_keeps_its_version(self) -> None:
+        # no person picked: a viewer's device, and a TV is only what a device says (stage 3, S1)
+        row = await self.typed_tv(None)
+        self.assertEqual((row["kind"], row["app_version"]), (None, "1.2.0"))
+
+
+APP_HEADERS = {"X-Companion-Kind": "foldable", "X-Companion-Version": "4.2.0-nightwatch.167"}
 
 
 class HelloTests(FactsCase):
@@ -322,6 +334,50 @@ class HelloTests(FactsCase):
         )
         row = (await self.listing())["Sam's phone"]
         self.assertEqual((row["kind"], row["app_version"]), ("pc", "4.2.1"))
+
+    async def test_hello_takes_the_facts_from_the_headers_the_apps_send(self) -> None:
+        # Shaped as the apps send them (PcClient.kt, PcClientTest: the pair body holds the facts,
+        # every later request, hello too, carries only these two headers, spelt like this).
+        manager = await self.pair_with("Old pairing")  # paired by an app that said nothing
+        status, _ = await self.ask(
+            "GET", "/v1/hello", token=manager["token"], headers=APP_HEADERS
+        )
+        self.assertEqual(status, 200)
+        row = (await self.listing())["Old pairing"]
+        self.assertEqual((row["kind"], row["app_version"]), ("foldable", "4.2.0-nightwatch.167"))
+
+    async def test_the_body_comes_first_then_the_query_then_the_headers(self) -> None:
+        manager = await self.pair_with("Sam's phone")
+        await self.ask(
+            "GET", "/v1/hello?kind=tablet&app_version=0.18.0",
+            {"kind": "pc", "app_version": "4.2.1"}, token=manager["token"], headers=APP_HEADERS,
+        )
+        row = (await self.listing())["Sam's phone"]
+        self.assertEqual((row["kind"], row["app_version"]), ("pc", "4.2.1"))
+        await self.ask(
+            "GET", "/v1/hello?kind=tablet&app_version=0.18.0", token=manager["token"],
+            headers=APP_HEADERS,
+        )
+        row = (await self.listing())["Sam's phone"]
+        self.assertEqual((row["kind"], row["app_version"]), ("tablet", "0.18.0"))
+
+    async def test_headers_that_are_nonsense_keep_what_was_known(self) -> None:
+        manager = await self.pair_with("Sam's phone", kind="phone", app_version="0.17.2")
+        await self.ask(
+            "GET", "/v1/hello", token=manager["token"],
+            headers={"X-Companion-Kind": "watch", "X-Companion-Version": "a b<script>"},
+        )
+        row = (await self.listing())["Sam's phone"]
+        self.assertEqual((row["kind"], row["app_version"]), ("phone", "0.17.2"))
+
+    async def test_a_pairing_without_facts_in_its_body_takes_the_headers(self) -> None:
+        code = json.loads(self.service.new_pairing_payload())["code"]
+        status, _ = await self.ask(
+            "POST", "/v1/pair", {"code": code, "name": "Header pairing"}, headers=APP_HEADERS
+        )
+        self.assertEqual(status, 200)
+        row = (await self.listing())["Header pairing"]
+        self.assertEqual((row["kind"], row["app_version"]), ("foldable", "4.2.0-nightwatch.167"))
 
     async def test_a_plain_hello_keeps_what_was_known(self) -> None:
         manager = await self.pair_with("Sam's phone", kind="phone", app_version="0.17.2")
@@ -447,11 +503,15 @@ class LogTests(FactsCase):
         with self.assertLogs("app", logging.DEBUG) as logs:
             manager = await self.pair_with("Sam's secret phone", kind="phone", app_version="7.7.7")
             await self.ask("GET", "/v1/hello?app_version=8.8.8", token=manager["token"])
+            await self.ask(
+                "GET", "/v1/hello", token=manager["token"],
+                headers={"X-Companion-Kind": "tv", "X-Companion-Version": "9.9.9"},
+            )
             await self.listing()
             await self.service.set_on(False)
             logging.getLogger("app").info("end")  # assertLogs needs one line at least
         text = "\n".join(logs.output)
-        for secret in ("secret", "7.7.7", "8.8.8", "foldable", NOW.year.__str__() + "-12-24"):
+        for secret in ("secret", "7.7.7", "8.8.8", "9.9.9", "foldable", NOW.year.__str__() + "-12-24"):
             self.assertNotIn(secret, text)
 
 

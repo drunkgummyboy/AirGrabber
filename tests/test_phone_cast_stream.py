@@ -567,6 +567,24 @@ class PlexLinkTests(PlexTestCase):
         self.assertLessEqual(cast_module.QUICK_PROBE_S, 10)
         self.assertIsNone(await self.make(self.root / "no tools").quick_probe(Path(FOLDER_FILM)))
 
+    async def test_the_quick_streams_for_the_title_pages_languages(self) -> None:
+        data = await self.cast.quick_streams(Path(FOLDER_FILM))
+        assert data is not None
+        self.assertEqual(len(data["streams"]), 5)
+        self.assertEqual(self.probed_file(), FOLDER_FILM)
+        timeouts: list[float] = []
+
+        async def run(args: Sequence[str], timeout_s: float) -> tuple[int, bytes]:
+            timeouts.append(timeout_s)
+            return -1, b""
+
+        with mock.patch.object(self.cast, "_run", run):
+            self.assertIsNone(await self.cast.quick_streams(Path(FOLDER_FILM)))
+        self.assertEqual(timeouts, [cast_module.QUICK_PROBE_S])
+        self.assertIsNone(await self.make(self.root / "no tools").quick_streams(Path(FOLDER_FILM)))
+        self.programs.probe = None  # not JSON
+        self.assertIsNone(await self.cast.quick_streams(Path(FOLDER_FILM)))
+
     async def test_audio_and_channels_are_kept_for_the_stream(self) -> None:
         links = PlayLinks(cast=self.cast)
         port = _free_port()
@@ -901,6 +919,23 @@ async def _close(writer: asyncio.StreamWriter) -> None:
     writer.close()
     with contextlib.suppress(OSError):
         await writer.wait_closed()
+
+
+class InUseTests(StreamCase):
+    """`in_use`: a running sound stream holds its file open ("Move to …" leaves it be)."""
+
+    async def test_only_a_running_stream_of_that_file_counts(self) -> None:
+        self.assertFalse(self.cast.in_use([FOLDER_FILM]))
+        path = await self.link()
+        self.assertFalse(self.cast.in_use([FOLDER_FILM]))  # a link made, nobody pulling it
+        self.programs.script = lambda process: process.feed(FFMPEG_START)
+        _reader, writer, _headers = await self.open_stream(path)
+        self.assertTrue(self.cast.in_use([FOLDER_FILM]))
+        self.assertFalse(self.cast.in_use(["D:\\Elsewhere\\other.mkv"]))
+        self.assertFalse(self.cast.in_use([]))
+        writer.close()
+        await self.until(lambda: self.cast.streams == 0)
+        self.assertFalse(self.cast.in_use([FOLDER_FILM]))
 
 
 class StreamTests(StreamCase):

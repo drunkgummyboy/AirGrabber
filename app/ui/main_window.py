@@ -182,6 +182,8 @@ _OFF_PAGE_SETTINGS = frozenset(
         "phone_shortlist_version",
         "phone_orders",  # what was sent to a phone and what it holds: its own window shows them
         "phone_contents",
+        "move_places",  # the Move to places: read when something is moved
+        "move_places_filled",
         "client_only",  # read at the start only
         "away_on",  # "Use it away from home": its own box follows the service
         "away_signed_in",
@@ -286,6 +288,8 @@ _OFF_PAGE_SETTINGS = frozenset(
         "refused_hashes",
         # The apps' calendar only ("Only my watchlist", calendar_films.py).
         "calendar_only_watchlist",
+        # The apps' "Take films off my list once they are ready" (ready_films.py).
+        "remove_ready_films",
         # The phone connection: no page shows it, only its own part of Settings.
         "phone_connection_on",
         "phone_devices",
@@ -601,6 +605,7 @@ class MainWindow(AsyncCTk, ctk.CTk):
             places=services.local_places,
             folders=services.folder_playing,  # the folder library's places, per person
             person=lambda: services.profiles.current_id,
+            playing=services.playing_now,  # "Move to …" leaves a playing file be
         )
         self.player.on_status = lambda text: self._report(text, _PLAY_STATUS_MS)
         self.player.on_idle = self._on_player_idle

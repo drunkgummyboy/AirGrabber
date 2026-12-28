@@ -17,7 +17,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Collection, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -229,6 +229,9 @@ def _reverse(op: Operation) -> tuple[UndoState, str | None]:
 
 class UndoService:
     def __init__(self, history: HistoryRepo, *, activity: ActivityFeed | None = None) -> None:
+        # Told which operations an undo put back (the Deleted record's: `DeletedFiles.on_undone`);
+        # a failure there never undoes the undo.
+        self.on_undone: Callable[[Sequence[int]], Awaitable[None]] | None = None
         self._history = history
         self._say = say_to(activity)  # the Activity strip, next to each English log line
         self._lock = asyncio.Lock()  # one undo at a time; ops are re-read inside it
@@ -283,6 +286,15 @@ class UndoService:
         return list(ops.values())
 
     async def _undo(self, ops: Sequence[Operation]) -> UndoResult:
+        result = await self._undo_ops(ops)
+        if self.on_undone is not None and result.undone_ids:
+            try:
+                await self.on_undone(tuple(result.undone_ids))
+            except Exception as exc:  # noqa: BLE001 - the files are back; only the record is late
+                log.warning("Couldn't tell the Deleted record about an undo (%s)", type(exc).__name__)
+        return result
+
+    async def _undo_ops(self, ops: Sequence[Operation]) -> UndoResult:
         result = UndoResult()
         for op in _order([o for o in ops if _wants_undo(o)]):
             path = op.dst or op.src or ""

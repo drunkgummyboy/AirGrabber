@@ -150,6 +150,26 @@ class TMDBReleaseDates(_Wire):
         )
 
 
+class TMDBContentRating(_Wire):
+    iso_3166_1: str
+    rating: str | None = None
+
+
+class TMDBContentRatings(_Wire):
+    """`append_to_response=content_ratings`: a show's rating per country."""
+
+    results: list[TMDBContentRating] = Field(default_factory=list)
+
+
+AGE_COUNTRIES = ("NL", "BE")  # the age mark the TV shows: the Dutch one first, else the Belgian
+_LONGEST_MARK = 12
+
+
+def _age_mark(mark: str | None) -> str | None:
+    text = (mark or "").strip()
+    return text if 0 < len(text) <= _LONGEST_MARK else None
+
+
 class TMDBMovieDetails(_Wire):
     """/movie/{id}?append_to_response=release_dates,external_ids"""
 
@@ -162,11 +182,19 @@ class TMDBMovieDetails(_Wire):
     def to_details(self, region: str) -> MovieDetails:
         """The film's details with `region`'s certification and release dates."""
         own = self.release_dates.for_region(region)
+        age, age_country = None, None
+        for country in AGE_COUNTRIES:
+            age = _age_mark(_certification(self.release_dates.for_region(country)))
+            if age is not None:
+                age_country = country
+                break
         return MovieDetails(
             id=self.id,
             imdb_id=self.imdb_id or self.external_ids.imdb_id,
             runtime=self.runtime or None,  # TMDB reports 0 when unknown
             certification=_certification(own),
+            age=age,
+            age_country=age_country,
             digital_release=_earliest(own, ReleaseType.DIGITAL),
             theatrical_release=_theatrical(own),
         )
@@ -227,8 +255,15 @@ class TMDBTVDetails(_Wire):
     number_of_seasons: int | None = None
     external_ids: TMDBExternalIds = Field(default_factory=TMDBExternalIds)
     networks: list[TMDBNetwork] = Field(default_factory=list)
+    content_ratings: TMDBContentRatings = Field(default_factory=TMDBContentRatings)
 
     def to_details(self) -> TVDetails:
+        marks = {
+            entry.iso_3166_1.upper(): mark
+            for entry in self.content_ratings.results
+            if (mark := _age_mark(entry.rating)) is not None
+        }
+        age_country = next((country for country in AGE_COUNTRIES if country in marks), None)
         return TVDetails(
             id=self.id,
             status=self.status or None,
@@ -236,6 +271,8 @@ class TMDBTVDetails(_Wire):
             imdb_id=self.external_ids.imdb_id,
             tvdb_id=self.external_ids.tvdb_id,
             networks=tuple(name for network in self.networks if (name := network.name.strip())),
+            age=marks[age_country] if age_country is not None else None,
+            age_country=age_country,
         )
 
 

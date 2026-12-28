@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     from app.forge.runtime import ForgeRuntime
     from app.services.phone.service import PhoneService
     from app.services.reinstall import ReinstallService
+    from app.services.self_check import SelfCheck
     from app.services.torrent_app import TorrentAppService
 
 log = logging.getLogger(__name__)
@@ -70,6 +71,9 @@ PICK_ONE_TEXT = N_("Tick at least one preset for the menu.")
 MENU_FAILED_TEXT = N_("The right-click menu couldn't be changed, so try again.")
 NO_MOVE_TEXT = N_("There is no failed move to the normal Python to try again.")
 NOT_WINDOWS_TEXT = N_("Only AirGrabber on a Windows PC has this setting.")
+NO_CHECK_TEXT = N_("This AirGrabber doesn't check itself after an update.")
+CHECK_BUSY_TEXT = N_("AirGrabber is still checking or repairing, so try again in a moment.")
+NOT_MISSING_TEXT = N_("That isn't missing any more.")
 
 Busy = Literal["installing", "reinstalling", "setting_up", "setup_waiting"]
 
@@ -501,11 +505,13 @@ class PhoneWindows:
         windows: Callable[[], bool] = on_windows,
         restart: Callable[[], bool] | None = None,
         reinstall: ReinstallService | None = None,
+        check: SelfCheck | None = None,
     ) -> None:
         """`registry`: the right-click menu's (None: the real one; tests pass a fake), as
         `apply_open_with` and `startup` stand in for the real writers. `restart`: restarts the
         hidden server (False where that isn't offered: the next start does the move).
-        `reinstall`: "Install AirGrabber again" (`POST /v1/windows/reinstall`; None: not offered)."""
+        `reinstall`: "Install AirGrabber again" (`POST /v1/windows/reinstall`; None: not offered).
+        `check`: the check after an update (`POST /v1/windows/check…`, `GET /v1/windows`' `check`; None: not offered)."""
         from app.services import open_with
 
         self._settings = settings
@@ -517,12 +523,16 @@ class PhoneWindows:
         self._windows = windows
         self._restart = restart or (lambda: False)
         self._reinstall = reinstall
+        self._check = check
         self._changing = asyncio.Lock()
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         routes: dict[tuple[str, str], Handler] = {
             ("POST", "/v1/windows/store-python/move"): here_only(self._move_again),
             ("POST", "/v1/windows/reinstall"): here_only(self._install_again),
+            ("POST", "/v1/windows/check"): here_only(self._check_now),
+            ("POST", "/v1/windows/check/{id}/repair"): here_only(self._repair),
+            ("DELETE", "/v1/windows/check/{id}"): here_only(self._dont_ask),
             ("GET", "/v1/windows"): manager_only(self._read),
             ("PATCH", "/v1/windows"): here_only(self._change),
             ("GET", "/v1/windows/menu"): manager_only(self._read_menu),
@@ -538,6 +548,8 @@ class PhoneWindows:
                 "available": self._open_with_available(),
             },
             "store_python": _store_python_box(),
+            # The check after an update (app/services/self_check.py); null where this copy doesn't do it
+            "check": self._check.view() if self._check is not None else None,
         }
 
     async def _read(self, request: Request) -> Reply:
@@ -562,6 +574,54 @@ class PhoneWindows:
         if begun is Begun.STARTED:
             return Reply(202, {"started": True})
         return error_reply(409, "failed", t(BEGUN_WORDS[begun]))
+
+    def _checker(self) -> SelfCheck | None:
+        check = self._check
+        return check if check is not None and check.available else None
+
+    async def _check_now(self, request: Request) -> Reply:
+        """"Check now": 202 `{"started": true}`; 409 `busy` while one goes; 409 `failed` where this copy doesn't check."""
+        from app.services.self_check import NotOffered
+
+        check = self._checker()
+        if check is None:
+            return error_reply(409, "failed", t(NO_CHECK_TEXT))
+        try:
+            started = check.check_now()
+        except NotOffered:
+            return error_reply(409, "failed", t(NO_CHECK_TEXT))
+        if not started:
+            return error_reply(409, "busy", t(CHECK_BUSY_TEXT))
+        return Reply(202, {"started": True})
+
+    async def _repair(self, request: Request) -> Reply:
+        """"Repair": 202 `{"started": true}` (watch `GET /v1/windows`' `check`); 404 `no_longer_there` for an item that is
+        not missing (or not known); 409 `busy` while a check or another repair goes."""
+        from app.services.self_check import Busy, NoSuchItem
+
+        check = self._checker()
+        if check is None:
+            return error_reply(409, "failed", t(NO_CHECK_TEXT))
+        try:
+            check.repair(request.query.get("id", ""))
+        except NoSuchItem:
+            return error_reply(404, "no_longer_there", t(NOT_MISSING_TEXT))
+        except Busy:
+            return error_reply(409, "busy", t(CHECK_BUSY_TEXT))
+        return Reply(202, {"started": True})
+
+    async def _dont_ask(self, request: Request) -> Reply:
+        """"Don't ask again": 204; 404 `no_longer_there` for an item that is not missing (or not known)."""
+        from app.services.self_check import NoSuchItem
+
+        check = self._checker()
+        if check is None:
+            return error_reply(409, "failed", t(NO_CHECK_TEXT))
+        try:
+            check.dont_ask(request.query.get("id", ""))
+        except NoSuchItem:
+            return error_reply(404, "no_longer_there", t(NOT_MISSING_TEXT))
+        return Reply(204, {})
 
     async def _change(self, request: Request) -> Reply:
         body = request.body

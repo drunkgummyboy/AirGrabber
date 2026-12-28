@@ -10,6 +10,11 @@ loopback; `source.url`: a play link, play_links.py), Plex's intro / credits mark
 Always pick, the subtitle files next to it, and for an episode the show's episodes from both
 places (`merged_episodes`: one per episode, the folder copy where both have one, specials last).
 
+A folder episode has no intro / credits markers of its own; its Plex twin's (same show by TMDB id, same
+season and episode) are taken when the two copies are the same length to within MARKER_MARGIN_MS
+(the folder file's length as ffprobe says it, Plex's as it lists it), else there are none: another cut
+or release would put the times in the wrong place (docs/companion/2026-12-26-tv-episodes-contract.md).
+
 Progress is what the PC's own player host reports (app/ui/media_player.py): a Plex video's
 timeline (Continue watching), watched once at WATCHED_SHARE or when the host says so (the
 next-episode countdown moved on); a folder video's place and mark for the device's person
@@ -44,7 +49,7 @@ from urllib.parse import quote
 
 from app.i18n import N_, t
 from app.models import Settings
-from app.models.plex import PlexTitle, PlexVideo
+from app.models.plex import PlexTitle, PlexTracks, PlexVideo
 from app.models.settings import SUBTITLE_LANGUAGES
 from app.services.folder_library.playing import (
     WATCHED_SHARE,
@@ -58,6 +63,9 @@ from app.services.local_files import VIDEO_SUFFIXES
 from app.services.subtitle_identity import file_identity
 from app.services.folder_library.sidecars import Sidecar, sidecars
 from app.services.phone.play_links import Addresses, PlayLinks, link_host, no_addresses
+from app.services.phone.play_tracks import merged_subtitles, plays, sound_list
+from app.services.playing_now import PlayingNow
+from app.services.phone.track_book import TrackBook
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -73,6 +81,7 @@ from app.services.plex import FOLDER_KEY_PREFIX, PlayState, PlexError, PlexPlayI
 log = logging.getLogger(__name__)
 
 PLEX_PREFIX = "plex:"
+MARKER_MARGIN_MS = 2000  # two copies this close in length share their intro / credits times
 _STATES: frozenset[str] = frozenset({"playing", "paused", "stopped"})
 _STREAMED = ("srt", "vtt")  # the subtitles a play link carries, as WebVTT
 _MOST_MS = 10**10
@@ -104,6 +113,8 @@ class PlexPlay(Protocol):
     async def titles(self) -> list[PlexTitle]: ...
 
     async def show_videos(self, show: PlexTitle) -> list[PlexVideo]: ...
+
+    async def markers(self, key: str) -> tuple[tuple[int, int] | None, int | None]: ...
 
     async def report(
         self, key: str, state: PlayState, position_ms: int, duration_ms: int
@@ -140,6 +151,8 @@ class Locate(Protocol):
 
 
 OwnFile = Callable[[str], Awaitable[Path | TimedOut | None]]
+FileLength = Callable[[Path], Awaitable[int | None]]
+"""A video file's length in milliseconds as ffprobe says it; None when it can't say."""
 
 
 class _Refused(Exception):
@@ -190,11 +203,19 @@ class PhonePlay:
         windows: Callable[[], bool] = lambda: sys.platform == "win32",
         clock: Callable[[], float] = time.monotonic,
         addresses: Addresses = no_addresses,
+        length_of: FileLength | None = None,
+        track_book: TrackBook | None = None,
+        playing: PlayingNow | None = None,
     ) -> None:
-        """`settings`: the current settings (Always pick). `locate`: PlaybackService's.
+        """`playing`: told which video is playing, paused or stopped (app/services/playing_now.py: "Move to …"
+        never moves a file from under a player). `length_of`: a folder file's length (none: no intro / credits from Plex's twin).
+        `settings`: the current settings (Always pick). `locate`: PlaybackService's.
         `own_file`: a folder video's best file that is there now (TIMED_OUT: a share didn't
         answer). `names_in` (blocking, run in a thread): a folder's file names; for tests.
         `addresses`: this PC's home addresses, for a caller on this PC (`link_host`)."""
+        # Told when a folder video's file isn't there although its folder answered (library_check.py: the folders
+        # are read again).
+        self.on_file_gone: Callable[[], None] | None = None
         self._settings = settings
         self._plex = plex
         self._folders = folders
@@ -209,6 +230,9 @@ class PhonePlay:
         self._windows = windows
         self._clock = clock
         self._addresses = addresses
+        self._length_of = length_of
+        self._track_book = track_book  # a folder file's own tracks, read in the background (None: not read)
+        self._playing = playing
         self._file_asks: deque[float] = deque()  # the file mode's asks of the last minute
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -216,6 +240,7 @@ class PhonePlay:
             ("GET", "/v1/play/{key}"): self._play,
             ("POST", "/v1/play/{key}/progress"): self._progress,
             ("POST", "/v1/play/{key}/subtitles"): self._find_subtitles,
+            ("GET", "/v1/play/{key}/tracks"): self._tracks,
         }
 
     # -- GET -------------------------------------------------------------------------------------
@@ -244,8 +269,155 @@ class PhonePlay:
             body["source"] = await self._source(request, body.pop("_path"), body)
         except _Refused as refused:
             return refused.reply
+        self._tell_playing(request.query.get("key", ""), "playing")
         log.info("Play: a %s for a device", body["kind"])
         return Reply(200, body)
+
+    def _tell_playing(self, key: str, state: str) -> None:
+        """The player's word on `key` for the book of what plays now (a key that doesn't read: nothing)."""
+        if self._playing is None:
+            return
+        noted = key if key.startswith(PLEX_PREFIX) else canonical_item(key)
+        if noted is not None:
+            self._playing.heard(noted, state)
+
+    # -- GET …/tracks (the title page's "English sound, Dutch subtitles") -------------------------
+
+    async def _tracks(self, request: Request) -> Reply:
+        """The sound and subtitle languages of the copy ▶ Play would start, from what the PC knows without a
+        slow read: Plex's stream facts (a Plex video, or the Plex copy that is the very same file: the same size
+        in bytes) and the subtitle files beside the video. A folder file's own embedded tracks are never read
+        here (that would be an ffprobe of the file). 404 for a video that isn't there, 502 Plex away for a Plex
+        key, 504 a share asleep. Languages only; the log gets kinds."""
+        key = request.query.get("key", "")
+        try:
+            if key.startswith(PLEX_PREFIX):
+                rating_key = key.removeprefix(PLEX_PREFIX)
+                if not (rating_key.isascii() and rating_key.isdigit()):
+                    return bad_request()
+                body = await self._plex_tracks(rating_key)
+            else:
+                item = canonical_item(key)
+                if item is None:
+                    return bad_request()
+                body = await self._folder_tracks(item)
+        except _Refused as refused:
+            return refused.reply
+        current = self._settings()
+        body["plays"] = plays(body["audio"], body["subtitles"], current.always_audio, current.always_subtitles)
+        log.info(
+            "Play: tracks (%s): %d sound, %d subtitles",
+            body["from"], len(body["audio"] or ()), len(body["subtitles"]),
+        )
+        return Reply(200, {"key": key, **body})
+
+    async def _plex_tracks(self, rating_key: str) -> dict[str, Any]:
+        if not self._plex.connected:
+            raise _Refused(error_reply(409, "no_plex", t(NO_PLEX_TEXT)))
+        try:
+            found = await self._plex.play_item(rating_key)
+        except PlexError as exc:
+            log.info("Play: Plex didn't say about %s's tracks (%s)", rating_key, type(exc).__name__)
+            raise _plex_away() from None
+        if found is None:
+            raise _not_there()
+        return {
+            "audio": sound_list(found.tracks.audio),
+            "subtitles": merged_subtitles(found.tracks.subtitles, ()),
+            "subtitles_complete": bool(found.tracks.audio or found.tracks.subtitles),
+            "from": "plex",
+            "pending": False,
+        }
+
+    async def _folder_tracks(self, item: str) -> dict[str, Any]:
+        parsed = parse_item(item)
+        if parsed is None or not self._folders.on:
+            raise _not_there()
+        kind, tmdb_id, season, number = parsed
+        wanted = f"{FOLDER_KEY_PREFIX}{'movie' if kind == 'movie' else 'show'}:{tmdb_id}"
+        title = next((one for one in await self._folders.titles() if one.key == wanted), None)
+        if title is None:
+            raise _not_there()
+        found = await self._own_file(item)
+        if found == "timed_out":
+            log.info("Play: a %s's folder didn't answer in time", logged_key(item))
+            raise _Refused(folder_timeout())
+        if not isinstance(found, Path):
+            self._gone()
+            raise _not_there()
+        beside = [(one.language or "", one.forced) for one in await self._sidecars_of(found)]
+        stamp = await self._stamp(found)
+        twin = await self._same_file_in_plex(title, kind, season, number, stamp[0] if stamp else None)
+        if twin is not None:
+            return {
+                "audio": sound_list(twin.audio),
+                "subtitles": merged_subtitles(twin.subtitles, beside),
+                "subtitles_complete": True,
+                "from": "plex_copy",
+                "pending": False,
+            }
+        book = self._track_book
+        if book is not None and stamp is not None:
+            read = book.known(found, *stamp)
+            if read is not None:
+                return {
+                    "audio": sound_list(read.audio),
+                    "subtitles": merged_subtitles(read.subtitles, beside),
+                    "subtitles_complete": True,
+                    "from": "file",
+                    "pending": False,
+                }
+            book.ask(found, *stamp)  # in the background: a later answer has it
+        return {
+            "audio": None,
+            "subtitles": merged_subtitles((), beside),
+            "subtitles_complete": False,
+            "from": "files",
+            # a read of the file is on its way (or was tried lately: the next answer says False)
+            "pending": book is not None and stamp is not None and book.reading(found),
+        }
+
+    async def _stamp(self, path: Path) -> tuple[int, int] | None:
+        """The file's (size, modified time in ns), within the time limit; None when it can't say."""
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                info = await asyncio.to_thread(path.stat)
+        except (OSError, TimeoutError):
+            return None
+        return info.st_size, info.st_mtime_ns
+
+    async def _same_file_in_plex(
+        self, title: PlexTitle, kind: str, season: int | None, number: int | None, size: int | None
+    ) -> PlexTracks | None:
+        """Plex's stream facts of its copy of this video when that copy is the very same file (its size in
+        bytes is the folder file's). None: no Plex copy, Plex not answering, another file, or no size to compare."""
+        if not self._plex.connected or title.tmdb_id is None:
+            return None
+        try:
+            plex_key: str | None = None
+            if kind == "movie":
+                plex_key = next(
+                    (
+                        one.key
+                        for one in await self._plex.titles()
+                        if one.kind == "movie" and one.tmdb_id == title.tmdb_id
+                    ),
+                    None,
+                )
+            else:
+                videos = await self._plex_videos(await self._plex_twin(title))
+                plex_key = next(
+                    (one.key for one in videos if (one.season, one.episode) == (season, number)), None
+                )
+            if plex_key is None:
+                return None
+            found = await self._plex.play_item(plex_key)
+        except PlexError as exc:
+            log.info("Play: no Plex copy's tracks (%s)", type(exc).__name__)
+            return None
+        if found is None or found.tracks.size is None or size is None:
+            return None
+        return found.tracks if size == found.tracks.size else None
 
     async def _plex_video(self, rating_key: str, person: int) -> dict[str, Any]:
         if not self._plex.connected:
@@ -288,6 +460,10 @@ class PhonePlay:
             tmdb_id=None,
         )
 
+    def _gone(self) -> None:
+        if self.on_file_gone is not None:
+            self.on_file_gone()
+
     def _outcome(self, outcome: PlayOutcome, key: str) -> Path | None:
         """Why a Plex video's file isn't here: a share asleep is 504, Plex away 502; anything
         else leaves only the play link (none either: 404 later)."""
@@ -318,6 +494,7 @@ class PhonePlay:
         if title is None:
             raise _not_there()
         episodes: list[PlexVideo] = []
+        twins: list[PlexVideo] = []
         if kind == "movie":
             video = await self._folders.film_video(title, profile_id=person)
         else:
@@ -325,8 +502,10 @@ class PhonePlay:
             video = next(
                 (one for one in videos if (one.season, one.episode) == (season, number)), None
             )
+            plex_title = await self._plex_twin(title)
+            twins = await self._plex_videos(plex_title)
             episodes = await self._episodes(
-                plex=await self._plex_twin(title), folders=(title, videos), person=person
+                plex=plex_title, plex_videos=twins, folders=(title, videos), person=person
             )
         if video is None:
             raise _not_there()
@@ -334,6 +513,10 @@ class PhonePlay:
         if found == "timed_out":
             log.info("Play: a %s's folder didn't answer in time", logged_key(item))
             raise _Refused(folder_timeout())
+        if found is None:
+            self._gone()
+        if kind == "episode" and isinstance(found, Path):
+            video = await self._twin_markers(video, twins, found)
         return self._body(
             kind="movie" if kind == "movie" else "episode",
             title=title.title,
@@ -355,21 +538,68 @@ class PhonePlay:
                 return one
         return None
 
+    async def _plex_videos(self, plex: PlexTitle | None) -> list[PlexVideo]:
+        """Plex's episodes of a show; none when it has none or doesn't answer."""
+        if plex is None:
+            return []
+        try:
+            return await self._plex.show_videos(plex)
+        except PlexError as exc:
+            log.info("Play: a show's episodes didn't read from Plex (%s)", type(exc).__name__)
+            return []
+
+    async def _twin_markers(
+        self, video: PlexVideo, twins: Sequence[PlexVideo], path: Path
+    ) -> PlexVideo:
+        """`video` (a folder episode) with the intro / credits times of its Plex twin, when
+        the two files are the same length to within MARKER_MARGIN_MS and the times lie inside
+        it; else as it is. Plex's own listing says its length and the folder file is measured
+        (a place's length from an earlier play could be of a file since replaced). Never an
+        error: no twin, no length, another cut, Plex not answering are all "none"."""
+        twin = next(
+            (one for one in twins if (one.season, one.episode) == (video.season, video.episode)),
+            None,
+        )
+        if twin is None or twin.duration_ms <= 0 or self._length_of is None:
+            return video
+        length = await self._length_of(path)
+        if length is None or abs(length - twin.duration_ms) > MARKER_MARGIN_MS:
+            log.info(
+                "Play: Plex's twin's markers not used (%s)",
+                "length unknown" if length is None else "lengths differ",
+            )
+            return video
+        try:
+            intro, credits_ms = await self._plex.markers(twin.key)
+        except PlexError as exc:
+            log.info("Play: Plex's twin's markers not read (%s)", type(exc).__name__)
+            return video
+        if intro is not None and intro[1] > length:
+            intro = None
+        if credits_ms is not None and credits_ms > length:
+            credits_ms = None
+        if intro is None and credits_ms is None:
+            log.info("Play: Plex's twin's markers not used (none)")
+            return video
+        log.info(
+            "Play: Plex's twin's markers used (%s)",
+            "intro and credits" if intro is not None and credits_ms is not None
+            else "intro" if intro is not None else "credits",
+        )
+        return video.model_copy(update={"intro": intro, "credits_ms": credits_ms})
+
     async def _episodes(
         self,
         *,
         plex: PlexTitle | None,
         folders: tuple[PlexTitle, list[PlexVideo]] | None,
         person: int,
+        plex_videos: list[PlexVideo] | None = None,
     ) -> list[PlexVideo]:
         """A show's episodes from both places (`merged_episodes`), the folders' at the person's
-        places; Plex's not answering leaves the folders' only."""
-        plex_videos: list[PlexVideo] = []
-        if plex is not None:
-            try:
-                plex_videos = await self._plex.show_videos(plex)
-            except PlexError as exc:
-                log.info("Play: a show's episodes didn't read from Plex (%s)", type(exc).__name__)
+        places; Plex's not answering leaves the folders' only. `plex_videos`: Plex's already read."""
+        if plex_videos is None:
+            plex_videos = await self._plex_videos(plex)
         tmdb_id = plex.tmdb_id if plex is not None else None
         folder_videos: list[PlexVideo] = []
         if folders is not None:
@@ -467,6 +697,7 @@ class PhonePlay:
                     "id": str(number),
                     "language": one.language or "",
                     "label": _label(one.language),
+                    "forced": one.forced,  # "Film.nl.forced.srt": foreign speech only (library.py's too)
                     "url": f"{base}/sub/{number}.vtt",
                 }
                 for number, one in enumerate(found)
@@ -536,7 +767,7 @@ class PhonePlay:
             return error_reply(409, "failed", t(FILE_NO_FORGE_TEXT))
         identity = await file_identity(str(path))
         try:
-            fetched = await finder.fetch(path, identity, [language])
+            fetched = await finder.fetch(path, identity, [language], full=True)
         except Exception as exc:  # it never raises for OpenSubtitles or the folder
             log.warning("Play: a file's subtitles failed (%s)", type(exc).__name__)
             return Reply(200, _found("failed"))
@@ -548,7 +779,7 @@ class PhonePlay:
         if outcome not in ("saved", "partly", "already"):
             return Reply(200, _found(outcome if outcome in _KINDS else "failed"))
         found = await asyncio.to_thread(self._subtitle_beside, path, language)
-        if found is None:
+        if found is None or _forced(found):  # asked for a full one: a forced file is not the answer
             return Reply(200, _found("not_found"))
         return Reply(
             200,
@@ -594,7 +825,7 @@ class PhonePlay:
             release=path.name,
         )
         try:
-            fetched = await finder.fetch(path, identity, [language])
+            fetched = await finder.fetch(path, identity, [language], full=True)
         except Exception as exc:  # it never raises for OpenSubtitles or the folder
             log.warning("Play: subtitles failed (%s)", type(exc).__name__)
             return Reply(200, _found("failed"))
@@ -607,7 +838,7 @@ class PhonePlay:
             kind = outcome if outcome in _KINDS else "failed"
             return Reply(200, _found(kind))
         found = await asyncio.to_thread(self._subtitle_beside, path, language)
-        if found is None:
+        if found is None or _forced(found):  # asked for a full one: a forced file is not the answer
             return Reply(200, _found("not_found"))
         return Reply(
             200,
@@ -631,10 +862,12 @@ class PhonePlay:
         if subtitle.suffix.lower().lstrip(".") not in _STREAMED:
             return None
         token, _expires = links.make(video, [subtitle])
+        beside = sidecars(video, [subtitle.name])
         return {
             "id": "0",
             "language": language,
             "label": _label(language),
+            "forced": bool(beside) and beside[0].forced,
             "url": f"http://{host}:{port}/p/{token}/sub/0.vtt",
         }
 
@@ -658,6 +891,7 @@ class PhonePlay:
         assert isinstance(position, int)
         length = duration if isinstance(duration, int) else None
         person = request.phone.profile_id if request.phone is not None else 0
+        self._tell_playing(key, state)
         if key.startswith(PLEX_PREFIX):
             rating_key = key.removeprefix(PLEX_PREFIX)
             if not (rating_key.isascii() and rating_key.isdigit()):
@@ -705,7 +939,9 @@ _KINDS = frozenset({"not_found", "no_video", "unavailable"})
 class SubtitleFinder(Protocol):
     """MediaForge's subtitle service (ForgeSubtitles) as this page uses it."""
 
-    async def fetch(self, video: Path, identity: Any, languages: Sequence[str]) -> Any: ...
+    async def fetch(
+        self, video: Path, identity: Any, languages: Sequence[str], *, full: bool = False
+    ) -> Any: ...
 
 
 def _found(outcome: str) -> dict[str, Any]:
@@ -716,11 +952,18 @@ def _utc(moment: datetime | None) -> str | None:
     return None if moment is None else moment.astimezone(UTC).isoformat(timespec="seconds")
 
 
+def _forced(subtitle: Path) -> bool:
+    from app.forge.core.subtitles import is_forced_name
+
+    return is_forced_name(subtitle.name)
+
+
 def subtitle_beside(video: Path, language: str) -> Path | None:
     """The subtitle in `language` beside `video`: "<stem>.<lang>.srt" (what MediaForge saves),
-    else a variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" (the PC player host's own
-    rule, app/ui/media_player.py's `subtitle_file`); None when there is none. Blocking."""
-    from app.forge.core.subtitles import SUBTITLE_EXTENSIONS
+    else a variant such as "<stem>.<lang>.sdh.srt" / ".<lang>.ass"; a forced one ("<stem>.<lang>.forced.srt":
+    foreign speech only) only when nothing else is there (the PC player's own rule, app/ui/media_player.py's
+    `subtitle_file`); None when there is none. Blocking."""
+    from app.forge.core.subtitles import SUBTITLE_EXTENSIONS, is_forced_name
 
     exact = video.with_name(f"{video.stem}.{language}.srt")
     if exact.is_file():
@@ -730,11 +973,13 @@ def subtitle_beside(video: Path, language: str) -> Path | None:
         names = sorted(os.listdir(video.parent))
     except OSError:
         return None
-    for name in names:
-        suffix = Path(name).suffix.casefold()
-        if name.casefold().startswith(prefix) and suffix in SUBTITLE_EXTENSIONS:
-            return video.parent / name
-    return None
+    variants = [
+        name for name in names
+        if name.casefold().startswith(prefix) and Path(name).suffix.casefold() in SUBTITLE_EXTENSIONS
+    ]
+    plain = [name for name in variants if not is_forced_name(name)]
+    chosen = plain or variants
+    return video.parent / chosen[0] if chosen else None
 
 
 def _key_of(video: PlexVideo) -> str:

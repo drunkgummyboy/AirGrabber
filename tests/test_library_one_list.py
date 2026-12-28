@@ -238,6 +238,26 @@ class ContinueTests(ServiceCase):
         # S01E01 is in both: the one watched last (the folders'); S01E02 and Dune from their own.
         self.assertEqual([item.video.key for item in items], ["3001", "episode:2001:1:1", "episode:2001:1:2"])
 
+    async def test_a_folder_next_up_waits_for_plex_to_say_it_for_a_show_plex_has(self) -> None:
+        """Plex's own row already goes on in a show it has: the folders' next-episode card (no
+        place in it) would be a second, differing card for the same show."""
+        self.plex.rows = [PlexContinue(title=PLEX_ARK, video=video("72", season=1, episode=2, seen=100))]
+        self.folders.rows = [
+            PlexContinue(
+                title=FOLDER_ARK,
+                video=PlexVideo(key="episode:2001:1:3", file="", season=1, episode=3, last_viewed_at=200),
+            ),
+            PlexContinue(title=FOLDER_DUNE, video=video("movie:438631", seen=150)),
+        ]
+        self.assertEqual(
+            [i.video.key for i in await self.service.continue_watching("all")], ["movie:438631", "72"]
+        )
+        self.plex.rows = []  # Plex has nothing to go on with for it: the folders' card stays
+        self.assertEqual(
+            [i.video.key for i in await self.service.continue_watching("all")],
+            ["episode:2001:1:3", "movie:438631"],
+        )
+
     async def test_a_tie_goes_to_the_folder_copy(self) -> None:
         self.plex.rows = [PlexContinue(title=PLEX_ARK, video=video("71", season=1, episode=1))]
         self.folders.rows = [

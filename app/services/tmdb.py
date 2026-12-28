@@ -295,7 +295,7 @@ class TMDBClient:
 
     async def tv_details(self, tv_id: int) -> TVDetails:
         path = f"/tv/{tv_id}"
-        payload = await self._get_json(path, {"append_to_response": "external_ids"})
+        payload = await self._get_json(path, {"append_to_response": "external_ids,content_ratings"})
         return _parse_one(path, payload, _tv_details)
 
     async def movie(self, movie_id: int) -> Movie:

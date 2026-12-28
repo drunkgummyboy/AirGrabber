@@ -189,3 +189,4 @@ class CalendarFilms:
         """Wait for the weeks being read (tests)."""
         while self._reading:
             await asyncio.gather(*self._reading.values(), return_exceptions=True)
+            await asyncio.sleep(0)  # one that just ended leaves the list now, not never

@@ -126,6 +126,28 @@ class PlayItemTests(PlayingTestCase):
         self.assertEqual(found.video.intro, (61000, 142000))
         self.assertIsNotNone(found.video.season)
 
+    async def test_the_tracks_of_the_version_that_plays(self) -> None:
+        """Plex's stream facts of the chosen version's first part: sound and subtitle languages (base
+        codes), what is the default / forced one, the file's size; languages only (docs/companion/
+        2026-12-27-tv-people-and-cards-contract.md, section 4)."""
+        found = await self.plex.play_item("3001")
+        assert found is not None
+        tracks = found.tracks
+        self.assertEqual(
+            [(one.language, one.default) for one in tracks.audio], [("en", True), ("nl", False)]
+        )
+        self.assertEqual(
+            [(one.language, one.forced) for one in tracks.subtitles],
+            [("nl", False), ("en", True), ("en", False)],
+        )
+        self.assertEqual(tracks.size, 61000000000)
+        self.assertNotIn("Film", repr(tracks))  # no file name in it
+
+    async def test_a_version_without_stream_facts_has_none(self) -> None:
+        found = await self.plex.play_item("42")
+        assert found is not None
+        self.assertEqual((found.tracks.audio, found.tracks.subtitles), ((), ()))
+
     async def test_one_the_server_doesnt_have_and_a_bad_key(self) -> None:
         self.assertIsNone(await self.plex.play_item("777"))
         with self.assertRaises(PlexError):
@@ -251,10 +273,6 @@ class ReportTests(PlayingTestCase):
         self.assertEqual(self.server.requests, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EveryFileTests(PlayingTestCase):
     """`film_files` / `episode_files` (the old-copy lookup, app/services/old_copies.py): every
     version's file with that version's own picture quality."""
@@ -308,3 +326,80 @@ class EveryFileTests(PlayingTestCase):
         show = PlexTitle(kind="show", key="1001", title="Show")
         files = await self.plex.episode_files(show, 1, (1, 2))
         self.assertEqual([file.file for file in files], ["/tv/S01E01-E02.mkv"])
+
+
+class LibraryFoldersTests(PlayingTestCase):
+    """`library_folders`: where Plex keeps a kind of library, as the server names it (the first place of "Move to …")."""
+
+    async def test_the_folders_of_each_kind(self) -> None:
+        self.server.pages["/library/sections"] = fixture("sections.json")
+        self.assertEqual(await self.plex.library_folders("show"), ["/volume1/video/TV"])
+        self.assertEqual(
+            await self.plex.library_folders("movie"), ["/volume1/video/Movies", "/volume1/video/Home"]
+        )
+        self.assert_token_in_header_only(self.last())
+
+    async def test_nothing_without_a_server(self) -> None:
+        self.server.pages["/library/sections"] = fixture("sections.json")
+        await self.settings.update(plex_server_uri="")
+        self.assertEqual(await self.plex.library_folders("show"), [])
+
+
+class FilesOfATitleTests(PlayingTestCase):
+    """`film_copies` / `episode_copies` ("Move to …", app/services/move_files.py): one read gives
+    each film's or episode's Plex key, whether Plex has it watched and every version's file."""
+
+    def episode(self, key: str, number: int, watched: int, *versions: tuple[str, str]) -> dict[str, Any]:
+        return {
+            "ratingKey": key, "type": "episode", "title": f"E{number}", "parentIndex": 2,
+            "index": number, "viewCount": watched,
+            "Media": [
+                {"videoResolution": quality, "Part": [{"key": "/p", "file": file}]}
+                for quality, file in versions
+            ],
+        }
+
+    async def test_a_film_gives_its_key_its_mark_and_every_version(self) -> None:
+        found = await self.plex.film_copies("3001")
+        assert found is not None
+        self.assertEqual(found.key, "3001")
+        self.assertEqual(
+            [(copy.file.rsplit("/", 1)[-1], copy.quality) for copy in found.copies],
+            [("Dune Part Two (2024).mkv", "4K"), ("Dune Part Two (2024) 1080p.mkv", "1080p")],
+        )
+        self.assertEqual((found.season, found.episode), (None, None))
+        self.assert_token_in_header_only(self.last())
+
+    async def test_a_film_plex_has_watched_says_so(self) -> None:
+        self.server.pages["/library/metadata/3001"]["MediaContainer"]["Metadata"][0]["viewCount"] = 2
+        found = await self.plex.film_copies("3001")
+        assert found is not None
+        self.assertTrue(found.watched)
+
+    async def test_a_film_the_server_lacks_is_none_and_an_odd_key_is_refused(self) -> None:
+        self.assertIsNone(await self.plex.film_copies("9999"))
+        with self.assertRaises(PlexError):
+            await self.plex.film_copies("../x")
+
+    async def test_a_shows_episodes_come_in_one_read_each_with_its_versions_and_mark(self) -> None:
+        self.server.pages["/library/metadata/1001/allLeaves"] = {"MediaContainer": {"Metadata": [
+            self.episode("1", 3, 1, ("1080", "/tv/Show/Season 02/Show S02E03.mkv")),
+            self.episode("2", 4, 0, ("720", "/tv/Show/S02E04.mkv"), ("4k", "/uhd/Show/S02E04.mkv")),
+        ]}}
+        before = len(self.server.requests)
+        found = await self.plex.episode_copies(PlexTitle(kind="show", key="1001", title="Show"))
+        self.assertEqual(len(self.server.requests) - before, 1)
+        self.assertEqual(
+            [(one.key, one.season, one.episode, one.watched, [c.quality for c in one.copies]) for one in found],
+            [("1", 2, 3, True, ["1080p"]), ("2", 2, 4, False, ["720p", "4K"])],
+        )
+
+    async def test_an_episode_without_a_file_is_left_out_and_a_film_is_no_show(self) -> None:
+        bare = {"ratingKey": "9", "type": "episode", "title": "E", "parentIndex": 1, "index": 1}
+        self.server.pages["/library/metadata/1001/allLeaves"] = {"MediaContainer": {"Metadata": [bare]}}
+        self.assertEqual(await self.plex.episode_copies(PlexTitle(kind="show", key="1001", title="S")), [])
+        self.assertEqual(await self.plex.episode_copies(PlexTitle(kind="movie", key="1001", title="F")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

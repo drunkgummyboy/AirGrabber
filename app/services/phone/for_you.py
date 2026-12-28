@@ -41,6 +41,7 @@ from app.models.plex import PlexTitle
 from app.services.discovery import DiscoveryService
 from app.services.folder_library.playing import from_folders
 from app.services.library import LibraryService
+from app.services.phone.card_details import CardDetails
 from app.services.phone.coming_up import person_gone, safe_poster
 from app.services.phone.find import PhoneFind
 from app.services.phone.library_page import film_card, show_card
@@ -173,6 +174,7 @@ class PhoneForYou:
         *,
         tmdb_id_of: Callable[[Show], Awaitable[int | None]] | None = None,
         now: Callable[[], datetime] = lambda: datetime.now().astimezone(),
+        details: CardDetails | None = None,
     ) -> None:
         """`news`: what the news band kept (its noticed changes); `tmdb_id_of`: a followed (TVMaze) show's
         TMDB id, as the title page opens it (find.remembering); `now`: an aware instant whose time zone
@@ -188,6 +190,7 @@ class PhoneForYou:
         self._profiles = profiles
         self._tmdb_id_of = tmdb_id_of
         self._now = now
+        self._details = details
 
     def routes(self) -> dict[tuple[str, str], Handler]:
         return {("GET", "/v1/for-you"): self._rows}
@@ -206,6 +209,9 @@ class PhoneForYou:
             "hidden_gems": await self._gems(person, cards),
         }
         rows = [_row(key, made[key]) for key in ROWS if made[key]]
+        if self._details is not None and request.query.get("details") == "1":
+            for row in rows:  # story, scene picture, genres, rating, length (card_details.py)
+                self._details.add(row["items"])
         log.info("For you: %d rows, %d items", len(rows), sum(len(row["items"]) for row in rows))
         return Reply(200, {"rows": rows})
 

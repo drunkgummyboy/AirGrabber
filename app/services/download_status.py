@@ -752,11 +752,16 @@ class DownloadStatusService:
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
         forge: ForgeLookup | None = None,
         known: KnownLookup | None = None,
+        taken_out: Callable[[str | None], bool] | None = None,
     ) -> None:
         """`forge`: Forge's move records once it runs (`forge_moves`), for where grabs ended
         up. `known`: the shows anyone follows and the films on anyone's watchlist, which the
-        tasks added in the torrent program are recognised by (none without it)."""
+        tasks added in the torrent program are recognised by (none without it). `taken_out`:
+        whether AirGrabber took a grab's task out of qBittorrent after MediaForge moved it
+        (app/services/moved_cleanup.py): such a grab is finished, its missing task neither a
+        gone one (it stays on the page) nor a problem."""
         self._forge = forge
+        self._taken_out = taken_out
         self._known_lookup = known
         self._known_at: float | None = None  # when the known titles were read
         self._known_stamp: tuple[int, int, str] | None = None  # … with the history as it was then
@@ -990,6 +995,8 @@ class DownloadStatusService:
                 task = matches.get(index)
                 if task is None and record.id in pickup:
                     base: tuple[DownloadState, float | None] = (pickup[record.id], None)
+                elif task is None and self._was_taken_out(record):
+                    base = (DownloadState.READY, 1.0)
                 else:
                     base = entry_state(task, expected=expected[index], asked=synced)
                 entries.append(self._entry(record, outcome, via, base, task, shows, moved))
@@ -1052,6 +1059,9 @@ class DownloadStatusService:
             task=task,
         )
 
+    def _was_taken_out(self, record: DownloadRecord) -> bool:
+        return self._taken_out is not None and self._taken_out(record.info_hash)
+
     async def _match_older(
         self,
         records: Sequence[DownloadRecord],
@@ -1108,6 +1118,8 @@ class DownloadStatusService:
         gone: set[int] = set()
         for record in missing:
             assert record.id is not None
+            if self._was_taken_out(record):
+                continue  # AirGrabber took its task out itself: finished, not gone
             if record.id in seen:
                 gone.add(record.id)
             else:

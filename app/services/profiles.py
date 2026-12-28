@@ -75,7 +75,9 @@ def can_manage(
     if not needs_device:
         return bool(managers)
     return any(
-        phone.this_pc or (not phone.unpicked and phone.profile_id in managers) for phone in phones
+        phone.this_pc
+        or (not phone.unpicked and phone.kind != "tv" and phone.profile_id in managers)
+        for phone in phones
     )
 
 
@@ -314,11 +316,17 @@ class ProfileService:
 
     async def _forget_choices(self, profile_id: int) -> None:
         """A removed person's own choices kept in Settings: their number may be given out again."""
-        only = self._settings.current.calendar_only_watchlist
-        if profile_id in only:
-            await self._settings.update(
-                calendar_only_watchlist=tuple(one for one in only if one != profile_id)
+        current = self._settings.current
+        gone = {
+            name: tuple(one for one in chosen if one != profile_id)
+            for name, chosen in (
+                ("calendar_only_watchlist", current.calendar_only_watchlist),
+                ("remove_ready_films", current.remove_ready_films),
             )
+            if profile_id in chosen
+        }
+        if gone:
+            await self._settings.update(**gone)
 
     async def _mirror(self, profile_id: int, settings: bool) -> None:
         """A person's devices say their Settings right themselves too (`PairedPhone.manager`,

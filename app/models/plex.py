@@ -86,10 +86,27 @@ class PlexGuidReply(_Wire):
     id: str
 
 
+def _flag(value: Any) -> bool:
+    """A Plex yes/no that is written true, 1 or "1"."""
+    return value is True or value == 1 or value == "1"
+
+
+class PlexStreamReply(_Wire):
+    """One of a part's streams (`Stream`): `stream_type` 1 picture, 2 sound, 3 subtitles; an external
+    subtitle file has a `key`. Only the language and the marks are read."""
+
+    stream_type: _Index = Field(default=None, alias="streamType")
+    language_tag: str | None = Field(default=None, alias="languageTag")  # "en", "pt-BR"
+    language_code: str | None = Field(default=None, alias="languageCode")  # "eng"
+    default: Annotated[bool, BeforeValidator(_flag)] = False
+    forced: Annotated[bool, BeforeValidator(_flag)] = False
+
+
 class PlexPartReply(_Wire):
     """A version's file: `key` is where the server hands it out ("/library/parts/…")."""
 
     key: str | None = None
+    streams: list[PlexStreamReply] = Field(default_factory=list, alias="Stream")
     size: int | None = None
     container: str | None = None
     file: str | None = None  # the file as the server sees it ("/volume1/video/Movies/…"): ▶ Play
@@ -228,6 +245,18 @@ class PlexCopy(DomainModel):
     quality: str | None = None
 
 
+class PlexFiles(DomainModel):
+    """One film or episode as Plex has it for "Move to …" (app/services/move_files.py): its Plex key (an
+    episode's own ratingKey), `watched` as the Plex account has it, and every version's file. `season` /
+    `episode` only for an episode. The files are as the server names them; never logged."""
+
+    key: str
+    season: int | None = None
+    episode: int | None = None
+    watched: bool = False
+    copies: tuple[PlexCopy, ...] = ()
+
+
 class PlexPin(DomainModel):
     """The code the user enters at plex.tv/link, and until when it works."""
 
@@ -354,6 +383,24 @@ class PlexEpisode(DomainModel):
     season: int | None = None
     episode: int | None = None
     title: str = ""
+
+
+class PlexTrack(DomainModel):
+    """A sound or subtitle track as far as a TV says it: its language (a base code, "" when the file names none)
+    and the marks. Never a title, file name or path."""
+
+    language: str = ""
+    default: bool = False
+    forced: bool = False
+
+
+class PlexTracks(DomainModel):
+    """The tracks Plex lists for a version's first part, in the file's order, and that part's size in bytes
+    (what tells a folder file from its Plex twin)."""
+
+    audio: tuple[PlexTrack, ...] = ()
+    subtitles: tuple[PlexTrack, ...] = ()
+    size: int | None = None
 
 
 class PlexVideo(DomainModel):

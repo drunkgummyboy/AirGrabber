@@ -380,3 +380,45 @@ class KeptTests(ShortlistCase):
     async def test_settings_from_before_the_shortlist_read_as_empty(self) -> None:
         self.assertEqual(Settings().phone_shortlist, ())
         self.assertEqual(Settings().phone_shortlist_version, 0)
+
+
+class DetailsTests(ShortlistCase):
+    """`details=1`: each row's story, scene picture, genres, rating and length, from what the PC has."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        from app.services.phone.card_details import CardDetails
+        from app.services.phone.genre_book import GenreBook
+        from app.services.phone.library_facts import FactBook
+        from tests.test_library_facts import FakeTMDB
+
+        self.tmdb = FakeTMDB()
+        self.tmdb.films[438631] = (155, 8.0, 100)
+        self.tmdb.stories[438631] = ("A story", "/dune.jpg")
+        facts = FactBook(self.tmdb, lambda: True)  # type: ignore[arg-type]
+        genres = GenreBook(self.tmdb, lambda: True)  # type: ignore[arg-type]
+        self.addAsyncCleanup(facts.aclose)
+        self.addAsyncCleanup(genres.aclose)
+        self.service.use_details(CardDetails(facts, genres))
+
+    async def listed(self, query: dict[str, str]) -> list[dict[str, Any]]:
+        request = Request("GET", "/v1/shortlist", query, {}, self.phone)
+        reply = await self.service.routes()[("GET", "/v1/shortlist")](request)
+        json.dumps(reply.body)
+        items: list[dict[str, Any]] = reply.body["items"]
+        return items
+
+    async def test_a_row_has_details_only_when_asked_and_after_the_lookup(self) -> None:
+        await self.ask("PUT", "movie-438631", DUNE)
+        [plain] = await self.listed({})
+        self.assertFalse({"overview", "backdrop_url", "genres", "length_min"} & plain.keys())
+        [first] = await self.listed({"details": "1"})  # asked in the background, never waited for
+        self.assertIsNone(first["overview"])
+        await asyncio.sleep(0.05)
+        [second] = await self.listed({"details": "1"})
+        self.assertEqual(
+            (second["overview"], second["length_min"], second["rating"], second["can_remove"]),
+            ("A story", 155, 8.0, True),
+        )
+        self.assertTrue(second["backdrop_url"].endswith("/w1280/dune.jpg"))
+        self.assertEqual(second["keys"], ["movie-438631"])  # what a row always had stays

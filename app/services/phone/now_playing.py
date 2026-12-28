@@ -128,6 +128,10 @@ class NowPlaying:
         self.sweep(quietly=True)
         return len(self._notes)
 
+    def videos(self) -> frozenset[str]:
+        """The video keys of the casts alive now (a Plex ratingKey, `movie:<tmdb>`, `episode:<tmdb>:<s>:<e>`)."""
+        return frozenset(note.video for note in self.items())
+
     def items(self) -> list[Note]:
         """The live notes, the newest update first."""
         self.sweep()

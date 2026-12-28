@@ -94,6 +94,7 @@ class SubtitleItem:
     language: str
     label: str
     url: str
+    forced: bool = False  # "Film.nl.forced.srt": foreign speech only (a server from before this says nothing: False)
 
 
 @dataclass(frozen=True)
@@ -391,6 +392,7 @@ def _subtitle(value: object) -> SubtitleItem:
         language=_text(value.get("language") or ""),
         label=_text(value.get("label") or ""),
         url=_link(value["url"]),
+        forced=value.get("forced") is True,
     )
 
 

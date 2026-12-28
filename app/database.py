@@ -40,6 +40,7 @@ from app.models import (
     WatchlistEntry,
     stored_settings,
 )
+from app.models.deleted import DeletedMark
 from app.models.folder_library import FileKind, LibraryFile, WatchPlace
 from app.models.plex import PlexCounts, PlexFilms, PlexLibrary, PlexScan, PlexTitle, PlexShows
 from app.models.backup import (
@@ -388,6 +389,27 @@ NOTICES_MIGRATION = """
     ) WITHOUT ROWID;
 """
 
+# v16: what the person deleted from their library on purpose (docs/companion/2026-12-28-delete-files-contract.md §2.3):
+# an episode or film that is not "missing" and is never fetched again by itself, whatever the library says. No end
+# date (not 30 days, not a restart); it ends with a put-back or the person's own Download click. `pending` is 1 from
+# before the files are moved until the job has ended, so a restart that cut a job short can be trimmed. New table
+# only: going back to an older version is safe (its start puts back the database copy, as for any migration).
+DELETED_MARKS_MIGRATION = """
+    CREATE TABLE deleted_marks (
+        kind      TEXT    NOT NULL CHECK (kind IN ('episode', 'movie')),
+        tmdb_id   INTEGER NOT NULL,                         -- the film's or the show's TMDB id
+        show_id   INTEGER,                                  -- TVMaze id; NULL until the show is matched
+        season    INTEGER,
+        episode   INTEGER,
+        pending   INTEGER NOT NULL DEFAULT 0 CHECK (pending IN (0, 1)),
+        marked_at TEXT    NOT NULL,                         -- UTC ISO-8601
+        ended_at  TEXT,                                     -- UTC ISO-8601: ended (put back, own download, refused); no reader counts it
+        CHECK (kind <> 'episode' OR (season IS NOT NULL AND episode IS NOT NULL))
+    ) STRICT;
+    CREATE UNIQUE INDEX ux_deleted_marks ON deleted_marks (kind, tmdb_id, ifnull(season, -1), ifnull(episode, -1));
+    CREATE INDEX ix_deleted_marks_show ON deleted_marks (show_id, season, episode);
+"""
+
 MIGRATIONS: tuple[str, ...] = (
     """
     CREATE TABLE shows (
@@ -547,6 +569,8 @@ MIGRATIONS: tuple[str, ...] = (
     # v14: rights per person and approval requests; see RIGHTS_MIGRATION.
     RIGHTS_MIGRATION,
     NOTICES_MIGRATION,
+    # v16: titles deleted on purpose; see DELETED_MARKS_MIGRATION.
+    DELETED_MARKS_MIGRATION,
 )
 
 SHOW_COLUMNS = tuple(Show.model_fields)
@@ -652,11 +676,21 @@ _IN_FOLDERS = f"""
         )
     )"""
 
-# The episode `e` is had: in Plex or from the folders (both empty while neither is on). This is
-# what counts for have / missing and the automatic downloads.
+# The episode `e` was deleted on purpose (deleted_marks): never missing, due or a gap; it is not had (no have cue).
+_DELETED = """
+    EXISTS (
+        SELECT 1 FROM deleted_marks AS d
+        WHERE d.kind = 'episode' AND d.ended_at IS NULL
+          AND d.show_id = e.show_id AND d.season = e.season AND d.episode = e.number
+    )"""
+
+# The episode `e` is had: in Plex or from the folders (both empty while neither is on), or deleted on purpose. This is
+# what counts for have / missing and the automatic downloads (the have cues use _IN_PLEX / _IN_FOLDERS, so a deleted
+# episode is still shown as not had).
 _IN_LIBRARY = f"""
     ({_IN_PLEX}
-     OR {_IN_FOLDERS})"""
+     OR {_IN_FOLDERS}
+     OR {_DELETED})"""
 
 _CALENDAR_SQL = f"""
     SELECT {_SHOW_FIELDS}, {_EPISODE_FIELDS}, {_IS_DOWNLOADED} AS is_downloaded
@@ -1738,6 +1772,204 @@ class LibraryRepository:
             (start.isoformat(), end.isoformat(), today.isoformat(), since.isoformat()),
         )
         return frozenset(row["id"] for row in rows)
+
+    # -- titles deleted on purpose (app/services/deleted_marks.py; DELETED_MARKS_MIGRATION) ----------------------------
+
+    _SHOW_OF = (
+        "SELECT show_id FROM folder_titles WHERE kind = 'show' AND tmdb_id = :tmdb AND show_id IS NOT NULL "
+        "UNION SELECT show_id FROM plex_titles WHERE kind = 'show' AND tmdb_id = :tmdb AND show_id IS NOT NULL"
+    )
+
+    async def mark_deleted(
+        self, marks: Iterable[DeletedMark], *, now: datetime, pending: bool = False, revive: bool = False
+    ) -> list[DeletedMark]:
+        """Write the marks (an episode range as one mark per episode); the ones that were not live before come
+        back (one per episode written: `episode_end` None), so a refusal can take just those away again. A mark
+        that was ended stays ended unless `revive`: a new delete of the title (the daily look and a start-up never
+        bring back a mark the person ended)."""
+        written: list[DeletedMark] = []
+        async with self._db.transaction() as conn:
+            for mark in marks:
+                spots: list[tuple[int | None, int | None]] = (
+                    [(None, None)] if mark.kind == "movie"
+                    else [(mark.season, number) for number in mark.numbers()]
+                )
+                for season, number in spots:
+                    cursor = await conn.execute(
+                        "INSERT OR IGNORE INTO deleted_marks (kind, tmdb_id, show_id, season, episode, pending, marked_at) "
+                        f"VALUES (:kind, :tmdb, CASE WHEN :kind = 'episode' THEN (SELECT show_id FROM ({self._SHOW_OF}) LIMIT 1) END, "
+                        ":season, :episode, "
+                        ":pending, :at)",
+                        {
+                            "kind": mark.kind, "tmdb": mark.tmdb_id, "season": season, "episode": number,
+                            "pending": int(pending), "at": _utc(now),
+                        },
+                    )
+                    fresh = cursor.rowcount > 0
+                    if not fresh and revive:
+                        cursor = await conn.execute(
+                            "UPDATE deleted_marks SET ended_at = NULL, pending = :pending, marked_at = :at "
+                            "WHERE kind = :kind AND tmdb_id = :tmdb AND season IS :season AND episode IS :episode "
+                            "AND ended_at IS NOT NULL",
+                            {
+                                "kind": mark.kind, "tmdb": mark.tmdb_id, "season": season, "episode": number,
+                                "pending": int(pending), "at": _utc(now),
+                            },
+                        )
+                        fresh = cursor.rowcount > 0
+                    if fresh:
+                        written.append(
+                            DeletedMark(kind=mark.kind, tmdb_id=mark.tmdb_id, season=season, episode=number)
+                        )
+        return written
+
+    async def unmark_deleted(
+        self, marks: Iterable[DeletedMark], *, now: datetime, season_pack: bool = False
+    ) -> int:
+        """End the marks (a range as its episodes): how many were live. `season_pack`: a season's pack was fetched by
+        the person, so every episode of the season's marks ends. An ended mark is kept (`ended_at`) so the daily look
+        doesn't write it again from a group still in Deleted."""
+        gone = 0
+        stamp = _utc(now)
+        async with self._db.transaction() as conn:
+            for mark in marks:
+                if mark.kind == "movie":
+                    cursor = await conn.execute(
+                        "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                        "WHERE kind = 'movie' AND tmdb_id = ? AND ended_at IS NULL",
+                        (stamp, mark.tmdb_id),
+                    )
+                    gone += cursor.rowcount
+                    continue
+                if season_pack or mark.episode is None:
+                    cursor = await conn.execute(
+                        "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                        "WHERE kind = 'episode' AND tmdb_id = ? AND season IS ? AND ended_at IS NULL",
+                        (stamp, mark.tmdb_id, mark.season),
+                    )
+                    gone += cursor.rowcount
+                    continue
+                for number in mark.numbers():
+                    cursor = await conn.execute(
+                        "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                        "WHERE kind = 'episode' AND tmdb_id = ? AND season IS ? AND episode = ? AND ended_at IS NULL",
+                        (stamp, mark.tmdb_id, mark.season, number),
+                    )
+                    gone += cursor.rowcount
+        return gone
+
+    async def unmark_download(
+        self, show_or_film: int, *, movie: bool, season: int | None, episode: int | None, now: datetime
+    ) -> int:
+        """The person's own download of a film (TMDB id), an episode or a season (a TVMaze show id) ends its marks
+        (kept as ended, see `unmark_deleted`). How many live marks ended."""
+        stamp = _utc(now)
+        async with self._db.transaction() as conn:
+            if movie:
+                cursor = await conn.execute(
+                    "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                    "WHERE kind = 'movie' AND tmdb_id = ? AND ended_at IS NULL",
+                    (stamp, show_or_film),
+                )
+            elif episode is None:
+                cursor = await conn.execute(
+                    "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                    "WHERE kind = 'episode' AND show_id = ? AND season IS ? AND ended_at IS NULL",
+                    (stamp, show_or_film, season),
+                )
+            else:
+                cursor = await conn.execute(
+                    "UPDATE deleted_marks SET ended_at = ?, pending = 0 "
+                    "WHERE kind = 'episode' AND show_id = ? AND season IS ? AND episode = ? AND ended_at IS NULL",
+                    (stamp, show_or_film, season, episode),
+                )
+        return cursor.rowcount
+
+    async def settle_deleted(self, kept: Iterable[DeletedMark], *, older_than: datetime) -> int:
+        """The pending marks written before `older_than` end their wait: the ones `kept` (what the groups in Deleted
+        still hold) stay as marks, the others (a job a restart cut short that moved nothing) are taken away. How many
+        went."""
+        keep = {
+            (mark.kind, mark.tmdb_id, mark.season, number)
+            for mark in kept
+            for number in (mark.numbers() if mark.kind == "episode" else [None])
+        }
+        rows = await self._db.fetch_all(
+            "SELECT rowid AS id, kind, tmdb_id, season, episode FROM deleted_marks "
+            "WHERE pending = 1 AND ended_at IS NULL AND marked_at < ?",
+            (_utc(older_than),),
+        )
+        gone = [row["id"] for row in rows if (row["kind"], row["tmdb_id"], row["season"], row["episode"]) not in keep]
+        async with self._db.transaction() as conn:
+            await conn.execute(
+                "UPDATE deleted_marks SET pending = 0 WHERE pending = 1 AND marked_at < ?", (_utc(older_than),)
+            )
+            if gone:
+                await conn.execute(
+                    "DELETE FROM deleted_marks WHERE rowid IN (SELECT value FROM json_each(?))", (json.dumps(gone),)
+                )
+        return len(gone)
+
+    async def settle_pending(self, marks: Iterable[DeletedMark]) -> None:
+        """These marks' job has ended: they stay (no longer pending)."""
+        async with self._db.transaction() as conn:
+            for mark in marks:
+                for number in (mark.numbers() if mark.kind == "episode" else [None]):
+                    await conn.execute(
+                        "UPDATE deleted_marks SET pending = 0 WHERE kind = ? AND tmdb_id = ? "
+                        "AND season IS ? AND episode IS ?",
+                        (mark.kind, mark.tmdb_id, mark.season, number),
+                    )
+
+    async def complete_deleted(self) -> int:
+        """Marks whose show wasn't matched to TVMaze when they were written: find it now (from the folders' and
+        Plex's titles). How many were completed."""
+        async with self._db.transaction() as conn:
+            cursor = await conn.execute(
+                "UPDATE deleted_marks SET show_id = (SELECT show_id FROM (SELECT show_id FROM folder_titles "
+                "WHERE kind = 'show' AND tmdb_id = deleted_marks.tmdb_id AND show_id IS NOT NULL "
+                "UNION SELECT show_id FROM plex_titles WHERE kind = 'show' AND tmdb_id = deleted_marks.tmdb_id "
+                "AND show_id IS NOT NULL) LIMIT 1) "
+                "WHERE kind = 'episode' AND show_id IS NULL AND EXISTS (SELECT 1 FROM folder_titles "
+                "WHERE kind = 'show' AND tmdb_id = deleted_marks.tmdb_id AND show_id IS NOT NULL "
+                "UNION SELECT 1 FROM plex_titles WHERE kind = 'show' AND tmdb_id = deleted_marks.tmdb_id "
+                "AND show_id IS NOT NULL)"
+            )
+        return cursor.rowcount
+
+    async def deleted_films(self) -> frozenset[int]:
+        """TMDB ids of the films deleted on purpose (the watchlist never fetches them again by itself)."""
+        rows = await self._db.fetch_all(
+            "SELECT tmdb_id FROM deleted_marks WHERE kind = 'movie' AND ended_at IS NULL"
+        )
+        return frozenset(row["tmdb_id"] for row in rows)
+
+    async def deleted_ids(self, show_id: int) -> frozenset[int]:
+        """Ids of the show's episodes deleted on purpose (not missing, not new: no have cue either)."""
+        rows = await self._db.fetch_all(
+            f"SELECT e.id FROM episodes AS e WHERE e.show_id = ? AND {_DELETED}", (show_id,)
+        )
+        return frozenset(row["id"] for row in rows)
+
+    async def deleted_in_season(self, show_id: int, season: int) -> bool:
+        """Whether an episode of the season was deleted on purpose (its pack is never asked for by itself)."""
+        row = await self._db.fetch_one(
+            "SELECT 1 FROM deleted_marks WHERE kind = 'episode' AND ended_at IS NULL AND show_id = ? AND season = ? LIMIT 1",
+            (show_id, season),
+        )
+        return row is not None
+
+    async def deleted_count(self) -> int:
+        row = await self._db.fetch_one("SELECT COUNT(*) AS n FROM deleted_marks WHERE ended_at IS NULL")
+        return int(row["n"]) if row else 0
+
+    async def forget_ended_marks(self, *, older_than: datetime) -> int:
+        """Ended marks older than this are dropped for good (no group in Deleted can hold their title any more)."""
+        async with self._db.transaction() as conn:
+            cursor = await conn.execute(
+                "DELETE FROM deleted_marks WHERE ended_at IS NOT NULL AND ended_at < ?", (_utc(older_than),)
+            )
+        return cursor.rowcount
 
     async def plex_ids(self, show_id: int) -> frozenset[int]:
         """Ids of the show's episodes that are in Plex (Plex only: the folders' are

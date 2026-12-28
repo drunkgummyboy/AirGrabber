@@ -35,6 +35,7 @@ from app.forge.models.plan import Plan, PlannedFile
 from app.i18n import N_
 
 QUARANTINE = "Duplicates"  # the folder beside the library folder the extra copies go to
+DELETED = "Deleted"  # the folder beside the library folder deleted files wait in (app/forge/core/deleted.py)
 _EPISODE = re.compile(r"(?<![a-z0-9])s(\d{1,3})e(\d{1,4})(?:-?e(\d{1,4}))?(?![0-9])", re.IGNORECASE)
 _FILM = re.compile(r"^(.+?\(\d{4}\))")
 _NOT_A_COPY = re.compile(
@@ -68,7 +69,7 @@ def _videos(root: Path) -> Iterable[tuple[Path, int]]:
     for folder, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d.casefold() not in _NOT_COPIES_FOLDERS]
         if folder == str(root):  # copies moved aside earlier (a chosen place in the library)
-            dirs[:] = [d for d in dirs if d.casefold() != QUARANTINE.casefold()]
+            dirs[:] = [d for d in dirs if d.casefold() not in (QUARANTINE.casefold(), DELETED.casefold())]
         for name in files:
             path = Path(folder, name)
             if path.suffix.lower() not in VIDEO_EXTENSIONS or _NOT_A_COPY.search(path.stem):

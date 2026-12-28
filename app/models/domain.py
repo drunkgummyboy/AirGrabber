@@ -213,6 +213,8 @@ class MovieDetails(DomainModel):
     imdb_id: ImdbId = None
     runtime: int | None = None  # minutes
     certification: str | None = None  # e.g. "PG-13"
+    age: str | None = None  # the Dutch age mark ("12", "AL"), else the Belgian one, from the same answer
+    age_country: str | None = None  # "NL" or "BE": whose mark `age` is
     digital_release: date | None = None
     theatrical_release: date | None = None
 
@@ -254,6 +256,8 @@ class TVDetails(DomainModel):
     imdb_id: ImdbId = None
     tvdb_id: int | None = None
     networks: tuple[str, ...] = ()  # where it airs: a channel or a streaming service, main first
+    age: str | None = None  # the Dutch age mark, else the Belgian one (as MovieDetails.age)
+    age_country: str | None = None
 
 
 class TitleInfo(DomainModel):

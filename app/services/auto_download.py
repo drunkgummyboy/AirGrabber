@@ -38,12 +38,15 @@ pack) isn't due, nor, while Plex is connected, one in Plex (app/services/plex.py
 LibraryRepository.auto_due leaves both out), and a film in Plex is skipped (its switch stays as
 it is). None of it is shown: without Plex AirGrabber marks nothing as had.
 
+Then the watchlist films' release dates are refreshed from TMDB when stale: always, also after a
+failed grab and while the automatic downloads are paused, since the calendar and the watchlist show
+them too (paused, they stood still for weeks; owner's report 2026-12-28).
+
 Then, unless a grab failed, the watchlist films whose "Download when it's out" switch is on
 (on anyone's list, each film once; a film added starts with it as Settings'
-`auto_download_new_films` says, off by default):
-their release dates are refreshed from TMDB when stale, and the films that are out and not
-searched within the last few hours (`app.services.watchlist.is_due`) are fetched the same way,
-at most MAX_MOVIES_PER_RUN. Nothing found: the try is counted, and a film searched for long
+`auto_download_new_films` says, off by default): the films that are out and not searched
+within the last few hours (`app.services.watchlist.is_due`) are fetched the same way, at most
+MAX_MOVIES_PER_RUN. Nothing found: the try is counted, and a film searched for long
 enough is given up (its switch goes off). A downloaded film stays on the watchlist with its
 switch off on every list (HistoryRepository.add) and is never searched for again (`is_due`
 leaves out what the download history has). A release that can't be grabbed counts as a try,
@@ -190,6 +193,8 @@ class AutoDownloadService:
         """
         if self.paused():
             log.info("Automatic downloads are paused (the tray menu)")
+            async with self._run_lock:
+                await self._refresh_film_dates()  # shown on the calendar, paused or not
             return AutoDownloadReport()
         async with self._run_lock:
             return await self._run()
@@ -269,6 +274,7 @@ class AutoDownloadService:
                 for episode_id in episode_ids:
                     await self._library.record_auto_attempt(episode_id, self._clock())
 
+        await self._refresh_film_dates()
         movies = _MovieRun()
         if error is None and self._watchlist is not None:
             movies = await self._run_watchlist(self._watchlist)
@@ -308,6 +314,8 @@ class AutoDownloadService:
         for (show_id, season), group in groups.items():
             if len(group) < PACK_MIN_EPISODES:
                 continue
+            if await self._library.deleted_in_season(show_id, season):
+                continue  # the pack holds what the person deleted: its episodes one by one
             size = pack_size(group[0].show, await self._library.episodes(show_id), season, now)
             if size is not None:
                 packs[(show_id, season)] = (group, size)
@@ -432,16 +440,21 @@ class AutoDownloadService:
         log.warning("Auto-download %s: the grab failed, stopping this run: %s", label, error)
         self._emit(AutoError(message=error))
 
+    async def _refresh_film_dates(self) -> None:
+        """Read the watchlist films' stale release dates again (see the module docstring)."""
+        if self._watchlist is not None:
+            await self._watchlist.refresh_release_dates()
+
     async def _run_watchlist(self, watchlist: WatchlistService) -> _MovieRun:
         """Fetch the watchlist films that are due (see the module docstring)."""
         run = _MovieRun()
-        await watchlist.refresh_release_dates()
         now = self._clock()
         plex = await self._library.plex_films()
+        deleted = await self._library.deleted_films()  # deleted on purpose: never fetched again by itself
         skipped: list[int] = []
 
         def in_plex(entry: WatchlistEntry) -> bool:
-            if plex.has(entry.movie_id, entry.imdb_id):
+            if entry.movie_id in deleted or plex.has(entry.movie_id, entry.imdb_id):
                 skipped.append(entry.movie_id)
                 return True
             return False

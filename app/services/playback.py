@@ -61,7 +61,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import TYPE_CHECKING, Literal
@@ -187,9 +187,16 @@ class LibraryFolders:
 
     series: str = ""
     movies: str = ""
+    # The folders MediaForge's rules (not the one for AirGrabber's own downloads) send to: they teach path pairs like the
+    # Series / Movies folders do (a library folder of the person's that Settings → Folders doesn't list), never more.
+    destinations: tuple[str, ...] = ()
 
     def of(self, kind: LibraryKind) -> str:
         return self.series if kind == "show" else self.movies
+
+    def taught(self) -> list[str]:
+        """What these folders teach the path pairs: the Series and Movies folders and the rules' destinations."""
+        return [folder for folder in (self.series, self.movies, *self.destinations) if folder.strip()]
 
 
 FolderLookup = Callable[[], Awaitable[LibraryFolders | None]]
@@ -217,7 +224,18 @@ def forge_folders(runtime: ForgeRuntime, *, start: bool = True) -> FolderLookup:
         if services is None:
             return None
         settings = services.settings.current
-        return LibraryFolders(series=settings.series_folder, movies=settings.movies_folder)
+        destinations: dict[str, str] = {}
+        for rule in services.rules.current:
+            if not rule.on or rule.stays or rule.airgrabber:
+                continue
+            for kind in rule.kinds():
+                target = rule.target(kind)
+                folder = target.folder.strip()
+                if target.to == "folder" and folder:
+                    destinations.setdefault(folder.replace("/", "\\").rstrip("\\").casefold(), folder)
+        return LibraryFolders(
+            series=settings.series_folder, movies=settings.movies_folder, destinations=tuple(destinations.values())
+        )
 
     return current
 
@@ -331,6 +349,9 @@ class PathPair:
     root: str
     names: tuple[str, ...]
     shared: int
+    # Rests on a last name alone (both folders have more names that differ), or on a parent folder's guess: only a file
+    # found through it proves it (`PlaybackService._proven`); Play tries it, a library folder is never taken from it.
+    weak: bool = field(default=False, compare=False)
 
     @property
     def key(self) -> tuple[bool, tuple[str, ...], str, tuple[str, ...]]:
@@ -383,14 +404,25 @@ def _pc_parts(folder: str) -> tuple[str, list[str]] | None:
     return f"\\\\{host}\\", [share, *(name for name in path.parts[1:] if name)]
 
 
-def path_pairs(folders: Iterable[str], locations: Iterable[str]) -> list[PathPair]:
+def _ancestors(names: Sequence[str]) -> list[Sequence[str]]:
+    """A folder's names cut shorter, each with at least one name left (its parent folders)."""
+    return [names[:size] for size in range(len(names) - 1, 0, -1)]
+
+
+def path_pairs(folders: Iterable[str], locations: Iterable[str], *, parents: bool = False) -> list[PathPair]:
     """The server → PC prefixes the folders this PC knows teach: a folder whose ending (≥ 1
     whole name, compared as Windows does) is a library folder's ending gives the leading parts
     that differ (/volume1/Multimedia/Downloaded and To See/movies ↔ \\\\nas\\Multimedia\\
     Downloaded and To See\\movies: /volume1 ↔ \\\\nas\\). A match counts only as the longest of
     its folder's and of its library folder's (so `movies` alone doesn't pair that folder with
     another library's /volume1/Multimedia/Movies). Most specific first, each pair once; a
-    library folder no known folder matches teaches nothing."""
+    library folder no known folder matches teaches nothing.
+
+    A pair that rests on a last name alone (the folder and the library folder share exactly their last name while
+    both have more names, which differ: ...\\Downloaded and To See\\series and /volume1/Multimedia/Series) is `weak`:
+    it may be wrong, and only a file that is really there proves it. `parents`: also the pairs of the folders'
+    parent folders against the libraries' (\\\\nas\\Multimedia against /volume1/Multimedia), all weak, after the
+    others: what teaches the right pair when the folders this PC knows are not the libraries."""
     known = [found for one in dict.fromkeys(f.strip() for f in folders) if (found := _pc_parts(one))]
     places = list(dict.fromkeys(place for place in locations if place.strip()))
     matches: list[tuple[int, int, PathPair]] = []
@@ -409,6 +441,7 @@ def path_pairs(folders: Iterable[str], locations: Iterable[str]) -> list[PathPai
                     root=root,
                     names=tuple(names[: len(names) - shared]),
                     shared=shared,
+                    weak=shared == 1 and len(mine) > 1 and len(theirs) > 1,
                 )
                 matches.append((mine_at, theirs_at, pair))
     best_mine: dict[int, int] = {}
@@ -425,7 +458,38 @@ def path_pairs(folders: Iterable[str], locations: Iterable[str]) -> list[PathPai
         other = kept.get(pair.key)
         if other is None or other.shared < pair.shared:
             kept[pair.key] = pair
-    return sorted(kept.values(), key=lambda pair: (-len(pair.server), -pair.shared))
+    ordered = sorted(kept.values(), key=lambda pair: (-len(pair.server), -pair.shared))
+    if parents:
+        ordered += _parent_pairs(known, places, {pair.key for pair in ordered})
+    return ordered
+
+
+def _parent_pairs(
+    known: Sequence[tuple[str, list[str]]], places: Sequence[str], taken: set[tuple[bool, tuple[str, ...], str, tuple[str, ...]]]
+) -> list[PathPair]:
+    """The weak pairs of the known folders' parent folders against the library folders' parents."""
+    more: dict[tuple[bool, tuple[str, ...], str, tuple[str, ...]], PathPair] = {}
+    for root, names in known:
+        for mine in _ancestors(names):
+            for location in places:
+                server_names = _server_names(location)
+                for theirs in _ancestors(server_names):
+                    shared = 0
+                    while shared < min(len(mine), len(theirs)) and mine[-1 - shared].casefold() == theirs[-1 - shared].casefold():
+                        shared += 1
+                    if not shared:
+                        continue
+                    pair = PathPair(
+                        windows=_windows_server(location),
+                        server=tuple(theirs[: len(theirs) - shared]),
+                        root=root,
+                        names=tuple(mine[: len(mine) - shared]),
+                        shared=shared,
+                        weak=True,
+                    )
+                    if pair.key not in taken and pair.key not in more and not pair.same_place:
+                        more[pair.key] = pair
+    return sorted(more.values(), key=lambda pair: (-len(pair.server), -pair.shared))
 
 
 def next_episode(videos: Sequence[PlexVideo]) -> PlexVideo | None:
@@ -589,6 +653,49 @@ class ShowTitles:
         return cls(folders=title) if from_folders(title) else cls(plex=title)
 
 
+@dataclass(frozen=True, slots=True)
+class EpisodeCopies:
+    """One episode's copies as the last `episodes` read them: Plex's own (its place is the Plex
+    account's, the house's) and the folders' (the asking person's place), either None when that
+    place has none, and `merged`, what the picker lists (`merged_episodes`: the folder copy where
+    both have one, watched when either source says so)."""
+
+    plex: PlexVideo | None
+    folders: PlexVideo | None
+    merged: PlexVideo
+
+
+@dataclass(frozen=True, slots=True)
+class ShowCopies:
+    """A show's `EpisodeCopies` by (season, episode), the specials (season 0) too. `complete`:
+    Plex's side was read (or the show has no Plex title); False when Plex didn't answer and only
+    the folders' copies are here, so what Plex says of an episode is not known."""
+
+    episodes: Mapping[tuple[int, int], EpisodeCopies]
+    complete: bool
+
+
+def _copies_of(
+    plex: Sequence[PlexVideo], folders: Sequence[PlexVideo], merged: Sequence[PlexVideo],
+    *, complete: bool,
+) -> ShowCopies:
+    def spots(videos: Sequence[PlexVideo]) -> dict[tuple[int, int], PlexVideo]:
+        return {
+            (video.season, video.episode): video
+            for video in videos
+            if video.season is not None and video.episode is not None
+        }
+
+    by_plex, by_folders = spots(plex), spots(folders)
+    return ShowCopies(
+        {
+            spot: EpisodeCopies(by_plex.get(spot), by_folders.get(spot), video)
+            for spot, video in spots(merged).items()
+        },
+        complete,
+    )
+
+
 def _matched_show(show: Show, shows: Sequence[PlexTitle]) -> PlexTitle | None:
     """The title of a TVMaze show among `shows`: by the TVMaze id a check matched it to, else its
     TheTVDB id, else its IMDb id (as app/services/plex.py's `match_scan` matches); of several
@@ -745,12 +852,16 @@ class PlaybackService:
         self._timeout_s = timeout_s
         self._clock = clock
         self._kept: dict[str, tuple[float, list[PlexVideo]]] = {}  # a show's key: (read, list)
+        self._kept_copies: dict[str, tuple[float, ShowCopies]] = {}  # the same read's copies
         # Plex's copies of what the folders have too, by the folder copy's key (`locate`'s
         # fallback): an episode's video, a film's title.
         self._plex_episodes_of: dict[str, PlexVideo] = {}
         self._plex_films_of: dict[str, PlexTitle] = {}
         self._film_tmdb_ids: dict[str, int] = {}  # a Plex film's TMDB id by its key (`film`)
         self._pairs_logged: int | None = None  # the path pairs' count last logged
+        # Weak path pairs (`PathPair.weak`) a file was really found through, for the rest of this run: only these (and the
+        # strong ones) may name a library folder (`library_roots`, `plex_places`).
+        self._proven: set[tuple[bool, tuple[str, ...], str, tuple[str, ...]]] = set()
 
     @property
     def available(self) -> bool:
@@ -784,20 +895,33 @@ class PlaybackService:
         kind's). A file's library folder is the longest of these it is in."""
         own = [folder for folder in self._own_folders(kind) if folder.strip()]
         forge = await self._folders()
-        known = [
-            *self._own_folders("show"),
-            *self._own_folders("movie"),
-            *((forge.series, forge.movies) if forge is not None else ()),
-        ]
-        known = [folder for folder in known if folder.strip()]
+        known = self._known(forge)
         roots = list(own)
         if forge is not None and forge.of(kind).strip():
             roots.append(forge.of(kind).strip())
         if known:
             locations = await self._locations()
-            for pair in self._pairs(known, locations):
+            for pair in self._trusted(self._pairs(known, locations)):
                 roots += [mapped for path in locations if (mapped := pair.mapped(path))]
         return list(dict.fromkeys(roots))
+
+    async def plex_places(self, kind: LibraryKind) -> list[str]:
+        """Plex's library folders of a kind as this PC reaches them (through the path pairs learned from the
+        folders it knows: none without one), for the first place of "Move to …"; never a path of Plex's own."""
+        known = self._known(await self._folders())
+        if not known:
+            return []
+        try:
+            theirs = await self._plex.library_folders(kind)
+        except PlexUnreachable:
+            return []
+        except PlexError as exc:
+            log.info("Play: a kind of library's folders didn't read (%s)", type(exc).__name__)
+            return []
+        mapped: list[str] = []
+        for pair in self._trusted(self._pairs(known, await self._locations())):
+            mapped += [here for path in theirs if (here := pair.mapped(path))]
+        return list(dict.fromkeys(mapped))
 
     async def _folder_titles(self) -> list[PlexTitle]:
         """The folder library's titles of its last check (none while its folders are off)."""
@@ -844,6 +968,17 @@ class PlaybackService:
             return None
         return list(kept[1])
 
+    def kept_copies(
+        self, titles: ShowTitles | PlexTitle, *, profile_id: int | None = None
+    ) -> ShowCopies | None:
+        """Both places' copies of each episode as `episodes` last read them for the person (the
+        TV's seen marks, app/services/phone/play_keys.py), if that was less than EPISODES_TTL_S ago;
+        else None. Reads nothing."""
+        kept = self._kept_copies.get(self._kept_key(_titles_of(titles), profile_id))
+        if kept is None or self._clock() - kept[0] >= EPISODES_TTL_S:
+            return None
+        return kept[1]
+
     async def episodes(
         self, titles: ShowTitles | PlexTitle, *, profile_id: int | None = None
     ) -> list[PlexVideo]:
@@ -867,6 +1002,10 @@ class PlaybackService:
                 if not folder_videos:
                     raise
                 kept = self.kept_episodes(both, profile_id=person)
+                if kept is None:
+                    self._kept_copies[self._kept_key(both, person)] = (
+                        self._clock(), _copies_of([], folder_videos, folder_videos, complete=False)
+                    )
                 log.info(
                     "Play: Plex's episodes didn't read (%s): %s", type(exc).__name__,
                     "the list read a moment ago" if kept else "the folders' only",
@@ -881,6 +1020,9 @@ class PlaybackService:
                 len(plex_videos), len(folder_videos),
             )
         self._kept[self._kept_key(both, person)] = (self._clock(), list(videos))
+        self._kept_copies[self._kept_key(both, person)] = (
+            self._clock(), _copies_of(plex_videos, folder_videos, videos, complete=True)
+        )
         return videos
 
     async def _named(self, titles: ShowTitles, videos: list[PlexVideo]) -> list[PlexVideo]:
@@ -1064,28 +1206,34 @@ class PlaybackService:
         folders = list(own)
         if forge_folder and forge_folder.casefold() not in {one.casefold() for one in own}:
             folders.append(forge_folder)
-        known = [
-            *self._own_folders("show"),
-            *self._own_folders("movie"),
-            *((forge.series, forge.movies) if forge is not None else ()),
-        ]
-        known = [folder for folder in known if folder.strip()]
+        known = self._known(forge)
         groups: list[tuple[str, list[str]]] = []
+        by_group: list[PathPair | None] = []  # the pair a group of places came from
         if own_file(video.file):
             groups.append(("Plex's own path", [video.file]))
+            by_group.append(None)
         pairs: list[PathPair] = []
         if folders or known:
             locations = await self._locations()
             pairs = self._pairs(known, locations)
-            mapped = [path for pair in pairs if (path := pair.mapped(video.file))]
-            groups += [("a path pair", [path]) for path in dict.fromkeys(mapped)]
-            groups += [
-                ("a folder", local_candidates(video.file, locations, folder)) for folder in folders
-            ]
-        groups = [(where, places) for where, places in groups if places]
+            mapped: dict[str, PathPair] = {}
+            for pair in sorted(pairs, key=lambda one: one.weak):  # a strong pair gets the credit of a path both reach
+                if (path := pair.mapped(video.file)) is not None:
+                    mapped.setdefault(path, pair)
+            groups += [("a path pair", [path]) for path in mapped]
+            by_group += list(mapped.values())
+            for folder in folders:
+                groups.append(("a folder", local_candidates(video.file, locations, folder)))
+                by_group.append(None)
+        kept = [(where, places, pair) for (where, places), pair in zip(groups, by_group, strict=True) if places]
+        groups = [(where, places) for where, places, _pair in kept]
         found, timed_out = await self._first_found([places for _where, places in groups])
         if found is not None:
             group, index = found
+            proof = kept[group][2]
+            if proof is not None and proof.weak and proof.key not in self._proven:
+                self._proven.add(proof.key)
+                log.info("Play: a path pair resting on a name alone was proved by a file that is there")
             log.info(
                 "Play: %s %s found (look %d of %d: %s, place %d)",
                 kind, logged_key(video.key), group + 1, len(groups), groups[group][0], index + 1,
@@ -1107,11 +1255,21 @@ class PlaybackService:
             return PlayOutcome(name, kind, problem=PlayProblem.NO_FOLDER)
         return PlayOutcome(name, kind, problem=PlayProblem.NOT_FOUND)
 
+    def _known(self, forge: LibraryFolders | None) -> list[str]:
+        """The folders this PC knows that teach the path pairs: the person's own lists, MediaForge's Series / Movies
+        folders and the folders its rules send to."""
+        taught = forge.taught() if forge is not None else []
+        return [folder for folder in (*self._own_folders("show"), *self._own_folders("movie"), *taught) if folder.strip()]
+
+    def _trusted(self, pairs: Sequence[PathPair]) -> list[PathPair]:
+        """The pairs a library folder may be named by: the strong ones, and the weak ones a file was found through."""
+        return [pair for pair in pairs if not pair.weak or pair.key in self._proven]
+
     def _pairs(self, known: Sequence[str], locations: Sequence[str]) -> list[PathPair]:
-        """`path_pairs` of these folders and library folders (worked out at each lookup: cheap,
-        and never stale after a change of folders or a Plex check); their count logged when it
+        """`path_pairs` of these folders and library folders, the parent folders' weak pairs too (worked out at each
+        lookup: cheap, and never stale after a change of folders or a Plex check); their count logged when it
         changes."""
-        pairs = path_pairs(known, locations) if known and locations else []
+        pairs = path_pairs(known, locations, parents=True) if known and locations else []
         if len(pairs) != self._pairs_logged:
             self._pairs_logged = len(pairs)
             log.info(

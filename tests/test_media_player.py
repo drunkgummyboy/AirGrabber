@@ -1702,6 +1702,27 @@ class SubtitleTests(PlayerTestCase):
         self.pump(self.called("add_subtitle", link), "the subtitle loaded")
         self.pump(lambda: Tracks(audio="", subtitles="nl") in self.sent(), "its language")
 
+    def test_a_loaded_subtitle_wears_the_name_it_came_with(self) -> None:
+        """A forced file is told from a plain one in the list: its own name, not "Track 2"."""
+        window = self.start()
+        self.engine.subtitles = [Track(3, "eng", "English")]
+        self.playing(window, at=1_000)
+        link = "http://192.168.1.20:58762/p/token/sub/0.vtt"
+        self.stdin.feed(LoadSubtitle(path=link, language="nl", name="Dutch (forced)"))
+        self.pump(self.called("add_subtitle", link), "the subtitle loaded")
+        self.engine.subtitles = [Track(3, "eng", "English"), Track(7, "", "")]
+        self.pump(lambda: len(window.subtitle_tracks) == 2, "the new track")
+        self.assertEqual(window.subtitle_menu_labels()[:3], ["Off", "English", "Dutch (forced)"])
+
+    def test_a_loaded_subtitle_without_a_name_is_numbered_as_before(self) -> None:
+        window = self.start()
+        self.engine.subtitles = [Track(3, "eng", "English")]
+        self.playing(window, at=1_000)
+        self.stdin.feed(LoadSubtitle(path="C:\\Videos\\Lantern.nl.srt"))
+        self.engine.subtitles = [Track(3, "eng", "English"), Track(7, "", "")]
+        self.pump(lambda: len(window.subtitle_tracks) == 2, "the new track")
+        self.assertEqual(window.subtitle_menu_labels()[:3], ["Off", "English", "Track 2"])
+
     def test_no_find_subtitles_for_a_file_from_explorer(self) -> None:
         window = self.start()
         self.playing(window, play(find_subtitles=False), at=1_000)

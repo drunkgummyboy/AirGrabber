@@ -616,6 +616,28 @@ class ServiceTests(WatchlistTestCase):
         assert theirs is not None
         self.assertEqual((theirs.downloaded, theirs.auto_download), (True, False))
 
+    async def test_a_film_taken_off_someone_elses_list_is_told_elsewhere_only(self) -> None:
+        """The apps of that person must hear it (`watchlist_changed`); the list in memory, and the
+        pages that repaint from it, are the selected person's and stay as they are."""
+        await self.db.profiles.add("Sam", ProfileColour.GREEN, when=NOW)
+        await self.service.add(movie(1), profile_id=2)
+        heard: list[str] = []
+        self.service.subscribe_elsewhere(lambda: heard.append("elsewhere"))
+        changes = self.changes
+        await self.service.remove(1, profile_id=2)
+        self.assertEqual((heard, self.changes), (["elsewhere"], changes))
+        self.assertIsNone(await self.db.watchlist.entry(1, profile_id=2))
+        await self.service.remove(1, profile_id=2)  # not on it any more: nothing to tell
+        self.assertEqual(heard, ["elsewhere"])
+
+    async def test_a_film_taken_off_the_selected_persons_list_is_told_here(self) -> None:
+        await self.service.add(movie(1), profile_id=1)
+        heard: list[str] = []
+        self.service.subscribe_elsewhere(lambda: heard.append("elsewhere"))
+        changes = self.changes
+        await self.service.remove(1, profile_id=1)
+        self.assertEqual((heard, self.changes), ([], changes + 1))
+
     async def test_a_downloaded_film_is_not_listed_as_given_up(self) -> None:
         await self.service.add(movie(1), profile_id=1)
         await self.db.watchlist.record_try(1, NOW, give_up=True)
@@ -729,6 +751,16 @@ class AutoRunTests(WatchlistTestCase):
         self.now += timedelta(hours=5)
         self.assertEqual(await self.auto.run_once(), AutoDownloadReport())
         self.assertEqual(len(self.quick.calls), 1)
+
+    async def test_a_film_the_person_deleted_is_not_fetched_again_by_itself(self) -> None:
+        await self.add(1, "Dune: Part Three")
+        await self.add(2, "Weapons")
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO deleted_marks (kind, tmdb_id, marked_at) VALUES ('movie', 1, '2026-10-01T00:00:00+00:00')"
+            )
+        await self.auto.run_once()
+        self.assertEqual([target.media_id for _request, target in self.quick.calls], [2])
 
     async def test_a_downloaded_watchlist_film_is_never_searched_even_switched_on(self) -> None:
         await self.add(1, "Dune: Part Three")
@@ -880,6 +912,42 @@ class AutoRunTests(WatchlistTestCase):
         report = await self.auto.run_once()
         self.assertEqual(self.discovery.calls, [1])
         self.assertEqual([e.title for e in report.movies_downloaded], ["Delayed"])
+
+    async def test_release_dates_are_refreshed_while_the_automatic_downloads_are_paused(
+        self,
+    ) -> None:
+        # The calendar and the watchlist show these dates too: a pause mustn't freeze them.
+        await self.add(1, "Delayed", digital=None)
+        self.discovery.details[1] = MovieDetails(id=1, digital_release=TODAY)
+        self.discovery.calls.clear()
+        self.now += REFRESH_AFTER
+        await self.auto._settings.update(auto_paused_until=self.now + timedelta(days=30))
+        report = await self.auto.run_once()
+        self.assertEqual(self.discovery.calls, [1])
+        stored = await self.row(1)
+        assert stored is not None
+        self.assertEqual(stored.digital_release, TODAY)
+        self.assertEqual((report.movies_downloaded, self.quick.calls), ((), []))
+        await self.auto.run_once()
+        self.assertEqual(self.discovery.calls, [1])  # fresh now: not read again
+
+    async def test_release_dates_are_refreshed_when_a_failed_grab_skips_the_films(self) -> None:
+        await self.add(1, "Delayed", digital=None)
+        self.discovery.details[1] = MovieDetails(id=1, digital_release=TODAY)
+        self.discovery.calls.clear()
+        self.now += REFRESH_AFTER
+        await self.db.library.save_show(
+            show(9, "Lost"), [episode(91, 9, self.now - timedelta(hours=8), number=1)]
+        )
+        await self.db.library.track(9, profile_id=1)
+        await self.db.library.set_auto_download(
+            9, True, since=self.now - timedelta(days=1), profile_id=1
+        )
+        self.quick.default = GrabError("Broken")
+        with self.assertLogs(AUTO_LOGGER, "WARNING"):
+            report = await self.auto.run_once()
+        self.assertEqual((report.error, self.quick.titles), ("Broken", ["Lost"]))
+        self.assertEqual(self.discovery.calls, [1])
 
     async def test_logs_name_films_and_outcomes_only(self) -> None:
         await self.add(1, "Dune: Part Three")

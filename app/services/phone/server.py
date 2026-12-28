@@ -71,11 +71,16 @@ _WARN_EVERY = 60.0  # seconds between warnings about one kind of refused connect
 # No device token: pairing, and the standalone player's Find subtitles for a file from Explorer
 # (play.py: a loopback peer with this run's file-mode secret from this-pc.json).
 _PUBLIC_ROUTES = frozenset({("POST", "/v1/pair"), ("POST", "/v1/play/file/subtitles")})
+# Answered as the device itself, whoever a TV names (tv_people.py): the list a TV picks a person from.
+ACTS_AS_ITSELF = frozenset({("GET", "/v1/people")})
 # These wait by design, so their length says nothing about AirGrabber's health.
 _WAITING_ROUTES = frozenset({("GET", "/v1/events"), ("POST", "/v1/forge/scan")})
 # What a Companion can do, said on every request as a comma-separated list
 # (docs/folder-library/2026-11-16-companion-contract.md).
 CAPABILITY_HEADER = "x-companion-can"
+# What an app says of itself, on every request (devices.py's facts; `service._said`).
+KIND_HEADER = "x-companion-kind"
+VERSION_HEADER = "x-companion-version"
 FOLDER_LIBRARY = "folder-library"  # it knows the folder library's routes and answers
 # ▶ Play's own sentence for it too (app/services/playback.py's TIMED_OUT_TEXT): one Dutch entry.
 FOLDER_TIMEOUT_TEXT = N_("The folder didn't answer in time. Try again.")
@@ -124,6 +129,19 @@ ErrorCode = Literal[
     "naming_refused",  # 409: a preset / language / match change refused (forge_pages.py)
     "not_local",  # 403: only the app on this PC itself may (server_control.py)
     "cannot_send",  # 409: this PC can't send a report to the developer (report_send.py)
+    "unknown_person",  # 409: the person a TV names (`X-Companion-Person`) isn't there (tv_people.py)
+    "no_such_place",  # 404: the place of a Move to isn't in the list (any more) (move_to.py)
+    "nothing_to_move",  # 409: Move to has nothing to move; `message` says why (move_to.py)
+    "nothing_to_delete",  # 409: Delete has nothing to delete; `message` says why (delete_files.py)
+    "cannot_delete",  # 409: every file is on another drive than its Deleted folder (delete_files.py)
+    "name_taken",  # 409: nothing could be put back, every name is in use (delete_files.py)
+    "playing",  # 409: a file of it is playing now (move_to.py)
+    "busy",  # 409: another move, or another MediaForge run, is going (move_to.py)
+    "there_already",  # 409: some of it is in the place already; `there_already` lists them (move_to.py)
+    "not_magnet",  # 400: the pasted link isn't a magnet link AirGrabber can use (add_magnet.py)
+    "already_there",  # 409: the torrent program has that download already (add_magnet.py)
+    "refused",  # 409: that release held a program before, so it is never sent (add_magnet.py)
+    "no_program",  # 409: no torrent program to send a pasted link to (add_magnet.py)
     "no_offer",  # 409: the other Prowlarr answers again, or was never silent for an hour (search_sites.py)
 ]
 
@@ -578,12 +596,16 @@ class PhoneServer:
         key: Path,
         *,
         rights_of: Callable[[PairedPhone], Rights] | None = None,
+        acting: Callable[[PairedPhone, Mapping[str, str]], PairedPhone | Reply] | None = None,
     ) -> None:
         """`rights_of`: what a paired phone may do, asked at every request; the phone's
-        `manager` flag is the Settings right from then on."""
+        `manager` flag is the Settings right from then on. `acting`: the phone as this request
+        asks to be answered (a TV naming the person it asks for, tv_people.py), or the reply that
+        says it can't be, except on routes in `ACTS_AS_ITSELF`."""
         self._routes = routes
         self._devices = devices
         self._rights_of = rights_of
+        self._acting = acting
         self._cert = cert
         self._key = key
         self._server: asyncio.Server | None = None
@@ -804,6 +826,11 @@ class PhoneServer:
         if found is None:
             return _Answer(_as_http(_not_found()), _announced_size(headers))
         pattern, handler, path_values = found
+        if phone is not None and self._acting is not None and (method, pattern) not in ACTS_AS_ITSELF:
+            acted = self._acting(phone, headers)
+            if isinstance(acted, Reply):
+                return _Answer(_as_http(acted), _announced_size(headers))
+            phone = acted
 
         large = (method, pattern) in LARGE_BODY_ROUTES
         size = _body_size(headers, MAX_LARGE_BODY if large else MAX_BODY)

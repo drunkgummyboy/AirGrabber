@@ -65,7 +65,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -684,6 +684,14 @@ class PhoneCopies:
         film = _film_key(key)
         job = self._jobs.get(film) if film is not None else None
         return None if job is None else (job.state, job.progress, job.message)
+
+    def working_on(self, keys: Collection[str]) -> bool:
+        """A copy of one of these videos (a Plex ratingKey, `plex:<ratingKey>` or a folder film's item key) is
+        being fetched or converted now, so its file is open: "Move to …" leaves it be."""
+        films = {film for film in map(_film_key, (k.removeprefix("plex:") for k in keys)) if film is not None}
+        return any(
+            job.state in ("fetching", "converting") and job.key in films for job in self._jobs.values()
+        )
 
     def waits_for_charger(self, key: str) -> bool:
         """This film's copy isn't started and won't be while the PC runs on its battery."""

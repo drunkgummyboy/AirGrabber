@@ -54,6 +54,8 @@ PAGE_EVENTS: dict[str, str] = {
     "downloads_count": "the ⬇ badge",
     "shows_changed": "followed shows (Shows, Coming up)",
     "library_changed": "the ✓ marks (Plex or the folders changed)",
+    "deleted_changed": "Deleted files (a delete, a put-back, or 30 days gone)",
+    "self_check_changed": "Settings' check after an update (a check began or ended, a repair began or ended)",
     "shortlist_changed": "Tonight's picks",
     "watchlist_changed": "the film watchlist",
     "news_changed": "the news band (new headlines or a change in a followed title)",

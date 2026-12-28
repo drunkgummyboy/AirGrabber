@@ -143,6 +143,50 @@ CREATE TABLE rules (
 CREATE UNIQUE INDEX rules_airgrabber ON rules(airgrabber) WHERE airgrabber = 1;
 """
 
+# v6 (AirGrabber 4.2.x, "Deleted"): the record of files MediaForge moved into a Deleted folder
+# (app/forge/db/deleted.py; History's runs are cut to the newest 500, so the journal can't be it).
+# `held_key` is os.path.normcase(held); `rev` of an area is also written in the area's own
+# `.airgrabber-record` file (a database put back from a backup has a smaller one). Added only.
+_SCHEMA_V6 = """
+CREATE TABLE deleted_groups (
+    id           INTEGER PRIMARY KEY,
+    run_id       INTEGER,
+    title        TEXT NOT NULL,
+    label        TEXT NOT NULL,
+    deleted_at   REAL NOT NULL,
+    due_seen_at  REAL
+);
+CREATE TABLE deleted_files (
+    id         INTEGER PRIMARY KEY,
+    group_id   INTEGER NOT NULL,
+    op_id      INTEGER,
+    src        TEXT NOT NULL,
+    held       TEXT NOT NULL,
+    held_key   TEXT NOT NULL,
+    area       TEXT NOT NULL,
+    library    TEXT NOT NULL,
+    size       INTEGER NOT NULL,
+    mtime_ns   INTEGER NOT NULL,
+    video      INTEGER NOT NULL,
+    kind       TEXT,
+    tmdb_id    INTEGER,
+    season     INTEGER,
+    episode    INTEGER,
+    episode_end INTEGER
+);
+CREATE INDEX deleted_files_group ON deleted_files(group_id);
+CREATE INDEX deleted_files_op ON deleted_files(op_id);
+CREATE TABLE deleted_areas (
+    area_key  TEXT PRIMARY KEY,
+    area      TEXT NOT NULL,
+    rev       INTEGER NOT NULL
+);
+CREATE TABLE deleted_meta (
+    key    TEXT PRIMARY KEY,
+    value  REAL NOT NULL
+);
+"""
+
 # Entry i upgrades the schema from version i to i + 1. Append only — never edit a shipped entry.
 MIGRATIONS: tuple[str, ...] = (
     _SCHEMA_V1,
@@ -154,6 +198,8 @@ MIGRATIONS: tuple[str, ...] = (
     _SCHEMA_V4,
     # v5 (AirGrabber 3.20.0): the watched-folder rules.
     _SCHEMA_V5,
+    # v6: the record of files moved into a Deleted folder.
+    _SCHEMA_V6,
 )
 SCHEMA_VERSION = len(MIGRATIONS)
 

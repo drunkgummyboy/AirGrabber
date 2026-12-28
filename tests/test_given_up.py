@@ -17,6 +17,7 @@ from app.models import (
     SearchKind,
     SearchRequest,
 )
+from app.models.deleted import DeletedMark
 from app.services.auto_download import GIVE_UP_AFTER
 from app.services.download_queue import QueuedDownload
 from app.services.given_up import GIVEN_UP_MAX, GivenUpService
@@ -140,6 +141,12 @@ class GivenUpTests(DatabaseTestCase):
         assert isinstance(queued.request, SearchRequest)
         self.assertEqual(queued.request.kind, SearchKind.EPISODE)
         self.assertEqual((queued.request.season, queued.request.episode), (1, 1))
+
+    async def test_a_film_deleted_on_purpose_is_not_asked_for_any_more(self) -> None:
+        await self.give_up_film(DUNE, timedelta(days=2))
+        self.assertEqual(len(await self.service.listing()), 1)
+        await self.db.library.mark_deleted([DeletedMark(kind="movie", tmdb_id=DUNE.id)], now=NOW)
+        self.assertEqual(await self.service.listing(), ())
 
     async def test_try_again_on_a_film_switches_it_back_on(self) -> None:
         await self.give_up_film(DUNE, timedelta(days=2))

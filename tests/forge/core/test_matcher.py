@@ -3,12 +3,23 @@ tests/core/test_matcher.py, with a fake TMDB)."""
 
 from __future__ import annotations
 
+import logging
 import unittest
+from typing import Any
 
 import httpx
 
 from app.forge.clients.tmdb import ForgeTmdb, TmdbBadReply, TmdbError
-from app.forge.core.matcher import SKIP_LABEL, Resolver, choose, match_key, normalize_title
+from app.forge.core.matcher import (
+    GRAB_NO_TMDB_ID,
+    GRAB_TWO,
+    SKIP_LABEL,
+    GrabAnswer,
+    Resolver,
+    choose,
+    match_key,
+    normalize_title,
+)
 from app.forge.db.matches import MatchRepo
 from app.forge.models.match import RememberedMatch
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia
@@ -375,6 +386,46 @@ class ResolverGrabbedTest(ForgeDbTestCase):
             )
         assert resolution.media.match_state is MatchState.UNCERTAIN
         assert "locked" not in "".join(logs.output)  # the type only
+
+    async def grab_lines(self, answer: object, times: int = 1, name: str = "The Office") -> list[str]:
+        async def grabbed(parsed: ParsedMedia) -> Any:
+            return answer
+
+        resolver = Resolver(FakeTmdb(self.two_offices), self.matches, grabbed=grabbed)
+        with self.assertLogs("app.forge.core.matcher", level="INFO") as logs:
+            for _ in range(times):
+                await resolver.resolve(episode(name))
+            logging.getLogger("app.forge.core.matcher").info("end")  # assertLogs needs one line
+        return [r.getMessage() for r in logs.records if "grab" in r.getMessage()]
+
+    async def test_the_grab_says_why_in_one_line_kinds_only(self) -> None:
+        cases = {
+            "matched": (2316, "matched"),
+            "none": (None, "no grab fits"),
+            "no id": (GrabAnswer(None, GRAB_NO_TMDB_ID), "the show has no TMDB id"),
+            "two": (GrabAnswer(None, GRAB_TWO), "two grabs fit"),
+        }
+        for label, (answer, words) in cases.items():
+            with self.subTest(label):
+                lines = await self.grab_lines(answer)
+                assert lines == [f"A download's grab: {words}"], lines
+                assert "Office" not in "".join(lines)
+
+    async def test_the_same_file_is_logged_once_not_at_every_look(self) -> None:
+        assert len(await self.grab_lines(None, times=4)) == 1
+
+    async def test_a_changed_answer_is_logged_again(self) -> None:
+        answers = iter([None, 2316, 2316])
+
+        async def grabbed(parsed: ParsedMedia) -> int | None:
+            return next(answers)
+
+        resolver = Resolver(FakeTmdb(self.two_offices), self.matches, grabbed=grabbed)
+        with self.assertLogs("app.forge.core.matcher", level="INFO") as logs:
+            for _ in range(3):
+                await resolver.resolve(episode("The Office"))
+        lines = [r.getMessage() for r in logs.records if "grab" in r.getMessage()]
+        assert lines == ["A download's grab: no grab fits", "A download's grab: matched"]
 
     async def test_a_grab_tmdb_has_no_details_for_is_searched(self) -> None:
         tmdb = FakeTmdb(self.two_offices, details_error=TmdbBadReply("unexpected payload"))

@@ -23,6 +23,7 @@ from app.models import (
     DownloadRecord,
     LibraryStats,
     MediaType,
+    MovePlace,
     PairedPhone,
     PhoneContents,
     PhoneOrder,
@@ -186,6 +187,10 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
         ),
     ),
     "calendar_only_watchlist": (1,),
+    # Who has films taken off their list once ready: the apps' own choice, no page shows it.
+    "remove_ready_films": (1,),
+    "move_places": (MovePlace(id=1, name="Library", shows_folder="D:\\Series"),),
+    "move_places_filled": True,
 }
 
 PAGE_CHANGES: dict[str, Any] = {

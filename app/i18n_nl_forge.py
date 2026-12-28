@@ -1104,4 +1104,15 @@ NL: dict[str, str] = {
     "Give the preset a name.": "Geef de voorinstelling een naam.",
     "AirGrabber doesn't know that extra, so update the app.":
         "AirGrabber kent die extra niet, dus werk de app bij.",
+    # Deleted files (app/forge/core/deleted.py)
+    "deleted for good: it can't be put back":
+        "voorgoed verwijderd: het kan niet meer worden teruggezet",
+    "{n} file couldn't be put back because something else has its name now. It is still in Deleted.":
+        "{n} bestand kon niet worden teruggezet omdat iets anders nu die naam heeft. "
+        "Het staat nog in Verwijderd.",
+    "{n} files couldn't be put back because something else has their name now. They are still in Deleted.":
+        "{n} bestanden konden niet worden teruggezet omdat iets anders nu hun naam heeft. "
+        "Ze staan nog in Verwijderd.",
+    "It isn't on the same drive as its Deleted folder":
+        "Het staat niet op dezelfde schijf als de map Verwijderd",
 }

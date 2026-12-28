@@ -24,6 +24,7 @@ from typing import Literal, NamedTuple, Protocol
 from pydantic import BaseModel
 
 from app.forge.core import fsops
+from app.forge.core.duplicates import DELETED
 from app.forge.core.matcher import Resolution, match_key
 from app.forge.core.parser import is_video, parse_filename
 from app.forge.core.upgrade import OldCopy
@@ -99,6 +100,15 @@ class ScanResult(NamedTuple):
     folders: list[Path]  # the dropped paths that are folders
 
 
+def _in_deleted_folder(folder: Path, top: Path) -> bool:
+    """Whether `folder` is the Deleted folder at the top of `top` (a root library's) or below it."""
+    try:
+        parts = folder.relative_to(top).parts
+    except ValueError:
+        return False
+    return bool(parts) and parts[0].casefold() == DELETED.casefold()
+
+
 def scan_paths(paths: Sequence[Path], recursive: bool) -> ScanResult:
     """Find the videos to queue. Blocking (it touches the disk, maybe a slow NAS): run it
     in a worker thread."""
@@ -108,7 +118,12 @@ def scan_paths(paths: Sequence[Path], recursive: bool) -> ScanResult:
         if fsops.is_dir(path):
             folders.append(path)
             if recursive:
-                found = [folder / name for folder, names in fsops.walk(path) for name in names]
+                found = [
+                    folder / name
+                    for folder, names in fsops.walk(path)
+                    for name in names
+                    if not _in_deleted_folder(folder, path)
+                ]
             else:
                 found = fsops.list_files(path)
             videos = sorted((f for f in found if is_video(f)), key=lambda f: str(f).casefold())

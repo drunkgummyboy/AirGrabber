@@ -183,13 +183,21 @@ def subtitle_path(video: Path, language: str) -> Path:
     return video.with_name(f"{video.stem}.{language}.srt")
 
 
-def has_subtitle(video: Path, language: str, names: Iterable[str]) -> bool:
+def is_forced_name(name: str) -> bool:
+    """Whether a subtitle file's name says it is a forced one ("Film.nl.forced.srt", any case):
+    foreign speech only, not the language's subtitles."""
+    return "forced" in os.path.splitext(name)[0].casefold().split(".")[1:]
+
+
+def has_subtitle(video: Path, language: str, names: Iterable[str], *, full: bool = False) -> bool:
     """A subtitle for this language is next to the video already: "<stem>.<lang>.srt", or a
-    variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" (`names`: its folder's files)."""
+    variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" (`names`: its folder's files).
+    `full`: one a person asked for by hand wants more than a forced one, which then doesn't count."""
     prefix = f"{video.stem}.{language}.".casefold()
     return any(
         name.casefold().startswith(prefix)
         and os.path.splitext(name)[1].lower() in SUBTITLE_EXTENSIONS
+        and not (full and is_forced_name(name))
         for name in names
     )
 
@@ -401,11 +409,13 @@ class ForgeSubtitles:
 
     # --- requests ------------------------------------------------------------------------------
 
-    async def missing(self, video: Path, languages: Sequence[str] | None = None) -> tuple[str, ...]:
+    async def missing(
+        self, video: Path, languages: Sequence[str] | None = None, *, full: bool = False
+    ) -> tuple[str, ...]:
         """Which of `languages` (default: the chosen ones) have no subtitle next to `video`."""
         wanted = tuple(dict.fromkeys(self.languages if languages is None else languages))
         names = await asyncio.to_thread(fsops.list_names, video.parent)
-        return tuple(code for code in wanted if not has_subtitle(video, code, names))
+        return tuple(code for code in wanted if not has_subtitle(video, code, names, full=full))
 
     async def fetch(
         self,
@@ -414,9 +424,12 @@ class ForgeSubtitles:
         languages: Sequence[str] | None = None,
         *,
         run_id: int | None = None,
+        full: bool = False,
     ) -> SubtitleFetch:
         """One try for `languages` (default: the chosen ones) of `video`. `run_id`: the run that
-        renamed it, where a saved subtitle is journaled for Undo. Never raises for OpenSubtitles
+        renamed it, where a saved subtitle is journaled for Undo. `full`: a person's own Find
+        (a device's, Beam's) wants more than a forced subtitle, so a forced file beside the video
+        doesn't make the language "already there" (`has_subtitle`). Never raises for OpenSubtitles
         or the folder."""
         wanted = tuple(dict.fromkeys(self.languages if languages is None else languages))
         if not self._client.configured or not wanted:
@@ -424,7 +437,7 @@ class ForgeSubtitles:
         if not await asyncio.to_thread(fsops.exists, video):
             log.info("Subtitles: the video is gone")
             return SubtitleFetch(outcome=SubtitleFetchOutcome.NO_VIDEO, not_found=wanted)
-        needed = await self.missing(video, wanted)
+        needed = await self.missing(video, wanted, full=full)
         already = tuple(code for code in wanted if code not in needed)
         if not needed:
             return SubtitleFetch(outcome=SubtitleFetchOutcome.ALREADY, already=already)

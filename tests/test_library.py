@@ -986,6 +986,33 @@ class FolderLibraryMarksTests(LibraryTestCase):
         self.assertEqual(await library.missing_counts(now=now, profile_id=1), {})
 
 
+class DeletedOnPurposeTests(LibraryTestCase):
+    """What the person had deleted is not missing and not new, but it is not had either (no ✓)."""
+
+    async def test_a_deleted_episode_drops_out_of_missing_everywhere_but_stays_not_had(self) -> None:
+        settings = SettingsService(
+            self.db.settings, Settings(folder_library_on=True, series_folders=(r"\\NAS\Series",))
+        )
+        library = LibraryService(
+            self.db.library, self.db.history, TVMazeClient(self.http, retry_delay=0), settings=settings
+        )
+        await self.store_tracked(load("show_embed.json"))
+        now = datetime(2026, 1, 5, 12, tzinfo=UTC)
+        await self.db.folders.replace(PlexScan(episodes=frozenset({(DUNE, 1, 1)})), now)
+        self.assertEqual(await library.missing_counts(now=now, profile_id=1), {DUNE: 5})
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO deleted_marks (kind, tmdb_id, show_id, season, episode, marked_at) "
+                "VALUES ('episode', 1, ?, 1, 3, '2026-01-01T00:00:00+00:00')",
+                (DUNE,),
+            )
+        self.assertEqual(await library.missing_counts(now=now, profile_id=1), {DUNE: 4})  # the SQL
+        self.assertEqual(len(await library.missing_episodes(DUNE, now=now, profile_id=1)), 4)  # its python twin
+        details = await library.show_details(DUNE, now=now, profile_id=1)
+        self.assertEqual(len(details.missing), 4)
+        self.assertEqual(len(details.in_plex) + len(details.in_folders), 1)  # still not had: no ✓ mark
+
+
 class FollowHookTests(LibraryTestCase):
     """The final review's findings 2 and 9: a newly followed show is heard (the folder library
     reads its folders again, so its files count at once), and the marks can be held while the

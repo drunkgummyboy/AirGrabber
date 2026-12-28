@@ -83,6 +83,7 @@ class Backdrops:
         """Wait for the lookups in flight (tests)."""
         while self._lookups:
             await asyncio.gather(*self._lookups.values(), return_exceptions=True)
+            await asyncio.sleep(0)  # one that just ended leaves the list now, not never
 
     def _known(self, key: _Key) -> tuple[str | None] | None:
         """(its address,) when the answer is there and still good, else None."""

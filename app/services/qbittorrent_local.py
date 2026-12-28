@@ -62,6 +62,7 @@ from app.services.remote import (
     RemoteError,
     RemoteStatusClient,
     RemoteTaskActions,
+    RemoteTaskFilePaths,
     RemoteTaskFiles,
 )
 from app.services import store_python as store_module
@@ -471,6 +472,20 @@ class LocalQBittorrent:
 
     async def remove_with_files(self, task_ids: Collection[str]) -> bool:
         return await self._again(lambda: self._files_client().remove_with_files(task_ids))
+
+    async def file_paths(self, task: RemoteTask) -> tuple[str, ...] | None:
+        return await self._again(lambda: self._file_paths_client().file_paths(task))
+
+    def _file_paths_client(self) -> RemoteTaskFilePaths:
+        client = self._client
+        if not isinstance(client, RemoteTaskFilePaths):
+            raise FilesUnknown(
+                t(
+                    "AirGrabber can't read the files of {program}'s downloads.",
+                    program=client.kind.program,
+                )
+            )
+        return client
 
     def _files_client(self) -> RemoteTaskFiles:
         client = self._client

@@ -1148,6 +1148,17 @@ class SeasonPackTests(DatabaseTestCase):
         self.assertEqual(len(self.quick.calls), 2)
         self.assertIsNone(await self.attempt(101))
 
+    async def test_a_season_with_an_episode_the_person_deleted_gets_no_pack_and_its_episodes_one_by_one(self) -> None:
+        """The pack would hold the deleted episode too: its files would come back through MediaForge's watch."""
+        await self.add_season(4)
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                "INSERT INTO deleted_marks (kind, tmdb_id, show_id, season, episode, marked_at) "
+                "VALUES ('episode', 1, 1, 2, 4, '2026-10-01T00:00:00+00:00')"
+            )
+        await self.service.run_once()
+        self.assertEqual(self.quick.labels, ["Lost S02E01", "Lost S02E02", "Lost S02E03"])  # not S02E04, no pack
+
     async def test_no_pack_falls_back_to_episodes(self) -> None:
         await self.add_season(5)
         self.quick.outcomes["Lost S02"] = NOTHING

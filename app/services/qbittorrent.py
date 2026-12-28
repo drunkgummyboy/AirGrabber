@@ -203,6 +203,25 @@ class QBittorrentClient:
     async def file_names(self, task: RemoteTask) -> tuple[str, ...] | None:
         """The torrent's files (`torrents/files`), on the kept session; None while a magnet
         still fetches its metadata (an empty list) or qBittorrent doesn't have it (404)."""
+        listed = await self._files_payload(task)
+        if listed is None:
+            return None
+        names = (item.get("name") for item in listed)
+        found = tuple(base_name(name) for name in names if isinstance(name, str) and name)
+        return found or None
+
+    async def file_paths(self, task: RemoteTask) -> tuple[str, ...] | None:
+        """The torrent's files with their whole paths (`torrents/files`), on the kept session; None as
+        `file_names` answers None."""
+        listed = await self._files_payload(task)
+        if listed is None:
+            return None
+        found = tuple(
+            name for item in listed if isinstance(name := item.get("name"), str) and name
+        )
+        return found or None
+
+    async def _files_payload(self, task: RemoteTask) -> list[dict[str, object]] | None:
         task_id = task.task_id or task.info_hash
         if not task_id:
             return None
@@ -218,9 +237,7 @@ class QBittorrentClient:
             payload = None
         if not isinstance(payload, list):
             raise RemoteError(_unexpected(response))
-        names = (item.get("name") for item in payload if isinstance(item, dict))
-        found = tuple(base_name(name) for name in names if isinstance(name, str) and name)
-        return found or None
+        return [item for item in payload if isinstance(item, dict)]
 
     async def remove_with_files(self, task_ids: Collection[str]) -> bool:
         """Remove these torrents with `deleteFiles=true`: what they downloaded, finished or

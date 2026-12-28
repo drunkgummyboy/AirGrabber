@@ -158,6 +158,21 @@ class RemoteTaskFiles(Protocol):
         ...
 
 
+@runtime_checkable
+class RemoteTaskFilePaths(Protocol):
+    """A RemoteClient that can list a task's files with their whole paths (qBittorrent only; the clean-up of what
+    MediaForge moved, app/services/moved_cleanup.py), on the status calls' kept sign-in."""
+
+    @property
+    def kind(self) -> RemoteKind: ...
+
+    async def file_paths(self, task: RemoteTask) -> tuple[str, ...] | None:
+        """The paths of the files `task` holds, inside the torrent (its own folder first, either slash); None
+        while the program doesn't know them yet or no longer has the task. Never logged.
+        Raises RemoteError (FilesUnknown: it never can)."""
+        ...
+
+
 class HttpClients:
     """Short-lived httpx clients for one operation each, honouring `remote_verify_tls`.
 

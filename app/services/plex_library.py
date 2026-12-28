@@ -279,6 +279,22 @@ def one_row(plex: Sequence[PlexContinue], folders: Sequence[PlexContinue]) -> li
     return kept[:CONTINUE_SIZE]
 
 
+def without_next_ups(
+    plex: Sequence[PlexContinue], folders: Sequence[PlexContinue]
+) -> list[PlexContinue]:
+    """The folders' row without its next-episode cards (no place in them) for a show Plex's own row
+    already goes on in: Plex's say the same for what its account has seen, and a second card for
+    the show would differ. A show Plex's row doesn't hold keeps its card."""
+    in_plex = {item.title.tmdb_id for item in plex if item.title.tmdb_id is not None}
+    return [
+        item for item in folders
+        if not (
+            item.title.kind == "show" and item.video.view_offset_ms == 0 and not item.video.watched
+            and item.title.tmdb_id in in_plex
+        )
+    ]
+
+
 def _older(first: datetime | None, second: datetime | None) -> datetime | None:
     return min((one for one in (first, second) if one is not None), default=None)
 
@@ -583,7 +599,8 @@ class PlexLibraryService:
             except PlexError as exc:
                 log.info("Library: Plex's Continue watching didn't read (%s)", type(exc).__name__)
                 in_plex = []
-            return one_row(in_plex, await folders.continue_watching(profile_id=person))
+            mine = await folders.continue_watching(profile_id=person)
+            return one_row(in_plex, without_next_ups(in_plex, mine))
         if chosen == "plex":
             return last_watched_first(await self._plex.continue_watching())
         if chosen != "downloaded" or folders is None:

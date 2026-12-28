@@ -28,6 +28,7 @@ from app.models.plex import PlexScan, PlexTitle, PlexVideo
 from app.services import playback
 from app.services.playback import (
     LibraryFolders,
+    PathPair,
     PlaybackService,
     PlayOutcome,
     PlayProblem,
@@ -433,6 +434,68 @@ class PathPairTests(unittest.TestCase):
         self.assertIsNone(pair.mapped("/volume2/Multimedia/Movies/a.mkv"))
 
 
+# The owner's PC after version 178 (2026-12-28): Settings → Folders lists the two downloads folders, the Plex libraries
+# are Series and Movies of the same share, and nothing else is known but MediaForge's rules' destinations.
+DOWNLOADS_ONLY = OWNER_FOLDERS
+PLEX_ONLY_LIBRARIES = ["/volume1/Multimedia/Movies", "/volume1/Multimedia/Series"]
+RULE_DESTINATIONS = [NAS + r"\Multimedia\Series", NAS + r"\Multimedia\Movies"]
+
+
+class WeakPairTests(unittest.TestCase):
+    """A folder that shares only its last name with a library folder teaches a pair that may be wrong: `weak`."""
+
+    def test_a_downloads_folder_and_a_library_that_share_only_their_last_name_make_a_weak_pair(self) -> None:
+        (pair,) = path_pairs(DOWNLOADS_ONLY, PLEX_ONLY_LIBRARIES)  # learned from both folders, kept once
+        self.assertTrue(pair.weak)
+        self.assertEqual(pair.shared, 1)
+        # The wrong place: the share's downloads folder, where Plex's file is not.
+        self.assertEqual(
+            pair.mapped("/volume1/Multimedia/Series/The Ark/e1.mkv"),
+            NAS + r"\Multimedia\Downloaded and To See\Series\The Ark\e1.mkv",
+        )
+
+    def test_the_parent_folders_teach_the_right_pair_but_weakly(self) -> None:
+        pairs = path_pairs(DOWNLOADS_ONLY, PLEX_ONLY_LIBRARIES, parents=True)
+        self.assertTrue(all(pair.weak for pair in pairs))
+        files = [pair.mapped("/volume1/Multimedia/Series/The Ark/e1.mkv") for pair in pairs]
+        self.assertIn(NAS + r"\Multimedia\Series\The Ark\e1.mkv", files)
+        right = next(pair for pair in pairs if pair.mapped("/volume1/Multimedia/Series/a.mkv") == NAS + r"\Multimedia\Series\a.mkv")
+        self.assertEqual((right.server, right.root, right.names), (("volume1",), NAS + "\\", ()))
+
+    def test_without_parents_nothing_is_added(self) -> None:
+        self.assertEqual(len(path_pairs(DOWNLOADS_ONLY, PLEX_ONLY_LIBRARIES)), 1)
+
+    def test_the_rules_destinations_teach_the_right_pair_and_it_is_strong(self) -> None:
+        pairs = path_pairs([*DOWNLOADS_ONLY, *RULE_DESTINATIONS], PLEX_ONLY_LIBRARIES)
+        strong = [pair for pair in pairs if not pair.weak]
+        (right,) = strong
+        self.assertEqual((right.server, right.root, right.names, right.shared), (("volume1",), NAS + "\\", (), 2))
+        self.assertEqual(
+            right.mapped("/volume1/Multimedia/Movies/Dune (2021)/Dune (2021).mkv"),
+            NAS + r"\Multimedia\Movies\Dune (2021)\Dune (2021).mkv",
+        )
+
+    def test_pairs_that_work_today_are_not_weak(self) -> None:
+        (owner,) = path_pairs(OWNER_FOLDERS, OWNER_LOCATIONS)  # the docstring's: Multimedia/Downloaded and To See/movies
+        self.assertFalse(owner.weak)
+        (alex,) = path_pairs([r"\\Alex-PC\Media\Films"], [r"D:\Media\Films", r"D:\Media\Series"])
+        self.assertFalse(alex.weak)
+        (kids,) = path_pairs([r"M:\Kids"], ["/data/kids"])  # the whole folder is the shared name
+        self.assertFalse(kids.weak)
+        (docker,) = path_pairs([NAS + r"\media\movies"], ["/movies", "/tv"])  # the library is a share's root
+        self.assertFalse(docker.weak)
+
+    def test_a_pair_that_still_rests_on_a_name_alone_is_kept_but_weak(self) -> None:
+        with mock.patch.object(playback_module, "WINDOWS", False):
+            (pair,) = path_pairs(["/media/films"], ["/volume1/video/films", "/volume1/video/series"])
+        self.assertTrue(pair.weak)  # still learned (it works when a file is there), but a file must prove it
+
+    def test_a_weak_pair_equals_the_same_pair_strong(self) -> None:
+        a = PathPair(True, ("volume1",), "\\\\nas\\", (), 1, weak=True)
+        b = PathPair(True, ("volume1",), "\\\\nas\\", (), 1)
+        self.assertEqual(a, b)
+
+
 class LocationsPlex:
     """PlexService's part `locate` reads: connected, and the libraries' folders (Locations)."""
 
@@ -584,6 +647,20 @@ class OldCopyPlacesTests(PathPairPlayTests):
         self.assertIn(os.path.join(self.root, "Multimedia", "Movies"), roots)  # Plex's, mapped
         self.assertEqual(len(roots), len(set(roots)))
 
+    async def test_plexs_places_of_a_kind_are_those_the_path_pairs_reach(self) -> None:
+        class Kinded(LocationsPlex):
+            async def library_folders(self, kind: str) -> list[str]:
+                return ["/volume1/Multimedia/Movies"] if kind == "movie" else ["/volume1/Multimedia/Series"]
+
+        service = PlaybackService(
+            cast(Any, Kinded(OWNER_LOCATIONS)), self.make()._folders, own_folders=lambda kind: self.own[kind]
+        )
+        self.assertEqual(
+            await service.plex_places("movie"), [os.path.join(self.root, "Multimedia", "Movies")]
+        )
+        self.own = {"movie": [], "show": []}
+        self.assertEqual(await service.plex_places("movie"), [])  # no folder known: no pair, nothing guessed
+
     async def test_without_a_folder_known_there_are_no_pairs_and_only_what_is_set(self) -> None:
         self.own = {"movie": [], "show": []}
         self.assertEqual(await self.make().library_roots("movie"), [])
@@ -600,6 +677,158 @@ class OldCopyPlacesTests(PathPairPlayTests):
         plex = Titled(OWNER_LOCATIONS)
         plex.connected = False
         self.assertEqual(await PlaybackService(cast(Any, plex), self.make()._folders).plex_titles(), [])
+
+
+class WeakPairPlayTests(unittest.IsolatedAsyncioTestCase):
+    """The owner's PC after version 178: Settings → Folders lists only the downloads folders, Plex's libraries are
+    Series and Movies of the same share. A pair that rests on a last name alone is not believed without a file."""
+
+    FILM = PlexTitle(kind="movie", key="3001", title="Dune")
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = os.path.realpath(temporary.name)  # stands for \\Owner-NAS
+        multimedia = os.path.join(self.root, "Multimedia")
+        self.film_here = os.path.join(multimedia, "Movies", "Dune (2021)", "Dune (2021).mkv")
+        os.makedirs(os.path.dirname(self.film_here))
+        with open(self.film_here, "wb"):
+            pass
+        downloaded = os.path.join(multimedia, "Downloaded and To See")
+        self.films = os.path.join(downloaded, "movies")
+        self.series = os.path.join(downloaded, "series")
+        os.makedirs(self.films)
+        os.makedirs(self.series)
+        self.real_movies = os.path.join(multimedia, "Movies")
+        self.real_series = os.path.join(multimedia, "Series")
+        os.makedirs(self.real_series)
+        self.own: dict[str, list[str]] = {"movie": [self.films], "show": [self.series]}
+        self.forge: LibraryFolders | None = None
+
+    def make(self, **kwargs: Any) -> PlaybackService:
+        async def forge() -> LibraryFolders | None:
+            return self.forge
+
+        class Plex(LocationsPlex):
+            async def library_folders(self, kind: str) -> list[str]:
+                return ["/volume1/Multimedia/Movies"] if kind == "movie" else ["/volume1/Multimedia/Series"]
+
+        return PlaybackService(
+            cast(Any, Plex(PLEX_ONLY_LIBRARIES)), forge, own_folders=lambda kind: self.own[kind], launch=FakeLauncher(), **kwargs
+        )
+
+    async def test_plexs_file_is_found_though_the_only_direct_pair_is_the_wrong_one(self) -> None:
+        with self.assertLogs("app.services.playback", "INFO") as logs:
+            found = await self.make().locate(self.FILM, PlexVideo(key="3001", file=OWNER_FILM))
+        assert isinstance(found, playback.Located), found
+        self.assertEqual(found.path, self.film_here)
+        text = "\n".join(logs.output)
+        self.assertIn("proved by a file", text)
+        self.assertFalse([line for line in logs.output if self.root in line or "Multimedia" in line or "Dune" in line])
+
+    async def test_a_library_folder_is_named_only_once_a_file_proved_the_pair(self) -> None:
+        service = self.make()
+        before = await service.library_roots("movie")
+        self.assertEqual(before, [self.films])  # the person's own folder, nothing guessed from the name alone
+        self.assertEqual(await service.plex_places("movie"), [])
+        await service.reach("movie", OWNER_FILM)  # a file really there, through the parents' pair
+        after = await service.library_roots("movie")
+        self.assertIn(self.real_movies, after)
+        self.assertEqual(await service.plex_places("movie"), [self.real_movies])
+
+    async def test_never_a_downloads_folder_under_another_spelling_is_a_place_or_a_root_of_plex(self) -> None:
+        service = self.make()
+        await service.reach("movie", OWNER_FILM)
+        wrong = os.path.join(self.root, "Multimedia", "Downloaded and To See", "Movies")
+        for folder in [*await service.library_roots("movie"), *await service.plex_places("movie")]:
+            if folder != self.films:  # (the person's own entry as written)
+                self.assertFalse(os.path.normcase(folder) == os.path.normcase(wrong), folder)
+        self.assertNotIn(os.path.normcase(wrong), [os.path.normcase(p) for p in await service.plex_places("movie")])
+
+    async def test_the_rules_destinations_teach_the_right_pair_at_once(self) -> None:
+        self.forge = LibraryFolders(destinations=(self.real_series, self.real_movies))
+        service = self.make()
+        self.assertIn(self.real_movies, await service.library_roots("movie"))  # no file needed: the pair is strong
+        self.assertEqual(await service.plex_places("movie"), [self.real_movies])
+        self.assertEqual(await service.plex_places("show"), [self.real_series])
+
+    async def test_a_file_that_is_not_there_proves_nothing(self) -> None:
+        service = self.make()
+        gone = await service.reach("movie", "/volume1/Multimedia/Movies/Gone/Gone.mkv")
+        assert isinstance(gone, PlayOutcome)
+        self.assertEqual(gone.problem, PlayProblem.NOT_FOUND)
+        self.assertEqual(await service.library_roots("movie"), [self.films])
+        self.assertEqual(await service.plex_places("movie"), [])
+
+    async def test_a_share_that_does_not_answer_proves_nothing_either_way(self) -> None:
+        def asleep(path: str) -> bool:
+            time.sleep(0.3)
+            return True
+
+        service = self.make(exists=asleep, timeout_s=0.05)
+        slow = await service.reach("movie", OWNER_FILM)
+        assert isinstance(slow, PlayOutcome)
+        self.assertEqual(slow.problem, PlayProblem.TIMED_OUT)
+        self.assertEqual(await service.library_roots("movie"), [self.films])
+
+    async def test_a_wrong_pair_that_happens_to_have_the_file_is_the_downloads_folders_own_copy(self) -> None:
+        """A copy of the same episode in the downloads folder is a real file of the person's own folder: it is found, and the
+        pair that found it names no library folder through the person's own list."""
+        copy = os.path.join(self.series, "The Ark", "e1.mkv")
+        os.makedirs(os.path.dirname(copy))
+        with open(copy, "wb"):
+            pass
+        found = await self.make().reach("show", "/volume1/Multimedia/Series/The Ark/e1.mkv")
+        assert isinstance(found, playback.Located), found
+        self.assertEqual(os.path.normcase(found.path), os.path.normcase(copy))
+
+    async def test_pairs_that_work_today_need_no_proof(self) -> None:
+        self.own = {"movie": [os.path.join(self.root, "Multimedia", "Downloaded and To See", "movies")], "show": []}
+
+        class Owner(LocationsPlex):
+            async def library_folders(self, kind: str) -> list[str]:
+                return ["/volume1/Multimedia/Movies"]
+
+        service = PlaybackService(
+            cast(Any, Owner(OWNER_LOCATIONS)), self.make()._folders, own_folders=lambda kind: self.own[kind]
+        )
+        self.assertEqual(await service.plex_places("movie"), [self.real_movies])  # strong: shares 3 names
+        self.assertIn(self.real_movies, await service.library_roots("movie"))
+
+
+class ForgeFoldersTests(unittest.IsolatedAsyncioTestCase):
+    """`forge_folders`: the folders MediaForge's rules send to teach path pairs, the one for AirGrabber's downloads not."""
+
+    async def test_the_destinations_of_the_rules_that_run(self) -> None:
+        from app.forge.models.rules import Rule, RuleTarget
+
+        rules = [
+            Rule(shows=RuleTarget(preset="s", to="folder", folder=r"\\nas\Multimedia\Series"),
+                 films=RuleTarget(preset="m", to="folder", folder=r"\\nas\Multimedia\Movies")),
+            Rule(airgrabber=True, shows=RuleTarget(preset="s", to="folder", folder=r"\\nas\Downloaded\series")),
+            Rule(on=False, shows=RuleTarget(preset="s", to="folder", folder=r"D:\Off")),
+            Rule(stays=True, shows=RuleTarget(preset="s", to="folder", folder=r"D:\Stays")),
+            Rule(shows=RuleTarget(preset="s", to="library"), take="shows"),
+            Rule(shows=RuleTarget(preset="s", to="folder", folder="\\\\NAS\\multimedia\\series\\"), take="shows"),  # again
+        ]
+        services = SimpleNamespace(
+            settings=SimpleNamespace(current=SimpleNamespace(series_folder="D:\\Series", movies_folder="")),
+            rules=SimpleNamespace(current=rules),
+        )
+        runtime = SimpleNamespace(services=services)
+        folders = await playback.forge_folders(cast(Any, runtime), start=False)()
+        assert folders is not None
+        self.assertEqual(folders.destinations, (r"\\nas\Multimedia\Series", r"\\nas\Multimedia\Movies"))
+        self.assertEqual(folders.series, "D:\\Series")
+        self.assertEqual(folders.taught(), ["D:\\Series", r"\\nas\Multimedia\Series", r"\\nas\Multimedia\Movies"])
+
+    async def test_without_a_rule_it_is_the_folders_as_before(self) -> None:
+        services = SimpleNamespace(
+            settings=SimpleNamespace(current=SimpleNamespace(series_folder="D:\\S", movies_folder="D:\\M")),
+            rules=SimpleNamespace(current=[]),
+        )
+        folders = await playback.forge_folders(cast(Any, SimpleNamespace(services=services)), start=False)()
+        self.assertEqual(folders, LibraryFolders(series="D:\\S", movies="D:\\M"))
 
 
 class EpisodeTests(unittest.TestCase):
@@ -1872,6 +2101,76 @@ class TwoShelvesPlayTests(FolderTestCase):
         self.assertFalse(theirs[1].watched)  # person 2's own marks, not person 1's
         self.person = 1
         self.assertEqual(service.kept_episodes(titles), mine)
+
+    async def test_each_episodes_copies_are_kept_for_the_tv(self) -> None:
+        """Both places' copies of each episode, kept with the list (S4): Plex's own, the folders'
+        at the person's place, and what `merged_episodes` made of them."""
+        service, plex = self.both()
+        titles = await service.show(Show(id=44933, name="Severance"))
+        assert titles is not None
+        self.assertIsNone(service.kept_copies(titles))
+        e02 = PlexVideo(key=f"episode:{SEVERANCE_FOLDER.tmdb_id}:1:2", file="")
+        await self.playing.report(e02, 90_000, 2_900_000, profile_id=1)
+        merged = await service.episodes(titles)
+        kept = service.kept_copies(titles)
+        assert kept is not None
+        self.assertTrue(kept.complete)
+        self.assertEqual(sorted(kept.episodes), [(1, 1), (1, 2), (1, 3), (2, 1)])
+        both = kept.episodes[1, 2]
+        assert both.plex is not None and both.folders is not None
+        self.assertEqual(both.plex.key, "7012")  # Plex's own copy: its place and its length
+        self.assertEqual((both.plex.view_offset_ms, both.plex.duration_ms), (60_000, 3_000_000))
+        self.assertEqual(both.folders.key, e02.key)  # the person's place in the folders
+        self.assertEqual((both.folders.view_offset_ms, both.folders.duration_ms), (90_000, 2_900_000))
+        self.assertEqual(both.merged, next(v for v in merged if v.key == e02.key))
+        self.assertIsNone(kept.episodes[1, 3].plex)  # only in the folders
+        self.assertIsNotNone(kept.episodes[1, 3].folders)
+        self.assertEqual(plex.asked.count("7000"), 1)  # no second read of Plex for them
+
+    async def test_the_tvs_marks_over_the_real_copies(self) -> None:
+        """PlayKeys.watching over a real PlaybackService: S01E01 Plex watched (no date it says) and the
+        folder copy never played: seen; S01E02 left halfway in Plex and then in the folders."""
+        from app.services.phone.play_keys import PlayKeys
+
+        service, plex = self.both()
+
+        async def plex_titles() -> list[PlexTitle]:
+            return await plex.titles()
+
+        keys = PlayKeys(service, plex_titles)
+        show = Show(id=44933, name="Severance")
+        nothing = await keys.watching(show, 1)  # nothing read yet: not known, never unseen
+        self.assertEqual((nothing.episodes, nothing.complete), ({}, False))
+        e02 = PlexVideo(key=f"episode:{SEVERANCE_FOLDER.tmdb_id}:1:2", file="")
+        await self.playing.report(e02, 120_000, 2_900_000, profile_id=1)
+        await keys.episodes(show, 1)
+        watching = await keys.watching(show, 1)
+        self.assertTrue(watching.complete)
+        first, second, third = (watching.episodes[1, n] for n in (1, 2, 3))
+        self.assertEqual((first.seen, first.where), (True, "folders"))
+        self.assertEqual(first.key, f"episode:{SEVERANCE_FOLDER.tmdb_id}:1:1")
+        self.assertEqual((second.seen, second.position_ms, second.where), (False, 120_000, "folders"))
+        self.assertEqual((third.seen, third.position_ms), (False, None))
+
+    async def test_the_copies_are_the_persons_own_and_say_when_plex_didnt_answer(self) -> None:
+        service, plex = self.both()
+        titles = await service.show(Show(id=44933, name="Severance"))
+        assert titles is not None
+        await service.episodes(titles)
+        self.person = 2
+        self.assertIsNone(service.kept_copies(titles))  # not person 1's
+        plex.away = True
+        with self.assertLogs("app.services.playback", "INFO"):
+            await service.episodes(titles)
+        kept = service.kept_copies(titles)
+        assert kept is not None
+        self.assertFalse(kept.complete)  # Plex's marks are not known right now
+        self.assertTrue(all(one.plex is None for one in kept.episodes.values()))
+        self.assertEqual(len(kept.episodes), 4)  # the folders' own are
+        self.person = 1
+        again = service.kept_copies(titles)
+        assert again is not None
+        self.assertTrue(again.complete)  # person 1's last read was whole
 
     @staticmethod
     async def film_watched(service: PlaybackService, title: PlexTitle) -> bool:

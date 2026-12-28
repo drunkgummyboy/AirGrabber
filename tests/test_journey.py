@@ -42,6 +42,7 @@ NOW = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
 RUSH = Show(id=7, name="Gold Rush", poster_url="https://static.tvmaze.com/7.jpg")
 RELEASE = "Gold.Rush.S17E08.1080p.WEB.h264-EDITH"
 FILM_RELEASE = "Glass.Harbour.2026.1080p.WEB-DL"
+SORTED = MovedTo(folder="x", shown=("Films", "Glass Harbour"))
 
 
 def episode(number: int = 8, *, episode_id: int = 1708, aired: date = date(2026, 12, 11),
@@ -325,6 +326,33 @@ class AfterDownloadTests(JourneyCase):
         self.had.films = PlexFilms(tmdb=frozenset({900}))
         title = await self.one(film_grab())
         self.assertEqual((title.step, title.movie_id, title.people), ("ready", 900, (2,)))
+
+    async def test_a_finished_download_is_settled_once_sorted_or_after_its_day(self) -> None:
+        self.had.has_library = False
+        fresh = await self.one(film_grab())  # finished an hour ago, nothing has moved it
+        self.assertEqual((fresh.step, fresh.settled), ("ready", False))
+        moved = await self.one(film_grab().model_copy(update={"moved_to": SORTED}))
+        self.assertEqual((moved.step, moved.settled), ("ready", True))
+        old = await self.one(film_grab(when=NOW - timedelta(days=2)))
+        self.assertEqual((old.step, old.settled), ("ready", True))
+
+    async def test_the_programs_own_finish_time_starts_the_day(self) -> None:
+        self.had.has_library = False
+        task = RemoteTask(name=FILM_RELEASE, state=DownloadState.READY, progress=1.0,
+                          completed_at=NOW - timedelta(hours=1))
+        slow = film_grab(when=NOW - timedelta(days=3)).model_copy(update={"task": task})
+        title = await self.one(slow)  # grabbed days ago, finished an hour ago
+        self.assertEqual((title.step, title.settled), ("ready", False))
+
+    async def test_a_film_the_library_has_is_not_settled_by_an_unfinished_download(self) -> None:
+        """An upgrade: the library has the film from the start, so "ready" says nothing yet."""
+        self.had.films = PlexFilms(tmdb=frozenset({900}))
+        for state in (DownloadState.UNKNOWN, DownloadState.NOT_FOUND, DownloadState.DOWNLOADING):
+            with self.subTest(state=state):
+                title = await self.one(film_grab(state=state, when=NOW - timedelta(days=2)))
+                self.assertFalse(title.settled)
+        finished = await self.one(film_grab(when=NOW - timedelta(days=2)))
+        self.assertEqual((finished.step, finished.in_library, finished.settled), ("ready", True, True))
 
     async def test_mediaforge_waiting_for_a_choice(self) -> None:
         self.sorting = [Sorting(title="gold rush", season=17, episode=8, names=("x", "y"),

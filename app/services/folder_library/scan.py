@@ -71,7 +71,8 @@ _SKIPPED_FOLDERS = frozenset({
     "extras", "featurettes", "behind the scenes", "trailers", "sample", "samples",
     "@eadir", "#recycle", "#snapshot", "$recycle.bin", "system volume information", ".@__thumb",
 })
-_SKIPPED_AT_TOP = frozenset({"duplicates"})  # duplicates.py's QUARANTINE
+# duplicates.py's QUARANTINE, and deleted.py's DELETED (a library that is a drive or share root holds its own)
+_SKIPPED_AT_TOP = frozenset({"duplicates", "deleted"})
 # Windows' network errors: below the read folder they mean the share went away, so the whole
 # folder isn't reached (never half of it). ERROR_BAD_NETPATH 53, ERROR_NETNAME_DELETED 64,
 # ERROR_UNEXP_NET_ERR 59, ERROR_BAD_NET_NAME 67, ERROR_REM_NOT_LIST 51, ERROR_NETWORK_BUSY 54,

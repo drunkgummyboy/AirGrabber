@@ -161,6 +161,11 @@ class Title:
     sorted_to: tuple[str, ...] = ()  # where, as the Downloads page words it ("Series", "Gold Rush")
     downloads: tuple[Download, ...] = ()  # more than one unfinished one in the program: each, newest first
     other_audio: OtherAudio | None = None  # what was downloaded starts in another language
+    # A grab's title only: the download is finished (the program's word, or MediaForge moved it) and
+    # nothing is left to wait for: MediaForge has sorted it, or ADDING_FOR has passed since it finished
+    # (no rule moves it). "Ready" alone isn't that: a film the library has from the start (an upgrade)
+    # is "ready" at once. What takes a film off a list (ready_films.py) asks this.
+    settled: bool = False
 
 
 class Schedule(Protocol):
@@ -427,7 +432,11 @@ class Journey:
                 return replace(title, group="needs_you", stuck=stuck)
             busy = now - record.downloaded_at < UNKNOWN_BUSY_FOR
             return replace(title, group="busy" if busy else "other", progress=None)
-        title = replace(title, progress=None)
+        settled = finished and (
+            entry.moved_to is not None
+            or now - (title.downloaded_at or record.downloaded_at) >= ADDING_FOR
+        )
+        title = replace(title, progress=None, settled=settled)
         if had or not self._had.has_library or now - record.downloaded_at >= ADDING_FOR:
             return replace(title, step="ready", group="done", in_library=had)
         return replace(title, step="adding")

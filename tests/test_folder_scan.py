@@ -357,6 +357,16 @@ class ReadFolderTests(FolderTestCase):
         found = await self.read(films, "movie")
         self.assertEqual([file.path for file in found.files], [str(kept)])
 
+    async def test_a_deleted_folder_at_the_top_of_a_library_is_never_read(self) -> None:
+        """A library that is a drive or share root holds its own Deleted (deleted.py); deeper down it is a name."""
+        films = self.folder("Films")
+        kept = self.touch(films, "Dune (2021)/Dune (2021).mkv")
+        self.touch(films, "Deleted/Films/Dune (2021)/Dune (2021).mkv")
+        self.touch(films, "DELETED/Dune (2021)/Dune (2021).mkv")
+        deeper = self.touch(films, "Dune (2021)/Deleted/Dune (2021) part two.mkv")
+        found = await self.read(films, "movie")
+        self.assertEqual(sorted(file.path for file in found.files), sorted([str(kept), str(deeper)]))
+
     async def test_an_unreachable_folder_keeps_its_last_result(self) -> None:
         gone = self.root / "Asleep" / "Films"
         row = LibraryFile(

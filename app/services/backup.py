@@ -144,6 +144,8 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "phone_shortlist_version",
         "phone_orders",
         "phone_contents",
+        "move_places",  # the folders "Move to …" sends to: this PC's drives and shares
+        "move_places_filled",
         # This PC's background work moved to a server ("Move to a server…").
         "client_only",
         # This PC's own node on the person's Tailscale network (app/services/away).

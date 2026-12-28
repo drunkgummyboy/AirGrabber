@@ -1072,6 +1072,30 @@ class MovedTests(ServiceTestCase):
             },
         )
 
+    @WINDOWS_ONLY
+    async def test_a_grab_whose_file_was_moved_on_again_is_still_finished(self) -> None:
+        # "Move to …" (2026-12-28) takes the sorted file from the library to another place of the person's:
+        # the grab's own record (release folder -> library) stays, so the page still says finished and
+        # where Forge sorted it; remove-ready-films and the journey read the same entry.
+        await self.add(record("Gold.Rush.S02E03.720p", info_hash=HASH_A))
+        self.station.tasks = (task("Gold.Rush.S02E03.720p", DownloadState.PROBLEM, 1.0, info_hash=HASH_A),)
+        first = move(r"Gold.Rush.S02E03.720p\gr.mkv", season_17(3), when=NOW - timedelta(minutes=30))
+        later = MoveRecord(
+            source=Path(season_17(3)),
+            target=Path(r"E:\Multimedia\Series\Gold Rush\Season 17\Gold Rush - S17E03.mkv"),
+            moved_at=local(NOW - timedelta(minutes=5)),
+            kind=MediaKind.EPISODE,
+            tmdb_id=GOLD_RUSH_TMDB,
+            season=17,
+            episode=3,
+            run_id=2,
+        )
+        self.forge_runs(first, later)
+        (entry,) = (await self.service.check()).entries
+        self.assertEqual((entry.state, entry.progress), (DownloadState.READY, 1.0))
+        assert entry.moved_to is not None
+        self.assertEqual(entry.moved_to.folder, rf"{SERIES}\Gold Rush\Season 17")
+
     def test_moved_state(self) -> None:
         moved = MovedTo(folder=rf"{SERIES}\Gold Rush\Season 17", shown=("Series",))
         for state in (DownloadState.PROBLEM, DownloadState.NOT_FOUND):

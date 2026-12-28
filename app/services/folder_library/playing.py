@@ -17,6 +17,13 @@ last check stored, and each person's own place in a video.
   Explorer); one at WATCHED_SHARE of the length or past it marks the video watched. Continue
   watching is the person's videos with a place, the newest first. A phone also marks a video
   unwatched (back to the start) and takes one off Carry on (its place to 0, watched kept).
+- **Next up** (owner's OK 2026-12-27, the TV app's review): a series in the person's folders with
+  no episode halfway goes on as Plex's Continue watching does: its newest mark (any episode of it,
+  `watch_places`) being a *watched* one, the next episode after it that is in the folders and not
+  watched yet (regular after regular, a special after a special) is a card with no place in it
+  (from the start; `last_viewed_at` = when that mark was made). None after the last one. A mark that
+  is neither halfway nor watched (taking a card off, `clear_place`) keeps the series off the row
+  until the person sees another episode. Always the person's own marks, never Plex's.
 
 Nothing here touches a file on disk. Logs give counts only, never a path, a file name or a title.
 """
@@ -242,6 +249,11 @@ class FolderPlaying:
                     found.append(file)
         return found
 
+    async def title_files(self, kind: FileKind, tmdb_id: int) -> list[LibraryFile]:
+        """Every recognised file of a film (`kind` "movie") or a show ("episode"), as the last check
+        stored them: "Move to …"'s (app/services/move_files.py). None while the folders are off."""
+        return await self._files.of_title(kind, tmdb_id) if self.on else []
+
     async def copies(self, video: PlexVideo) -> list[str]:
         """Every file of `video`'s film or episode, best first (`locate` plays the first one
         still there); none for a video that isn't the folder library's."""
@@ -265,7 +277,8 @@ class FolderPlaying:
         """The person's videos with a place to go on from, the newest first, at most
         CONTINUE_SIZE; one whose title or file is gone from the library is left out."""
         places = await self._places.recent(profile_id, _CONTINUE_READ)
-        if not places:
+        every = await self._places.places(profile_id)
+        if not places and not any(place.watched for place in every.values()):
             return []
         titles = {title.key: title for title in await self.titles()}
         found: list[PlexContinue] = []
@@ -275,7 +288,46 @@ class FolderPlaying:
                 found.append(chosen)
             if len(found) == CONTINUE_SIZE:
                 break
-        log.info("Folder library: %d to continue watching", len(found))
+        halfway = len(found)
+        found.extend(await self._next_ups(every, titles, {one.title.key for one in found}))
+        found.sort(key=lambda one: one.video.last_viewed_at or 0, reverse=True)  # stable
+        del found[CONTINUE_SIZE:]
+        log.info("Folder library: %d to continue watching (%d halfway)", len(found), halfway)
+        return found
+
+    async def _next_ups(
+        self, every: dict[str, WatchPlace], titles: dict[str, PlexTitle], having_card: set[str]
+    ) -> list[PlexContinue]:
+        """The series' next episodes (see the module docstring, "Next up")."""
+        newest: dict[int, tuple[WatchPlace, int, int]] = {}
+        for item, place in every.items():
+            parsed = parse_item(item)
+            if parsed is None or parsed[0] != "episode" or parsed[2] is None or parsed[3] is None:
+                continue
+            before = newest.get(parsed[1])
+            ours = (place.updated_at, parsed[2], parsed[3])
+            if before is None or ours > (before[0].updated_at, before[1], before[2]):
+                newest[parsed[1]] = (place, parsed[2], parsed[3])
+        found: list[PlexContinue] = []
+        for tmdb_id, (place, season, number) in newest.items():
+            title = titles.get(f"{FOLDER_KEY_PREFIX}show:{tmdb_id}")
+            if not place.watched or title is None or title.key in having_card:
+                continue
+            copies: dict[tuple[int, int], list[LibraryFile]] = {}
+            for file in await self._files.of_title("episode", tmdb_id):
+                if file.season is not None and file.episode is not None:
+                    copies.setdefault((file.season, file.episode), []).append(file)
+            special = season == 0
+            later = (one for one in copies if (one[0] == 0) == special and one > (season, number))
+            for spot in sorted(later):
+                after = every.get(episode_item(tmdb_id, *spot))
+                if after is not None and after.watched:
+                    continue
+                video = _video(episode_item(tmdb_id, *spot), ranked(copies[spot])[0], None)
+                seen_at = int(place.updated_at.timestamp())
+                video = video.model_copy(update={"last_viewed_at": seen_at})
+                found.append(PlexContinue(title=title, video=video))
+                break
         return found
 
     async def _continue_item(
@@ -358,7 +410,20 @@ class FolderPlaying:
         """Off Carry on (Continue watching): the person's place in the video with this item key
         back to the start, watched and when it last changed kept (taking it off isn't watching
         it); nothing for one without a row. ValueError for a key that isn't a video's."""
-        before = await self._places.get(profile_id, _checked(item))
+        parsed = parse_item(_checked(item))
+        before = await self._places.get(profile_id, item)
+        if parsed is not None and parsed[0] == "episode" and not (before and before.watched):
+            if before is None or before.position_ms == 0:
+                # A next-up card has no place to clear: a mark with no place in it, as of now, keeps
+                # the series off the row until the person sees another episode.
+                await self._places.put(
+                    WatchPlace(
+                        profile_id=profile_id, item=item, position_ms=0,
+                        duration_ms=before.duration_ms if before is not None else None,
+                        watched=False, updated_at=self._now(),
+                    )
+                )
+                return
         if before is None or before.position_ms == 0:
             return
         await self._places.put(before.model_copy(update={"position_ms": 0}))

@@ -231,6 +231,17 @@ class FileTests(ForgeTestCase):
         for name in ("Show.nl.srt", "Show.en.txt", "Other.en.srt", "Show.srt"):
             self.assertFalse(has_subtitle(video, "en", [name]), name)
 
+    def test_a_full_subtitle_is_not_a_forced_one(self) -> None:
+        """A Find that asks for a full subtitle (`full`) doesn't count "Show.en.forced.srt" (foreign
+        speech only) as the language's subtitles; any other variant still counts."""
+        video = Path("D:/Series/Show.mkv")
+        self.assertFalse(has_subtitle(video, "en", ["Show.en.forced.srt"], full=True))
+        self.assertFalse(has_subtitle(video, "en", ["Show.en.FORCED.ass", "Show.nl.srt"], full=True))
+        self.assertTrue(has_subtitle(video, "en", ["Show.en.forced.srt", "Show.en.sdh.srt"], full=True))
+        for name in ("Show.en.srt", "Show.en.ass", "Show.en.hi.srt"):
+            self.assertTrue(has_subtitle(video, "en", [name], full=True), name)
+        self.assertTrue(has_subtitle(video, "en", ["Show.en.forced.srt"]))  # a rename's own check: as before
+
     def test_written_once_never_over_an_existing_file(self) -> None:
         target = self.tmp / "x.en.srt"
         stamp = write_new_file(target, b"first")
@@ -375,6 +386,20 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.searches, [])
         self.assertEqual(self.client.downloads, [])
         self.assertEqual(subtitle_path(self.video, "en").read_bytes(), b"mine")
+
+    async def test_a_forced_file_is_enough_for_a_rename_but_not_for_a_find_for_a_full_one(self) -> None:
+        forced = self.tmp / "The Ark - S02E01.en.forced.srt"
+        forced.write_bytes(b"foreign speech only")
+        for language in ("nl",):
+            subtitle_path(self.video, language).write_bytes(b"mine")
+        automatic = await self.service.fetch(self.video, EPISODE)
+        self.assertEqual((automatic.outcome, automatic.already), (Outcome.ALREADY, ("en", "nl")))
+        self.assertEqual(self.client.downloads, [])
+        wanted = await self.service.fetch(self.video, EPISODE, ("en",), full=True)
+        self.assertEqual((wanted.outcome, wanted.saved), (Outcome.SAVED, ("en",)))
+        self.assertEqual(subtitle_path(self.video, "en").read_bytes() != b"", True)
+        self.assertEqual(forced.read_bytes(), b"foreign speech only")  # never touched
+        self.assertEqual(await self.service.missing(self.video, ("en",), full=True), ())
 
     async def test_only_the_missing_language_is_asked_for(self) -> None:
         subtitle_path(self.video, "en").write_bytes(b"mine")

@@ -270,6 +270,13 @@ class PhoneLibrary:
         self._genres: dict[tuple[LibraryKind, int], list[str]] = {}
         self._looking: dict[tuple[LibraryKind, int], asyncio.Task[None]] = {}
         self._lookups = asyncio.Semaphore(_GENRE_LOOKUPS)
+        # Told when a copy answered "not there" (the folders are then read again: library_check.py).
+        self.on_file_gone: Callable[[], None] | None = None
+
+    def _no_copy(self, why: NoCopy) -> Reply:
+        if why == GONE and self.on_file_gone is not None:
+            self.on_file_gone()
+        return _no_copy(why)
 
     async def aclose(self) -> None:
         """Stop the genre lookups still on their way."""
@@ -411,7 +418,7 @@ class PhoneLibrary:
     async def _file(self, request: Request) -> Reply | FileReply:
         found = await self._reachable_copy(request.query.get("key", ""))
         if not isinstance(found, tuple):
-            return _no_copy(found)
+            return self._no_copy(found)
         path, size = found
         start = range_start(request.headers, size)
         if start is False:
@@ -423,7 +430,7 @@ class PhoneLibrary:
     async def _subtitles(self, request: Request) -> Reply:
         found = await self._subtitles_of(request.query.get("key", ""))
         if not isinstance(found, list):
-            return _no_copy(found)
+            return self._no_copy(found)
         return Reply(
             200,
             {
@@ -445,7 +452,7 @@ class PhoneLibrary:
             return bad_request()
         found = await self._subtitles_of(request.query.get("key", ""))
         if not isinstance(found, list):
-            return _no_copy(found)
+            return self._no_copy(found)
         wanted = request.query.get("id", "")
         if not _SUBTITLE_ID.fullmatch(wanted) or int(wanted) >= len(found):
             return _gone()
@@ -473,7 +480,7 @@ class PhoneLibrary:
             return bad_request()  # the phone server always knows it: can't happen through it
         found = await self._reachable_copy(request.query.get("key", ""))
         if not isinstance(found, tuple):
-            return _no_copy(found)
+            return self._no_copy(found)
         path, _size = found
         found_subtitles, probed = await asyncio.gather(self._sidecars_of(path), self._codecs(path))
         port = self._play_links.port
