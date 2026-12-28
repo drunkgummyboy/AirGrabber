@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.3.1": (
+        N_("Fixed: a hidden setting could stop AirGrabber's own Prowlarr from starting. AirGrabber now switches it off itself."),
+        N_("More sites and Use it away from home work again on a PC that had that setting."),
+        N_("The check after an update now runs on such a PC too."),
+    ),
     "4.3.0": (
         N_("Move a film, show, season or episode to your library with a right-click, and undo it if you change your mind."),
         N_("Delete video files from the Library page: they can be put back for 30 days. Only library managers can."),

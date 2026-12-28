@@ -1457,6 +1457,13 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.3.1 (app/whats_new.py)
+    "Fixed: a hidden setting could stop AirGrabber's own Prowlarr from starting. AirGrabber now switches it off itself.":
+        "Opgelost: een verborgen instelling kon AirGrabbers eigen Prowlarr tegenhouden. AirGrabber zet die nu zelf uit.",
+    "More sites and Use it away from home work again on a PC that had that setting.":
+        "Meer sites en Buitenshuis gebruiken werken weer op een pc die deze instelling had.",
+    "The check after an update now runs on such a PC too.":
+        "De controle na een update werkt nu ook op zo'n pc.",
     # What's new in 4.3.0 (app/whats_new.py)
     "Move a film, show, season or episode to your library with a right-click, and undo it if you change your mind.":
         "Verplaats een film, serie, seizoen of aflevering met een rechtsklik naar je bibliotheek, en maak het zo ongedaan.",

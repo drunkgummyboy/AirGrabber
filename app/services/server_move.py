@@ -232,6 +232,15 @@ def shown(service: ServerMoveService) -> ServerMoveService | None:
     return service if SERVER_MOVE_SHOWN else None
 
 
+async def clear_hidden_client_only(settings: SettingsService) -> None:
+    """At the start: `client_only` stored while its switch is hidden can't be meant, and nobody can switch
+    it off (a friend's PC, 2026-12-28: AirGrabber's own Prowlarr never started). This PC does its own work."""
+    if SERVER_MOVE_SHOWN or not settings.current.client_only:
+        return
+    await settings.update(client_only=False)
+    log.info("This PC's background work was off while its switch is hidden: switched on again")
+
+
 class ServerMoveService:
     """`services.server_move`: what the dialog fills in and the file it makes."""
 

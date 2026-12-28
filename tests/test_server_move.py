@@ -25,11 +25,12 @@ from typing import Any
 from unittest import mock
 
 import customtkinter as ctk
+import httpx
 
 from app import __version__
 from app.config import AppPaths
 from app.models import Settings
-from app.services import SettingsService
+from app.services import Services, SettingsService
 from app.services import server_move as server_move_module
 from app.services.backup import MACHINE_FIELDS
 from app.services.playback import LibraryFolders
@@ -319,6 +320,36 @@ class ClientOnlyTests(unittest.TestCase):
         background.assert_called_once()
         self.assertIn("forge-start", names)
         window._report.assert_not_called()
+
+
+class HiddenClientOnlyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.paths = AppPaths(Path(tmp.name))
+        patch = mock.patch.object(httpx.AsyncClient, "send", side_effect=AssertionError("no network calls"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        services = await Services.create(self.paths)
+        await services.settings.update(client_only=True)
+        await services.aclose()
+
+    async def test_a_start_with_the_switch_hidden_clears_it_for_good_and_says_so_once(self) -> None:
+        with self.assertLogs("app.services.server_move", logging.INFO) as logs:
+            services = await Services.create(self.paths)
+        self.assertEqual(len(logs.output), 1)
+        self.assertFalse(services.settings.current.client_only)
+        await services.aclose()
+        with self.assertNoLogs("app.services.server_move", logging.INFO):
+            again = await Services.create(self.paths)
+        self.assertFalse(again.settings.current.client_only)
+        await again.aclose()
+
+    async def test_with_the_switch_shown_the_choice_stays(self) -> None:
+        with mock.patch.object(server_move_module, "SERVER_MOVE_SHOWN", True):
+            services = await Services.create(self.paths)
+        self.assertTrue(services.settings.current.client_only)
+        await services.aclose()
 
 
 # -- the UI ------------------------------------------------------------------------------------

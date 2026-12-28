@@ -162,7 +162,7 @@ from app.services.phone.suggestions import Suggestions
 from app.services.phone.way_back import WayBack
 from app.services.local_files import PLACES_FILE, LocalPlaces
 from app.services.problem_report import ProblemReports
-from app.services.server_move import ServerMoveService
+from app.services.server_move import ServerMoveService, clear_hidden_client_only
 from app.services.moved_cleanup import FILE as MOVED_CLEANUP_FILE
 from app.services.moved_cleanup import MovedCleanup, TakenOut
 from app.services.program_guard import ProgramGuard
@@ -1300,6 +1300,7 @@ class Services:
             )
             cleanup.push_async_callback(http.aclose)
             settings = await SettingsService.load(db.settings)
+            await clear_hidden_client_only(settings)  # before anything reads it
             tvmaze = TVMazeClient(http)  # one client, so library and discovery share its limits
             library = LibraryService(db.library, db.history, tvmaze, settings=settings)
             # Read on every request, so a key changed in Settings applies at once.
