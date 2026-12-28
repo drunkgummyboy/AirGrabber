@@ -25,6 +25,7 @@ from app.services.store_move_links import LinkFolders
 from tests.forge.test_context_menu import DEV_COPY, INSTALLED, menu_of, old_mediaforge_menu, sources
 from tests.forge.test_context_menu import FakeRegistry as MenuRegistry
 from tests.test_install_info import FakeRegistry as InfoRegistry
+from tests.on_windows import WINDOWS_ONLY
 from tests.test_open_with import FakeRegistry as OpenWithRegistry
 
 MAIN = INSTALLED
@@ -91,6 +92,7 @@ class LinkTests(Case):
     async def test_no_shortcut_is_absent(self) -> None:
         self.assertEqual(await self.ports().look_link(PROGRAMS), LinkLook.ABSENT)
 
+    @WINDOWS_ONLY
     async def test_a_shortcut_that_starts_this_install_with_a_python_that_is_there_is_fine(self) -> None:
         self.exists(PROGRAMS)
         self.assertEqual(await self.ports().look_link(PROGRAMS), LinkLook.FINE)
@@ -112,6 +114,7 @@ class LinkTests(Case):
         with self.assertRaises(OSError):
             await self.ports().look_link(PROGRAMS)
 
+    @WINDOWS_ONLY
     async def test_repoint_writes_only_the_target(self) -> None:
         self.exists(DESKTOP, target=r"C:\Gone\pythonw.exe")
         self.assertTrue(await self.ports().repoint_link(DESKTOP))

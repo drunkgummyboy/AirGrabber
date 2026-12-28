@@ -36,6 +36,7 @@ from app.services.phone.play_links import (
 )
 from app.services.phone.server import PhoneServer, Reply, Request, range_span
 from app.services.phone.service import PORT_BUSY_TEXT, PhoneService
+from tests.on_windows import WINDOWS_ONLY
 from tests.plex_link import TOKEN
 from tests.test_phone_library import DUNE, DUNE_ID, GONE, LibraryCase, film
 from tests.test_phone_service import HOME, PLEX, ServiceCase
@@ -119,6 +120,7 @@ class InUseTests(LinksCase):
         self.now += timedelta(hours=PLAY_LINK_HOURS, seconds=1)
         self.assertFalse(self.links.in_use([str(self.video)]))
 
+    @WINDOWS_ONLY
     async def test_a_file_written_another_way_is_the_same_file(self) -> None:
         self.links.make(self.video, [])
         self.assertTrue(self.links.in_use([str(self.video).upper().replace("/", "\\")]))

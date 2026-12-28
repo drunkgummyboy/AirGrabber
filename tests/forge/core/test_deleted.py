@@ -33,6 +33,7 @@ from app.forge.db.deleted import DeletedRepo
 from app.forge.models.history import OpKind, RunSource, UndoState
 from app.forge.models.media import MediaKind
 from tests.forge.core.journal_base import FakePosters, HistoryTestCase
+from tests.on_windows import WINDOWS_ONLY
 
 FILM = "Dune (2021)"
 EP = "VisionQuest (2025) - S01E01 - No Strings.mkv"
@@ -127,11 +128,14 @@ class PlacesTest(DeleteCase):
     async def test_is_aside_path_knows_the_deleted_folders_of_the_libraries(self) -> None:
         libraries = [self.movies, self.series]
         self.assertTrue(is_aside_path(self.media / "Deleted" / "movies" / "x.mkv", libraries))
-        self.assertTrue(is_aside_path(self.media / "deleted" / "x.mkv", libraries))
         self.assertFalse(is_aside_path(self.movies / "x.mkv", libraries))
         with mock.patch.object(duplicates, "is_root", lambda folder: folder == self.movies):
             self.assertTrue(is_aside_path(self.movies / "Deleted" / "x.mkv", [self.movies]))
             self.assertFalse(is_aside_path(self.movies / "Deleted (2019)" / "x.mkv", [self.movies]))
+
+    @WINDOWS_ONLY  # case doesn't count there
+    async def test_a_deleted_folder_written_in_small_letters_is_the_same_one(self) -> None:
+        self.assertTrue(is_aside_path(self.media / "deleted" / "x.mkv", [self.movies, self.series]))
 
 
 class DeleteTest(DeleteCase):
