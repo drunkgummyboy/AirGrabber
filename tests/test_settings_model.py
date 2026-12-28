@@ -106,6 +106,7 @@ class SettingsModelTests(unittest.TestCase):
             {
                 "tmdb_api_key",
                 "prowlarr_api_key",
+                "prowlarr_previous_key",  # this PC's own, for the way back: never in a backup
                 "remote_password",
                 "opensubtitles_password",
                 "opensubtitles_own_key",
