@@ -385,6 +385,10 @@ class SearchRequest(DomainModel):
     episode_count: int | None = None  # SEASON: its aired episodes, when known (a pack's size)
     imdb_id: ImdbId = None
     tvdb_id: int | None = None
+    # The show's TVMaze id / the film's or show's TMDB id, when known: what the namesake check
+    # asks for the other names the title goes by (app/services/show_names.py).
+    tvmaze_id: int | None = None
+    tmdb_id: int | None = None
     queries: tuple[str, ...] = ()  # free-text queries, best first (built by the search service)
 
 
@@ -424,6 +428,9 @@ class TorrentRelease(DomainModel):
     download_url: str | None = Field(default=None, repr=False)
     info_url: str | None = None  # indexer's details page
     published_at: UtcDatetime | None = None
+    # Its name has words the title doesn't, and the names TVMaze / TMDB know say it is the same
+    # show or film all the same (set by the search service; search.py's `is_same_show`).
+    same_show: bool = False
 
     @model_validator(mode="before")
     @classmethod

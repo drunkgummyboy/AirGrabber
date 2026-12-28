@@ -14,7 +14,7 @@ from datetime import date
 from typing import Literal, TypeVar
 
 import httpx
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 from app.health import RECORD
 from app.i18n import t
@@ -80,6 +80,13 @@ class TVMazeClient:
     async def get_show(self, show_id: int) -> Show:
         path = f"/shows/{show_id}"
         return _parse_one(path, await self._get_json(path), _show)
+
+    async def akas(self, show_id: int) -> tuple[str, ...]:
+        """The other names TVMaze has for a show ("also known as"), in any country."""
+        path = f"/shows/{show_id}/akas"
+        payload = await self._get_json(path)
+        names = _parse_items(path, payload, lambda raw: _Aka.model_validate(raw).name)
+        return tuple(dict.fromkeys(name.strip() for name in names if name.strip()))
 
     async def lookup_show(
         self, *, imdb: str | None = None, thetvdb: int | None = None
@@ -265,6 +272,12 @@ def _item_label(item: object, index: int) -> str:
         if isinstance(show, dict) and (show_id := show.get("id")) is not None:
             ids.append(f"show {show_id!r}")
     return f"item {index} ({', '.join(ids)})" if ids else f"item {index}"
+
+
+class _Aka(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str = ""
 
 
 def _show(raw: object) -> Show:

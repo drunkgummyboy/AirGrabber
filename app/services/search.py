@@ -23,7 +23,7 @@ import time
 import unicodedata
 from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import urlsplit
 
 from app.i18n import N_, t
@@ -73,6 +73,15 @@ _SERIES_END = re.compile(
     r"|season\s*\d{1,3}(?!\d)|complete(?!\w))"
 )
 _YEAR = re.compile(r"(?:19|20)\d\d")
+# Where a release's name ends when it has no year: its first quality / source / codec tag.
+_TAG_WORD = re.compile(
+    r"\d{3,4}[pi]|4k|uhd|bluray|brrip|bdrip|webrip|web|webdl|hdrip|dvdrip|hdtv|x26[45]|h26[45]"
+    r"|hevc|avc|remux|hdcam|hdts|cam|dvdscr|proper|repack"
+)
+# One release naming a show twice ("Ghosts / Призраки S01E02"): the alternative names' separators.
+_ALTERNATE_NAMES = re.compile(r"\s*[/|]\s*|\s+aka\s+", re.IGNORECASE)
+# What the countries of a show are called in a release name ("The.Office.US", "…UK", "…USA").
+_COUNTRY_TAGS = {"gb": ("uk",), "uk": ("gb",), "us": ("usa",), "usa": ("us",)}
 # What may come before a film's name in a release title: bracketed tags ("[YTS.MX]") and a site
 # ("www.Torrenting.com - "), each followed by separators.
 _LEADING_TAG = re.compile(r"^\s*[\[({][^\])}]*[\])}][\s\-–:._]*")
@@ -107,6 +116,10 @@ _RESTING = N_("resting after failing, back in {minutes} min")
 # row sits the searches out for INDEXER_REST_S seconds: one that is down slowed every search.
 INDEXER_REST_S = 900.0
 REST_AFTER_FAILURES = 2
+
+# A search's last update waits at most this long for the names that prove a release with extra
+# words in its name is the same show (`_Proof`): the search itself never waits for them.
+NAMES_WAIT_S = 3.0
 
 
 # --- queries ----------------------------------------------------------------------------------
@@ -220,6 +233,31 @@ def _mostly_overlap(title_words: Iterable[str], series_words: Iterable[str]) -> 
     return shared >= 2 and shared * 5 >= 3 * min(len(title_set), len(series_set))
 
 
+def _name_key(text: str) -> str:
+    """A name as releases are compared: normalized, the/a/of/and dropped, one space between."""
+    return " ".join(word for word in _words(normalize_text(text)) if word not in _STOPWORDS)
+
+
+@dataclass(frozen=True, slots=True)
+class KnownNames:
+    """Other names the same show or film is known by (TVMaze's akas, TMDB's original and
+    alternative titles) and where it is from, as `is_same_show` compares them."""
+
+    names: frozenset[str] = frozenset()
+    countries: frozenset[str] = frozenset()  # lower case: "us", "usa", "gb", "uk" …
+
+    @classmethod
+    def of(cls, names: Iterable[str], countries: Iterable[str]) -> KnownNames:
+        keys = {key for name in names if (key := _name_key(name))}
+        tags: set[str] = set()
+        for country in countries:
+            code = country.strip().casefold()
+            if code:
+                tags.add(code)
+                tags.update(_COUNTRY_TAGS.get(code, ()))
+        return cls(frozenset(keys), frozenset(tags))
+
+
 @dataclass(frozen=True, slots=True)
 class _Matcher:
     """`is_relevant` for one request, with its patterns compiled once."""
@@ -232,6 +270,9 @@ class _Matcher:
     # A show named with numbers only ("12 12 12", "24", "9-1-1"): its words are too common to be
     # found among others, so the release must carry exactly that name (`_whole_number_name`).
     numeric: bool = False
+    # TV: the years a release may carry for this show (its year and one either side); empty when
+    # the year is unknown, then no year in a release name counts against it.
+    show_years: frozenset[str] = frozenset()
 
     def matches(self, title: str) -> bool:
         text = normalize_text(title)
@@ -276,16 +317,22 @@ class _Matcher:
             return True
         return first in self.title_words or "".join(self.title_words).startswith(first)
 
-    def _series_words(self, text: str) -> list[str]:
+    def _series_words(self, text: str, *, exact: bool = False) -> list[str]:
         """The significant words naming the show or film in a normalized release title: those
-        before the first season/episode marker (TV) or before the year (MOVIE)."""
+        before the first season/episode marker (TV) or before the year (MOVIE). `exact`
+        (the namesake check): a film without a year stops at its first quality tag, and a show's
+        year that isn't its own stays."""
         if self.kind is SearchKind.MOVIE:
             words = _words(text)
             cut = next(
                 (
                     index
                     for index, word in enumerate(words)
-                    if index and (word in self.years if self.years else _YEAR.fullmatch(word))
+                    if index
+                    and (
+                        (word in self.years if self.years else _YEAR.fullmatch(word))
+                        or (exact and _TAG_WORD.fullmatch(word))
+                    )
                 ),
                 len(words),
             )
@@ -295,9 +342,64 @@ class _Matcher:
             series = _words(text[: end.start()] if end else text)
             # A year in a show's release name ("Law.and.Order.SVU.1999.S27E01") is no title word.
             series = [
-                word for word in series if word in self.title_words or not _YEAR.fullmatch(word)
+                word
+                for word in series
+                if word in self.title_words
+                or not _YEAR.fullmatch(word)
+                or (exact and bool(self.show_years) and word not in self.show_years)
             ]
         return [word for word in series if word not in _STOPWORDS]
+
+    def _names(self, title: str) -> list[list[str]]:
+        """The names a release gives (its series part, once for each alternative name), in
+        Latin letters: another script is the same name in another language."""
+        rest, previous = title, None
+        while rest != previous:
+            previous = rest
+            rest = _LEADING_SITE.sub("", _LEADING_TAG.sub("", rest))
+        names: list[list[str]] = []
+        for part in _ALTERNATE_NAMES.split(rest):
+            words = [
+                word
+                for word in self._series_words(normalize_text(part), exact=True)
+                if word.isascii()
+            ]
+            if words:
+                names.append(words)
+        return names
+
+    def _is_the_name(self, words: list[str]) -> bool:
+        """`words` (a release's name) say exactly the title: no word it doesn't have, or the
+        same written together ("Spiderman"), or its abbreviation ("SVU"); or a part of the title
+        that leaves out at most one word or two fifths of it ("Daredevil Born Again")."""
+        if not self.title_words:
+            return True
+        wanted = set(self.title_words)
+        extra = [word for word in words if word not in wanted]
+        missing = [word for word in self.title_words if word not in words]
+        if not extra:
+            return len(missing) <= 1 or (len(wanted) - len(set(missing))) * 5 >= 3 * len(wanted)
+        if "".join(words) == "".join(self.title_words):
+            return True
+        return len(extra) == 1 and bool(missing) and extra[0] == "".join(w[0] for w in missing)
+
+    def exact_name(self, title: str) -> bool:
+        """The release's name is the title, with nothing added (`_is_the_name`); one that gives
+        its name twice counts when either is."""
+        names = self._names(title)
+        return not names or any(self._is_the_name(words) for words in names)
+
+    def known_name(self, title: str, known: KnownNames) -> bool:
+        """A name with extra words that the lookups say is this show or film: it is one of its
+        other names, or the extra words are only a country it is from."""
+        wanted = set(self.title_words)
+        for words in self._names(title):
+            if " ".join(words) in known.names:
+                return True
+            extra = [word for word in words if word not in wanted]
+            if extra and all(word in known.countries for word in extra):
+                return True
+        return False
 
 
 def _word(pattern: str) -> re.Pattern[str]:
@@ -348,7 +450,12 @@ def _matcher(request: SearchRequest) -> _Matcher:
             required.append(_word("|".join(sorted(years))))
         forbidden.append(_ANY_EPISODE)
     numeric = bool(title_words) and all(word.isdigit() for word in title_words)
-    return _Matcher(request.kind, title_words, tuple(required), tuple(forbidden), years, numeric)
+    show_years: frozenset[str] = frozenset()
+    if request.kind is not SearchKind.MOVIE and request.year is not None:
+        show_years = frozenset(str(request.year + delta) for delta in (-1, 0, 1))
+    return _Matcher(
+        request.kind, title_words, tuple(required), tuple(forbidden), years, numeric, show_years
+    )
 
 
 def is_relevant(release: TorrentRelease, request: SearchRequest) -> bool:
@@ -362,6 +469,25 @@ def is_relevant(release: TorrentRelease, request: SearchRequest) -> bool:
     and no TV episode marker.
     """
     return _matcher(request).matches(release.title)
+
+
+def has_exact_name(release: TorrentRelease, request: SearchRequest) -> bool:
+    """The release's name is exactly the show's or film's: no word added to it ("Ghosts of
+    Beirut" is not "Ghosts", "Heat Wave" not "Heat"); a year or country that belongs to it, the
+    name in two languages, "the", "Law and Order SVU" and "Daredevil Born Again" are the name."""
+    return _matcher(request).exact_name(release.title)
+
+
+def is_same_show(release: TorrentRelease, request: SearchRequest, known: KnownNames) -> bool:
+    """A release with words the title doesn't have that `known` (the other names the lookups
+    found, and the countries the show is from) says is this show or film all the same."""
+    return _matcher(request).known_name(release.title, known)
+
+
+def names_the_title(release: TorrentRelease, request: SearchRequest) -> bool:
+    """The release may be taken without a person looking at it: its name is exact, or the
+    search service proved it is the same show (`TorrentRelease.same_show`)."""
+    return release.same_show or has_exact_name(release, request)
 
 
 # --- settings filters -------------------------------------------------------------------------
@@ -543,6 +669,11 @@ def _skip_reason(indexer: BaseIndexer, request: SearchRequest, settings: Setting
     return t(_UNAVAILABLE)
 
 
+def _name_order(release: TorrentRelease, request: SearchRequest) -> int:
+    """This show's or film's own releases first (by name, or proved), then what may be another's."""
+    return 0 if names_the_title(release, request) else 1
+
+
 def _partition(
     results: dict[int, list[TorrentRelease]], request: SearchRequest, settings: Settings
 ) -> tuple[tuple[TorrentRelease, ...], tuple[TorrentRelease, ...]]:
@@ -554,7 +685,7 @@ def _partition(
     for release in merged:
         ok = is_relevant(release, request) and passes_settings(release, settings)
         (shown if ok else hidden).append(release)
-    shown.sort(key=lambda release: release.seeders, reverse=True)
+    shown.sort(key=lambda release: (_name_order(release, request), -release.seeders))
     hidden.sort(key=lambda release: release.seeders, reverse=True)
     return tuple(shown), tuple(hidden)
 
@@ -568,6 +699,7 @@ def episode_request(show: Show, season: int, episode: int) -> SearchRequest:
         season=season,
         episode=episode,
         imdb_id=show.imdb_id,
+        tvmaze_id=show.id,
         queries=build_queries(
             SearchKind.EPISODE, show.name, year=show.year, season=season, episode=episode
         ),
@@ -584,6 +716,7 @@ def season_request(show: Show, season: int, *, episodes: int | None = None) -> S
         season=season,
         episode_count=episodes,
         imdb_id=show.imdb_id,
+        tvmaze_id=show.id,
         queries=build_queries(SearchKind.SEASON, show.name, year=show.year, season=season),
     )
 
@@ -597,11 +730,81 @@ def movie_request(movie: Movie, details: MovieDetails | None = None) -> SearchRe
         title=movie.title,
         year=movie.year,
         imdb_id=imdb_id,
+        tmdb_id=movie.id,
         queries=build_queries(SearchKind.MOVIE, movie.title, year=movie.year),
     )
 
 
 _Outcome = tuple[IndexerStatus, list[TorrentRelease]]
+
+
+class NameLookup(Protocol):
+    """`ShowNames` (app/services/show_names.py): the other names a show or film goes by."""
+
+    async def known(self, request: SearchRequest) -> KnownNames: ...
+
+
+class _Proof:
+    """One search's namesake check: once a release with extra words in its name is among the
+    results, the other names of the show are asked for (once, beside the indexers), and a release
+    they prove is the same show is marked (`TorrentRelease.same_show`). Never raises."""
+
+    def __init__(
+        self, lookup: NameLookup | None, request: SearchRequest, found: Callable[[], None]
+    ) -> None:
+        """`found` is called when the names are in: a site that is still searching must not keep
+        a one-click download from hearing it."""
+        self._lookup = lookup
+        self._request = request
+        self._found = found
+        self._task: asyncio.Task[KnownNames] | None = None
+
+    def _wanted(self, results: dict[int, list[TorrentRelease]]) -> bool:
+        return any(
+            is_relevant(release, self._request) and not has_exact_name(release, self._request)
+            for found in results.values()
+            for release in found
+        )
+
+    def marked(self, results: dict[int, list[TorrentRelease]]) -> dict[int, list[TorrentRelease]]:
+        """`results` with the proved releases marked, from what the lookup has found so far."""
+        if self._lookup is None:
+            return results
+        if self._task is None and self._wanted(results):
+            self._task = asyncio.create_task(self._lookup.known(self._request), name="show names")
+            self._task.add_done_callback(lambda _: self._found())
+        known = self._known()
+        if known is None:
+            return results
+        return {
+            index: [self._mark(release, known) for release in found]
+            for index, found in results.items()
+        }
+
+    def _mark(self, release: TorrentRelease, known: KnownNames) -> TorrentRelease:
+        if release.same_show or has_exact_name(release, self._request):
+            return release
+        if is_relevant(release, self._request) and is_same_show(release, self._request, known):
+            return release.model_copy(update={"same_show": True})
+        return release
+
+    def _known(self) -> KnownNames | None:
+        task = self._task
+        if task is None or not task.done() or task.cancelled():
+            return None
+        if task.exception() is not None:
+            log.info("The names of a show couldn't be looked up (%s)", type(task.exception()).__name__)
+            return None
+        return task.result()
+
+    async def settle(self) -> None:
+        """Wait (up to NAMES_WAIT_S) for the lookup: the last update has the names, if any."""
+        if self._task is not None and not self._task.done():
+            await asyncio.wait({self._task}, timeout=NAMES_WAIT_S)
+
+    def close(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
 
 
 class TorrentSearchService:
@@ -614,10 +817,13 @@ class TorrentSearchService:
         *,
         timeout: float = 25.0,
         clock: Callable[[], float] = time.monotonic,
+        names: NameLookup | None = None,
     ) -> None:
         """`timeout` caps each indexer's whole search (retries included), in seconds, unless
         the indexer sets its own `search_timeout`. `clock`: monotonic seconds, for the rests
-        (tests move it)."""
+        (tests move it). `names`: the other names a show goes by, for a release with words its
+        title doesn't have (none: such a release is never taken by itself)."""
+        self._names = names
         self._indexers = tuple(indexers)
         self._settings = settings
         self._timeout = timeout
@@ -721,6 +927,7 @@ class TorrentSearchService:
         # the slow ones still run), by position; `wake` says there is news.
         partial: dict[int, list[TorrentRelease]] = {}
         wake = asyncio.Event()
+        proof = _Proof(self._names, request, wake.set)
 
         def hand_on(index: int) -> Callable[[list[TorrentRelease]], None]:
             def report(found: list[TorrentRelease]) -> None:
@@ -765,8 +972,10 @@ class TorrentSearchService:
                 wake.clear()
                 finished = {task for task in pending if task in woken}
                 pending -= finished
-                if not finished:  # only an indexer's first answers, the rest of it still running
-                    shown, hidden = _partition({**partial, **results}, request, settings)
+                if not finished:  # an indexer's first answers, or the names; it still runs
+                    shown, hidden = _partition(
+                        proof.marked({**partial, **results}), request, settings
+                    )
                     yield SearchUpdate(
                         statuses=tuple(statuses), releases=shown, hidden=hidden, done=False
                     )
@@ -776,14 +985,18 @@ class TorrentSearchService:
                     index = tasks[task]
                     statuses[index], results[index] = task.result()
                     partial.pop(index, None)
-                    shown, hidden = _partition({**partial, **results}, request, settings)
+                    last = not pending and position == len(ordered)
+                    if last:
+                        proof.marked({**partial, **results})  # starts the lookup, if one is due
+                        await proof.settle()
+                    shown, hidden = _partition(
+                        proof.marked({**partial, **results}), request, settings
+                    )
                     yield SearchUpdate(
-                        statuses=tuple(statuses),
-                        releases=shown,
-                        hidden=hidden,
-                        done=not pending and position == len(ordered),
+                        statuses=tuple(statuses), releases=shown, hidden=hidden, done=last
                     )
         finally:
+            proof.close()
             running = [task for task in tasks if not task.done()]
             for task in running:
                 task.cancel()

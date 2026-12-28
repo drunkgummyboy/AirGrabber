@@ -168,6 +168,7 @@ from app.services.search import TorrentSearchService, movie_request
 from app.services.settings import SettingsService
 from app.services.spotlight import SpotlightService
 from app.services.synology import DownloadStationClient
+from app.services.show_names import ShowNames
 from app.services.tmdb import TMDBClient, TMDBError
 from app.services.torrent_app import (
     QBittorrentLinker,
@@ -1144,6 +1145,7 @@ class Services:
                     prowlarr_api_key=lambda: settings.current.prowlarr_api_key.get_secret_value(),
                 ),
                 settings,
+                names=ShowNames(tvmaze, tmdb),  # a namesake is taken only when known to be the show
             )
             services = cls(
                 db,

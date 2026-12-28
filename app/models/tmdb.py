@@ -186,6 +186,39 @@ class TMDBNetwork(_Wire):
     name: str = ""
 
 
+class TMDBAlternativeTitle(_Wire):
+    title: str = ""
+
+
+class TMDBAlternativeTitles(_Wire):
+    """`alternative_titles`: a show's are `results`, a film's `titles`."""
+
+    results: list[TMDBAlternativeTitle] = Field(default_factory=list)
+    titles: list[TMDBAlternativeTitle] = Field(default_factory=list)
+
+
+class TMDBTitleNames(_Wire):
+    """/tv/{id} or /movie/{id} with `append_to_response=alternative_titles`: the names it goes by."""
+
+    name: str = ""
+    original_name: str = ""
+    title: str = ""
+    original_title: str = ""
+    origin_country: list[str] = Field(default_factory=list)
+    alternative_titles: TMDBAlternativeTitles = Field(default_factory=TMDBAlternativeTitles)
+
+    def names(self) -> tuple[str, ...]:
+        found = [
+            self.name,
+            self.original_name,
+            self.title,
+            self.original_title,
+            *(entry.title for entry in self.alternative_titles.results),
+            *(entry.title for entry in self.alternative_titles.titles),
+        ]
+        return tuple(dict.fromkeys(name.strip() for name in found if name.strip()))
+
+
 class TMDBTVDetails(_Wire):
     """/tv/{id}?append_to_response=external_ids"""
 

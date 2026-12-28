@@ -40,6 +40,7 @@ from app.services.search import (
     is_learned,
     is_preferred,
     is_relevant,
+    names_the_title,
     normalize_text,
     passes_settings,
 )
@@ -332,7 +333,9 @@ def rank_releases(
 ) -> list[TorrentRelease]:
     """The releases `pick_best` would choose from, best first.
 
-    Kept: relevant to `request`, no excluded keyword, not a likely fake, not a pre-release
+    Kept: relevant to `request`, named exactly like it (a release with words added to the name,
+    "Ghosts of Beirut" for "Ghosts", only when the search proved it the same show:
+    `TorrentRelease.same_show`), no excluded keyword, not a likely fake, not a pre-release
     copy; and, when any of those has seeders, only the ones that have. For an EPISODE request
     the single-episode releases only, unless there are none (then the packs that hold the
     episode). Ranked by sound language first (`language_rank`: English before a name that starts
@@ -344,6 +347,7 @@ def rank_releases(
         release
         for release in releases
         if is_relevant(release, request)
+        and names_the_title(release, request)  # never another show with a longer name
         and passes_settings(release, settings)
         and not is_likely_fake(release, request)
         and not is_pre_release(release, request)

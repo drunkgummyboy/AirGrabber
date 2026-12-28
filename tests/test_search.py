@@ -1374,6 +1374,7 @@ class RequestBuilderTests(unittest.TestCase):
                 season=2,
                 episode=1,
                 imdb_id="tt11280740",
+                tvmaze_id=SEVERANCE.id,
                 queries=("Severance S02E01", "Severance 2022 S02E01"),
             ),
         )
@@ -1401,6 +1402,7 @@ class RequestBuilderTests(unittest.TestCase):
                 kind=SearchKind.MOVIE,
                 title="The Shawshank Redemption",
                 year=1994,
+                tmdb_id=278,
                 queries=("The Shawshank Redemption 1994", "The Shawshank Redemption"),
             ),
         )

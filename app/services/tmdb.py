@@ -47,6 +47,7 @@ from app.models.tmdb import (
     TMDBPersonResult,
     TMDBSeason,
     TMDBTitle,
+    TMDBTitleNames,
     TMDBTitleIds,
     TMDBTVDetails,
     TMDBTVInfo,
@@ -119,6 +120,14 @@ class ResultPage(Generic[T]):
         if self.total_pages is not None:
             return self.page >= self.total_pages
         return len(self.items) < PAGE_SIZE
+
+
+@dataclass(frozen=True, slots=True)
+class TitleNames:
+    """Every name TMDB knows for a show or film, and the countries a show is from."""
+
+    names: tuple[str, ...]
+    countries: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +431,14 @@ class TMDBClient:
         return _parse_one(
             path, payload, lambda raw: TMDBFindResults.model_validate(raw).first_tv_id()
         )
+
+    async def known_names(self, *, tv: bool, tmdb_id: int) -> TitleNames:
+        """The names a show (`tv`) or film goes by: its own, the original and the alternative
+        titles, and a show's origin countries (the namesake check, search.py's `KnownNames`)."""
+        path = f"/{'tv' if tv else 'movie'}/{tmdb_id}"
+        payload = await self._get_json(path, {"append_to_response": "alternative_titles"})
+        wire = _parse_one(path, payload, TMDBTitleNames.model_validate)
+        return TitleNames(wire.names(), tuple(wire.origin_country))
 
     # MediaForge's (Forge's) lookups: no adult titles, in the language asked for.
 
