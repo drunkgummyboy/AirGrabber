@@ -52,6 +52,10 @@ def episode(title: str, year: int | None = None) -> SearchRequest:
     return SearchRequest(kind=SearchKind.EPISODE, title=title, year=year, season=1, episode=2)
 
 
+def season(title: str, year: int | None = None) -> SearchRequest:
+    return SearchRequest(kind=SearchKind.SEASON, title=title, year=year, season=1)
+
+
 def film(title: str, year: int | None) -> SearchRequest:
     return SearchRequest(kind=SearchKind.MOVIE, title=title, year=year)
 
@@ -76,6 +80,17 @@ class ExactName(unittest.TestCase):
         self.check(episode("Ghosts", 2021), "Ghosts.2022.S01E02.1080p-GRP", True)  # years drift
         self.check(episode("Ghosts", 2021), "Ghosts.2019.S01E02.1080p-GRP", False)
         self.check(episode("Ghosts"), "Ghosts.2019.S01E02.1080p-GRP", True)  # no year asked
+
+    def test_a_pack_named_with_a_year_range_that_starts_with_the_shows_year_is_exact(self) -> None:
+        pack = season("Ghosts", 2023)
+        self.check(pack, "Ghosts 2023-2025 [S01-S02] 1080p WEB-DL", True)
+        self.check(pack, "Ghosts.2023-2025.S01-S02.1080p.WEB-DL-GRP", True)
+        self.check(pack, "Ghosts.2024-2026.S01-S02.1080p.WEB-DL-GRP", True)  # years drift by one
+        # A range that doesn't start with the show's year, or that runs backwards, stays another name.
+        self.check(pack, "Ghosts.2019-2025.S01-S02.1080p-GRP", False)
+        self.check(pack, "Ghosts.2023.2019.S01-S02.1080p-GRP", False)
+        self.check(pack, "Ghosts.2023-2090.S01-S02.1080p-GRP", False)  # no range of a lifetime
+        self.check(season("Ghosts"), "Ghosts.2019-2025.S01-S02.1080p-GRP", True)  # no year asked
 
     def test_a_shorter_or_abbreviated_name_of_the_same_show_is_exact(self) -> None:
         self.check(

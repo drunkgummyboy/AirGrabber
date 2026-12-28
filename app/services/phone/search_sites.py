@@ -62,6 +62,8 @@ from app.services.phone.server import (
 from app.services.prowlarr_setup import (
     INSTALL_FAILED_TEXT,
     INSTALLING_TEXT,
+    NO_OFFER_TEXT,
+    NOTHING_TO_GO_BACK_TEXT,
     host_port,
     prowlarr_words,
 )
@@ -83,7 +85,7 @@ _LISTS = {
 _FIELDS = frozenset({"sites", "prowlarr", *_LISTS})
 _SHOWN = frozenset({"learned_groups"})  # in the answer only: sent back, it changes nothing
 _PROWLARR_FIELDS = frozenset({"on", "url", "api_key"})
-_PROWLARR_SHOWN = frozenset({"has_key"})
+_PROWLARR_SHOWN = frozenset({"has_key", "use_own"})
 
 ADDRESS_TEXT = N_("That isn't a full address like http://192.168.1.10:9696, so check it.")
 LIST_TEXT = N_("AirGrabber couldn't use that list, so check it and try again.")
@@ -133,9 +135,16 @@ def _same_address(url: str, stored: str) -> bool | None:
 class ProwlarrPanel(Protocol):
     """ProwlarrSetupService as the panel uses it."""
 
+    @property
+    def offered(self) -> bool: ...
+
     async def status(self) -> ProwlarrStatus: ...
 
     async def install(self, progress: Callable[[str], None] | None = None) -> bool: ...
+
+    async def use_own(self) -> bool: ...
+
+    async def use_old(self) -> bool: ...
 
 
 def _open_url(address: str) -> str | None:
@@ -177,6 +186,8 @@ class PhoneSearchSites:
             routes[("POST", "/v1/search-sites/prowlarr-install")] = here_only(
                 windows_only(self._install, self._windows)
             )
+            routes[("POST", "/v1/search-sites/prowlarr-use-own")] = manager_only(self._use_own)
+            routes[("POST", "/v1/search-sites/prowlarr-use-old")] = manager_only(self._use_old)
         return routes
 
     # -- Prowlarr's panel ------------------------------------------------------------------------
@@ -194,13 +205,18 @@ class PhoneSearchSites:
                 "install_failed": False,
                 "built_in": False,
                 "progress": None,
+                "use_own": False,
+                "use_old": False,
             }
         status = await self._prowlarr.status()
         words = prowlarr_words(status)
         if self._install_failed and status.state is ProwlarrState.NOT_INSTALLED:
             text, tone, install = t(INSTALL_FAILED_TEXT), "warn", True
         else:
-            text, tone, install = words.text, words.tone, words.install_button
+            # The offer below, for an app that doesn't know `use_own` (4.2.x): its "Install Prowlarr"
+            # does the same (`ProwlarrSetupService._clear_dead_old`).
+            text, tone = words.text, words.tone
+            install = words.install_button or self._prowlarr.offered
         return {
             "state": status.state.value,
             "text": text,
@@ -215,10 +231,39 @@ class PhoneSearchSites:
             # is fetched (state "getting") how far the download is (0 to 1; null when not known).
             "built_in": status.built_in,
             "progress": status.fraction,
+            # Added 2026-12-28: the other Prowlarr on this PC has been silent for an hour, so
+            # "Use AirGrabber's own" (POST …/prowlarr-use-own) is offered.
+            "use_own": self._prowlarr.offered,
+            # Added 2026-12-28: AirGrabber switched to its own by itself after a day without an
+            # answer (the same sentence as its notice, `prowlarr_setup.AUTO_TOLD_TEXT`):
+            # POST …/prowlarr-use-old brings the old address and key back.
+            "use_old": status.use_old,
         }
 
     async def _panel(self, request: Request) -> Reply:
         return Reply(200, await self._panel_body())
+
+    async def _use_own(self, request: Request) -> Reply:
+        """The offer's click: this PC uses AirGrabber's own Prowlarr (202 and the panel's answer),
+        or 409 `no_offer` when the other one answers again or was never silent for an hour."""
+        assert self._prowlarr is not None
+        device = request.phone.id if request.phone is not None else "?"
+        if not await self._prowlarr.use_own():
+            log.info("Prowlarr: no offer to take up (device %s)", device)
+            return error_reply(409, "no_offer", t(NO_OFFER_TEXT))
+        log.info("Prowlarr: AirGrabber's own chosen from device %s", device)
+        return Reply(202, await self._panel_body())
+
+    async def _use_old(self, request: Request) -> Reply:
+        """"Use the old one again": 202 and the panel's answer, or 409 `no_offer` when AirGrabber
+        did not switch by itself (or it was already put back)."""
+        assert self._prowlarr is not None
+        device = request.phone.id if request.phone is not None else "?"
+        if not await self._prowlarr.use_old():
+            log.info("Prowlarr: nothing to go back to (device %s)", device)
+            return error_reply(409, "no_offer", t(NOTHING_TO_GO_BACK_TEXT))
+        log.info("Prowlarr: the old one chosen again from device %s", device)
+        return Reply(202, await self._panel_body())
 
     async def _install(self, request: Request) -> Reply:
         if self._installing is None:
@@ -259,6 +304,7 @@ class PhoneSearchSites:
                     "on": ProwlarrIndexer.name not in disabled,
                     "url": current.prowlarr_url,
                     "has_key": bool(current.prowlarr_api_key.get_secret_value()),
+                    "use_own": self._prowlarr is not None and self._prowlarr.offered,
                 },
                 "skip_words": list(current.excluded_keywords),
                 "preferred_groups": list(current.preferred_groups),

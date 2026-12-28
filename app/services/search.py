@@ -341,14 +341,28 @@ class _Matcher:
             end = _SERIES_END.search(text)
             series = _words(text[: end.start()] if end else text)
             # A year in a show's release name ("Law.and.Order.SVU.1999.S27E01") is no title word.
-            series = [
-                word
-                for word in series
-                if word in self.title_words
-                or not _YEAR.fullmatch(word)
-                or (exact and bool(self.show_years) and word not in self.show_years)
-            ]
+            kept: list[str] = []
+            for index, word in enumerate(series):
+                if (
+                    word in self.title_words
+                    or not _YEAR.fullmatch(word)
+                    or (exact and bool(self.show_years) and word not in self.show_years)
+                ):
+                    # A range that starts with the show's year ("2023-2025") is the show's too:
+                    # its second year is no extra name.
+                    if not (exact and index and self._ends_a_year_range(series[index - 1], word)):
+                        kept.append(word)
+            series = kept
         return [word for word in series if word not in _STOPWORDS]
+
+    def _ends_a_year_range(self, before: str, word: str) -> bool:
+        """`word` is the later year of a range whose first year (`before`) is this show's."""
+        return (
+            before in self.show_years
+            and _YEAR.fullmatch(before) is not None
+            and _YEAR.fullmatch(word) is not None
+            and int(before) < int(word) <= int(before) + 15
+        )
 
     def _names(self, title: str) -> list[list[str]]:
         """The names a release gives (its series part, once for each alternative name), in

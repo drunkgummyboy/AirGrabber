@@ -75,7 +75,7 @@ class ReadTests(SitesCase):
                     {"id": "bitsearch", "name": "Bitsearch", "on": True},
                     {"id": "yts", "name": "YTS", "on": True},
                 ],
-                "prowlarr": {"on": True, "url": "", "has_key": False},
+                "prowlarr": {"on": True, "url": "", "has_key": False, "use_own": False},
                 "skip_words": ["cam", "telesync", "hdcam", "sample"],
                 "preferred_groups": [],
                 "blocked_groups": [],
@@ -91,7 +91,9 @@ class ReadTests(SitesCase):
             learned_groups=("flux",),
         )
         body = (await self.ask("GET", "/v1/search-sites")).body
-        self.assertEqual(body["prowlarr"], {"on": False, "url": URL, "has_key": True})
+        self.assertEqual(
+            body["prowlarr"], {"on": False, "url": URL, "has_key": True, "use_own": False}
+        )
         self.assertEqual([site["on"] for site in body["sites"]], [True, False, True, True])
         self.assertEqual(body["learned_groups"], ["flux"])
         self.assertNotIn(KEY, repr(body))
@@ -113,7 +115,7 @@ class ChangeTests(SitesCase):
         self.assertEqual(reply.status, 200)
         self.assertEqual(self.settings.current.prowlarr_url, URL)
         self.assertEqual(self.settings.current.prowlarr_api_key.get_secret_value(), KEY)
-        self.assertEqual(reply.body["prowlarr"], {"on": True, "url": URL, "has_key": True})
+        self.assertEqual(reply.body["prowlarr"], {"on": True, "url": URL, "has_key": True, "use_own": False})
         reply = await self.change({"prowlarr": {"api_key": ""}})
         self.assertIs(reply.body["prowlarr"]["has_key"], False)
 
@@ -224,6 +226,24 @@ class FakeProwlarr:
         self.state = ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)
         self.works = True
         self.gate = asyncio.Event()
+        self.offered = False  # the other Prowlarr on this PC has been silent for an hour
+        self.switched = 0
+        self.went_back = 0
+        self.by_itself = False  # AirGrabber switched to its own by itself
+
+    async def use_old(self) -> bool:
+        if not self.by_itself:
+            return False
+        self.went_back += 1
+        self.by_itself = False
+        return True
+
+    async def use_own(self) -> bool:
+        if not self.offered:
+            return False
+        self.switched += 1
+        self.offered = False
+        return True
 
     async def status(self) -> ProwlarrStatus:
         return self.state
@@ -302,6 +322,69 @@ class PanelTests(SitesCase):
                 )
                 reply = await handler(Request("GET", "/v1/search-sites/prowlarr-status", {}, {}, phone(True)))
                 self.assertIs(reply.body["install_button"], possible)
+
+    async def use_own(self, manager: bool = True) -> Reply:
+        path = "/v1/search-sites/prowlarr-use-own"
+        return await self.routes[("POST", path)](Request("POST", path, {}, {}, phone(manager)))
+
+    async def test_the_offer_is_in_the_panel_and_the_page(self) -> None:
+        for offered in (False, True):
+            self.prowlarr.offered = offered
+            panel = (await self.ask("GET", "/v1/search-sites/prowlarr-status", manager=False)).body
+            page = (await self.ask("GET", "/v1/search-sites", manager=False)).body
+            self.assertIs(panel["use_own"], offered)
+            self.assertIs(page["prowlarr"]["use_own"], offered)
+
+    async def test_an_app_that_does_not_know_the_offer_gets_its_install_button(self) -> None:
+        self.prowlarr.state = ProwlarrStatus(
+            state=ProwlarrState.NOT_RUNNING, address="http://localhost:9696"
+        )
+        for offered in (False, True):
+            self.prowlarr.offered = offered
+            panel = (await self.ask("GET", "/v1/search-sites/prowlarr-status", manager=False)).body
+            self.assertEqual(panel["state"], "not_running")
+            self.assertIs(panel["install_button"], offered)
+
+    async def test_a_click_on_the_offer_switches_and_answers_with_the_panel(self) -> None:
+        self.prowlarr.offered = True
+        reply = await self.use_own()
+        self.assertEqual(reply.status, 202)
+        self.assertIs(reply.body["use_own"], False)
+        self.assertEqual(self.prowlarr.switched, 1)
+
+    async def test_a_click_with_no_offer_is_a_409_and_changes_nothing(self) -> None:
+        reply = await self.use_own()
+        self.assertEqual((reply.status, reply.body["error"]), (409, "no_offer"))
+        self.assertIsInstance(reply.body["message"], str)
+        self.assertEqual(self.prowlarr.switched, 0)
+
+    async def use_old(self, manager: bool = True) -> Reply:
+        path = "/v1/search-sites/prowlarr-use-old"
+        return await self.routes[("POST", path)](Request("POST", path, {}, {}, phone(manager)))
+
+    async def test_use_the_old_one_again_goes_back_once(self) -> None:
+        self.prowlarr.by_itself = True
+        self.prowlarr.state = ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, use_old=True)
+        panel = (await self.ask("GET", "/v1/search-sites/prowlarr-status")).body
+        self.assertIs(panel["use_old"], True)
+        reply = await self.use_old()
+        self.assertEqual(reply.status, 202)
+        self.assertEqual(self.prowlarr.went_back, 1)
+        again = await self.use_old()
+        self.assertEqual((again.status, again.body["error"]), (409, "no_offer"))
+        self.assertEqual(self.prowlarr.went_back, 1)
+
+    async def test_the_way_back_is_for_a_manager(self) -> None:
+        self.prowlarr.by_itself = True
+        reply = await self.use_old(manager=False)
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual(self.prowlarr.went_back, 0)
+
+    async def test_the_click_is_for_a_manager(self) -> None:
+        self.prowlarr.offered = True
+        reply = await self.use_own(manager=False)
+        self.assertEqual((reply.status, reply.body["error"]), (403, "not_manager"))
+        self.assertEqual(self.prowlarr.switched, 0)
 
     async def test_install_only_on_this_pc_by_a_manager(self) -> None:
         far = await self.install(peer="192.168.1.20")

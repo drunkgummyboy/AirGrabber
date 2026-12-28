@@ -1209,6 +1209,10 @@ class PhoneService:
             "settings_overview": True,
             # `/v1/search-sites/prowlarr-status` and `…/prowlarr-install` (search_sites.py)
             "prowlarr_panel": True,
+            # `prowlarr-status`'s and `/v1/search-sites`' `use_own`, `POST /v1/search-sites/prowlarr-use-own`
+            "prowlarr_use_own": True,
+            # `use_old` and POST …/prowlarr-use-old: back to the old Prowlarr after a switch by itself
+            "prowlarr_use_old": True,
             # `GET /v1/forge/rows`, `…/{id}/show-file`, notice `forge_rows` (forge_rows.py)
             "forge_rows": True,
             # `/v1/forge/rules` gains each rule's `row` and the page's `status` (forge_pages.py)

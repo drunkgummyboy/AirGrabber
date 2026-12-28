@@ -20,6 +20,11 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.2.4": (
+        N_("Fixed: AirGrabber no longer downloads another show whose name only starts the same."),
+        N_("Searching works again when an old Prowlarr on this PC has stopped: after a day AirGrabber uses its own."),
+        N_("Don't want to wait? After an hour you can choose Install Prowlarr in Settings, under Quality & sources."),
+    ),
     "4.2.3": (
         N_("Fixed: Play now works when you use your own folders without Plex."),
         N_("Beam remembers your place in those videos and goes on to the next episode."),

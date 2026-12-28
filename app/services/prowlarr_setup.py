@@ -184,6 +184,15 @@ SETTING_UP_TEXT = N_("Setting up Prowlarr…")
 INSTALL_FAILED_TEXT = N_("Couldn't install it automatically.")
 GETTING_TEXT = N_("Getting Prowlarr ready…")
 STARTING_TEXT = N_("Prowlarr is starting…")
+USE_OWN_TEXT = N_("Use AirGrabber's own")
+USE_OWN_NOTE = N_(
+    "The Prowlarr on this PC hasn't answered for an hour. AirGrabber can use its own instead; "
+    "the other one is left as it is."
+)
+NO_OFFER_TEXT = N_("The other Prowlarr is answering again, so nothing was changed.")
+USE_OLD_TEXT = N_("Use the old one again")
+AUTO_TOLD_TEXT = N_("Your old Prowlarr stopped answering, so AirGrabber now uses its own.")
+NOTHING_TO_GO_BACK_TEXT = N_("There is no old Prowlarr to go back to.")
 
 # -- Settings' words (the window's Prowlarr panel, app/ui/prowlarr_panel.py, and the desktop app's
 # Quality & sources, app/services/phone/search_sites.py) -------------------------------------------
@@ -289,6 +298,18 @@ class BuiltInSide(Protocol):
     def trusts(self, url: str) -> bool: ...
 
     async def enable(self) -> None: ...
+
+    @property
+    def offer(self) -> bool: ...
+
+    async def switch_to_own(self) -> None: ...
+
+    async def use_own(self) -> bool: ...
+
+    @property
+    def can_use_old(self) -> bool: ...
+
+    async def use_old(self) -> bool: ...
 
 
 Sleep = Callable[[float], Awaitable[None]]
@@ -625,7 +646,9 @@ class ProwlarrSetupService:
     async def _read_local(self) -> tuple[LocalProwlarr | None, LocalProwlarr | None]:
         """(the Prowlarr this PC found: an installed one first, else AirGrabber's own; AirGrabber's
         own, when it has a config)."""
-        installed = await asyncio.to_thread(read_local_config, self._config_path)
+        installed = None
+        if not self._settings.current.prowlarr_own_only:  # this PC chose its own: no installed one
+            installed = await asyncio.to_thread(read_local_config, self._config_path)
         ours = None
         if self._builtin is not None:
             ours = await asyncio.to_thread(read_local_config, self._builtin.config_path)
@@ -682,7 +705,31 @@ class ProwlarrSetupService:
 
     # -- Settings: status and install ----------------------------------------------------------
 
+    @property
+    def offered(self) -> bool:
+        """"Use AirGrabber's own" is offered: the other Prowlarr on this PC has been silent for
+        an hour."""
+        return self._builtin is not None and self._builtin.offer
+
+    async def use_old(self) -> bool:
+        """"Use the old one again" after AirGrabber switched to its own by itself; False (nothing
+        changed) when there is nothing to go back to."""
+        return self._builtin is not None and await self._builtin.use_old()
+
+    async def use_own(self) -> bool:
+        """The person's click on the offer; False (nothing changed) when it no longer holds."""
+        return self._builtin is not None and await self._builtin.use_own()
+
     async def status(self) -> ProwlarrStatus:
+        """`_status`, with the offer of AirGrabber's own when the other Prowlarr on this PC has
+        been silent for an hour (`BuiltInProwlarr.offer`)."""
+        status = await self._status()
+        builtin = self._builtin
+        if builtin is None or not (builtin.offer or builtin.can_use_old):
+            return status
+        return status.model_copy(update={"use_own": builtin.offer, "use_old": builtin.can_use_old})
+
+    async def _status(self) -> ProwlarrStatus:
         """Where AirGrabber stands with Prowlarr. When nothing is configured and the Prowlarr on
         this PC answers (installed or started since launch), this first connects to it and adds
         the sites, as `run` does at launch. Problems are logged, never raised."""
@@ -761,6 +808,7 @@ class ProwlarrSetupService:
                 progress(text)
 
         if self._builtin is not None and self._builtin.available:
+            await self._clear_dead_old()
             return await self._install_builtin(report)
         report(t(INSTALLING_TEXT))
         if not await self._winget(WINGET_COMMAND):
@@ -776,6 +824,30 @@ class ProwlarrSetupService:
         log.info("Prowlarr setup: installed Prowlarr")
         await self.run()
         return True
+
+    async def _clear_dead_old(self) -> None:
+        """Install, with an old Prowlarr on this PC that no longer answers (the address in
+        Settings, or an installed one's config.xml left behind): this PC uses its own
+        (`switch_to_own`). One that answers, one on another computer and AirGrabber's own
+        are left alone."""
+        builtin = self._builtin
+        assert builtin is not None
+        current = self._settings.current
+        if current.prowlarr_own_only:
+            return
+        installed, ours = await self._read_local()
+        url = current.prowlarr_url.strip().rstrip("/")
+        if url:
+            if (ours is not None and url == ours.base_url) or not on_this_pc(url, installed):
+                return
+            address = url
+        elif current.prowlarr_api_key.get_secret_value() or installed is not None:
+            address = installed.base_url if installed is not None else ""
+        else:
+            return
+        if address and await self._ping(address):
+            return
+        await builtin.switch_to_own()
 
     async def _install_builtin(self, report: Callable[[str], None]) -> bool:
         """Switch AirGrabber's own Prowlarr on and wait (up to 15 minutes: it is a download) until

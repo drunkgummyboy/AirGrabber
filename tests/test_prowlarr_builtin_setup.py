@@ -39,6 +39,9 @@ class FakeBuiltIn:
         self.states = list(states) or [BuiltInStatus("off")]
         self.enabled = 0
         self.trusted = True  # our process holds its port
+        self.offered = False  # the other Prowlarr hasn't answered for an hour
+        self.switched = 0
+        self.settings: SettingsService | None = None  # `switch_to_own` clears the old address in it
 
     def trusts(self, url: str) -> bool:
         return self.trusted
@@ -52,6 +55,34 @@ class FakeBuiltIn:
     async def enable(self) -> None:
         self.enabled += 1
         self.is_wanted = True
+
+    @property
+    def offer(self) -> bool:
+        return self.offered
+
+    can_use_old = False
+    old_used = 0
+
+    async def use_old(self) -> bool:
+        if not self.can_use_old:
+            return False
+        self.old_used += 1
+        self.can_use_old = False
+        return True
+
+    async def use_own(self) -> bool:
+        if not self.offered:
+            return False
+        await self.switch_to_own()
+        return True
+
+    async def switch_to_own(self) -> None:
+        self.switched += 1
+        if self.settings is not None:
+            await self.settings.update(
+                prowlarr_url="", prowlarr_api_key="", prowlarr_own_only=True
+            )
+        await self.enable()
 
 
 class BuiltInCase(SetupTestCase):
@@ -121,6 +152,124 @@ class ConnectTests(BuiltInCase):
         result = await self.setup(settings, FakeBuiltIn(self.ours)).run()
         self.assertFalse(result.connected)
         self.assertEqual(self.server.requests, [])
+
+
+def old_one_is_dead(request: httpx.Request) -> httpx.Response:
+    """/ping: the old Prowlarr's port (9696) refuses, anything else answers."""
+    if request.url.port == 9696:
+        raise httpx.ConnectError("refused")
+    return httpx.Response(200, json={"status": "OK"})
+
+
+class OwnOnlyTests(BuiltInCase):
+    """This PC chose AirGrabber's own (`prowlarr_own_only`): an installed Prowlarr's config.xml,
+    wherever it points, is no longer looked at, and Install clears an old one that is dead."""
+
+    async def test_an_installed_config_is_not_connected_once_this_pc_chose_its_own(self) -> None:
+        self.write_ours()
+        settings = settings_service(prowlarr_own_only=True)
+        result = await self.setup(
+            settings, FakeBuiltIn(self.ours), installed=FIXTURES / "config.xml"
+        ).run()
+        self.assertTrue(result.connected)
+        self.assertEqual(settings.current.prowlarr_url, OTHER_BASE)  # ours, not the installed one
+        self.assertEqual(settings.current.prowlarr_api_key.get_secret_value(), OTHER_KEY)
+
+    async def test_the_status_says_its_own_is_on_its_way_not_that_the_installed_one_is_dead(self) -> None:
+        settings = settings_service(prowlarr_own_only=True)
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("getting", 0.5))
+        status = await self.setup(settings, builtin, installed=FIXTURES / "config.xml").status()
+        self.assertEqual(status.state, ProwlarrState.GETTING)
+        self.assertTrue(status.built_in)
+
+    async def test_the_status_carries_the_offer(self) -> None:
+        self.write_ours()
+        settings = settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+        builtin = FakeBuiltIn(self.ours, wanted=False)
+        service = self.setup(settings, builtin, installed=FIXTURES / "config.xml")
+        self.assertFalse((await service.status()).use_own)
+        builtin.offered = True
+        self.assertTrue((await service.status()).use_own)
+
+    async def test_the_click_goes_to_its_own_prowlarr_only_while_the_offer_stands(self) -> None:
+        settings = settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+        builtin = FakeBuiltIn(self.ours, wanted=False)
+        service = self.setup(settings, builtin)
+        self.assertFalse(service.offered)
+        self.assertFalse(await service.use_own())
+        builtin.offered = True
+        self.assertTrue(service.offered)
+        self.assertTrue(await service.use_own())
+        self.assertEqual(builtin.switched, 1)
+        self.assertFalse(await self.setup(settings, None).use_own())  # no built-in at all
+
+    async def test_the_status_says_it_switched_by_itself_and_the_click_goes_back(self) -> None:
+        settings = settings_service()
+        builtin = FakeBuiltIn(self.ours, wanted=False)
+        service = self.setup(settings, builtin)
+        self.assertFalse((await service.status()).use_old)
+        self.assertFalse(await service.use_old())
+        builtin.can_use_old = True
+        self.assertTrue((await service.status()).use_old)
+        self.assertTrue(await service.use_old())
+        self.assertEqual(builtin.old_used, 1)
+        self.assertFalse((await service.status()).use_old)
+
+    async def test_install_clears_a_dead_old_address_on_this_pc_first(self) -> None:
+        self.write_ours()
+        self.server.on("GET", "/ping", old_one_is_dead)
+        settings = settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("running"), wanted=False)
+        builtin.settings = settings
+        installed = await self.setup(
+            settings, builtin, installed=FIXTURES / "config.xml"
+        ).install(lambda _text: None)
+        self.assertTrue(installed)
+        self.assertEqual(builtin.switched, 1)
+        self.assertTrue(settings.current.prowlarr_own_only)
+        self.assertEqual(settings.current.prowlarr_url, OTHER_BASE)
+
+    async def test_install_with_only_a_config_left_behind_works_too(self) -> None:
+        self.write_ours()
+        self.server.on("GET", "/ping", old_one_is_dead)
+        settings = settings_service()
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("running"), wanted=False)
+        builtin.settings = settings
+        await self.setup(settings, builtin, installed=FIXTURES / "config.xml").install(
+            lambda _text: None
+        )
+        self.assertEqual(builtin.switched, 1)
+        self.assertEqual(settings.current.prowlarr_url, OTHER_BASE)
+
+    async def test_install_leaves_an_answering_one_alone(self) -> None:
+        self.write_ours()
+        settings = settings_service(prowlarr_url=BASE, prowlarr_api_key=KEY)
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("running"), wanted=False)
+        builtin.settings = settings
+        await self.setup(settings, builtin, installed=FIXTURES / "config.xml").install(
+            lambda _text: None
+        )
+        self.assertEqual(builtin.switched, 0)
+        self.assertEqual(settings.current.prowlarr_url, BASE)
+
+    async def test_install_leaves_one_on_another_computer_alone(self) -> None:
+        self.write_ours()
+        self.server.on("GET", "/ping", httpx.ConnectError("refused"))
+        settings = settings_service(prowlarr_url="http://192.168.1.50:9696", prowlarr_api_key=KEY)
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("running"), wanted=False)
+        builtin.settings = settings
+        await self.setup(settings, builtin, installed=self.missing).install(lambda _text: None)
+        self.assertEqual(builtin.switched, 0)
+        self.assertEqual(settings.current.prowlarr_url, "http://192.168.1.50:9696")
+
+    async def test_install_does_not_clear_its_own_address_while_it_starts(self) -> None:
+        self.write_ours()
+        self.server.on("GET", "/ping", httpx.ConnectError("refused"))
+        settings = settings_service(prowlarr_url=OTHER_BASE, prowlarr_api_key=OTHER_KEY)
+        builtin = FakeBuiltIn(self.ours, BuiltInStatus("running"), wanted=False)
+        builtin.settings = settings
+        await self.setup(settings, builtin).install(lambda _text: None)
+        self.assertEqual(builtin.switched, 0)
 
 
 class StatusTests(BuiltInCase):

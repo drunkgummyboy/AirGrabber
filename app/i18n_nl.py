@@ -305,6 +305,12 @@ NL: dict[str, str] = {
     "{n} sites": "{n} sites",
     "Get Prowlarr": "Prowlarr downloaden",
     "Install Prowlarr": "Prowlarr installeren",
+    "Use AirGrabber's own": "AirGrabber's eigen Prowlarr gebruiken",
+    "The Prowlarr on this PC hasn't answered for an hour. AirGrabber can use its own instead; the other one is left as it is.": "De Prowlarr op deze pc heeft een uur lang niet geantwoord. AirGrabber kan in plaats daarvan zijn eigen gebruiken; de andere blijft zoals die is.",
+    "The other Prowlarr is answering again, so nothing was changed.": "De andere Prowlarr antwoordt weer, dus er is niets veranderd.",
+    "Use the old one again": "De oude weer gebruiken",
+    "There is no old Prowlarr to go back to.": "Er is geen oude Prowlarr om naar terug te gaan.",
+    "Your old Prowlarr stopped answering, so AirGrabber now uses its own.": "Je oude Prowlarr antwoordde niet meer, dus AirGrabber gebruikt nu zijn eigen.",
     "Use Prowlarr": "Prowlarr gebruiken",
     "Open Prowlarr": "Prowlarr openen",
     # app/services/library_setup.py, app/ui/library_setup_dialog.py (Set up my library)
@@ -1451,6 +1457,13 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.2.4 (app/whats_new.py)
+    "Fixed: AirGrabber no longer downloads another show whose name only starts the same.":
+        "Opgelost: AirGrabber downloadt geen andere serie meer waarvan de naam alleen hetzelfde begint.",
+    "Searching works again when an old Prowlarr on this PC has stopped: after a day AirGrabber uses its own.":
+        "Zoeken werkt weer als een oude Prowlarr op deze pc gestopt is: na een dag gebruikt AirGrabber zijn eigen.",
+    "Don't want to wait? After an hour you can choose Install Prowlarr in Settings, under Quality & sources.":
+        "Wil je niet wachten? Na een uur kun je Prowlarr installeren kiezen in Instellingen, onder Kwaliteit en bronnen.",
     # What's new in 4.2.3 (app/whats_new.py)
     "Fixed: Play now works when you use your own folders without Plex.":
         "Opgelost: Afspelen werkt nu ook als je je eigen mappen gebruikt zonder Plex.",

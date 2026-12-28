@@ -1074,6 +1074,19 @@ class OwnProwlarr:
     async def enable(self) -> None:
         return None
 
+    offer = False
+
+    async def switch_to_own(self) -> None:
+        return None
+
+    async def use_own(self) -> bool:
+        return False
+
+    can_use_old = False
+
+    async def use_old(self) -> bool:
+        return False
+
 
 class OnThisPcTests(unittest.TestCase):
     def test_loopback_addresses(self) -> None:

@@ -634,6 +634,17 @@ class Settings(BaseModel):
     # AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py) while this PC has none
     # of its own: off when install.ps1 ran with -NoProwlarr; Settings' Prowlarr panel turns it on.
     prowlarr_builtin: bool = True
+    # This PC's lasting choice (app/services/builtin_prowlarr.py `switch_to_own`): AirGrabber's own
+    # Prowlarr, not the one an old install left behind (its address and key in these settings, or
+    # its config.xml in %ProgramData%). Ended by an address and key the person fills in themselves.
+    prowlarr_own_only: bool = False
+    # The Prowlarr on this PC was dead for a day and AirGrabber switched to its own by itself, once
+    # (builtin_prowlarr.py `_auto_switch`): never again on this PC, whatever the person does after.
+    # `prowlarr_previous_*` are the address and key it replaced, for "Use the old one again" (a
+    # secret like the key itself: this PC's, never in a backup).
+    prowlarr_auto_switched: bool = False
+    prowlarr_previous_url: str = ""
+    prowlarr_previous_key: StoredSecret = SecretStr("")
     # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): the
     # helper that solves Cloudflare's check for a few more sites in AirGrabber's own Prowlarr. Off until
     # the person switches it on (Settings › Sources, "More sites"): it is a ~380 MB download. This PC's own.

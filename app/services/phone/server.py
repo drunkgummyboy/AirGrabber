@@ -124,6 +124,7 @@ ErrorCode = Literal[
     "naming_refused",  # 409: a preset / language / match change refused (forge_pages.py)
     "not_local",  # 403: only the app on this PC itself may (server_control.py)
     "cannot_send",  # 409: this PC can't send a report to the developer (report_send.py)
+    "no_offer",  # 409: the other Prowlarr answers again, or was never silent for an hour (search_sites.py)
 ]
 
 

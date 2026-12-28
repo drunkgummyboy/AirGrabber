@@ -86,12 +86,20 @@ class FakeGitHub:
         self.data = data
         self.requests: list[httpx.Request] = []
         self.ping_ok = True
+        # What /ping does on one port (overrides `ping_ok` there): "refused", "error" (an error
+        # page), "slow" (connected, then no answer in time), "ok".
+        self.ping_on: dict[int, str] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
         if request.url.path == "/ping":
-            if not self.ping_ok:
+            mode = self.ping_on.get(request.url.port or 0, "ok" if self.ping_ok else "refused")
+            if mode == "refused":
                 raise httpx.ConnectError("refused")
+            if mode == "slow":
+                raise httpx.ReadTimeout("slow")
+            if mode == "error":
+                return httpx.Response(503, text="<html>Service Unavailable</html>")
             return httpx.Response(200, json={"status": "OK"})
         if request.url.path.endswith("/" + self.name):
             return httpx.Response(200, content=self.data)

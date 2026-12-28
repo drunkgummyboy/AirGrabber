@@ -574,7 +574,13 @@ class Services:
         # background while this PC has none of its own; once it answers, the automatic setup
         # connects AirGrabber to it and adds the curated sites.
         self.builtin_prowlarr = BuiltInProwlarr(
-            paths, settings, http, ready=self._builtin_prowlarr_ready
+            paths,
+            settings,
+            http,
+            ready=self._builtin_prowlarr_ready,
+            # The automatic switch to its own (a day of a dead Prowlarr on this PC) says so once,
+            # as a kept notice the released apps show as text (the generic title + text one).
+            announce=lambda text: self.notices.post("forge", title="Prowlarr", text=text),
         )
         prowlarr_setup.attach_builtin(self.builtin_prowlarr)
         # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): nothing

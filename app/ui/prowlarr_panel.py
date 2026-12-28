@@ -21,6 +21,10 @@ from app.services import ProwlarrSetupService
 from app.services.prowlarr_setup import (
     INSTALL_FAILED_TEXT,
     INSTALLING_TEXT,
+    AUTO_TOLD_TEXT,
+    USE_OLD_TEXT,
+    USE_OWN_NOTE,
+    USE_OWN_TEXT,
     ProwlarrTone,
     on_this_pc,
     prowlarr_words,
@@ -71,6 +75,8 @@ class ProwlarrLook:
     open_button: bool = False  # "Open Prowlarr"
     install_button: bool = False  # "Install Prowlarr" and its note
     get_link: bool = False  # "Get Prowlarr" (prowlarr.com) after a failed install
+    use_own_button: bool = False  # "Use AirGrabber's own": the other Prowlarr is silent for an hour
+    use_old_button: bool = False  # AirGrabber switched to its own by itself: "Use the old one again"
 
 
 CHECKING = ProwlarrLook(N_("Checking…"), theme.TEXT_MUTED)
@@ -90,6 +96,8 @@ def prowlarr_look(status: ProwlarrStatus) -> ProwlarrLook:
         _TONES[words.tone],
         open_button=words.open_button,
         install_button=words.install_button,
+        use_own_button=status.use_own,
+        use_old_button=status.use_old,
     )
 
 
@@ -133,6 +141,8 @@ class ProwlarrPanel(ctk.CTkFrame):
         self._read_again = False
         self._status_task: asyncio.Task[None] | None = None
         self._install_task: asyncio.Task[None] | None = None
+        self._use_own_task: asyncio.Task[None] | None = None
+        self._use_old_task: asyncio.Task[None] | None = None
         inner = width - 2 * (PANEL_PAD_X + 1)
 
         body = ctk.CTkFrame(self, fg_color="transparent")
@@ -162,6 +172,32 @@ class ProwlarrPanel(ctk.CTkFrame):
         text_label(
             self._install_row,
             t(INSTALL_NOTE),
+            size=SMALL_SIZE,
+            color=theme.TEXT_MUTED,
+            wraplength=inner - _INSTALL_BUTTON_WIDTH - 12,
+        ).pack(side="left", padx=(12, 0))
+
+        self._use_own_row = ctk.CTkFrame(body, fg_color="transparent")
+        self._use_own_button = primary_button(
+            self._use_own_row, t(USE_OWN_TEXT), self._use_own, width=_INSTALL_BUTTON_WIDTH
+        )
+        self._use_own_button.pack(side="left", anchor="n")
+        text_label(
+            self._use_own_row,
+            t(USE_OWN_NOTE),
+            size=SMALL_SIZE,
+            color=theme.TEXT_MUTED,
+            wraplength=inner - _INSTALL_BUTTON_WIDTH - 12,
+        ).pack(side="left", padx=(12, 0))
+
+        self._use_old_row = ctk.CTkFrame(body, fg_color="transparent")
+        self._use_old_button = secondary_button(
+            self._use_old_row, t(USE_OLD_TEXT), self._use_old, width=_INSTALL_BUTTON_WIDTH
+        )
+        self._use_old_button.pack(side="left", anchor="n")
+        text_label(
+            self._use_old_row,
+            t(AUTO_TOLD_TEXT),
             size=SMALL_SIZE,
             color=theme.TEXT_MUTED,
             wraplength=inner - _INSTALL_BUTTON_WIDTH - 12,
@@ -250,6 +286,14 @@ class ProwlarrPanel(ctk.CTkFrame):
             self._install_row.grid(row=2, column=0, sticky="w", pady=(_LINE_GAP, 0))
         else:
             self._install_row.grid_remove()
+        if look.use_own_button:
+            self._use_own_row.grid(row=5, column=0, sticky="w", pady=(_LINE_GAP, 0))
+        else:
+            self._use_own_row.grid_remove()
+        if look.use_old_button:
+            self._use_old_row.grid(row=6, column=0, sticky="w", pady=(_LINE_GAP, 0))
+        else:
+            self._use_old_row.grid_remove()
         if look.open_button:
             self._open_button.grid(row=0, column=1, sticky="w", padx=(_CONTROL_GAP, 0))
         else:
@@ -300,6 +344,28 @@ class ProwlarrPanel(ctk.CTkFrame):
             self.show_look(INSTALL_FAILED)
         else:
             self.show(status)
+
+    def _use_own(self) -> None:
+        """The offer's click: this PC uses AirGrabber's own Prowlarr; then the status is read again."""
+        if self._use_own_task is not None and not self._use_own_task.done():
+            return
+        self._use_own_task = spawn(self._run_use_own(), name="prowlarr-use-own")
+
+    async def _run_use_own(self) -> None:
+        await self._prowlarr.use_own()
+        if _alive(self):
+            self.refresh()
+
+    def _use_old(self) -> None:
+        """"Use the old one again": the address and key AirGrabber replaced come back."""
+        if self._use_old_task is not None and not self._use_old_task.done():
+            return
+        self._use_old_task = spawn(self._run_use_old(), name="prowlarr-use-old")
+
+    async def _run_use_old(self) -> None:
+        await self._prowlarr.use_old()
+        if _alive(self):
+            self.refresh()
 
     def _progress(self, text: str) -> None:
         if _alive(self):

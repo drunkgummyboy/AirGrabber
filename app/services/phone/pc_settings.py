@@ -153,6 +153,7 @@ class _Jobs:
         """Until every job has ended (tests)."""
         while self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
+            await asyncio.sleep(0)  # one that just ended leaves the list now, not never
 
 
 # -- the torrent program --------------------------------------------------------------------------

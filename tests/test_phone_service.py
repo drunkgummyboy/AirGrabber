@@ -304,6 +304,8 @@ class PairingTests(ServiceCase):
                 "watchlist_words": True,  # the window's film card words (watchlist.py)
                 "settings_overview": True,  # Settings → Overview's cards (overview.py)
                 "prowlarr_panel": True,  # Quality & sources' Prowlarr panel (search_sites.py)
+                "prowlarr_use_own": True,  # `use_own` and POST …/prowlarr-use-own (search_sites.py)
+                "prowlarr_use_old": True,  # `use_old` and POST …/prowlarr-use-old (search_sites.py)
                 "forge_rows": True,  # MediaForge's queue as the window's bands (forge_rows.py)
                 "sorting_page": True,  # the rules' rows and the watch status (forge_pages.py)
                 "sorting_boxes": True,  # Sorting's Ignored and AirGrabber's downloads (forge_sorting.py)

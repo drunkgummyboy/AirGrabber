@@ -96,7 +96,9 @@ SECRET_NAME = re.compile(r"key|password|token|secret", re.IGNORECASE)
 # load keeps this PC's (they are in MACHINE_FIELDS). The Plex token belongs to this PC's
 # `plex_client_id` (app/services/plex.py): another PC connects to Plex itself. A shared or Plex
 # Home server's own token (`plex_server_token`) is the same kind of secret.
-MACHINE_SECRETS: frozenset[str] = frozenset({"plex_token", "plex_server_token"})
+MACHINE_SECRETS: frozenset[str] = frozenset(
+    {"plex_token", "plex_server_token", "prowlarr_previous_key"}
+)
 # This PC's own markers, never in a backup (a load keeps this PC's values).
 MACHINE_FIELDS: frozenset[str] = frozenset(
     {
@@ -110,6 +112,9 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "prowlarr_seeded_url",  # the Prowlarr on this PC that got AirGrabber's sites
         "prowlarr_seeded_set",  # …and which list of sites it got
         "prowlarr_builtin",  # whether this PC runs AirGrabber's own Prowlarr
+        "prowlarr_own_only",  # …and not the one an old install left behind
+        "prowlarr_auto_switched",  # …it switched there by itself once, never again
+        "prowlarr_previous_url",  # …the address and key it replaced (the key is in MACHINE_SECRETS)
         "flaresolverr_on",  # whether this PC runs AirGrabber's own FlareSolverr
         "flaresolverr_seeded_set",  # …and which list of its sites our Prowlarr got
         "flaresolverr_added",  # …which of those are in it

@@ -89,6 +89,13 @@ class ProwlarrLookTests(unittest.TestCase):
         )
         self.assertFalse(prowlarr_look(status(ProwlarrState.NOT_CONNECTED)).open_button)
 
+    def test_the_offer_of_its_own_shows_beside_the_status(self) -> None:
+        offered = prowlarr_look(
+            ProwlarrStatus(state=ProwlarrState.NOT_RUNNING, address=BASE, use_own=True)
+        )
+        self.assertTrue(offered.use_own_button)
+        self.assertFalse(prowlarr_look(status(ProwlarrState.NOT_RUNNING, address=BASE)).use_own_button)
+
     def test_only_not_installed_offers_the_install(self) -> None:
         for state in ProwlarrState:
             with self.subTest(state=state):
@@ -165,6 +172,8 @@ class FakeProwlarr:
         self.installed = True
         self.on_install: Callable[[], Any] | None = None
         self.progress_seen: list[str] = []
+        self.switched = 0
+        self.went_back = 0
 
     async def status(self) -> ProwlarrStatus:
         self.reads += 1
@@ -179,6 +188,17 @@ class FakeProwlarr:
         if self.on_install is not None:
             await self.on_install()
         return self.installed
+
+
+    async def use_own(self) -> bool:
+        self.switched += 1
+        self.answer = self.answer.model_copy(update={"use_own": False})
+        return True
+
+    async def use_old(self) -> bool:
+        self.went_back += 1
+        self.answer = self.answer.model_copy(update={"use_old": False})
+        return True
 
 
 class FakeSettingsRepository:
@@ -345,6 +365,34 @@ class ProwlarrPanelDialogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (current.prowlarr_url, current.prowlarr_api_key.get_secret_value()), (BASE, KEY)
         )
+
+    async def test_the_offer_of_its_own_is_one_click_and_reads_again(self) -> None:
+        prowlarr = FakeProwlarr(
+            ProwlarrStatus(state=ProwlarrState.NOT_RUNNING, address=BASE, use_own=True)
+        )
+        dialog, _settings = await self.dialog(prowlarr)
+        panel = dialog._prowlarr_panel
+        self.assertTrue(panel._use_own_row.winfo_manager())
+        panel._use_own_button.invoke()
+        task = panel._use_own_task
+        assert task is not None
+        await task
+        self.assertEqual(prowlarr.switched, 1)
+        self.assertFalse(panel._use_own_row.winfo_manager())
+
+    async def test_after_a_switch_by_itself_the_way_back_is_one_click(self) -> None:
+        prowlarr = FakeProwlarr(
+            ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, address=BASE, use_old=True)
+        )
+        dialog, _settings = await self.dialog(prowlarr)
+        panel = dialog._prowlarr_panel
+        self.assertTrue(panel._use_old_row.winfo_manager())
+        panel._use_old_button.invoke()
+        task = panel._use_old_task
+        assert task is not None
+        await task
+        self.assertEqual(prowlarr.went_back, 1)
+        self.assertFalse(panel._use_old_row.winfo_manager())
 
     async def test_a_failed_install(self) -> None:
         prowlarr = FakeProwlarr(status(ProwlarrState.NOT_INSTALLED))

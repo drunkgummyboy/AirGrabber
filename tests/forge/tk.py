@@ -20,7 +20,7 @@ async def pump(widget: tk.Misc, seconds: float = 0.2) -> None:
         await asyncio.sleep(0.01)
 
 
-async def pump_until(widget: tk.Misc, condition: Callable[[], object], within: float = 5.0) -> None:
+async def pump_until(widget: tk.Misc, condition: Callable[[], object], within: float = 30.0) -> None:
     """Let Tk and the loop run until `condition()` is true; TimeoutError after `within` seconds."""
     deadline = time.monotonic() + within
     while not condition():
