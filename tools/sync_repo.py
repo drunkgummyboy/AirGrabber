@@ -4,7 +4,7 @@
 
 The development folder also holds 1.x data (settings.json has API keys) and scratch files, so only
 PUBLISHED is copied; directories are mirrored (files deleted here are deleted there). Everything else
-in the clone, such as the 1.x files that old copies still download, is left alone. Review with
+in the clone is left alone. Review with
 `git status` / `git diff` before committing.
 """
 
