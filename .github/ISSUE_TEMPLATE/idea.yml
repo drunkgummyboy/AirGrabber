@@ -1,0 +1,11 @@
+name: An idea
+description: Something AirGrabber could do, or do better.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like?
+      description: Say what you want to do, not only which button you miss. That makes it easier to find a good way.
+    validations:
+      required: true
