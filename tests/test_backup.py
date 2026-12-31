@@ -489,6 +489,7 @@ class DecodeTests(unittest.TestCase):
 
 
 class RoundTripTests(BackupTestCase):
+    @mock.patch("app.services.backup._windows_machine", lambda: True)  # PC to PC; elsewhere: OwnFolderTests
     async def test_into_a_fresh_database(self) -> None:
         a = await self.saved_backup()
         b = await self.place("b", tmdb_api_key="tmdb-key-of-b")
@@ -689,6 +690,7 @@ class LocalQBittorrentTests(BackupTestCase):
         self.assertIs(result.downloads_kept, KeptDownloads.LOCAL)
         self.assertTrue(result.settings_replaced)
 
+    @mock.patch("app.services.backup._windows_machine", lambda: True)  # PC to PC; elsewhere: OwnFolderTests
     async def test_the_other_pcs_own_qbittorrent_stays_behind(self) -> None:
         a = await self.place("a", **{**SETTINGS_A, **LOCAL_QBITTORRENT})
         await a.backup.save(self.file, include_secrets=True)
