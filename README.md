@@ -128,7 +128,7 @@ shows up in your bell 🔔.
 <td width="50%" align="center"><img src="screenshots/mediaforge.png" alt="MediaForge's queue with the new names of the files"><br>MediaForge</td>
 </tr>
 <tr>
-<td width="50%" align="center"><img src="screenshots/library.png" alt="The Library page with its filters open"><br>The library</td>
+<td width="50%" align="center"><img src="screenshots/library.png" alt="The Library page with your shows"><br>The library</td>
 <td width="50%" align="center"><img src="screenshots/phone.png" alt="The Android app: home, a title's page and the downloads"><br>The Android app</td>
 </tr>
 </table>
