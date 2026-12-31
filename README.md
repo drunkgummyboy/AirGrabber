@@ -155,8 +155,8 @@ Python, qBittorrent and VLC stay installed; remove them the same way if you no l
 
 ## MediaForge
 
-MediaForge gives episodes and films their official names from TMDB, for example
-`Gold Rush (2010) - S17E05 - The Big Pour.mkv`, and moves them into your Series and Movies folders.
+MediaForge gives episodes and films their official names from TMDB and moves them into your Series and
+Movies folders. For example, `Avatar.2009.1080p.BluRay.x264.mkv` becomes `Avatar (2009).mkv`.
 
 <details>
 <summary><b>How to use it</b></summary>
@@ -169,18 +169,6 @@ MediaForge gives episodes and films their official names from TMDB, for example
 - **By itself:** under Settings › **Sorting**, choose your Series and Movies folders and set up **Rules**
   for the folders to watch. The first rule that fits a file takes it, and a file that fits none is left
   alone. An **Automatic** rule does the work by itself; a **Manual** one waits for your click.
-
-</details>
-
-<details>
-<summary><b>Coming from the old MediaForge</b></summary>
-<br>
-
-1. Install AirGrabber as above and close the old MediaForge.
-2. Open MediaForge from AirGrabber. It asks **Bring over your MediaForge settings, presets and
-   history?**: choose **Bring over**. (Not now? It asks again next time.)
-3. Choose **Remove the old MediaForge**. Until it is removed, AirGrabber's MediaForge doesn't rename
-   anything on its own, so the two never move the same files. The old MediaForge's data is never deleted.
 
 </details>
 
