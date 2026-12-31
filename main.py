@@ -485,15 +485,15 @@ async def _close_player(window: MainWindow) -> None:
 
 
 async def _close_forge(services: Services) -> None:
-    """Close Forge within FORGE_CLOSE_S (a slow TMDB look by its renamer can't hold quitting
-    up). Never raises."""
-    from app.ui.forge_link import FORGE_CLOSE_S
+    """Close Forge within CLOSE_S (a slow TMDB look by its renamer can't hold quitting up).
+    Never raises. The server's shutdown too: nothing of the window may be imported here."""
+    from app.forge.runtime import CLOSE_S
 
     try:
-        async with asyncio.timeout(FORGE_CLOSE_S):
+        async with asyncio.timeout(CLOSE_S):
             await services.forge.aclose()
     except TimeoutError:
-        log.warning("MediaForge didn't close within %.0f s: quitting anyway", FORGE_CLOSE_S)
+        log.warning("MediaForge didn't close within %.0f s: quitting anyway", CLOSE_S)
     except Exception:
         log.exception("Closing MediaForge failed")
 

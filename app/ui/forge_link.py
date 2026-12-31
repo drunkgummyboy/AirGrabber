@@ -26,6 +26,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from app.forge.runtime import CLOSE_S
 from app.single_instance import ForgeRequest
 from app.ui.tasks import spawn
 from app.ui.tray import CloseAction, close_action
@@ -34,7 +35,6 @@ log = logging.getLogger(__name__)
 
 POLL_S = 0.15  # how often the hand-over event is checked
 FOLDER_POLL_S = 3.0  # how often the folder is read without the event
-FORGE_CLOSE_S = 5.0  # at most this long for Forge to close when AirGrabber quits
 PLAYER_CLOSE_S = 8.0  # the player's last report to Plex (4 s), then its window's end (3 s)
 
 
@@ -134,7 +134,7 @@ class QuitGate:
         finish: Callable[[], None],
         on_asked: Callable[[], None] = lambda: None,
         on_leaving: Callable[[], None] = lambda: None,
-        timeout_s: float = FORGE_CLOSE_S,
+        timeout_s: float = CLOSE_S,
         close_player: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._host = host

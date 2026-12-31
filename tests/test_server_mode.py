@@ -721,6 +721,26 @@ class NoTkTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-2000:])
         self.assertEqual(result.stdout.strip(), "")
 
+    def test_the_servers_shutdown_needs_no_tk(self) -> None:
+        """The Docker image has no Tk: an import of it while closing left the databases open and the
+        process hanging until Docker killed it (the first real run, 2026-12-31)."""
+        code = (
+            "import asyncio, sys\n"
+            "for name in ('tkinter', '_tkinter', 'customtkinter', 'async_tkinter_loop', 'pystray'):\n"
+            "    sys.modules[name] = None\n"  # importing one raises ImportError
+            "from types import SimpleNamespace\n"
+            "import app.services, app.server_mode, main\n"
+            "closed = []\n"
+            "async def aclose(): closed.append(True)\n"
+            "asyncio.run(main._close_forge(SimpleNamespace(forge=SimpleNamespace(aclose=aclose))))\n"
+            "print(len(closed))\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=120
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        self.assertEqual(result.stdout.strip(), "1")
+
 
 if __name__ == "__main__":
     unittest.main()

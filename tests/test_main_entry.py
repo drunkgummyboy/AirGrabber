@@ -657,7 +657,7 @@ class CloseForgeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(10)
 
         with (
-            mock.patch("app.ui.forge_link.FORGE_CLOSE_S", 0.05),
+            mock.patch("app.forge.runtime.CLOSE_S", 0.05),
             self.assertLogs("airgrabber", "WARNING"),
         ):
             await asyncio.wait_for(main._close_forge(self.services(slow)), 2.0)

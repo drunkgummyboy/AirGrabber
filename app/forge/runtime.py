@@ -43,6 +43,7 @@ NOT_READY_REASON = N_(
     "MediaForge isn't ready yet: a part it needs to read file names (guessit) isn't installed."
 )
 FAILED_REASON = N_("MediaForge couldn't start. The log has the details.")
+CLOSE_S = 5.0  # at most this long for Forge to close when AirGrabber quits (main.py, the window and the server)
 
 ReadyCallback = Callable[["ForgeServices"], None]
 
