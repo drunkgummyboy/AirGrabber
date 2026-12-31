@@ -111,8 +111,8 @@ through a free [Tailscale](https://tailscale.com) account.
 
 ## Everyone at home
 
-Everyone gets their own list, and you decide what each person may do. Choose **Ask first**, and their request
-shows up in your bell 🔔.
+Everyone gets their own list, and you decide what each person may do. Choose **Ask first**, and what they
+want waits for you under **Requests**.
 
 <p align="center"><img src="screenshots/home-overview.png" width="800" alt="An example with three people: Sam may do everything, Alex asks first to download, Noor asks first to follow a series. Alex asks for a film and you choose Allow or No, on your PC or phone. Everyone has their own list, there is one shared list called Tonight's picks, and each phone or tablet belongs to a person."></p>
 
