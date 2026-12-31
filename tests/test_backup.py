@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -22,6 +23,7 @@ from app.i18n import Language
 from app.models import Accent, DownloadRecord, Episode, MediaType, Movie, Settings, Show
 from app.models.backup import FORMAT_NAME, FORMAT_VERSION, BackupFile, KeptDownloads, LoadMode
 from app.services import SettingsService
+from app.services import backup as backup_module
 from app.services.backup import (
     LOCAL_DOWNLOAD_FIELDS,
     MACHINE_FIELDS,
@@ -132,7 +134,9 @@ class BackupTestCase(unittest.IsolatedAsyncioTestCase):
         self.folder = Path(tmp.name)
         self.file = self.folder / "AirGrabber backup 2026-10-31.airgrabber"
 
-    async def place(self, name: str, **settings: Any) -> Place:
+    async def place(
+        self, name: str, *, own_prowlarr: Callable[[], str | None] | None = None, **settings: Any
+    ) -> Place:
         db = await Database.open(self.folder / f"{name}.db")
         self.addAsyncCleanup(db.close)
         service = await SettingsService.load(db.settings)
@@ -142,7 +146,8 @@ class BackupTestCase(unittest.IsolatedAsyncioTestCase):
         profiles = ProfileService(db.profiles, service, watchlist)
         await profiles.load()
         backup = BackupService(
-            BackupRepository(db), service, profiles, app_version="2.0.9", clock=lambda: NOW
+            BackupRepository(db), service, profiles, app_version="2.0.9", clock=lambda: NOW,
+            own_prowlarr=own_prowlarr,
         )
         loads: list[int] = []
         backup.subscribe(lambda: loads.append(1))
@@ -232,6 +237,22 @@ class SecretFieldTests(unittest.TestCase):
         self.assertFalse(SECRET_FIELDS & NOT_SECRET_FIELDS)
         self.assertFalse(SECRET_FIELDS & MACHINE_FIELDS)
         self.assertLessEqual(MACHINE_SECRETS, MACHINE_FIELDS)  # this PC's: never in a backup
+
+    def test_a_tvs_link_pin_is_in_no_backup(self) -> None:
+        # Send to the TV app: the TV's certificate fingerprint and address live with the paired device (this PC's own).
+        from datetime import UTC, datetime
+
+        from app.models import PairedPhone
+
+        tv = PairedPhone(
+            id="tv1", name="TV", token_hash="h", profile_id=1, paired_at=datetime(2026, 12, 30, tzinfo=UTC),
+            kind="tv", tv_orders=True, tv_address="192.168.1.30", tv_pin="ab" * 32,
+        )
+        settings = Settings(phone_devices=(tv,))
+        for secrets in (False, True):
+            text = json.dumps(settings_for_backup(settings, include_secrets=secrets))
+            self.assertNotIn("ab" * 32, text)
+            self.assertNotIn("192.168.1.30", text)
 
     def test_the_secrets_the_brief_names(self) -> None:
         self.assertEqual(
@@ -754,6 +775,262 @@ class BadFileTests(BackupTestCase):
         self.assertEqual(await self.tracked(b), {})
         self.assertFalse(result.settings_replaced)  # no settings in it: the settings stay
         self.assertTrue(b.settings.current.setup_done)
+
+
+# -- what belongs to the machine it is loaded on (2026-12-31) -----------------------------------------
+
+PC_PROWLARR: dict[str, Any] = {"prowlarr_url": "http://127.0.0.1:62111", "prowlarr_api_key": "pc-built-in-key"}
+NAS_PROWLARR: dict[str, Any] = {"prowlarr_url": "http://127.0.0.1:42960", "prowlarr_api_key": "nas-built-in-key"}
+OTHER_PC_PROWLARR: dict[str, Any] = {"prowlarr_url": "http://192.168.1.5:9696", "prowlarr_api_key": "the-other-pcs-key"}
+
+
+def prowlarr_of(settings: Settings) -> dict[str, str]:
+    return {
+        "prowlarr_url": settings.prowlarr_url,
+        "prowlarr_api_key": settings.prowlarr_api_key.get_secret_value(),
+    }
+
+
+class OwnProwlarrTests(BackupTestCase):
+    """AirGrabber's own Prowlarr is the machine's (its address is 127.0.0.1 and a port only it knows): a backup
+    never holds it, and an old one that does never replaces what the machine it is loaded on uses."""
+
+    async def old_file_from_the_pc(self) -> None:
+        """A backup made before this rule: the PC's own built-in Prowlarr is in it, with its key."""
+        pc = await self.place("pc", language="nl", **PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=True)
+        self.assertEqual(prowlarr_of(valid_settings(json.loads(self.file.read_text("utf-8"))["settings"])), PC_PROWLARR)
+
+    async def load(self, place: Place, mode: LoadMode = LoadMode.REPLACE) -> Any:
+        return await place.backup.load(await place.backup.open(self.file), mode)
+
+    # saving
+
+    async def test_a_backup_never_holds_the_machines_own_built_in_prowlarr(self) -> None:
+        pc = await self.place("pc", own_prowlarr=lambda: "http://127.0.0.1:62111", **PC_PROWLARR)
+        for secrets in (False, True):
+            text = json.dumps(settings_for_backup(pc.settings.current, include_secrets=secrets, own_prowlarr="http://127.0.0.1:62111"))
+            self.assertNotIn("62111", text)
+            self.assertNotIn("pc-built-in-key", text)
+        await pc.backup.save(self.file, include_secrets=True)
+        text = self.file.read_text("utf-8")
+        self.assertNotIn("62111", text)
+        self.assertNotIn("pc-built-in-key", text)
+        self.assertIn('"language"', text)  # the rest is there
+
+    async def test_the_trailing_slash_makes_no_difference_when_saving(self) -> None:
+        pc = await self.place("pc", own_prowlarr=lambda: "http://127.0.0.1:62111/", **PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=True)
+        self.assertNotIn("62111", self.file.read_text("utf-8"))
+
+    async def test_a_prowlarr_that_is_not_the_machines_own_is_saved_as_before(self) -> None:
+        pc = await self.place("pc", own_prowlarr=lambda: "http://127.0.0.1:62111", **OTHER_PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=True)
+        stored = json.loads(self.file.read_text("utf-8"))["settings"]
+        self.assertEqual(stored["prowlarr_url"], "http://192.168.1.5:9696")
+        self.assertEqual(stored["prowlarr_api_key"], "the-other-pcs-key")
+
+    async def test_a_machine_without_a_built_in_prowlarr_yet_saves_what_it_has(self) -> None:
+        pc = await self.place("pc", own_prowlarr=lambda: None, **OTHER_PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=False)
+        self.assertEqual(json.loads(self.file.read_text("utf-8"))["settings"]["prowlarr_url"], "http://192.168.1.5:9696")
+
+    # loading
+
+    async def test_the_nas_keeps_its_own_prowlarr_when_the_pcs_backup_is_loaded(self) -> None:
+        await self.old_file_from_the_pc()
+        nas = await self.place("nas", **NAS_PROWLARR)
+        result = await self.load(nas)
+        self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+        self.assertEqual(nas.settings.current.language, Language.NL)  # the rest is the backup's
+        self.assertTrue(result.settings_replaced)
+        self.assertTrue(result.prowlarr_kept)
+
+    async def test_a_machine_using_its_own_built_in_one_before_it_has_an_address_keeps_it_too(self) -> None:
+        await self.old_file_from_the_pc()
+        nas = await self.place("nas", prowlarr_builtin=True)  # no address yet: its own starts by itself
+        result = await self.load(nas)
+        self.assertEqual(prowlarr_of(nas.settings.current), {"prowlarr_url": "", "prowlarr_api_key": ""})
+        self.assertTrue(result.prowlarr_kept)
+
+    async def test_a_machine_with_a_prowlarr_that_works_keeps_it(self) -> None:
+        await self.old_file_from_the_pc()
+        other = await self.place("other", prowlarr_builtin=False, **OTHER_PC_PROWLARR)
+        result = await self.load(other)
+        self.assertEqual(prowlarr_of(other.settings.current), OTHER_PC_PROWLARR)
+        self.assertTrue(result.prowlarr_kept)
+
+    async def test_a_prowlarr_on_a_nas_or_another_pc_carries_over(self) -> None:
+        pc = await self.place("pc", **OTHER_PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=True)
+        for name, own in (("a", NAS_PROWLARR), ("b", {})):
+            with self.subTest(machine=name):
+                machine = await self.place(name, **own)
+                result = await self.load(machine)
+                self.assertEqual(prowlarr_of(machine.settings.current), OTHER_PC_PROWLARR)
+                self.assertFalse(result.prowlarr_kept)
+
+    async def test_a_restore_on_the_pc_that_made_the_backup_carries_over(self) -> None:
+        # Its own built-in one is not saved any more; a backup that does hold the address (old file) restores it
+        # where nothing else is in the way: the PC after a fresh install, its own Prowlarr off.
+        await self.old_file_from_the_pc()
+        fresh = await self.place("fresh", prowlarr_builtin=False)
+        result = await self.load(fresh)
+        self.assertEqual(prowlarr_of(fresh.settings.current), PC_PROWLARR)
+        self.assertFalse(result.prowlarr_kept)
+
+    async def test_the_same_pc_with_the_same_address_changes_nothing_and_says_nothing(self) -> None:
+        await self.old_file_from_the_pc()
+        same = await self.place("same", **PC_PROWLARR)
+        result = await self.load(same)
+        self.assertEqual(prowlarr_of(same.settings.current), PC_PROWLARR)
+        self.assertFalse(result.prowlarr_kept)
+
+    async def test_address_and_key_go_together(self) -> None:
+        # A file with an address and no key (made without keys and passwords): the old key would go to a new address.
+        pc = await self.place("pc", **OTHER_PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=False)
+        nas = await self.place("nas", **NAS_PROWLARR)
+        result = await self.load(nas)
+        self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+        self.assertTrue(result.prowlarr_kept)
+        # …where there is nothing yet, the address alone is as before.
+        empty = await self.place("empty", prowlarr_builtin=False)
+        await self.load(empty)
+        self.assertEqual(prowlarr_of(empty.settings.current), {"prowlarr_url": "http://192.168.1.5:9696", "prowlarr_api_key": ""})
+
+    async def test_a_key_without_an_address_never_lands_beside_another_address(self) -> None:
+        pc = await self.place("pc", prowlarr_api_key="a-key-and-no-address")
+        await pc.backup.save(self.file, include_secrets=True)
+        nas = await self.place("nas", **NAS_PROWLARR)
+        await self.load(nas)
+        self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+        empty = await self.place("empty")
+        await self.load(empty)  # nothing to mismatch with: as before
+        self.assertEqual(empty.settings.current.prowlarr_api_key.get_secret_value(), "a-key-and-no-address")
+
+    async def test_a_backup_without_a_prowlarr_does_not_wipe_the_address_here(self) -> None:
+        pc = await self.place("pc", language="nl")
+        await pc.backup.save(self.file, include_secrets=True)
+        nas = await self.place("nas", **NAS_PROWLARR)
+        await self.load(nas)
+        self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+
+    async def test_adding_never_touches_it(self) -> None:
+        await self.old_file_from_the_pc()
+        nas = await self.place("nas", **NAS_PROWLARR)
+        result = await self.load(nas, LoadMode.ADD)
+        self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+        self.assertFalse(result.prowlarr_kept)
+
+    async def test_localhost_in_other_spellings_is_this_machines_too(self) -> None:
+        for spelling in ("http://localhost:9696", "http://[::1]:9696/", "http://127.1.2.3:9696"):
+            with self.subTest(spelling=spelling):
+                pc = await self.place(f"pc{abs(hash(spelling))}", prowlarr_url=spelling, prowlarr_api_key="k")
+                await pc.backup.save(self.file, include_secrets=True)
+                nas = await self.place(f"nas{abs(hash(spelling))}", **NAS_PROWLARR)
+                await self.load(nas)
+                self.assertEqual(prowlarr_of(nas.settings.current), NAS_PROWLARR)
+
+    async def test_the_result_is_true_about_the_keys_it_took(self) -> None:
+        # The file's only key is the PC's own Prowlarr's: nothing was taken, so the note about missing keys must show.
+        pc = await self.place("pc", **PC_PROWLARR)
+        await pc.backup.save(self.file, include_secrets=True)
+        nas = await self.place("nas", **NAS_PROWLARR)
+        result = await self.load(nas)
+        self.assertTrue(summarize(await nas.backup.open(self.file)).secrets)  # the file does hold one
+        self.assertFalse(result.secrets_loaded)
+        # …and another key in the file is taken as ever.
+        pc2 = await self.place("pc2", tmdb_api_key="tmdb-key", **PC_PROWLARR)
+        await pc2.backup.save(self.file, include_secrets=True)
+        result = await self.load(await self.place("nas2", **NAS_PROWLARR))
+        self.assertTrue(result.secrets_loaded)
+
+    async def test_nothing_about_it_is_logged(self) -> None:
+        await self.old_file_from_the_pc()
+        nas = await self.place("nas", **NAS_PROWLARR)
+        with self.assertLogs(LOGGER, "INFO") as logged:
+            await self.load(nas)
+        text = "\n".join(logged.output)
+        for secret in ("62111", "42960", "pc-built-in-key", "nas-built-in-key", "127.0.0.1"):
+            self.assertNotIn(secret, text)
+
+
+class OwnFolderTests(BackupTestCase):
+    """A folder of another kind of machine (a Windows path on Linux and the other way round) can't be one here: it is not taken.
+    Whether a folder exists is never asked: a NAS asleep must not lose its setting."""
+
+    WINDOWS: dict[str, Any] = {"download_dir": r"D:\Downloads\Alex", "movie_download_dir": r"\\NAS\video\films", "subtitles_folder": r"\\NAS\video\subs"}
+    LINUX: dict[str, Any] = {"download_dir": "/data/downloads", "movie_download_dir": "/data/films", "subtitles_folder": "/data/subs"}
+
+    async def load_on(self, windows: bool, source: dict[str, Any], here: dict[str, Any]) -> tuple[Any, Place]:
+        a = await self.place("a" + str(windows), language="nl", **source)
+        await a.backup.save(self.file, include_secrets=False)
+        b = await self.place("b" + str(windows), **here)
+        with mock.patch.object(backup_module, "_windows_machine", return_value=windows):
+            result = await b.backup.load(await b.backup.open(self.file), LoadMode.REPLACE)
+        return result, b
+
+    async def test_windows_paths_in_a_linux_container_stay_as_they_are_there(self) -> None:
+        result, b = await self.load_on(False, self.WINDOWS, self.LINUX)
+        current = b.settings.current
+        self.assertEqual(
+            (str(current.download_dir), str(current.movie_download_dir), current.subtitles_folder),
+            (str(Path("/data/downloads")), str(Path("/data/films")), "/data/subs"),
+        )
+        self.assertEqual(current.language, Language.NL)  # the rest is the backup's
+        self.assertTrue(result.folders_kept)
+
+    async def test_linux_paths_on_windows_stay_as_they_are_there(self) -> None:
+        result, b = await self.load_on(True, self.LINUX, self.WINDOWS)
+        current = b.settings.current
+        self.assertEqual(str(current.download_dir), r"D:\Downloads\Alex")
+        self.assertEqual(current.subtitles_folder, r"\\NAS\video\subs")
+        self.assertTrue(result.folders_kept)
+
+    async def test_paths_of_this_kind_carry_over_whether_they_exist_or_not(self) -> None:
+        result, b = await self.load_on(False, self.LINUX, {"download_dir": "/other"})
+        current = b.settings.current
+        self.assertEqual(str(current.download_dir), str(Path("/data/downloads")))  # /data/downloads exists nowhere here
+        self.assertEqual(current.subtitles_folder, "/data/subs")
+        self.assertFalse(result.folders_kept)
+        result, b = await self.load_on(True, self.WINDOWS, {"download_dir": r"C:\Here"})
+        self.assertEqual(str(b.settings.current.download_dir), r"D:\Downloads\Alex")
+        self.assertFalse(result.folders_kept)
+
+    async def test_each_folder_is_judged_on_its_own(self) -> None:
+        mixed = {"download_dir": r"D:\Downloads", "movie_download_dir": "/data/films", "subtitles_folder": r"\\NAS\video"}
+        result, b = await self.load_on(False, mixed, self.LINUX)
+        current = b.settings.current
+        self.assertEqual(str(current.download_dir), str(Path("/data/downloads")))
+        self.assertEqual(str(current.movie_download_dir), str(Path("/data/films")))
+        self.assertEqual(current.subtitles_folder, "/data/subs")
+        self.assertTrue(result.folders_kept)
+
+    async def test_an_empty_folder_setting_is_the_backups_as_ever(self) -> None:
+        result, b = await self.load_on(False, {"download_dir": "/data/downloads"}, self.LINUX)
+        self.assertEqual(b.settings.current.subtitles_folder, "")  # empty in the file, empty here: not a folder
+        self.assertIsNone(b.settings.current.movie_download_dir)
+        self.assertFalse(result.folders_kept)
+
+    async def test_adding_never_touches_them(self) -> None:
+        a = await self.place("a", **self.WINDOWS)
+        await a.backup.save(self.file, include_secrets=False)
+        b = await self.place("b", **self.LINUX)
+        with mock.patch.object(backup_module, "_windows_machine", return_value=False):
+            result = await b.backup.load(await b.backup.open(self.file), LoadMode.ADD)
+        self.assertEqual(b.settings.current.subtitles_folder, "/data/subs")
+        self.assertFalse(result.folders_kept)
+
+    async def test_nothing_about_it_is_logged(self) -> None:
+        a = await self.place("a", **self.WINDOWS)
+        await a.backup.save(self.file, include_secrets=False)
+        b = await self.place("b", **self.LINUX)
+        with mock.patch.object(backup_module, "_windows_machine", return_value=False), self.assertLogs(LOGGER, "INFO") as logged:
+            await b.backup.load(await b.backup.open(self.file), LoadMode.REPLACE)
+        text = "\n".join(logged.output)
+        for secret in ("NAS", "Alex", "Downloads", "/data"):
+            self.assertNotIn(secret, text)
 
 
 if __name__ == "__main__":

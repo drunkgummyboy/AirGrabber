@@ -82,6 +82,22 @@ class MakeReportTests(Folders):
         self.assertIn(" (Microsoft Store)\n", about_text("3.22.1", NOW, store=True))
         self.assertNotIn("Microsoft Store", about_text("3.22.1", NOW, store=False))
 
+    def test_the_report_says_which_versions_the_copy_gets(self) -> None:
+        from app import update_channel
+
+        def about(path: Path) -> str:
+            with zipfile.ZipFile(path) as archive:
+                return archive.read(ABOUT_FILE).decode()
+
+        # The logs folder sits in the data folder, where the choice's file is (contract 2026-12-31 §6).
+        self.assertIn("Versions: release\n", about(make_report(self.logs, self.desktop, version="4.4.0", now=NOW)))
+        update_channel.write(self.root, "beta")
+        text = about(make_report(self.logs, self.desktop, version="4.4.0", now=NOW))
+        self.assertIn("Versions: beta\n", text)
+        self.assertNotIn("Versions: release", text)
+        self.assertIn("Versions: beta\n", about_text("4.4.0", NOW, store=False, channel="beta"))
+        self.assertNotIn("Versions:", about_text("4.4.0", NOW, store=False))  # a caller that doesn't say adds nothing
+
     def test_the_microsoft_stores_python_is_known_by_its_folder(self) -> None:
         store = (
             r"C:\Program Files\WindowsApps"

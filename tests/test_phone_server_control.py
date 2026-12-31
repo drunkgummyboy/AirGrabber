@@ -136,6 +136,68 @@ class EndTests(ControlCase):
         self.assertEqual(self.ended, [])
 
 
+class RetireTests(ControlCase):
+    """`POST /v1/server/retire` (the one Windows app, contract 2026-12-31 §4): this PC's server leaves for good, never in
+    the middle of a move, and says what it is busy with."""
+
+    busy: list[str]
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.busy = []
+        self.control = ServerControl(busy_with=lambda: list(self.busy))
+        self.attach_on_windows()
+
+    async def test_it_leaves_after_answering_and_never_restarts(self) -> None:
+        reply = await self.ask("/v1/server/retire")
+        self.assertEqual((reply.status, reply.body), (202, {"stopping": True}))
+        self.assertEqual(self.ended, [])  # the answer leaves first
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.ended, [False])  # False: no restart
+
+    async def test_not_in_the_middle_of_a_move(self) -> None:
+        self.busy = ["move", "sort"]
+        reply = await self.ask("/v1/server/retire")
+        self.assertEqual(reply.status, 409)
+        self.assertEqual((reply.body["error"], reply.body["busy"]), ("busy", ["move", "sort"]))
+        self.assertTrue(reply.body["message"])
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.ended, [])  # nothing was changed
+        self.busy = []
+        self.assertEqual((await self.ask("/v1/server/retire")).status, 202)  # asked again later
+
+    async def test_only_this_pc_and_only_a_manager(self) -> None:
+        for peer in ("192.168.1.30", "100.64.0.7", ""):
+            with self.subTest(peer=peer):
+                reply = await self.ask("/v1/server/retire", peer=peer)
+                self.assertEqual((reply.status, reply.body["error"]), (403, "not_local"))
+        self.assertEqual((await self.ask("/v1/server/retire", manager=False)).status, 403)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.ended, [])
+
+    async def test_where_no_hidden_server_runs_there_is_nothing_to_stop(self) -> None:
+        self.control.detach()
+        reply = await self.ask("/v1/server/retire")
+        self.assertEqual((reply.status, reply.body["error"]), (409, "failed"))
+        self.assertIsNone(self.control.retire_hello())
+
+    async def test_hello_says_it_is_offered(self) -> None:
+        self.assertEqual(self.control.retire_hello(), {})
+
+    async def test_nothing_is_logged_beyond_the_fact(self) -> None:
+        self.busy = ["move"]
+        with self.assertLogs(server_control.log, "INFO") as logs:
+            await self.ask("/v1/server/retire")
+            self.busy = []
+            await self.ask("/v1/server/retire")
+        text = "\n".join(logs.output)
+        self.assertNotIn("127.0.0.1", text)
+
+    async def test_the_default_is_never_busy(self) -> None:
+        plain = ServerControl()
+        self.assertEqual(plain.busy(), [])
+
+
 class ServerModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_the_server_attaches_it_while_it_runs(self) -> None:
         import inspect

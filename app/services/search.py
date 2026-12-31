@@ -867,6 +867,10 @@ class TorrentSearchService:
         else:
             log.info("%s is searched again", indexer.label)
 
+    def prowlarr_busy(self) -> bool:
+        """A search runs through Prowlarr now."""
+        return any(isinstance(indexer, ProwlarrIndexer) and indexer.active > 0 for indexer in self._indexers)
+
     def prowlarr_trusts(self, trusts: Callable[[str], bool]) -> None:
         """Tell the Prowlarr indexer which addresses may get the API key."""
         for indexer in self._indexers:
@@ -875,7 +879,13 @@ class TorrentSearchService:
 
     def resting(self) -> tuple[str, ...]:
         """The labels of the sites sitting searches out after failing (the bell)."""
-        return tuple(indexer.label for indexer in self._indexers if self._rest_left(indexer))
+        off = self._settings.current.disabled_indexers
+        return tuple(i.label for i in self._indexers if i.name not in off and self._rest_left(i))
+
+    def resting_minutes(self) -> dict[str, int]:
+        """The same sites by their name, with the minutes until each is asked again (Settings' Search sites)."""
+        left = {indexer.name: self._rest_left(indexer) for indexer in self._indexers}
+        return {name: math.ceil(seconds / 60) for name, seconds in left.items() if seconds}
 
     def _rest_left(self, indexer: BaseIndexer) -> float:
         """Seconds `indexer` still rests; 0 when it searches."""

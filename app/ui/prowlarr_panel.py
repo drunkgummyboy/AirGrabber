@@ -75,8 +75,9 @@ class ProwlarrLook:
     open_button: bool = False  # "Open Prowlarr"
     install_button: bool = False  # "Install Prowlarr" and its note
     get_link: bool = False  # "Get Prowlarr" (prowlarr.com) after a failed install
-    use_own_button: bool = False  # "Use AirGrabber's own": the other Prowlarr is silent for an hour
-    use_old_button: bool = False  # AirGrabber switched to its own by itself: "Use the old one again"
+    use_own_button: bool = False  # "Use AirGrabber's own": the other Prowlarr isn't answering
+    use_old_button: bool = False  # AirGrabber switched to its own (by itself or on a click): "Use the old one again"
+    use_old_note: str = ""  # translated: the true sentence beside it (`ProwlarrStatus.use_old_note`)
 
 
 CHECKING = ProwlarrLook(N_("Checking…"), theme.TEXT_MUTED)
@@ -98,6 +99,7 @@ def prowlarr_look(status: ProwlarrStatus) -> ProwlarrLook:
         install_button=words.install_button,
         use_own_button=status.use_own,
         use_old_button=status.use_old,
+        use_old_note=status.use_old_note,
     )
 
 
@@ -195,13 +197,14 @@ class ProwlarrPanel(ctk.CTkFrame):
             self._use_old_row, t(USE_OLD_TEXT), self._use_old, width=_INSTALL_BUTTON_WIDTH
         )
         self._use_old_button.pack(side="left", anchor="n")
-        text_label(
+        self._use_old_label = text_label(
             self._use_old_row,
             t(AUTO_TOLD_TEXT),
             size=SMALL_SIZE,
             color=theme.TEXT_MUTED,
             wraplength=inner - _INSTALL_BUTTON_WIDTH - 12,
-        ).pack(side="left", padx=(12, 0))
+        )
+        self._use_old_label.pack(side="left", padx=(12, 0))
 
         controls = ctk.CTkFrame(body, fg_color="transparent")
         controls.grid(row=3, column=0, sticky="w", pady=(_LINE_GAP, 0))
@@ -291,6 +294,7 @@ class ProwlarrPanel(ctk.CTkFrame):
         else:
             self._use_own_row.grid_remove()
         if look.use_old_button:
+            self._use_old_label.configure(text=look.use_old_note or t(AUTO_TOLD_TEXT))
             self._use_old_row.grid(row=6, column=0, sticky="w", pady=(_LINE_GAP, 0))
         else:
             self._use_old_row.grid_remove()
@@ -341,7 +345,8 @@ class ProwlarrPanel(ctk.CTkFrame):
         if not _alive(self):
             return
         if status is None:
-            self.show_look(INSTALL_FAILED)
+            problem = self._prowlarr.install_problem  # said at once why nothing would start, else the usual failure
+            self.show_look(ProwlarrLook(problem, theme.DANGER) if problem else INSTALL_FAILED)
         else:
             self.show(status)
 

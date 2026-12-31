@@ -51,6 +51,23 @@ once more). An answer without `searching` is whole. The refs of an early answer 
 good for its own device and title; any other (also an old one) just starts a search. Without `early` and
 `search_id` the answer is what it was: it waits for the sources.
 
+Added 2026-12-29 (hello's `release_facts`; `release_facts.py`): every release, listed or hidden, early or
+late, also carries `site` (the name people know: "LimeTorrents", "The Pirate Bay"), `version` ("4K" / "1080p" /
+"720p" / "480p" / null), `speed`, `tags` (`dolby_vision`, `hdr`, `atmos`, `x265`) and `warnings`
+(`other_audio` with its `language`, `several_languages` for a plain DUAL / MULTi, `burned_subtitles`,
+`cinema_copy`); each entry of `sites` carries `site`
+too. All read from the name; `source`, `quality`, `recommended` and `reason` stay what they were.
+
+Added 2026-12-29 (hello's `release_had`; `had_release.py`, contract
+docs/companion/2026-12-29-already-had-release-contract.md): `/v1/releases` may carry `"replaces":
+"grab:<id>"` too. It only says what is being replaced: nothing is refused for it (a row that is gone,
+another title's or not a string counts as not sent), and it is no part of what the releases were asked
+about. Every release, listed or hidden, early or late, carries `had`: "now" (the release of that grab, or
+without `replaces` of a grab of the title the Downloads page lists now), "before" (any other release in the
+download history of the title) or null; the history is read once per answer and when it can't be, the
+list comes unmarked. With a valid `replaces` the ★ goes to the best release without a `had`, or to none.
+`/v1/grab` (also approved after "Ask first") refuses the very release being replaced: 409 `failed`.
+
 The log gets what a title is and the outcome only, never a release or a link.
 """
 
@@ -84,10 +101,12 @@ from app.models import (
 )
 from app.services.approvals import Ask, Subject
 from app.services.downloads import DownloadService, GrabError
+from app.services.had_release import Had, same_release
 from app.services.library import LibraryService
 from app.services.phone.asking import AskRule
 from app.services.phone.coming_up import GrabbedFilms, person_gone
 from app.services.phone.find import PhoneFind, search_again
+from app.services.phone.release_facts import facts as release_facts, site_name
 from app.services.phone.server import (
     Handler,
     Reply,
@@ -110,7 +129,7 @@ from app.services.quick_download import (
 from app.services.release_words import recommendation_reason
 from app.services.remote import RemoteError
 from app.services.phone.upgrade import UpgradableFilm
-from app.services.replace_download import DownloadReplacer, Refusal
+from app.services.replace_download import DownloadReplacer, Refusal, same_title
 from app.services.search import (
     UPGRADE_KEY,
     TorrentSearchService,
@@ -180,6 +199,19 @@ class _Replacing:
     entry: DownloadEntry | None
 
 
+def _already_have() -> Reply:
+    return error_reply(409, "failed", t("You already have this one, so choose another."))
+
+
+def _is_the_replaced_one(release: TorrentRelease, replacing: _Replacing | Reply | None) -> bool:
+    """Whether `release` is the very one the download being replaced fetched (had_release.py)."""
+    return (
+        isinstance(replacing, _Replacing)
+        and replacing.entry is not None
+        and same_release(release, replacing.entry.record)
+    )
+
+
 def _whole_number(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
@@ -234,6 +266,7 @@ class PhoneDownloads:
         upgrades: Callable[[int], Awaitable[UpgradableFilm | None]] | None = None,
         given_up: Callable[[], Awaitable[Sequence[GivenUp]]] | None = None,
         replacer: DownloadReplacer | None = None,
+        page: Callable[[], Sequence[DownloadEntry]] | None = None,
         timeout: float = SEARCH_TIMEOUT,
         early_grace: float = EARLY_GRACE_S,
         more_wait: float = MORE_WAIT_S,
@@ -241,7 +274,8 @@ class PhoneDownloads:
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """`upgrades`: a film the library has only below 1080p, by its TMDB id (upgrade.py; None: no
-        Upgrade). `replacer`: "Choose another…" replacing a download (None: `replaces` isn't taken). `timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
+        Upgrade). `replacer`: "Choose another…" replacing a download (None: `replaces` isn't taken). `page`: what the Downloads page lists now (None: nothing), for
+        a release's `had`. `timeout`: seconds `/v1/releases` waits for the sources. `now`, `clock`: for tests."""
         self._library = library
         self._watchlist = watchlist
         self._search = search
@@ -255,6 +289,7 @@ class PhoneDownloads:
         self._upgrades = upgrades
         self._given_up = given_up
         self._replacer = replacer
+        self._page = page or (lambda: ())
         self._timeout = timeout
         self._early_grace = early_grace
         self._more_wait = more_wait
@@ -308,6 +343,8 @@ class PhoneDownloads:
         replacing = self._replacing(request, kept.target)
         if isinstance(replacing, Reply):
             return replacing
+        if _is_the_replaced_one(kept.release, replacing):
+            return _already_have()  # nothing to approve: it is refused whoever approves
         # Its title and size, never its link: looked for again when it is approved.
         chosen = {"title": kept.release.title, "size": kept.release.size_bytes}
         ask = self._asked(kept.asked, kept.target, kept.label, chosen)
@@ -373,6 +410,8 @@ class PhoneDownloads:
                     "No downloads found for {label}, so try again later.", label=title.label
                 )
                 return _outcome("nothing_found", message)
+        if release is not None and _is_the_replaced_one(release, replacing):
+            return _already_have()
         assert request.phone is not None
         try:
             if release is None:
@@ -435,7 +474,9 @@ class PhoneDownloads:
             )
         else:
             collected, left_out, statuses = await self._collect(title.request)
-        asked = {k: v for k, v in request.body.items() if k not in ("early", "search_id")}
+        asked = {
+            k: v for k, v in request.body.items() if k not in ("early", "search_id", "replaces")
+        }
         found = self._in_order(collected, title.request)
         hidden = [one for one in left_out if not is_likely_fake(one, title.request)]
         if title.upgrade:
@@ -443,19 +484,23 @@ class PhoneDownloads:
             hidden = [release for release in hidden if matches_quality(release, UPGRADE_KEY)]
         # The window's ★ Recommended: what a tap takes (`recommend`: `pick_best` and why, the
         # person's size range among it), and its reason in the window's words.
-        chosen = recommend(found, title.request, self._settings.current)
+        # With `replaces` it is the best one the person doesn't have (or did try before): none when
+        # every acceptable one is marked.
+        had, replacing = await self._had(title, request.body.get("replaces"))
+        pool = [release for release in found if had.of(release) is None] if replacing else found
+        chosen = recommend(pool, title.request, self._settings.current)
         best = chosen.release if chosen is not None else None
         self._let_go_of_old_ones()
         until = self._clock() + RELEASE_TTL_S
         items = []
         for release in found:
-            item = self._item(release, title, until, asked)
+            item = self._item(release, title, until, asked, had)
             if chosen is not None and release is best:
                 item["recommended"] = True
                 item["reason"] = recommendation_reason(chosen)  # "4K, lots of seeders, right size"
             items.append(item)
         also = [
-            self._item(release, title, until, asked) for release in hidden[:HIDDEN_LIMIT]
+            self._item(release, title, until, asked, had) for release in hidden[:HIDDEN_LIMIT]
         ]
         log.info(
             "Phone: %d downloads to choose from for %s (%d hidden)",
@@ -475,8 +520,30 @@ class PhoneDownloads:
             )
         return Reply(200, body)
 
+    async def _had(self, title: _Title, replaces: object) -> tuple[Had, bool]:
+        """What the person has of the title (the Downloads page's grabs of it, or just the one
+        `replaces` names; the history's grabs of it), and whether `replaces` names one of the page's
+        grabs of the title (else it counts as not sent). The history is read once; unreadable: nothing
+        is marked."""
+        entries = [one for one in self._page() if same_title(one, title.target)]
+        named = next((one for one in entries if _is_row(replaces, one)), None)
+        try:
+            history = await self._downloads.grabs_of(title.target)
+        except Exception as exc:
+            log.warning("Phone: the download history couldn't be read (%s)", type(exc).__name__)
+            history = None
+        if history is None:
+            return Had(), named is not None
+        now = [named] if named is not None else entries
+        return Had(tuple(one.record for one in now), tuple(history)), named is not None
+
     def _item(
-        self, release: TorrentRelease, title: _Title, until: float, asked: Mapping[str, Any]
+        self,
+        release: TorrentRelease,
+        title: _Title,
+        until: float,
+        asked: Mapping[str, Any],
+        had: Had,
     ) -> dict[str, Any]:
         """A release as the phone lists it, kept under a new `ref` until `until`."""
         ref = secrets.token_urlsafe(_REF_BYTES)
@@ -495,6 +562,8 @@ class PhoneDownloads:
                 else None
             ),
             "recommended": False,
+            **release_facts(release, title.request),
+            "had": had.of(release),  # added 2026-12-29 (hello's `release_had`)
         }
         if title.upgrade:
             item["quality"] = "4K" if release.resolution is Resolution.UHD else "1080p"
@@ -512,6 +581,8 @@ class PhoneDownloads:
         replacing = None if chosen is None else self._replacing(request, chosen.target)
         if isinstance(replacing, Reply):  # refused before anything is used up or sent
             return replacing
+        if chosen is not None and _is_the_replaced_one(chosen.release, replacing):
+            return _already_have()  # the ref stays: it still grabs where nothing is replaced
         kept = self._kept.pop(ref, None)  # before the first wait: a double tap grabs once
         if kept is None:
             return _download_gone()
@@ -883,6 +954,14 @@ class PhoneDownloads:
         )
 
 
+def _is_row(replaces: object, entry: DownloadEntry) -> bool:
+    """Whether `replaces` ("grab:<id>") names `entry`'s grab."""
+    if not isinstance(replaces, str) or not replaces.startswith("grab:"):
+        return False
+    number = replaces[len("grab:"):]  # as the replacer reads a row (replace_download.py)
+    return number.isascii() and number.isdigit() and len(number) < 12 and int(number) == entry.record.id
+
+
 def given_key(item: GivenUp) -> str:
     """A "Couldn't find automatically" row's key: "episode:<episode id>" or "movie:<TMDB id>"."""
     kind, item_id = item.key
@@ -918,6 +997,7 @@ def _site(status: IndexerStatus, web_url: str | None) -> dict[str, Any]:
     (`_web_url`)."""
     return {
         "name": status.name,
+        "site": site_name(status.name),  # as the releases' `site` says it (hello's `release_facts`)
         "label": status.label,
         "state": status.state.value,
         "count": status.count,

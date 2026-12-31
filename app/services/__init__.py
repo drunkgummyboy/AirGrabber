@@ -20,7 +20,8 @@ from app.database import BackupRepository, Database
 from app.forge.runtime import ForgeRuntime
 from app.indexers import default_indexers
 from app.i18n import t
-from app.models import LibraryViewChoice, Movie, SearchRequest, Settings, Show
+from app.models import LibraryViewChoice, MediaType, Movie, SearchRequest, Settings, Show
+from app.models.domain import CastMember
 from app.models.plex import PlexTitle
 from app.services.airdates import AirdatesClient, AirdatesError, AirdatesImportService
 from app.services.approvals import Approvals
@@ -30,6 +31,10 @@ from app.services.film_posters import FilmPosters
 from app.services.old_copies import OldCopyLookup
 from app.services.journey_dismissed import DISMISSED_FILE, JourneyDismissed
 from app.services.english_swap import EnglishSwap
+from app.services.original_language import OriginalLanguages
+from app.services.phone.whos_who import WhosWho
+from app.services.phone.tv_orders import TvOrders
+from app.services.tv_link.service import TvLink
 from app.services.auto_download import AutoDownloadService
 from app.services.backup import BackupService
 from app.services.desktop_app import DesktopAppService
@@ -49,13 +54,14 @@ from app.services.library_setup import LibrarySetup
 from app.services.report_drop import ReportDrop
 from app.services.builtin_flaresolverr import BuiltInFlareSolverr
 from app.services.builtin_prowlarr import BuiltInProwlarr
-from app.services.media_tools import MediaTools, tools_folder
+from app.services.media_tools import FFMPEG, MediaTools, blocked, tools_folder
 from app.services.news import NewsService
 from app.services.notice_ids import NoticeIds
 from app.services.move_files import FilesOf, Unit, What
 from app.services.delete_files import DeleteService, DeletedLook
 from app.services.delete_forge import forge_deleter
 from app.services.deleted_marks import DeletedMarks
+from app.services.busy import busy_with
 from app.services.move_forge import forge_engine, forge_rules
 from app.services.move_places import MovePlaces
 from app.services.file_jobs import Job
@@ -144,7 +150,7 @@ from app.services.phone.folder_setup import PhoneFolders
 from app.services.phone.play import PhonePlay
 from app.services.phone.plex_setup import PhonePlex
 from app.services.phone.report_page import PhoneReport
-from app.services.phone.search_sites import PhoneSearchSites
+from app.services.phone.search_sites import BUILT_IN_SITES, PhoneSearchSites
 from app.services.phone.title import PhoneTitle, on_list
 from app.services.phone.watchlist import PhoneWatchlist
 from app.services.phone.play_links import PlayLinks
@@ -161,6 +167,7 @@ from app.services.phone.shows_tools import PhoneShowsTools
 from app.services.phone.suggestions import Suggestions
 from app.services.phone.way_back import WayBack
 from app.services.local_files import PLACES_FILE, LocalPlaces
+from app.services import problem_report
 from app.services.problem_report import ProblemReports
 from app.services.server_move import ServerMoveService, clear_hidden_client_only
 from app.services.moved_cleanup import FILE as MOVED_CLEANUP_FILE
@@ -268,6 +275,10 @@ class Services:
         "download_queue",
         "download_status",
         "audio_flags",
+        "original_languages",
+        "_whos_who",
+        "_tv_link",
+        "_tv_orders",
         "journey_dismissed",
         "film_posters",
         "by_hand",
@@ -290,6 +301,7 @@ class Services:
         "builtin_prowlarr",
         "builtin_flaresolverr",
         "server_control",
+        "_move_engine",
         "reinstall",
         "stuck_watch",
         "news",
@@ -386,7 +398,10 @@ class Services:
         )
         # Settings → Backup: people, shows, watchlists, download history and settings in one
         # file.
-        self.backup = BackupService(BackupRepository(db), settings, self.profiles)
+        # The address of this machine's own Prowlarr stays out of it (it is only good here).
+        self.backup = BackupService(
+            BackupRepository(db), settings, self.profiles, own_prowlarr=self._own_prowlarr_address
+        )
         # Downloads new episodes of the shows whose switch is on, and the watchlist films whose
         # "Download when it's out" is on, on everyone's lists (`run_periodic` from the UI).
         self.auto_download = AutoDownloadService(
@@ -433,6 +448,9 @@ class Services:
         # followed shows and watchlist films (`known`).
         # Videos MediaForge read that start in another language (the download journey's flag).
         self.audio_flags = AudioFlags(paths.root / AUDIO_FLAGS_FILE)
+        # A title's own language (TMDB, asked for once): a video that starts in it asks nothing, and Play
+        # starts a film in it (original_language.py).
+        self.original_languages = OriginalLanguages(tmdb)
         self.journey_dismissed = JourneyDismissed(paths.root / DISMISSED_FILE)
         self.audio_flags.subscribe(
             lambda: self.notices.post_downloads_changed((), changed=True)
@@ -638,8 +656,13 @@ class Services:
             # The automatic switch to its own (a day of a dead Prowlarr on this PC) says so once,
             # as a kept notice the released apps show as text (the generic title + text one).
             announce=lambda text: self.notices.post("forge", title="Prowlarr", text=text),
+            # A Prowlarr that works and holds only AirGrabber's own sites is moved to ours (the address changes only
+            # once ours answers and has its sites, and not while a search runs through the old one).
+            mover=prowlarr_setup,
+            busy=search.prowlarr_busy,
         )
         prowlarr_setup.attach_builtin(self.builtin_prowlarr)
+        problem_report.set_live_facts(self.builtin_prowlarr.report_facts)  # how Prowlarr stands, in about.txt
         # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): nothing
         # is fetched until Settings' "More sites" is switched on; then it runs beside the Prowlarr above, which
         # gets a proxy to it and the sites that need it (prowlarr_setup.attach_flaresolverr). Off takes them out.
@@ -721,13 +744,17 @@ class Services:
         self.phone_forge = PhoneForge(forge, self.profiles)  # closed in aclose()
         # The hidden server's stop / restart for the desktop app on this PC (app/server_mode.py
         # attaches it on a Windows PC's server only).
-        self.server_control = ServerControl()
+        self.server_control = ServerControl(busy_with=self._busy_with)
         # The desktop app's way back to the old window (app/services/phone/way_back.py).
         self.way_back = WayBack(INSTALL_DIR, self.server_control)
         # "Install AirGrabber again" (Settings › Updates & backup, `POST /v1/windows/reinstall`): the installer's
         # own window, then AirGrabber ends (the hidden server's stop, or the window's quit it attaches).
         self.reinstall = ReinstallService(
-            settings, self.updates, self.server_control.stop_soon, lambda: self.server_control.offered
+            settings,
+            self.updates,
+            self.server_control.stop_soon,
+            lambda: self.server_control.offered,
+            data_dir=paths.root,
         )
         # The check after an update (`app/services/self_check.py`, contract docs/companion/2026-12-28-check-after-update-contract.md):
         # once per version, a minute after the first start, on Windows' installed copies only (the owner's test copy
@@ -785,6 +812,8 @@ class Services:
             upgrades=upgradable(self.plex.titles, self._folder_films),
             # The Downloads page's "Couldn't find automatically" Choose… (kind given_up).
             given_up=self.given_up.listing,
+            # What the Downloads page lists now: a release's "You have this one" (had_release.py).
+            page=lambda: self.download_status.latest.entries if self.download_status.latest else (),
             # "Choose another…" on a download still in the program: the old one goes once the new
             # is sent (replace_download.py), told as a swap (`stuck_swapped`, the bell).
             replacer=DownloadReplacer(
@@ -958,10 +987,11 @@ class Services:
             self.folder_library.check_soon()
             self.notices.post_library_changed("folders")
 
+        self._move_engine = forge_engine(forge)
         self.move_to = MoveToService(
             self.move_places,
             FilesOf(self.folder_playing, self.plex, self.playback),
-            forge_engine(forge),
+            self._move_engine,
             held,
             title_of=moved_title,
             on_finished=moved_notice,
@@ -1024,13 +1054,36 @@ class Services:
             # A folder video's own sound and subtitle languages, read in the background for the title page.
             track_book=self._track_book,
             playing=self.playing_now,
+            # A film made in another language keeps its own sound (start_audio.py; owner 2026-12-29).
+            original_language=self._original_language_of,
         )
         play.on_file_gone = self._library_check.file_gone
         phone_routes.update(self._library_check.routes())
         phone_routes.update(play.routes())
+        # Who's who when you pause (whos_who.py): the cast and what is said in the subtitles, read ahead while
+        # the video plays, only for an app that asks for it.
+        self._whos_who = WhosWho(
+            play.who_context,
+            self._cast_for_whos_who(tmdb),
+            play.sidecars_beside,
+            cast.quick_streams,
+            self._ffmpeg_for_whos_who,
+            lambda: ("en", *settings.current.subtitle_languages),
+            apps=playing,
+        )
+        play.whos_who = self._whos_who
+        phone_routes.update(self._whos_who.routes())
+        # Send to the TV app (tv_orders.py): a phone sends a film to a TV that has the app, which plays it as that person;
+        # a closed app is opened through the TV's own remote service once linked (tv_link). The link's key is this PC's own.
+        self._tv_link = TvLink(paths.root)
+        self._tv_orders = TvOrders(
+            self.profiles, playing, play.can_play, self._tv_link, self.notices.post_tv_order
+        )
+        play.tv_orders = self._tv_orders
+        self.notices.watching = self._tv_orders.watching
         # Settings in the app, page 2: the built-in sites, Prowlarr, words and groups to skip.
         # Quality & sources' sites, and its Prowlarr panel (status and Install).
-        search_sites = PhoneSearchSites(settings, search, self.prowlarr_setup)
+        search_sites = PhoneSearchSites(settings, search, self.prowlarr_setup, resting=search.resting_minutes)
         # Page 3: the folders (the folder library's lists, counting, finished downloads).
         phone_folders = PhoneFolders(
             settings,
@@ -1072,6 +1125,7 @@ class Services:
             stuck=self.stuck_watch,
             swap_hours=lambda: settings.current.stuck_swap_hours,
             audio=self.audio_flags,
+            originals=self.original_languages,
             dismissed=self.journey_dismissed,
             posters=self.film_posters.of,
         )
@@ -1108,6 +1162,7 @@ class Services:
             waiting=self.approvals.waiting,
             sorting=forge_sorting(forge),
             resting=search.resting,
+            built_in=lambda: sum(name not in settings.current.disabled_indexers for name, _label in BUILT_IN_SITES),
             prowlarr=lambda: self.prowlarr_setup.status(),
             post=self.notices.post,
         )
@@ -1160,6 +1215,7 @@ class Services:
                 **browse_routes,
                 **settings_routes,
                 **self.notices.routes(),
+                **self._tv_orders.routes(),
                 **self.phone_plex.routes(),
                 **search_sites.routes(),
                 **phone_folders.routes(),
@@ -1258,11 +1314,14 @@ class Services:
             network_check=check_network,
         )
         self.phone.phone_app = self.phone_app
+        self._tv_orders.attach(self.phone)
+        self.phone.on_asked = self._tv_orders.heard
         # The phone's Settings screen (/v1/settings): a few shared settings, through the store
         # the Settings window uses, and the phone's own name and person, as Settings changes
         # them (`change_phone`; added now the service is there: its routes are read at a start).
         self.phone.server_control = self.server_control
         self.phone.reinstall = self.reinstall
+        self.phone.update_channel = lambda: self.updates.channel_offered
         self.phone.self_check = self.self_check
         self.phone.magnets = self.magnet_paste
         self.phone.delete_available = lambda: self.delete_files.available
@@ -1348,7 +1407,7 @@ class Services:
                 downloads,
                 remote,
                 search,
-                UpdateService(http, databases=paths.databases),
+                UpdateService(http, databases=paths.databases, data_dir=paths.root),
                 # Connects a Prowlarr on this PC and adds public sites to it (once).
                 ProwlarrSetupService(http, settings),
                 # qBittorrent's setup, with AirGrabber's copy of its qBittorrent theme; it may
@@ -1477,6 +1536,26 @@ class Services:
         """Forge started: the folder library hears its moves."""
         self.folder_library.attach(started.moves)
 
+    def _ffmpeg_for_whos_who(self) -> Path | None:
+        """The video tools' ffmpeg while it is there and Windows lets it run; else None."""
+        ffmpeg = self.media_tools.ffmpeg_bin / FFMPEG
+        return ffmpeg if not blocked() and ffmpeg.is_file() else None
+
+    @staticmethod
+    def _cast_for_whos_who(tmdb: TMDBClient) -> Callable[[str, int, int | None, int | None], Awaitable[Sequence[CastMember]]]:
+        """TMDB's cast of a film, or of one episode (its regulars and guests)."""
+
+        async def cast_of(kind: str, tmdb_id: int, season: int | None, episode: int | None) -> Sequence[CastMember]:
+            if kind == "episode" and season is not None and episode is not None:
+                return await tmdb.episode_cast(tmdb_id, season, episode)
+            return await tmdb.cast(MediaType.MOVIE if kind == "movie" else MediaType.TV, tmdb_id)
+
+        return cast_of
+
+    async def _original_language_of(self, kind: MediaType, tmdb_id: int | None) -> str | None:
+        """A title's own language for Play's `start_audio` (a video with no TMDB id: unknown)."""
+        return await self.original_languages.get(kind, tmdb_id) if tmdb_id is not None else None
+
     async def aclose(self) -> None:
         self._stop_blocked_notice()
         self._stop_tools_notice()
@@ -1507,10 +1586,22 @@ class Services:
                     await self._genre_book.aclose()  # the Library page's genre lookups
                     await self._fact_book.aclose()  # and its lengths' and ratings'
                     await self._track_book.aclose()  # a folder video's tracks being read
+                    await self._whos_who.aclose()  # a subtitle track being read ahead
+                    await self._tv_orders.aclose()  # an app being opened
+                    await self._tv_link.aclose()  # a started link
                     await self.phone_plex.aclose()  # a code waited for, a check it started
                     await self.phone_shows_tools.aclose()  # a check now, an import
                 finally:
                     await self._close_the_rest()
+
+    def _busy_with(self) -> list[str]:
+        """What a retiring server must not end in the middle of (server_control.py's `POST /v1/server/retire`)."""
+        return busy_with(self.move_to, self.delete_files, self._move_engine)
+
+    def _own_prowlarr_address(self) -> str | None:
+        """Where this machine's own built-in Prowlarr answers (its config.xml's), None before its first start."""
+        mine = self.builtin_prowlarr.local()
+        return mine.base_url if mine is not None else None
 
     def _own_prowlarr(self) -> bool:
         """The Prowlarr AirGrabber uses is its own (a copy that brings its own, with no installed one and no

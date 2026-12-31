@@ -83,7 +83,8 @@ ASK_HEADING = N_("Load this backup?")
 REPLACE_BUTTON = N_("Replace")
 REPLACE_TEXT = N_(
     "Your shows, watchlist and settings become the backup's. Keys and passwords it doesn't "
-    "have stay as they are."
+    "have stay as they are, and so do things that belong to this computer: AirGrabber's own "
+    "search sites, and folders that can't exist here."
 )
 ADD_BUTTON = N_("Add to what I have")
 ADD_TEXT = N_(
@@ -98,6 +99,8 @@ KEPT_THIS_PC = N_(
     "The torrent program stays as it was on this PC: the backup's qBittorrent was on the other "
     "PC."
 )
+KEPT_PROWLARR = N_("AirGrabber's own search sites on this computer stay as they were: the backup's were on the other computer.")
+KEPT_FOLDERS = N_("Folders in the backup that can't exist on this computer weren't taken: yours stay.")
 CHECK_FOLDERS = N_("Check your folders in Settings: they may be different on this PC.")
 NO_SECRETS = N_("Keys and passwords weren't in the backup. Fill in any you need in Settings.")
 FILE_TYPE = N_("AirGrabber backup")
@@ -169,6 +172,10 @@ def result_lines(result: BackupLoadResult) -> list[str]:
         lines.append(t(KEPT_LOCAL))
     elif result.downloads_kept is KeptDownloads.THIS_PC:
         lines.append(t(KEPT_THIS_PC))
+    if result.prowlarr_kept:
+        lines.append(t(KEPT_PROWLARR))
+    if result.folders_kept:
+        lines.append(t(KEPT_FOLDERS))
     return lines
 
 

@@ -51,6 +51,8 @@ ALL: tuple[Message, ...] = (
     _play(),
     _play(intro=None, credits_ms=None, next_label=None, ask_resume=False),
     _play(find_subtitles=False),  # a file from Explorer: no Find subtitles
+    _play(start_prefer=("ko", "en"), start_fine=("en", "nl")),  # the sound a video starts in (2026-12-29)
+    _play(others_ok=True, have_full=("nl", "en")),  # Find other subtitles (2026-12-29)
     _play(previous_label="S01E02"),  # an episode with one before it (⏮, P)
     _play(  # the Episodes panel's list (round 4)
         episodes=("S01E01 · Pilot", "S01E02"),
@@ -61,7 +63,9 @@ ALL: tuple[Message, ...] = (
     WantEpisode(index=3),
     LoadSubtitle(path="C:\\Films\\Dune.nl.srt"),
     LoadSubtitle(path="http://192.168.1.20:58762/p/token/sub/0.vtt", language="nl"),
-    LoadSubtitle(path="http://192.168.1.20:58762/p/token/sub/1.vtt", language="nl", name="Dutch (forced)"),
+    LoadSubtitle(
+        path="http://192.168.1.20:58762/p/token/sub/1.vtt", language="nl", name="Dutch · foreign speech only", forced=True
+    ),
     Notice(text="Subtitles not found"),
     Ready(),
     Position(ms=12_000, duration_ms=9_300_000, state="playing"),
@@ -72,6 +76,7 @@ ALL: tuple[Message, ...] = (
     WantNext(by_hand=True),  # N or ⏭: not the countdown
     WantPrevious(),
     FindSubtitles(language="nl"),
+    FindSubtitles(language="nl", other=True),  # a language that has full ones already
     Tracks(audio="en", subtitles="off"),
     AlwaysPick(kind="subtitles", language="off"),
     AlwaysPick(kind="audio", language=""),
@@ -226,6 +231,10 @@ class SecurityTests(unittest.TestCase):
                 "episode_seasons",
                 "episodes_watched",
                 "episode_index",
+                "others_ok",  # Find other subtitles: a flag and language codes
+                "have_full",
+                "start_prefer",
+                "start_fine",
             ],
         )
         for name in names:

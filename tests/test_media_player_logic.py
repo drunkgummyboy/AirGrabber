@@ -22,6 +22,7 @@ from app.media_player_logic import (
     mini_most,
     mini_shape,
     next_speed,
+    pick_start_audio,
     pick_track,
     played_to_the_end,
     shape_ratio,
@@ -61,6 +62,78 @@ class ControlsShownTests(unittest.TestCase):
         self.assertTrue(controls_shown(0.0, paused=False, pointer_on_controls=False))
         self.assertTrue(controls_shown(30.0, paused=True, pointer_on_controls=False))
         self.assertTrue(controls_shown(30.0, paused=False, pointer_on_controls=True))
+
+
+class StartAudioTests(unittest.TestCase):
+    """The sound a video starts in when nothing was chosen (docs/companion/2026-12-29-one-question-contract.md, Part 2):
+    the file's own first sound when its language is named and fine, else the first of `prefer` the file has."""
+
+    ITALIAN = Track(1, "Italian", "Track 1 - [Italian]")
+    ENGLISH = Track(2, "English", "Track 2 - [English]")
+    KOREAN = Track(3, "Korean", "Track 3 - [Korean]")
+    FINE = ("en", "nl")
+
+    def pick(self, tracks: list[Track], current: int | None = None, prefer: tuple[str, ...] = ("en",)) -> int | None:
+        return pick_start_audio(tracks, current, prefer, self.FINE)
+
+    def test_english_first_stays(self) -> None:
+        self.assertIsNone(self.pick([self.ENGLISH, self.ITALIAN]))
+
+    def test_italian_first_with_english_in_the_file_starts_in_english(self) -> None:
+        self.assertEqual(self.pick([self.ITALIAN, self.ENGLISH]), 2)
+
+    def test_the_file_own_default_counts_not_the_list_order(self) -> None:
+        self.assertIsNone(self.pick([self.ITALIAN, self.ENGLISH], current=2))
+        self.assertEqual(self.pick([self.ENGLISH, self.ITALIAN], current=1), 2)
+
+    def test_a_korean_film_keeps_its_own_sound_whatever_dub_it_has(self) -> None:
+        self.assertIsNone(self.pick([self.KOREAN, self.ENGLISH], prefer=("ko", "en")))
+        self.assertEqual(self.pick([self.ITALIAN, self.KOREAN, self.ENGLISH], prefer=("ko", "en")), 3)
+        self.assertEqual(self.pick([self.ITALIAN, self.ENGLISH], prefer=("ko", "en")), 2)  # no Korean: English
+
+    def test_a_language_the_person_understands_is_fine(self) -> None:
+        self.assertIsNone(self.pick([Track(1, "Dutch", "Track 1 - [Dutch]"), self.ENGLISH]))
+
+    def test_none_of_prefer_in_the_file_keeps_the_files_own(self) -> None:
+        self.assertIsNone(self.pick([self.ITALIAN, Track(2, "French", "Track 2 - [French]")]))
+
+    def test_a_first_sound_with_no_language_is_left_alone(self) -> None:
+        self.assertIsNone(self.pick([Track(1, "", "Track 1"), self.ENGLISH]))
+        self.assertIsNone(self.pick([Track(1, "", ""), self.ENGLISH]))
+
+    def test_a_language_only_in_the_name_is_read(self) -> None:
+        self.assertEqual(self.pick([Track(1, "", "Italian"), Track(2, "", "English 5.1")]), 2)
+        self.assertEqual(self.pick([Track(1, "", "Italian"), Track(2, "", "Eng")]), None)  # "Eng" alone: not a name
+
+    def test_commentary_and_audio_description_never_win(self) -> None:
+        commentary = Track(2, "English", "Director's Commentary - [English]")
+        described = Track(3, "English", "Audio Description - [English]")
+        main = Track(4, "English", "Track 4 - [English]")
+        self.assertEqual(self.pick([self.ITALIAN, commentary, described, main]), 4)
+        self.assertIsNone(self.pick([self.ITALIAN, commentary, described]))  # only those: the file's own
+
+    def test_a_film_in_any_language_a_title_can_have_keeps_its_own_sound(self) -> None:
+        """Server's `prefer[0]` is TMDB's original language as an ISO 639-1 code: a track named by its three-letter code
+        or its English name is that language (a Hindi film with an English dub stays in Hindi)."""
+        names = {
+            "hi": ("hin", "Hindi"), "he": ("heb", "Hebrew"), "th": ("tha", "Thai"), "uk": ("ukr", "Ukrainian"),
+            "cs": ("ces", "Czech"), "fa": ("fas", "Persian"), "tl": ("fil", "Filipino"), "id": ("ind", "Indonesian"),
+            "hu": ("hun", "Hungarian"), "ro": ("ron", "Romanian"), "el": ("ell", "Greek"), "vi": ("vie", "Vietnamese"),
+            "ta": ("tam", "Tamil"), "zh": ("cmn", "Chinese"), "bg": ("bul", "Bulgarian"),
+        }
+        for code, (three, name) in names.items():
+            for language in (three, name, code):
+                with self.subTest(code, language=language):
+                    own = Track(1, language, f"Track 1 - [{language}]")
+                    self.assertIsNone(self.pick([own, self.ENGLISH], prefer=(code, "en")))
+
+    def test_a_first_sound_in_a_language_we_dont_know_is_left_alone(self) -> None:
+        self.assertIsNone(self.pick([Track(1, "tlh", "Track 1 - [tlh]"), self.ENGLISH]))
+
+    def test_no_rule_no_pick(self) -> None:
+        self.assertIsNone(self.pick([self.ITALIAN, self.ENGLISH], prefer=()))
+        self.assertIsNone(self.pick([]))
+        self.assertEqual(pick_start_audio([self.ITALIAN, self.ENGLISH], None, ("en",), ()), 2)  # no "fine": only prefer counts
 
 
 class PickTrackTests(unittest.TestCase):

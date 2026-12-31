@@ -159,6 +159,12 @@ log = logging.getLogger(__name__)
 
 # Reasons a watched download waits (translated where they are handed to the queue).
 ALREADY_THERE = N_("Already in the library.")
+# What a held download says when the person picked it for the one in the library (`SwapLike`) and
+# the swap still said no: `QueueItem.swap_why` is the word, the sentence is the row's words and the
+# held message (the phone's `reason`).
+SWAP_NO_ENGLISH = N_("The one you picked has no English sound. The one you have does.")
+SWAP_UNREADABLE = N_("The one you picked can't be read.")
+SWAP_SENTENCES = {"no_english": SWAP_NO_ENGLISH, "unreadable": SWAP_UNREADABLE}
 SAME_NAME = N_("Two downloads would get the same name.")
 # Held when a run has neither the owner's naming choice nor its rule's preset (no fallback).
 PRESET_GONE_HOLD = N_("Its rule's preset is gone: choose another in Settings › Sorting.")
@@ -253,6 +259,12 @@ def _preset(name: str, fallback: str, presets: Sequence[Preset]) -> Preset:
             if preset.name == name:
                 return preset
     return next(p for p in DEFAULT_PRESETS if p.name == fallback)
+
+
+def swap_sentence(word: str) -> str:
+    """The words for a swap's reason `word` (`SwapAnswer`); "" for a word that isn't one."""
+    sentence = SWAP_SENTENCES.get(word)
+    return t(sentence) if sentence is not None else ""
 
 
 def held_in_library(item: QueueItem) -> bool:
@@ -848,12 +860,20 @@ class ExecutorLike(Protocol):
     ) -> RunResult: ...
 
 
+# What `SwapLike.wanted` answers: True (the download takes the copy's place by itself), False (no,
+# nothing to say: the person didn't pick it so) or the reason word of a no for a download the person
+# did pick (it would be a loss: `no_english`, or it can't be read: `unreadable`). Only `True` is a
+# yes; a word this version doesn't know is a plain no.
+type SwapAnswer = bool | Literal["no_english", "unreadable"]
+
+
 class SwapLike(Protocol):
     """AirGrabber's English swap (app/services/english_swap.py): a download held as already in the
-    library may take the copy's place by itself, when the person asked for another release of a
-    video that starts in another language and this one's sound is fine."""
+    library may take the copy's place by itself, when the person picked it with "Choose another…"
+    for a video that starts in another language, unless that would be a loss (then the answer says
+    why, and the held download says it)."""
 
-    async def wanted(self, download: Path, copies: Sequence[Path]) -> bool: ...
+    async def wanted(self, download: Path, copies: Sequence[Path]) -> SwapAnswer: ...
 
     def replaced(self, copies: Sequence[Path]) -> None: ...
 
@@ -2037,22 +2057,32 @@ class AutoRenamer:
         if swap is None or not taken:
             return 0
         going: list[int] = []
+        said: Counter[str] = Counter()
         for item_id, copies in taken.items():
             item = queue.get(item_id)
             if item is None or not held_in_library(item):
                 continue
             try:
-                if await swap.wanted(item.path, copies):
-                    going.append(item_id)
+                answer = await swap.wanted(item.path, copies)
             except Exception as exc:  # noqa: BLE001 - a swap that breaks leaves the download held
                 log.warning("Asking about a swap failed: %s", type(exc).__name__)
+                continue
+            if answer is True:
+                going.append(item_id)
+                self._upgrading.discard(item_id)  # dealt with: the upgrade never asks about it
+            elif isinstance(answer, str) and answer in SWAP_SENTENCES:
+                # The person picked it and the swap said no, and why: that is what the band says
+                # (the same words on the phone's row), and the upgrade never overrules it.
+                self._upgrading.discard(item_id)
+                said[answer] += 1
+                item.swap_why = answer
+                queue.hold(item_id, swap_sentence(answer), in_library=True)
+        if said:
+            log.info("Swap: held with a reason (%s)", ", ".join(f"{w} {n}" for w, n in sorted(said.items())))
         if not going:
             return 0
+        # `replace` tells the swap which copies moved aside (the same for the person's own).
         result = await self.replace(going, source=RunSource.AUTOMATIC)
-        for item_id in going:
-            item = queue.get(item_id)
-            if item is not None and item.status is ItemStatus.DONE:
-                swap.replaced(taken[item_id])
         return result.renamed
 
     # --- a look's folder steps: each in a worker thread, each with a time limit ----------------
@@ -2217,7 +2247,14 @@ class AutoRenamer:
         ]
         if not held:
             return RunResult()
-        return await self._owner_run(
+        # The copies that go aside (every one of `old_copies`: under its name, as another kind of
+        # video, in another folder): the swap hears of those of a download that took the place.
+        moving = {
+            item_id: tuple(copy.path for copy in item.old_copies)
+            for item_id in held
+            if (item := queue.get(item_id)) is not None and item.old_copies
+        }
+        result = await self._owner_run(
             held,
             source=source,
             on_progress=on_progress,
@@ -2227,6 +2264,13 @@ class AutoRenamer:
             replace=True,
             place=place,
         )
+        swap = self._parts.swap
+        if swap is not None:
+            for item_id, copies in moving.items():
+                item = queue.get(item_id)
+                if item is not None and item.status is ItemStatus.DONE:
+                    swap.replaced(copies)
+        return result
 
     async def keep_mine(
         self,

@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from app import update_channel
 from app.i18n import N_, t
 from app.health import RECORD
 from app.services import problem_report
@@ -120,7 +121,9 @@ def build(
     more = problem_report.collect_extras(logs) if extras is None else extras
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(ABOUT_FILE, about_text(version, now, facts=more.facts))
+        archive.writestr(
+            ABOUT_FILE, about_text(version, now, facts=more.facts, channel=update_channel.read(logs.parent))
+        )
         words = note.strip()[:NOTE_MAX].strip()
         if words:
             archive.writestr(NOTE_FILE, scrub(words, user))

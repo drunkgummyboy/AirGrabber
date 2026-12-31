@@ -149,6 +149,15 @@ _SCHEMA_PATH = "/api/v1/indexer/schema"
 _TAG_PATH = "/api/v1/tag"
 _PROXY_PATH = "/api/v1/indexerProxy"
 _PROXY_SCHEMA_PATH = "/api/v1/indexerProxy/schema"
+# What a person's own Prowlarr holds that AirGrabber must not move them away from (read-only calls):
+# (path, the word the log and the report give). Any one of them in use means it is theirs.
+_THEIRS: tuple[tuple[str, str], ...] = (
+    (_TAG_PATH, "tags"),
+    (_PROXY_PATH, "proxy"),
+    ("/api/v1/applications", "application"),
+    ("/api/v1/downloadclient", "download_client"),
+    ("/api/v1/notification", "notifications"),
+)
 
 _PING_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
 _PING_INTERVAL_S = 1.0
@@ -186,12 +195,25 @@ GETTING_TEXT = N_("Getting Prowlarr ready…")
 STARTING_TEXT = N_("Prowlarr is starting…")
 USE_OWN_TEXT = N_("Use AirGrabber's own")
 USE_OWN_NOTE = N_(
-    "The Prowlarr on this PC hasn't answered for an hour. AirGrabber can use its own instead; "
+    "The Prowlarr on this PC isn't answering. AirGrabber can use its own instead; "
     "the other one is left as it is."
 )
 NO_OFFER_TEXT = N_("The other Prowlarr is answering again, so nothing was changed.")
 USE_OLD_TEXT = N_("Use the old one again")
 AUTO_TOLD_TEXT = N_("Your old Prowlarr stopped answering, so AirGrabber now uses its own.")
+# Said once after AirGrabber moved a Prowlarr that worked (it held only AirGrabber's own sites).
+MOVED_TEXT = N_("AirGrabber now uses its own Prowlarr. Your old one is still on this PC.")
+# Beside "Use the old one again" after the person's own click on the offer (`ProwlarrStatus.use_old_note`).
+USE_OLD_CLICK_NOTE = N_("AirGrabber uses its own Prowlarr, as you chose. Your old one is left as it is.")
+# Why AirGrabber's own Prowlarr isn't started when asked for (`own_problem`, `install_problem`): said at once.
+OWN_NOT_AVAILABLE_TEXT = N_("AirGrabber's own Prowlarr isn't available for this system.")
+OWN_CLIENT_ONLY_TEXT = N_("This PC passes its work on to another computer, so AirGrabber's own Prowlarr isn't started here.")
+OWN_OTHER_PROWLARR_TEXT = N_("Another Prowlarr is in use on this PC, so AirGrabber's own isn't started.")
+_OWN_PROBLEMS = {
+    "not_available": OWN_NOT_AVAILABLE_TEXT,
+    "client_only": OWN_CLIENT_ONLY_TEXT,
+    "other_prowlarr": OWN_OTHER_PROWLARR_TEXT,
+}
 NOTHING_TO_GO_BACK_TEXT = N_("There is no old Prowlarr to go back to.")
 
 # -- Settings' words (the window's Prowlarr panel, app/ui/prowlarr_panel.py, and the desktop app's
@@ -301,6 +323,15 @@ class BuiltInSide(Protocol):
 
     @property
     def offer(self) -> bool: ...
+
+    def opened(self) -> None: ...
+
+    def own_cannot(self) -> str: ...
+
+    def foreign(self) -> bool: ...
+
+    @property
+    def use_old_note(self) -> str: ...
 
     async def switch_to_own(self) -> None: ...
 
@@ -498,13 +529,19 @@ class _Indexer(_Wire):
     enable: bool = False
     priority: int | None = None
     tags: tuple[object, ...] = ()
+    app_profile_id: int | None = Field(default=None, alias="appProfileId")
     settings: tuple[_Field, ...] = Field(default=(), alias="fields")
 
-    @property
-    def own_address(self) -> bool:
-        """Whether it was given an address of its own (`baseUrl`)."""
+    def own_address(self, entry: dict[str, object] | None) -> bool:
+        """Whether it was given an address of its own (`baseUrl`) that setup would not have given it.
+        `entry` is its definition in the schema: Prowlarr fills `baseUrl` in by itself, with the definition's
+        address, for a definition that has one address (seen on a real Prowlarr, 2026-12-29), and that
+        isn't one of the person's own. No definition to judge by (None) means any address counts as theirs."""
         return any(
-            setting.name == "baseUrl" and isinstance(setting.value, str) and setting.value.strip()
+            setting.name == "baseUrl"
+            and isinstance(setting.value, str)
+            and setting.value.strip()
+            and not _first_address(setting.value, entry)
             for setting in self.settings
         )
 
@@ -605,6 +642,19 @@ class _Outcome(Enum):
 
 
 @dataclass(frozen=True, slots=True)
+class OldReport:
+    """What a Prowlarr that answers holds, from read-only calls (`ProwlarrSetupService.audit_old`).
+    `left_alone` is "" when it holds only AirGrabber's own sites exactly as setup adds them
+    (`on` / `off`: their definitions, case-folded, switched on or off by the person); else the
+    reason word: no_answer, key, unreadable, tags, proxy, application, download_client,
+    notifications, profiles, own_sites, changed_site."""
+
+    left_alone: str = ""
+    on: tuple[str, ...] = ()
+    off: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class _Schema:
     entries: dict[str, dict[str, object]]  # case-folded definitionName -> raw entry
     has_definitions: bool  # the downloaded (Cardigann) site definitions are present
@@ -635,6 +685,7 @@ class ProwlarrSetupService:
         self._clock = clock
         self._winget = winget
         self._lock = asyncio.Lock()
+        self._install_problem = ""
         self._flare_retry_at = 0.0  # the sites that failed are asked again at this time (self._clock())
         self._builtin: BuiltInSide | None = None
         self._unfinished = False  # the last run left sites to add: it is asked again
@@ -707,27 +758,47 @@ class ProwlarrSetupService:
 
     @property
     def offered(self) -> bool:
-        """"Use AirGrabber's own" is offered: the other Prowlarr on this PC has been silent for
-        an hour."""
+        """"Use AirGrabber's own" is offered: the other Prowlarr on this PC isn't answering
+        (every try refused for about five minutes, or no good answer for an hour)."""
         return self._builtin is not None and self._builtin.offer
 
     async def use_old(self) -> bool:
-        """"Use the old one again" after AirGrabber switched to its own by itself; False (nothing
-        changed) when there is nothing to go back to."""
+        """"Use the old one again" after AirGrabber switched to its own, by itself or on the
+        person's click; False (nothing changed) when there is nothing to go back to."""
         return self._builtin is not None and await self._builtin.use_old()
 
     async def use_own(self) -> bool:
         """The person's click on the offer; False (nothing changed) when it no longer holds."""
         return self._builtin is not None and await self._builtin.use_own()
 
+    def own_problem(self) -> str:
+        """Why AirGrabber's own Prowlarr can't be started here, as a sentence ("" when it can): said at once
+        to the offer's click instead of a wait that ends in nothing."""
+        word = self._builtin.own_cannot() if self._builtin is not None else ""
+        return t(_OWN_PROBLEMS[word]) if word else ""
+
+    @property
+    def install_problem(self) -> str:
+        """Why the last Install didn't start AirGrabber's own Prowlarr, when it said so at once ("" otherwise)."""
+        return self._install_problem
+
     async def status(self) -> ProwlarrStatus:
-        """`_status`, with the offer of AirGrabber's own when the other Prowlarr on this PC has
-        been silent for an hour (`BuiltInProwlarr.offer`)."""
-        status = await self._status()
+        """`_status`, with the offer of AirGrabber's own when the other Prowlarr on this PC isn't
+        answering (`BuiltInProwlarr.offer`), and the way back's own sentence. Asking also has the other
+        Prowlarr looked at beside this call (`BuiltInProwlarr.opened`), which this never waits for."""
         builtin = self._builtin
+        if builtin is not None:
+            builtin.opened()
+        status = await self._status()
         if builtin is None or not (builtin.offer or builtin.can_use_old):
             return status
-        return status.model_copy(update={"use_own": builtin.offer, "use_old": builtin.can_use_old})
+        return status.model_copy(
+            update={
+                "use_own": builtin.offer,
+                "use_old": builtin.can_use_old,
+                "use_old_note": builtin.use_old_note if builtin.can_use_old else "",
+            }
+        )
 
     async def _status(self) -> ProwlarrStatus:
         """Where AirGrabber stands with Prowlarr. When nothing is configured and the Prowlarr on
@@ -807,8 +878,14 @@ class ProwlarrSetupService:
             if progress is not None:
                 progress(text)
 
+        self._install_problem = ""
         if self._builtin is not None and self._builtin.available:
             await self._clear_dead_old()
+            word = self._builtin.own_cannot() or ("other_prowlarr" if self._builtin.foreign() else "")
+            if word:  # nothing would ever start it: said now, not after a wait of fifteen minutes
+                log.info("Prowlarr setup: its own Prowlarr isn't started (%s)", word)
+                self._install_problem = t(_OWN_PROBLEMS[word])
+                return False
             return await self._install_builtin(report)
         report(t(INSTALLING_TEXT))
         if not await self._winget(WINGET_COMMAND):
@@ -985,7 +1062,7 @@ class ProwlarrSetupService:
         schema = await self._schema(base, key)
         if schema is None:
             return (), False
-        complete = await self._retire(base, key, sites, its_own=its_own)
+        complete = await self._retire(base, key, sites, schema, its_own=its_own)
         added, listed = await self._add_listed(
             base, key, CURATED, schema, names, definitions, profile_id
         )
@@ -1049,7 +1126,7 @@ class ProwlarrSetupService:
         return tuple(added), complete
 
     async def _retire(
-        self, base: str, key: str, sites: list[_Indexer], *, its_own: bool
+        self, base: str, key: str, sites: list[_Indexer], schema: _Schema, *, its_own: bool
     ) -> bool:
         """Delete the sites of an earlier list that are no longer wanted and still look exactly as
         setup added them. False when one could not be deleted (asked again later)."""
@@ -1064,7 +1141,7 @@ class ProwlarrSetupService:
                     or (site.definition_name or "").casefold() != definition_name
                     or site.priority != priority
                     or site.tags
-                    or site.own_address
+                    or site.own_address(schema.entries.get(definition_name))
                 ):
                     continue
                 response = await self._request("DELETE", base, f"{_INDEXER_PATH}/{site.id}", key)
@@ -1190,6 +1267,68 @@ class ProwlarrSetupService:
             return _Outcome.SKIPPED if reason.startswith("rejected") else _Outcome.TEST_FAILED
         log.warning("Prowlarr setup: %s answered HTTP %d", _INDEXER_PATH, status)
         return _Outcome.STOPPED
+
+    # -- moving from a Prowlarr that works --------------------------------------------------
+
+    async def audit_old(self, base: str, key: str) -> OldReport:
+        """Whether the Prowlarr at `base` holds anything but AirGrabber's own sites, exactly as
+        setup adds them. Read-only: GET requests only, whatever the answer. Any doubt (no answer,
+        a wrong key, a list it can't read) is a reason to leave it alone."""
+        response = await self._request("GET", base, _STATUS_PATH, key)
+        if response is None:
+            return OldReport("no_answer")
+        if response.status_code in (401, 403):
+            return OldReport("key")
+        payload = _json(response)
+        if response.status_code != 200 or not (isinstance(payload, dict) and payload.get("appName") == "Prowlarr"):
+            return OldReport("unreadable")
+        for path, word in _THEIRS:
+            found = await self._get_list(base, path, key)
+            if found is None:
+                return OldReport("unreadable")
+            if found:
+                return OldReport(word)
+        profiles = await self._get_list(base, _APP_PROFILE_PATH, key)
+        if profiles is None:
+            return OldReport("unreadable")
+        listed = _parse_each(_AppProfile, profiles)
+        if len(listed) != len(profiles):
+            return OldReport("unreadable")
+        if len(listed) > 1:
+            return OldReport("profiles")
+        sites = await self._get_list(base, _INDEXER_PATH, key)
+        schema = await self._schema(base, key)
+        if sites is None or schema is None:
+            return OldReport("unreadable")
+        return _judge_sites(sites, schema, listed[0].id if listed else None)
+
+    async def prepare_own(self, base: str, key: str, old: OldReport) -> str:
+        """AirGrabber's own Prowlarr (at `base`) gets its sites, and the ones the person switched off
+        in the old one are off here too. "" when it holds every site the old one had switched on;
+        else a reason word (sites, site_missing, carry_off). Writes only to AirGrabber's own."""
+        async with self._lock:
+            _added, complete = await self._add_sites(base, key, its_own=True)
+            if not complete:
+                return "sites"
+            payload = await self._get_list(base, _INDEXER_PATH, key)
+            if payload is None:
+                return "sites"
+            held = {site.definition_name.casefold() for site in _parse_each(_Indexer, payload) if site.definition_name}
+            if any(definition not in held for definition in old.on):
+                return "site_missing"
+            for raw in payload:
+                try:
+                    site = _Indexer.model_validate(raw)
+                except ValidationError:
+                    continue
+                if (site.definition_name or "").casefold() not in old.off or not site.enable or not isinstance(raw, dict):
+                    continue
+                response = await self._request(
+                    "PUT", base, f"{_INDEXER_PATH}/{site.id}", key, body={**raw, "enable": False}
+                )
+                if response is None or not response.is_success:
+                    return "carry_off"
+            return ""
 
     # -- FlareSolverr ------------------------------------------------------------------------
 
@@ -1381,6 +1520,9 @@ class ProwlarrSetupService:
                 return True
             if existing is None or proxies is None:
                 return False
+            schema = await self._schema(base, key)  # which address is the definition's own, not the person's
+            if schema is None:
+                return False
             tag = tags[0]
             complete = True
             gone = 0
@@ -1394,7 +1536,7 @@ class ProwlarrSetupService:
                     and (site.definition_name or "").casefold() in priorities
                     and priorities[(site.definition_name or "").casefold()] == site.priority
                     and tuple(site.tags) == (tag,)
-                    and not site.own_address
+                    and not site.own_address(schema.entries.get((site.definition_name or "").casefold()))
                 )
                 if as_added and await self._delete(base, key, f"{_INDEXER_PATH}/{site.id}"):
                     gone += 1
@@ -1480,6 +1622,80 @@ def _json(response: httpx.Response) -> object:
     except ValueError:  # JSONDecodeError and UnicodeDecodeError
         return None
     return payload
+
+
+def _folded_address(address: str) -> str:
+    return address.strip().rstrip("/").casefold()
+
+
+def _first_address(address: str, entry: dict[str, object] | None) -> bool:
+    """`address` is the first of the definition's own addresses (`indexerUrls`; capitals and a slash at the end
+    aside): what Prowlarr itself writes into a site added without one. Another address of the list may be
+    a mirror the person picked, which ours would not use; an address a definition once had (`legacyUrls`)
+    is one that moved, so it counts as theirs too: only the first is untouched."""
+    urls = entry.get("indexerUrls") if entry is not None else None
+    if not isinstance(urls, list) or not urls or not isinstance(urls[0], str):
+        return False
+    return _folded_address(address) == _folded_address(urls[0])
+
+
+def _same_value(one: object, other: object) -> bool:
+    """A site's setting against the definition's default; nothing and an empty text are the same."""
+    return (None if one in ("", None) else one) == (None if other in ("", None) else other)
+
+
+def _judge_sites(raw_sites: list[object], schema: _Schema, profile_id: int | None) -> OldReport:
+    """`audit_old`'s verdict on the sites: only those of `CURATED`, each once, with the priority
+    setup gave it, no tags, the lowest app profile, no address but a mirror of `MIRRORS`, and every
+    setting what the definition's default is. A site switched off by the person still counts as ours."""
+    priorities = {definition.casefold(): priority for definition, priority in CURATED}
+    seen: set[str] = set()
+    on: list[str] = []
+    off: list[str] = []
+    for raw in raw_sites:
+        try:
+            site = _Indexer.model_validate(raw)
+        except ValidationError:
+            return OldReport("unreadable")
+        definition = (site.definition_name or "").casefold()
+        if definition not in priorities or definition in seen:
+            return OldReport("own_sites")
+        seen.add(definition)
+        entry = schema.entries.get(definition)
+        if entry is None:
+            return OldReport("unreadable")
+        if (
+            site.priority != priorities[definition]
+            or site.tags
+            or (site.app_profile_id is not None and profile_id is not None and site.app_profile_id != profile_id)
+            or not _has_defaults(site, definition, entry)
+        ):
+            return OldReport("changed_site")
+        (on if site.enable else off).append(definition)
+    return OldReport("", tuple(on), tuple(off))
+
+
+def _has_defaults(site: _Indexer, definition: str, entry: dict[str, object]) -> bool:
+    """Every setting of `site` is what its definition's default is (an address of a mirror in `MIRRORS` too)."""
+    fields = entry.get("fields")
+    defaults = {
+        field["name"]: field.get("value")
+        for field in (fields if isinstance(fields, list) else [])
+        if isinstance(field, dict) and isinstance(field.get("name"), str) and field.get("type") != "info"
+    }
+    mirrors = {_folded_address(mirror) for mirror in MIRRORS.get(definition, ())}
+    for setting in site.settings:
+        if setting.type == "info":
+            continue
+        if setting.name == "baseUrl" and isinstance(setting.value, str) and setting.value.strip():
+            if _folded_address(setting.value) in mirrors or _first_address(setting.value, entry):
+                continue
+            if _same_value(setting.value, defaults.get("baseUrl")):
+                continue
+            return False
+        if not _same_value(setting.value, defaults.get(setting.name)):
+            return False
+    return True
 
 
 def flare_site_name(definition: str) -> str:

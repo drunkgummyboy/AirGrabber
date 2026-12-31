@@ -89,6 +89,8 @@ class FakeGitHub:
         # What /ping does on one port (overrides `ping_ok` there): "refused", "error" (an error
         # page), "slow" (connected, then no answer in time), "ok".
         self.ping_on: dict[int, str] = {}
+        # Answers the Prowlarr API of a fake (by request) before anything else: None = not its request.
+        self.api: Callable[[httpx.Request], httpx.Response | None] | None = None
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
@@ -101,6 +103,8 @@ class FakeGitHub:
             if mode == "error":
                 return httpx.Response(503, text="<html>Service Unavailable</html>")
             return httpx.Response(200, json={"status": "OK"})
+        if self.api is not None and (answer := self.api(request)) is not None:
+            return answer
         if request.url.path.endswith("/" + self.name):
             return httpx.Response(200, content=self.data)
         return httpx.Response(404)

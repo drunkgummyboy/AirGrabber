@@ -41,6 +41,16 @@ The way back (docs/companion/2026-12-11-way-back-contract.md): `<install>\\.use-
 window although the desktop app is there. `--switch-to window|app` writes or removes it and starts the
 other one (to the app: once the window has closed, SWITCH_WAIT_S at most); exit code 0 when done, 1 when
 not (no desktop app here, an unknown word, not saved).
+Runs elsewhere (docs/companion/2026-12-31-one-windows-app-contract.md; app/runs_on.py): with the registry's `RunsOn` =
+"elsewhere" AirGrabber's work is done on a NAS or another computer and this PC only shows it, so no server and no window
+starts here (`_elsewhere`): a plain start or `--tray` opens the desktop app (after swapping in a waiting update),
+`--server` ends, `--forge` says in one box that the files are sorted elsewhere, `--play` is the player host as ever,
+`--switch-to window` is refused. `--forge-menu away|back` takes Explorer's MediaForge menu out and puts it back (`on` while
+away only writes the note). `--fetch-update` fetches (stages) the update the way the server would, for such a PC, and
+prints one line (app/services/update_fetch.py); the next start applies it.
+`--update-channel beta|release` only stores which versions this copy gets (the file `<data>\\update-channel`, app/update_channel.py;
+docs/companion/2026-12-31-release-and-beta-contract.md) and prints one line: install.ps1 -Beta and the Windows app run it; no
+window, no lock, standard library only.
 `--fetch-desktop` only fetches the desktop app this release names (app/services/desktop_app.py) and
 puts it in place, and exits: install.ps1 runs it. Exit code 0 when it is there now (or this release
 names none), 1 when not (the server tries again after its start).
@@ -69,7 +79,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 # Stdlib-only imports up here: the third-party packages may not be installed until ensure_requirements().
-from app import __version__, db_guard, desktop_install, store_move
+from app import __version__, db_guard, desktop_install, runs_on, store_move, update_guard
 from app.bootstrap import ensure_requirements
 from app.config import AppPaths, configure_logging, in_image, store_python
 from app.i18n import set_language, t
@@ -109,6 +119,8 @@ class Options:
     server: bool = False  # no window: the background work and the phone connection only
     switch_to: str | None = None  # "window" / "app": the way back, then exit
     moved_from_store: str | None = None  # the move off the Store's Python: its private library's folder
+    fetch_update: bool = False  # only fetch (stage) the update, for a PC whose AirGrabber runs elsewhere, then exit
+    update_channel: str | None = None  # "beta" / "release": only store which versions this copy gets (install.ps1 -Beta), then exit
 
     @property
     def forge_request(self) -> ForgeRequest | None:
@@ -149,6 +161,8 @@ def parse_options(argv: Sequence[str]) -> Options:
     parser.add_argument("--server", action="store_true")
     parser.add_argument("--switch-to", nargs="?", const="")  # alone: "" (nothing)
     parser.add_argument("--moved-from-store", nargs="?", const="")  # alone: "" (no library of the Store's)
+    parser.add_argument("--fetch-update", action="store_true")
+    parser.add_argument("--update-channel", nargs="?", const="")  # alone: "" (not beta / release)
     parser.add_argument("paths", nargs="*")
     namespace, _unknown = parser.parse_known_intermixed_args(_joined_preset(argv))
     preset = namespace.preset
@@ -168,6 +182,8 @@ def parse_options(argv: Sequence[str]) -> Options:
         server=bool(namespace.server),
         switch_to=namespace.switch_to,
         moved_from_store=namespace.moved_from_store,
+        fetch_update=bool(namespace.fetch_update),
+        update_channel=namespace.update_channel,
     )
 
 
@@ -198,14 +214,23 @@ def main() -> int:
         or options.fetch_desktop
         or options.start_with_windows is not None
         or options.moved_from_store is not None
+        or options.fetch_update
+        or options.update_channel is not None
     )
     install = _install_dir()
     if not only_setup and store_move.forwarded(
         paths, install, sys.argv[1:], __version__, development=is_development_copy(install)
     ):
         return 0  # an old shortcut's start, on to the normal Python the move chose
+    # AirGrabber runs on a NAS or another computer (app/runs_on.py): this PC only shows it.
+    elsewhere = runs_on.elsewhere(install)
     if options.switch_to is not None:
+        if elsewhere and options.switch_to == "window":  # the old window would run a second server
+            log.warning("Switch: the old window can't be chosen while AirGrabber runs elsewhere")
+            return 1
         return _switch_to(options.switch_to, paths, install)
+    if elsewhere and not only_setup:
+        return _elsewhere(options, paths, install)
     if not only_setup and not options.forge and options.play is None:
         desktop_install.swap_in(install)  # a version waiting since an update: in place first
     if (
@@ -251,6 +276,12 @@ def main() -> int:
     if options.moved_from_store is not None:
         # The new Python's step of the move (app/store_move.py): no lock, no window.
         return _moved_from_store(paths, options.moved_from_store)
+    if options.fetch_update:
+        # Not the app either: it takes the instance lock only for the fetch itself, and has no window.
+        return _fetch_update(paths)
+    if options.update_channel is not None:
+        # Not the app either, and no packages needed: the choice's file only (app/update_channel.py).
+        return _update_channel(paths, options.update_channel)
     log.info("=== AirGrabber starting (data: %s) ===", paths.root)
     if store_python():
         log.warning(
@@ -485,15 +516,15 @@ async def _close_player(window: MainWindow) -> None:
 
 
 async def _close_forge(services: Services) -> None:
-    """Close Forge within FORGE_CLOSE_S (a slow TMDB look by its renamer can't hold quitting
-    up). Never raises."""
-    from app.ui.forge_link import FORGE_CLOSE_S
+    """Close Forge within CLOSE_S (a slow TMDB look by its renamer can't hold quitting up).
+    Never raises. The server's shutdown too: nothing of the window may be imported here."""
+    from app.forge.runtime import CLOSE_S
 
     try:
-        async with asyncio.timeout(FORGE_CLOSE_S):
+        async with asyncio.timeout(CLOSE_S):
             await services.forge.aclose()
     except TimeoutError:
-        log.warning("MediaForge didn't close within %.0f s: quitting anyway", FORGE_CLOSE_S)
+        log.warning("MediaForge didn't close within %.0f s: quitting anyway", CLOSE_S)
     except Exception:
         log.exception("Closing MediaForge failed")
 
@@ -594,22 +625,7 @@ def _with_desktop_app(options: Options, paths: AppPaths, install: Path) -> int:
     configure_logging(paths)
     try:
         if options.play is not None:  # Explorer's Open with: the player host's file mode
-            if not ensure_requirements(paths):
-                return 1
-            desktop_install.start_detached(
-                [
-                    sys.executable,
-                    "-m",
-                    "app.player_host",
-                    "--file",
-                    os.path.abspath(options.play),
-                    "--language",
-                    desktop_install.windows_language(),
-                ],
-                install,
-            )
-            log.info("Open with: handed to the player")
-            return 0
+            return _open_with(options.play, paths, install)
         failed = desktop_install.failed_before(install, paths.root)
         if failed is not None:
             return _window_instead(paths, install, failed)
@@ -635,6 +651,125 @@ def _with_desktop_app(options: Options, paths: AppPaths, install: Path) -> int:
         return 0
     except OSError as exc:
         log.error("AirGrabber couldn't be started (%s)", type(exc).__name__)
+        return 1
+
+
+def _open_with(play: str, paths: AppPaths, install: Path) -> int:
+    """Explorer's Open with (`--play FILE`): the player host's file mode (here and elsewhere alike)."""
+    if not ensure_requirements(paths):
+        return 1
+    desktop_install.start_detached(
+        [
+            sys.executable,
+            "-m",
+            "app.player_host",
+            "--file",
+            os.path.abspath(play),
+            "--language",
+            desktop_install.windows_language(),
+        ],
+        install,
+    )
+    log.info("Open with: handed to the player")
+    return 0
+
+
+def _elsewhere(options: Options, paths: AppPaths, install: Path) -> int:
+    """AirGrabber runs on a NAS or another computer (app/runs_on.py; contract 2026-12-31 §2): the app is opened, never a
+    server, never the old window; no instance lock, no database. Never raises; 0 when it was handled."""
+    if options.server:  # ServerStart, a server-kind shortcut, the server's own relaunch: nothing to start here
+        log.info("AirGrabber runs elsewhere: no server started here")
+        return 0
+    if options.forge:  # the MediaForge icon, Explorer's menu: one process per file, kept cheap
+        set_language(desktop_install.windows_language())  # its message box only
+        runs_on.tell(t(runs_on.SORTED_ELSEWHERE_TEXT))
+        return 0
+    paths.ensure()
+    configure_logging(paths)
+    try:
+        if options.play is not None:
+            return _open_with(options.play, paths, install)
+        # A start counts for the update guard only where the version before knows "elsewhere": going back to one
+        # that doesn't would start a server here beside the other one.
+        if update_guard.previous_has(install, Path("app") / "runs_on.py") and before_start(install, paths.databases):
+            _relaunch(sys.argv[1:])  # this process still has the version it left loaded
+            return 0
+        if _apply_waiting_update(paths, install):
+            _relaunch(sys.argv[1:])  # the new files open the app
+            return 0
+        desktop_install.swap_in(install)  # an app version waiting since an update: in place while it is closed
+        arguments = ["--background"] if options.tray else []
+        try:
+            process = desktop_install.start_detached(
+                [str(desktop_install.exe(install)), *arguments], install / desktop_install.DESKTOP_DIR
+            )
+        except OSError as exc:
+            log.error("The desktop app couldn't be opened (%s)", type(exc).__name__)
+            _show_fatal_error(paths)
+            return 1
+        log.info("Opened the desktop app (AirGrabber runs elsewhere)")
+        if desktop_install.gives_up(process, install, paths.root, desktop_install.installed_version(install)):
+            log.error("The desktop app ended with an error")
+            _show_fatal_error(paths)
+            return 1
+        confirm_started(install, __version__)  # no server hello ever comes here: the app opened, that is the sign
+        return 0
+    except OSError as exc:
+        log.error("AirGrabber couldn't be started (%s)", type(exc).__name__)
+        return 1
+
+
+def _apply_waiting_update(paths: AppPaths, install: Path) -> bool:
+    """An update `--fetch-update` staged is swapped in now (nothing runs from this install: the instance lock is free and
+    no player is open); True when it was. Never raises."""
+    try:
+        if not (install / update_guard.STAGING_DIR / "ready").is_file():
+            return False
+        lock = InstanceLock(data_dir=paths.root)
+        if not lock.acquire():
+            return False  # a copy runs: it applies the update when it closes
+        try:
+            if not ensure_requirements(paths):
+                return False
+            from app.services.install_info import ensure_uninstall_entry
+            from app.services.updates import apply_staged
+
+            version = apply_staged(install, databases=paths.databases)
+            if version is not None:
+                ensure_uninstall_entry(install, version)
+            return version is not None
+        finally:
+            lock.release()
+    except Exception as exc:
+        log.error("Installing the fetched update failed (%s)", type(exc).__name__)
+        return False
+
+
+def _update_channel(paths: AppPaths, word: str) -> int:
+    """`--update-channel beta|release` (install.ps1 -Beta, the Windows app): store which versions this copy gets (standard
+    library only: app/update_channel.py). One result line and the exit code. Never raises."""
+    log.info("=== AirGrabber: the choice of versions ===")
+    try:
+        from app import update_channel
+
+        return update_channel.run(paths.root, _install_dir(), word)
+    except Exception as exc:  # the type only
+        log.error("Storing the choice of versions failed (%s)", type(exc).__name__)
+        return 1
+
+
+def _fetch_update(paths: AppPaths) -> int:
+    """`--fetch-update` (the app on a PC whose AirGrabber runs elsewhere, once a day): check, stage, never apply
+    (app/services/update_fetch.py). One result line and the exit code. Never raises."""
+    log.info("=== AirGrabber: fetching the update ===")
+    try:
+        if not ensure_requirements(paths):
+            return 1
+        from app.services.update_fetch import run
+
+        return run(paths, _install_dir())
+    except Exception as exc:  # the type only: a message could hold a path or an address
+        log.error("Fetching the update failed (%s)", type(exc).__name__)
         return 1
 
 

@@ -43,7 +43,11 @@ class Play:
     either label the window shows ⏮ / ⏭ and takes N / P. `episodes`: the show's episodes in
     order ("S01E03 · Name"; empty for a film or a file), each one's season (0: a special) and
     whether it was watched, `episode_index` this one's place among them (-1: not there): the
-    player's Episodes panel (round 4).
+    player's Episodes panel (round 4). `others_ok`: the server can fetch other subtitles for a language that has
+    full ones (2026-12-29), `have_full` those languages (codes: "nl"; a forced file alone doesn't make one full):
+    the Find subtitles menu then says "English (find others)" and asks for `other`. `start_prefer` / `start_fine`
+    (2026-12-29): the languages a video with nothing chosen starts its sound in (the title's own, then English) and
+    the ones the person understands; both empty: the file's own sound, as before.
     """
 
     file: str
@@ -64,17 +68,23 @@ class Play:
     episode_seasons: tuple[int, ...] = ()
     episodes_watched: tuple[bool, ...] = ()
     episode_index: int = -1
+    others_ok: bool = False
+    have_full: tuple[str, ...] = ()
+    start_prefer: tuple[str, ...] = ()
+    start_fine: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class LoadSubtitle:
     """Load the subtitle `path` (a file, or from the standalone host a play link) and show it. `language`: its
     language when the app knows it (the standalone host's); "" the one Find subtitles asked for. `name`: what the
-    track is called in the Subtitles list ("Dutch (forced)" for a forced file); "" the player numbers it."""
+    track is called in the Subtitles list ("Dutch · foreign speech only" for a forced file); "" the player numbers it.
+    `forced`: a file with only the foreign lines, which doesn't make its language a full one."""
 
     path: str
     language: str = ""
     name: str = ""
+    forced: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,7 +142,10 @@ class WantEpisode:
 
 @dataclass(frozen=True)
 class FindSubtitles:
+    """Find subtitles in `language`; `other`: it has full ones already, so look for others (only with `others_ok`)."""
+
     language: str
+    other: bool = False
 
 
 @dataclass(frozen=True)

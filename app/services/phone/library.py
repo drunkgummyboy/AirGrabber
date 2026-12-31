@@ -70,7 +70,7 @@ from app.services.folder_library.playing import (
     ranked,
 )
 from app.services.folder_library.scan import READ_TIMEOUT_S
-from app.services.folder_library.sidecars import CONTENT_TYPES, VTT_TYPE, Sidecar, sidecars
+from app.services.folder_library.sidecars import CONTENT_TYPES, VTT_TYPE, Sidecar, judged, sidecars
 from app.services.library_source import folders_on
 from app.services.phone.coming_up import safe_poster
 from app.services.phone.play_links import MAX_SUBTITLE_BYTES as MAX_SUBTITLE_BYTES
@@ -615,15 +615,16 @@ class PhoneLibrary:
             return None
 
     async def _sidecars_of(self, path: Path) -> list[Sidecar]:
-        """The subtitle files next to the video at `path`, in the order its folder lists them;
-        none when the folder can't be listed within READ_TIMEOUT_S."""
+        """The subtitle files next to the video at `path`, in the order its folder lists them (a
+        language's newest first; one with only the foreign lines is `forced`: sidecars.py); none when
+        the folder can't be listed within READ_TIMEOUT_S."""
         try:
             async with asyncio.timeout(READ_TIMEOUT_S):
                 names = await asyncio.to_thread(_names_in, path.parent)
         except (OSError, TimeoutError, ValueError) as exc:
             log.info("Phone library: a video's folder can't be listed: %s", type(exc).__name__)
             return []
-        return sidecars(path, names)
+        return await judged(sidecars(path, names))
 
     async def _subtitles_of(self, item: str) -> list[Sidecar] | NoCopy:
         """The subtitle files next to the copy `file` would send; why not when there is none."""

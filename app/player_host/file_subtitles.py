@@ -78,7 +78,7 @@ class FileSubtitlesApi(Protocol):
 
     def available(self) -> bool: ...
 
-    async def fetch(self, path: str, language: str) -> FoundSubtitle: ...
+    async def fetch(self, path: str, language: str, *, other: bool = False) -> FoundSubtitle: ...
 
 
 class FileSubtitles:
@@ -99,18 +99,21 @@ class FileSubtitles:
         """Whether a server on this PC takes such requests now (blocking: reads this-pc.json)."""
         return self._read() is not None
 
-    async def fetch(self, path: str, language: str) -> FoundSubtitle:
+    async def fetch(self, path: str, language: str, *, other: bool = False) -> FoundSubtitle:
         try:
-            return await self._ask(path, language)
+            return await self._ask(path, language, other)
         except ServerProblem as problem:
             if problem.kind != "not_local":
                 raise
-            return await self._ask(path, language)  # a server started since: its new secret
+            return await self._ask(path, language, other)  # a server started since: its new secret
 
-    async def _ask(self, path: str, language: str) -> FoundSubtitle:
+    async def _ask(self, path: str, language: str, other: bool = False) -> FoundSubtitle:
         here = self._read()
         if here is None:
             raise ServerProblem("unsupported")
+        body: dict[str, Any] = {"path": path, "language": language}
+        if other:
+            body["other"] = True  # "Find other subtitles": an older server ignores it and says "already"
         base = f"https://127.0.0.1:{here.port}"
         verify = await self._pin(base, here.fingerprint)
         async with httpx.AsyncClient(
@@ -122,7 +125,7 @@ class FileSubtitles:
         ) as client:
             try:
                 response = await client.post(
-                    ROUTE, json={"path": path, "language": language}, headers={SECRET_HEADER: here.secret}
+                    ROUTE, json=body, headers={SECRET_HEADER: here.secret}
                 )
             except httpx.HTTPError:  # never its text: it holds the address
                 raise ServerProblem("unreachable") from None

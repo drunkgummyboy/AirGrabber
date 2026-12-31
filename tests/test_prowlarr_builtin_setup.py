@@ -39,7 +39,7 @@ class FakeBuiltIn:
         self.states = list(states) or [BuiltInStatus("off")]
         self.enabled = 0
         self.trusted = True  # our process holds its port
-        self.offered = False  # the other Prowlarr hasn't answered for an hour
+        self.offered = False  # the other Prowlarr isn't answering
         self.switched = 0
         self.settings: SettingsService | None = None  # `switch_to_own` clears the old address in it
 
@@ -61,7 +61,20 @@ class FakeBuiltIn:
         return self.offered
 
     can_use_old = False
+    use_old_note = ""
+    cannot = ""  # what own_cannot says
+    other = False  # foreign()
+    looks = 0  # how often a read asked for a look beside it
     old_used = 0
+
+    def opened(self) -> None:
+        self.looks += 1
+
+    def own_cannot(self) -> str:
+        return self.cannot
+
+    def foreign(self) -> bool:
+        return self.other
 
     async def use_old(self) -> bool:
         if not self.can_use_old:

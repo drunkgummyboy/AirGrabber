@@ -1,8 +1,9 @@
 """The bell (4.1; docs/companion/2026-12-13-bell-contract.md; `/v1/hello` says `"bell": true`).
 
 `GET /v1/bell`: `needs_you` (worked out on each ask, never stored: "Ask first" requests for who
-may answer them, MediaForge's files waiting for a choice for who may use MediaForge, sites that
-keep failing for who has the Settings right) and `items`, the kept notices of the last 7 days
+may answer them, MediaForge's files waiting for a choice for who may use MediaForge, and, for who has the
+Settings right, the search sites once searching really suffers: most of them fail, or Prowlarr itself does
+(owner 2026-12-31: one site that is down is no message; Settings' Search sites says which)) and `items`, the kept notices of the last 7 days
 this device may hear, newest first, each with its `read` mark. `unread` counts the unread items
 and everything under `needs_you` (a new ask, `request_created`, only under `needs_you` while it waits).
 `POST /v1/bell/read` `{"ids": [...]}` or `{"all": true}`: read, for this device only.
@@ -21,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from app.i18n import t
+from app.indexers.prowlarr import ProwlarrIndexer
 from app.models import ProwlarrState, ProwlarrStatus
 from app.models.rights import ApprovalRequest
 from app.services.journey import Sorting
@@ -52,7 +54,8 @@ class PhoneBell:
         *,
         waiting: Callable[[], Awaitable[Sequence[ApprovalRequest]]],
         sorting: Callable[[], Sequence[Sorting]],
-        resting: Callable[[], Sequence[str]],  # the built-in sites being skipped
+        resting: Callable[[], Sequence[str]],  # the built-in sites (and Prowlarr) being skipped
+        built_in: Callable[[], int],  # how many built-in sites are switched on
         prowlarr: Callable[[], Awaitable[ProwlarrStatus]],
         post: Callable[[str], object],
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
@@ -61,6 +64,7 @@ class PhoneBell:
         self._waiting = waiting
         self._sorting = sorting
         self._resting = resting
+        self._built_in = built_in
         self._prowlarr = prowlarr
         self._post = post
         self._now = now
@@ -113,6 +117,8 @@ class PhoneBell:
             and status.sites_failing
         ):
             failing, total = status.sites_failing, status.sites
+        if not self._suffers(names, status):
+            return None
         parts = []
         if names:
             parts.append(t("{names} didn't answer", names=", ".join(names)))
@@ -130,6 +136,14 @@ class PhoneBell:
             "total": total,
             "text": " · ".join(parts),
         }
+
+    def _suffers(self, names: Sequence[str], status: ProwlarrStatus | None) -> bool:
+        """More than half of what is searched fails, or Prowlarr itself (most of the searching goes through it)."""
+        if ProwlarrIndexer.label in names:
+            return True
+        through = status.sites or 0 if status is not None and status.state is ProwlarrState.CONNECTED_LOCAL else 0
+        failing = (status.sites_failing or 0) if status is not None and through else 0
+        return (len(names) + failing) * 2 > self._built_in() + through
 
     async def _prowlarr_status(self) -> ProwlarrStatus | None:
         now = self._now()

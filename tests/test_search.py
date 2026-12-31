@@ -1135,6 +1135,7 @@ class SearchServiceTests(unittest.IsolatedAsyncioTestCase):
         service._failed(indexer)
         service._failed(indexer)
         self.assertEqual(service.resting(), (indexer.label,))
+        self.assertEqual(service.resting_minutes(), {indexer.name: 15})
 
     async def test_an_indexer_failing_twice_rests_for_fifteen_minutes(self) -> None:
         now = [1000.0]

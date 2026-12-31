@@ -64,6 +64,9 @@ class OSAttributes(_Wire):
     ai_translated: bool = False
     machine_translated: bool = False
     moviehash_match: bool = False  # only present when a moviehash was sent
+    # What the uploader said: the subtitle only translates the lines in another language than the
+    # film's. A flag by hand, so a file can still turn out to be one (subtitles.py's shape check).
+    foreign_parts_only: bool | None = None
     release: str | None = None
     files: tuple[OSFile, ...] = ()
 
@@ -124,11 +127,14 @@ class SubtitleLink(DomainModel):
 
 
 def candidates(search: OSSearch) -> list[SubtitleCandidate]:
-    """The results that are one file each, and neither machine- nor AI-translated."""
+    """The results that are one file each, neither machine- nor AI-translated, and not marked as having
+    only the foreign lines (a full subtitle is what AirGrabber looks for)."""
     found: list[SubtitleCandidate] = []
     for item in search.data:
         attributes = item.attributes
         if attributes.machine_translated or attributes.ai_translated:
+            continue
+        if attributes.foreign_parts_only:
             continue
         if len(attributes.files) != 1 or not attributes.language:
             continue  # a subtitle split over several CDs doesn't fit one video file

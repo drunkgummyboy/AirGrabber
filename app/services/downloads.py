@@ -255,6 +255,19 @@ class DownloadService:
         assert target.season is not None  # GrabTarget requires it for TV
         return await self._history.has_episode(target.media_id, target.season, target.episode)
 
+    async def grabs_of(self, target: GrabTarget) -> list[DownloadRecord] | None:
+        """Every grab in the download history for `target`'s film, episode or season pack (the
+        phone's "You have this one", `had_release.grabs_for`), read in one go; None when the history
+        can't be read."""
+        from app.services.had_release import grabs_for
+
+        try:
+            grabs = await self._history.every_grab()
+        except Exception as exc:
+            log.warning("Could not read the download history (%s)", type(exc).__name__)
+            return None
+        return grabs_for(grabs, target)
+
     async def grabbed_since(self, target: GrabTarget, since: datetime) -> bool:
         """`has_grabbed`, counting only grabs made at or after `since` (a grab of the last
         moments)."""

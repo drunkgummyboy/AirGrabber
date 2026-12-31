@@ -13,6 +13,11 @@ It ends when:
   hidden, which then takes the request from the mailbox;
 - an update was made ready: `End.RESTART`, at RESTART_HOUR local time (nobody is watching then),
   after which main.py installs it and starts the server again.
+
+In the Docker image two things more: the phone connection is switched on at every start (off is the
+default elsewhere, but there it is the only way in: without it no device could ever pair, or come
+back after someone switched it off), and ALIVE_FILE is touched while the server answers devices,
+which is all docker/Dockerfile's HEALTHCHECK looks at.
 """
 
 from __future__ import annotations
@@ -47,6 +52,10 @@ UPDATE_EVERY_S = 12 * 3600.0  # a server runs for weeks: checked again this ofte
 RESTART_HOUR = 4  # a ready update is installed at this hour, local time
 PLAYER_POLL_S = 60.0  # a player open at that hour: looked at again this often, until the hour ends
 INSTALL_DIR = Path(__file__).resolve().parents[1]
+# The image's HEALTHCHECK looks at this file's age (docker/Dockerfile). In memory (a container's
+# /dev/shm always is): a file in the data folder would keep a NAS's disks from sleeping.
+ALIVE_FILE = Path("/dev/shm/airgrabber-alive")
+ALIVE_EVERY_S = 30.0
 
 
 class End(StrEnum):
@@ -90,6 +99,8 @@ class ServerMode:
         restart_hour: int = RESTART_HOUR,
         player_open: Callable[[], bool] | None = None,
         player_poll_s: float = PLAYER_POLL_S,
+        alive_file: Path = ALIVE_FILE,
+        alive_every_s: float = ALIVE_EVERY_S,
     ) -> None:
         self._services = services
         self._requests = requests
@@ -103,6 +114,8 @@ class ServerMode:
         # A standalone player from this folder (app/player_host/running.py): never swapped under it.
         self._player_open = player_open or (lambda: update_guard.player_open(INSTALL_DIR))
         self._player_poll_s = player_poll_s
+        self._alive_file = alive_file
+        self._alive_every_s = alive_every_s
         self._stopped = asyncio.Event()
         self._end = End.QUIT
         self._told_versions: set[str] = set()  # "update available" once per version
@@ -134,6 +147,11 @@ class ServerMode:
         self._spawn(
             open_with.apply(services.settings.current.open_with_player), name="open-with"
         )
+        if in_image():
+            if not services.settings.current.phone_connection_on:
+                await services.settings.update(phone_connection_on=True)  # the only way in
+                log.info("The phone connection is on: it is the only way in here")
+            self._spawn(self._show_alive(), name="alive")
         start_background(services, self._spawn)
         unsubscribe_caught = services.program_guard.subscribe(self._program_caught)
         # Downloads that stopped moving: swapped for the next best release, as the window does.
@@ -163,6 +181,19 @@ class ServerMode:
         await swaps.aclose()
         log.info("Leaving the server mode (%s)", self._end.value)
         return self._end
+
+    async def _show_alive(self) -> None:
+        """The image's sign of life: ALIVE_FILE touched while devices can connect. A loop that
+        hangs, or a phone server that couldn't start, lets it grow old."""
+        while True:
+            running = self._services.phone.running
+            if running:
+                try:
+                    self._alive_file.touch()
+                except OSError as exc:
+                    log.warning("No sign of life for the health check (%s)", type(exc).__name__)
+                    return
+            await asyncio.sleep(self._alive_every_s if running else min(2.0, self._alive_every_s))
 
     async def _start_forge(self) -> None:
         self._services.forge.when_ready(self._forge_ready)

@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from app import identity
+from app import identity, update_channel
 from app.config import DATA_DIR_ENV, store_python
 from app.services import play_facts
 
@@ -110,12 +110,23 @@ def _same(one: Path, other: Path) -> bool:
         return False
 
 
+# What a live part of AirGrabber adds to about.txt (Prowlarr's standing): set by `Services`; read in the report's thread.
+_live_facts: Callable[[], tuple[str, ...]] = lambda: ()
+
+
+def set_live_facts(provider: Callable[[], tuple[str, ...]]) -> None:
+    """`provider` gives the report's live lines (blocking: it runs in the report's thread; it must never raise)."""
+    global _live_facts
+    _live_facts = provider
+
+
 def gather_extras(
     logs: Path,
     *,
     environ: Mapping[str, str] = os.environ,
     install_dir: Path = INSTALL_DIR,
     facts: Callable[[Path], tuple[str, ...]] = play_facts.facts,
+    live: Callable[[], tuple[str, ...]] | None = None,
 ) -> Extras:
     """The player's and the desktop app's logs (the newest part of each) and the play facts. Blocking (reads)."""
     files: list[tuple[str, str]] = []
@@ -129,7 +140,11 @@ def gather_extras(
     desktop = read_tail(logs.parent.joinpath(*DESKTOP_LOG_PATH))
     if desktop is not None:
         files.append((DESKTOP_LOG_PATH[-1], desktop))
-    return Extras(facts=facts(install_dir), files=tuple(files))
+    try:
+        more = (live or _live_facts)()
+    except Exception:  # a report never waits for, or breaks on, these
+        more = ()
+    return Extras(facts=(*facts(install_dir), *more), files=tuple(files))
 
 
 # What `make_report` and the sent report add when not given `extras`: tests/__init__.py swaps in an empty one, so no
@@ -137,8 +152,16 @@ def gather_extras(
 collect_extras: Callable[[Path], Extras] = gather_extras
 
 
-def about_text(version: str, now: datetime, *, store: bool | None = None, facts: tuple[str, ...] = ()) -> str:
-    """`store`: whether this is the Microsoft Store's Python (`store_python()` when not given)."""
+def about_text(
+    version: str,
+    now: datetime,
+    *,
+    store: bool | None = None,
+    facts: tuple[str, ...] = (),
+    channel: str | None = None,
+) -> str:
+    """`store`: whether this is the Microsoft Store's Python (`store_python()` when not given). `channel`: "release" or
+    "beta" (app/update_channel.py): a tester's report is recognised by it (`Versions: …`)."""
     if store is None:
         store = store_python()
     text = (
@@ -147,6 +170,8 @@ def about_text(version: str, now: datetime, *, store: bool | None = None, facts:
         f"Python: {platform.python_version()}{' (Microsoft Store)' if store else ''}\n"
         f"Made: {now.isoformat(timespec='seconds')}\n"
     )
+    if channel is not None:
+        text += f"Versions: {channel}\n"
     return text + "".join(f"{line}\n" for line in facts)
 
 
@@ -156,7 +181,9 @@ def make_report(logs: Path, into: Path, *, version: str, now: datetime, extras: 
     target = into / report_name(now)
     more = collect_extras(logs) if extras is None else extras
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr(ABOUT_FILE, about_text(version, now, facts=more.facts))
+        archive.writestr(
+            ABOUT_FILE, about_text(version, now, facts=more.facts, channel=update_channel.read(logs.parent))
+        )
         for name in LOG_FILES:
             source = logs / name
             if source.is_file():

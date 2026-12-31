@@ -203,6 +203,10 @@ NL: dict[str, str] = {
     "Season lookup for {title} failed": "Seizoen opzoeken mislukt voor {title}",
     # app/forge/core/auto.py
     "Already in the library.": "Staat al in de bibliotheek.",
+    # Held after "Choose another…": the English swap said no, and why (auto.py's `SWAP_SENTENCES`)
+    "The one you picked has no English sound. The one you have does.":
+        "Die je hebt gekozen heeft geen Engels geluid. Die je al hebt wel.",
+    "The one you picked can't be read.": "Die je hebt gekozen is niet te lezen.",
     # "Use this one instead" (auto.py, executor.py, queue_rows.py, queue_view.py)
     "Replace {name} in the library? The one there now moves to {folder}.":
         "{name} in de bibliotheek vervangen? Die er nu staat, gaat naar {folder}.",

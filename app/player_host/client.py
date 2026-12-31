@@ -61,6 +61,7 @@ SubtitleOutcome = Literal[
     "no_video",  # the video isn't there any more
     "unavailable",  # finding subtitles isn't available there
     "forge_off",  # MediaForge is off on the server
+    "no_more",  # `other` was asked and there are no others (2026-12-29)
     "failed",  # anything else
 ]
 _OUTCOMES: frozenset[str] = frozenset(get_args(SubtitleOutcome))
@@ -113,6 +114,9 @@ class PlayInfo:
     always_subtitles: str
     episodes: tuple[EpisodeItem, ...] = ()
     subtitles: tuple[SubtitleItem, ...] = ()  # the server's subtitle files (a later piece loads them)
+    start_prefer: tuple[str, ...] = ()  # `start_audio`: the sound a video starts in, best first (2026-12-29)
+    start_fine: tuple[str, ...] = ()  # ... and the languages the person understands (a first sound in one stays)
+    other_subtitles: bool = False  # the server can fetch other subtitles for a language that has some (2026-12-29)
 
 
 @dataclass(frozen=True)
@@ -135,7 +139,7 @@ class PlayApi(Protocol):
         self, key: str, state: PlayState, position_ms: int, duration_ms: int, *, watched: bool = False
     ) -> None: ...
 
-    async def subtitles(self, key: str, language: str) -> FoundSubtitle: ...
+    async def subtitles(self, key: str, language: str, *, other: bool = False) -> FoundSubtitle: ...
 
     async def always(self, kind: Literal["audio", "subtitles"], language: str) -> None: ...
 
@@ -157,7 +161,7 @@ class NoServer:
     ) -> None:
         raise ServerProblem("unsupported")
 
-    async def subtitles(self, key: str, language: str) -> FoundSubtitle:
+    async def subtitles(self, key: str, language: str, *, other: bool = False) -> FoundSubtitle:
         raise ServerProblem("unsupported")
 
     async def always(self, kind: Literal["audio", "subtitles"], language: str) -> None:
@@ -259,8 +263,11 @@ class PlayServer:
         }
         await self._call("POST", _path(key) + "/progress", body)
 
-    async def subtitles(self, key: str, language: str) -> FoundSubtitle:
-        data = await self._call("POST", _path(key) + "/subtitles", {"language": language})
+    async def subtitles(self, key: str, language: str, *, other: bool = False) -> FoundSubtitle:
+        body: dict[str, Any] = {"language": language}
+        if other:
+            body["other"] = True  # an older server never gets the word
+        data = await self._call("POST", _path(key) + "/subtitles", body)
         try:
             return _found_subtitle(data)
         except (KeyError, TypeError, ValueError):
@@ -396,6 +403,22 @@ def _subtitle(value: object) -> SubtitleItem:
     )
 
 
+def _languages(value: object) -> tuple[str, ...]:
+    """A list of language codes ("ko", "en"): lowercase, at most 8 of at most 12 letters; anything else is left out."""
+    if not isinstance(value, list):
+        return ()
+    codes = [one.strip().lower() for one in value if isinstance(one, str)]
+    return tuple(code for code in codes if 0 < len(code) <= 12 and code.replace("-", "").isalpha())[:8]
+
+
+def _start_audio(value: object) -> dict[str, tuple[str, ...]]:
+    """`start_audio` ({"prefer": [...], "fine": [...]}) as the PlayInfo's two fields; none when the server
+    sends none (an older one) or something else."""
+    if not isinstance(value, dict):
+        return {}
+    return {"start_prefer": _languages(value.get("prefer")), "start_fine": _languages(value.get("fine"))}
+
+
 def _year(value: object) -> int | None:
     if value is None:
         return None
@@ -439,6 +462,8 @@ def _play_info(data: object, key: str) -> PlayInfo:
         always_subtitles=_text(data.get("always_subtitles") or ""),
         episodes=tuple(_episode(one) for one in episodes),
         subtitles=tuple(_subtitle(one) for one in subtitles),
+        other_subtitles=data.get("other_subtitles") is True,
+        **_start_audio(data.get("start_audio")),
     )
 
 

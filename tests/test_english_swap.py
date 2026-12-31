@@ -5,7 +5,7 @@ from that card and the new file's own sound doesn't start in another language.""
 from __future__ import annotations
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from app.services.audio_flags import AudioFlags
@@ -29,6 +29,11 @@ class Sound:
 
 
 class EnglishSwapTests(unittest.IsolatedAsyncioTestCase):
+    later = 0  # seconds since NOW, for the tests that need time to pass
+
+    def clock(self) -> datetime:
+        return NOW + timedelta(seconds=self.later)
+
     def setUp(self) -> None:
         self.flags = AudioFlags(None, now=lambda: NOW)
         self.flags.heard(OLD, "it", True)
@@ -58,22 +63,109 @@ class EnglishSwapTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await swap.wanted(NEW, [other]))
         self.assertEqual(sound.asked, [])
 
-    async def test_a_new_file_that_starts_in_another_language_replaces_nothing(self) -> None:
-        swap, _ = self.swap(("cs", False))
+    async def test_the_owners_case_italian_with_english_replaces_french_with_english(self) -> None:
+        """2026-12-29: old French + English, the person picked Italian + English: swapped, no question."""
+        flags = AudioFlags(None, now=lambda: NOW)
+        french = OLD.with_name("French.mkv")
+        flags.heard(french, "fr", True)
+        flags.ask_swap([flags.key(french)])
+        swap = EnglishSwap(flags, Sound(("it", True)))
+        self.assertIs(await swap.wanted(NEW, [french]), True)
+        flags.heard(NEW, "it", True)  # MediaForge's file check reads the renamed video
+        swap.replaced([french])
+        self.assertIsNone(flags.of(flags.key(french)))
+        self.assertIsNone(flags.card_of(flags.key(NEW)))  # English is in it: no card about it again
+
+    async def test_a_pick_in_another_language_without_english_goes_ahead_when_the_old_had_none(
+        self,
+    ) -> None:
+        flags = AudioFlags(None, now=lambda: NOW)
+        flags.heard(OLD, "it", False)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("cs", False)))
+        self.assertIs(await swap.wanted(NEW, [OLD]), True)
+
+    async def test_a_new_file_without_english_does_not_replace_one_with_english(self) -> None:
+        swap, _ = self.swap(("cs", False))  # the old one has English
         self.flags.ask_swap([self.key])
         with self.assertLogs("app.services.english_swap", "INFO") as logged:
-            self.assertFalse(await swap.wanted(NEW, [OLD]))
+            self.assertEqual(await swap.wanted(NEW, [OLD]), "no_english")
         self.assertFalse(self.flags.swap_asked(self.key))  # asked once; the card stays flagged
         self.assertIsNotNone(self.flags.of(self.key))
         text = " ".join(logged.output)
         self.assertNotIn("Secret", text)
         self.assertNotIn("cs", text.split(":", 2)[-1].split())  # no language names in the log
 
-    async def test_a_new_file_that_cant_be_read_replaces_nothing(self) -> None:
+    async def test_a_new_file_that_cant_be_read_is_held_with_that_reason(self) -> None:
         swap, _ = self.swap(None)
         self.flags.ask_swap([self.key])
-        self.assertFalse(await swap.wanted(NEW, [OLD]))
+        self.assertEqual(await swap.wanted(NEW, [OLD]), "unreadable")
         self.assertFalse(self.flags.swap_asked(self.key))
+
+    async def test_a_new_file_without_a_pick_gets_no_reason(self) -> None:
+        swap, _ = self.swap(None)
+        self.assertIs(await swap.wanted(NEW, [OLD]), False)
+
+    async def test_the_same_path_without_english_is_flagged_again_after_the_swap(self) -> None:
+        """The new video mostly gets the old one's path: `check` flags it during the run and
+        `replaced` must not forget that."""
+        flags = AudioFlags(None, now=self.clock)
+        flags.heard(OLD, "it", False)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("cs", False)))
+        self.assertIs(await swap.wanted(OLD, [OLD]), True)
+        self.later = 60
+        flags.heard(OLD, "cs", False)
+        swap.replaced([OLD])
+        flag = flags.of(flags.key(OLD))
+        assert flag is not None
+        self.assertEqual((flag.language, flag.english), ("cs", False))
+        self.assertFalse(flags.swap_asked(flags.key(OLD)))  # the mark is used up
+
+    async def test_the_same_path_with_the_same_flag_is_still_flagged_after_the_swap(self) -> None:
+        flags = AudioFlags(None, now=self.clock)
+        flags.heard(OLD, "it", False)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("it", False)))
+        self.assertIs(await swap.wanted(OLD, [OLD]), True)
+        self.later = 60
+        flags.heard(OLD, "it", False)  # read again: the same words
+        swap.replaced([OLD])
+        self.assertIsNotNone(flags.of(flags.key(OLD)))
+
+    async def test_the_same_path_with_english_is_not_flagged_after_the_swap(self) -> None:
+        flags = AudioFlags(None, now=self.clock)
+        flags.heard(OLD, "fr", True)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("it", True)))
+        self.assertIs(await swap.wanted(OLD, [OLD]), True)
+        self.later = 60
+        flags.heard(OLD, "it", True)
+        swap.replaced([OLD])
+        self.assertIsNone(flags.of(flags.key(OLD)))
+
+    async def test_another_path_with_english_is_not_flagged_and_the_old_one_goes(self) -> None:
+        flags = AudioFlags(None, now=self.clock)
+        flags.heard(OLD, "fr", True)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("it", True)))
+        self.assertIs(await swap.wanted(NEW, [OLD]), True)
+        flags.heard(NEW, "it", True)
+        swap.replaced([OLD])
+        self.assertIsNone(flags.of(flags.key(OLD)))
+        self.assertIsNone(flags.card_of(flags.key(NEW)))
+
+    async def test_another_path_without_english_is_flagged_and_the_old_one_goes(self) -> None:
+        flags = AudioFlags(None, now=self.clock)
+        flags.heard(OLD, "it", False)
+        flags.ask_swap([flags.key(OLD)])
+        swap = EnglishSwap(flags, Sound(("cs", False)))
+        self.assertIs(await swap.wanted(NEW, [OLD]), True)
+        flags.heard(NEW, "cs", False)
+        swap.replaced([OLD])
+        self.assertIsNone(flags.of(flags.key(OLD)))
+        self.assertIsNotNone(flags.of(flags.key(NEW)))
+        self.assertFalse(flags.swap_asked(flags.key(NEW)))
 
     async def test_a_replaced_copy_is_no_longer_flagged(self) -> None:
         swap, _ = self.swap((None, True))

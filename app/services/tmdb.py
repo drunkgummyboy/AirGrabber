@@ -36,6 +36,7 @@ from app.models.domain import (
 )
 from app.models.tmdb import (
     TMDBAggregateCredits,
+    TMDBEpisodeCredits,
     TMDBCredits,
     TMDBFindResults,
     TMDBGenreList,
@@ -420,6 +421,13 @@ class TMDBClient:
         return _parse_one(
             path, payload, lambda raw: TMDBAggregateCredits.model_validate(raw).to_cast()
         )
+
+    async def episode_cast(self, tv_id: int, season: int, episode: int) -> list[CastMember]:
+        """An episode's own cast: its regulars, then its guest stars, each person once. Raises TMDBNotFound
+        for an episode TMDB doesn't have."""
+        path = f"/tv/{tv_id}/season/{season}/episode/{episode}/credits"
+        payload = await self._get_json(path, {})
+        return _parse_one(path, payload, lambda raw: TMDBEpisodeCredits.model_validate(raw).to_cast())
 
     async def find_tv(self, imdb_id: str) -> int | None:
         """The TMDB id of the show with this IMDb id ("tt…"); None when TMDB knows none (or

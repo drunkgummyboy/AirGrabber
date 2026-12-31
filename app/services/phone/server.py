@@ -81,6 +81,8 @@ CAPABILITY_HEADER = "x-companion-can"
 # What an app says of itself, on every request (devices.py's facts; `service._said`).
 KIND_HEADER = "x-companion-kind"
 VERSION_HEADER = "x-companion-version"
+TV_ORDERS = "tv-orders"  # the TV app takes orders (tv_orders.py); only such a TV is listed and may be sent to
+WHOS_WHO = "whos-who"  # it asks for who's who (whos_who.py) and may start the reading it needs
 FOLDER_LIBRARY = "folder-library"  # it knows the folder library's routes and answers
 # ▶ Play's own sentence for it too (app/services/playback.py's TIMED_OUT_TEXT): one Dutch entry.
 FOLDER_TIMEOUT_TEXT = N_("The folder didn't answer in time. Try again.")
@@ -142,7 +144,11 @@ ErrorCode = Literal[
     "already_there",  # 409: the torrent program has that download already (add_magnet.py)
     "refused",  # 409: that release held a program before, so it is never sent (add_magnet.py)
     "no_program",  # 409: no torrent program to send a pasted link to (add_magnet.py)
-    "no_offer",  # 409: the other Prowlarr answers again, or was never silent for an hour (search_sites.py)
+    "no_offer",  # 409: the other Prowlarr answers again, or was never offered (search_sites.py)
+    "tv_busy",  # 409: the TV app is playing something else; `title` says what (tv_orders.py)
+    "tv_closed",  # 409: the TV app is closed and AirGrabber can't open it; `can_link` says if it could (tv_orders.py)
+    "tv_unreachable",  # 409: the TV didn't answer a link (tv_orders.py)
+    "wrong_code",  # 409: the code typed for a link isn't the one the TV shows, or the link ended (tv_orders.py)
 ]
 
 
@@ -283,6 +289,19 @@ def knows_folders(request: Request) -> bool:
     """The Companion asking knows the folder library (`X-Companion-Can: folder-library`)."""
     said = request.headers.get(CAPABILITY_HEADER, "")
     return FOLDER_LIBRARY in (part.strip().casefold() for part in said.split(","))
+
+
+def says(headers: Mapping[str, str], capability: str) -> bool:
+    """The request's `X-Companion-Can` names `capability`."""
+    said = headers.get(CAPABILITY_HEADER, "")
+    return capability in (part.strip().casefold() for part in said.split(","))
+
+
+def knows_whos_who(request: Request) -> bool:
+    """The Companion asking asks for who's who (`X-Companion-Can: whos-who`): only for it is anything read ahead,
+    and only for it does `GET /v1/now-playing` list what the TV app plays."""
+    said = request.headers.get(CAPABILITY_HEADER, "")
+    return WHOS_WHO in (part.strip().casefold() for part in said.split(","))
 
 
 def error_reply(status: int, code: ErrorCode, message: str) -> Reply:
@@ -597,12 +616,16 @@ class PhoneServer:
         *,
         rights_of: Callable[[PairedPhone], Rights] | None = None,
         acting: Callable[[PairedPhone, Mapping[str, str]], PairedPhone | Reply] | None = None,
+        heard: Callable[[PairedPhone, Mapping[str, str], str], Awaitable[None]] | None = None,
     ) -> None:
         """`rights_of`: what a paired phone may do, asked at every request; the phone's
         `manager` flag is the Settings right from then on. `acting`: the phone as this request
         asks to be answered (a TV naming the person it asks for, tv_people.py), or the reply that
-        says it can't be, except on routes in `ACTS_AS_ITSELF`."""
+        says it can't be, except on routes in `ACTS_AS_ITSELF`. `heard`: told of every request of a paired device
+        (the device, its headers, the TCP peer's address) before it is answered: a TV app that is there
+        (tv_orders.py); a failure never fails the request."""
         self._routes = routes
+        self._heard = heard
         self._devices = devices
         self._rights_of = rights_of
         self._acting = acting
@@ -823,6 +846,11 @@ class PhoneServer:
             if phone is None:
                 return _Answer(_as_http(_not_paired()), _announced_size(headers))
             await self._devices.saw(phone.id)  # when it was last seen (devices.py: in memory)
+            if self._heard is not None:
+                try:
+                    await self._heard(phone, headers, peer_address)
+                except Exception as exc:  # noqa: BLE001 - what a request is for doesn't depend on it
+                    _log_failure("noting who asked", exc)
         if found is None:
             return _Answer(_as_http(_not_found()), _announced_size(headers))
         pattern, handler, path_values = found

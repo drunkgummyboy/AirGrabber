@@ -403,17 +403,17 @@ class OtherAudioTests(JourneyCase):
 
     async def test_it_needs_the_person_with_choose_another(self) -> None:
         self.had.episode_ids = {1708}
-        self.audio.heard(self.videos[0], "it", True)
+        self.audio.heard(self.videos[0], "it", False)
         title = await self.one(self.sorted_grab())
         self.assertEqual((title.step, title.group, title.row), ("ready", "needs_you", "grab:1"))
         assert title.stuck is not None and title.other_audio is not None
         self.assertEqual(
             (title.stuck.code, title.stuck.text, title.stuck.action),
-            ("other_audio", "It starts in Italian. English is in the file too.", "choose"),
+            ("other_audio", "It's in Italian, with no English sound.", "choose"),
         )
         self.assertEqual(
             (title.other_audio.language, title.other_audio.english, title.other_audio.count),
-            ("it", True, 1),
+            ("it", False, 1),
         )
         self.assertTrue(title.in_library)
 
@@ -425,13 +425,11 @@ class OtherAudioTests(JourneyCase):
 
     async def test_a_season_pack_counts_its_videos(self) -> None:
         for video in self.videos:
-            self.audio.heard(video, "it", True)
+            self.audio.heard(video, "it", False)
         title = await self.one(self.sorted_grab(*self.videos, number=None))
         assert title.stuck is not None and title.other_audio is not None
         self.assertEqual(title.other_audio.count, 2)
-        self.assertEqual(
-            title.stuck.text, "2 episodes start in Italian. English is in the files too."
-        )
+        self.assertEqual(title.stuck.text, "2 episodes are in Italian, with no English sound.")
 
     async def test_a_sorted_video_that_is_fine_is_just_ready(self) -> None:
         self.had.episode_ids = {1708}
@@ -439,19 +437,19 @@ class OtherAudioTests(JourneyCase):
         self.assertEqual((title.group, title.stuck, title.other_audio), ("done", None, None))
 
     async def test_it_stays_however_old_until_chosen_or_kept(self) -> None:
-        self.audio.heard(self.videos[0], "it", True)
+        self.audio.heard(self.videos[0], "it", False)
         old = self.sorted_grab(when=NOW - timedelta(days=12))
         self.assertEqual((await self.one(old)).group, "needs_you")
 
     async def test_the_newer_grab_of_it_speaks(self) -> None:
-        self.audio.heard(self.videos[0], "it", True)
+        self.audio.heard(self.videos[0], "it", False)
         new = grab(2, when=NOW - timedelta(minutes=5))
         title = await self.one(new, self.sorted_grab())
         self.assertEqual((title.row, title.group, title.other_audio), ("grab:2", "busy", None))
 
     async def test_keeping_it_takes_the_flag_off(self) -> None:
         self.had.episode_ids = {1708}
-        self.audio.heard(self.videos[0], "it", True)
+        self.audio.heard(self.videos[0], "it", False)
         overview = DownloadsOverview(entries=(self.sorted_grab(),), synced=True)
         self.assertFalse(self.journey.keep_audio(overview, "grab:9"))
         self.assertTrue(self.journey.keep_audio(overview, "grab:1"))

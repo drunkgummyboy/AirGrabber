@@ -77,6 +77,7 @@ class SubtitleFetchOutcome(StrEnum):
     PARTLY = "partly"  # some saved or there, the others not found
     ALREADY = "already"  # every language asked for was there already: no download spent
     NOT_FOUND = "not_found"  # OpenSubtitles has none
+    NO_MORE = "no_more"  # only with `other`: OpenSubtitles has no others (or five are there already)
     NO_VIDEO = "no_video"  # the video is no longer there
     QUOTA = "quota"  # today's downloads are used up (`message` says until when)
     PROBLEM = "problem"  # key, account, connection or folder (`message`, plain words)

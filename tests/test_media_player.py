@@ -86,6 +86,7 @@ class FakeEngine:
         self.position = 0
         self.duration = 0
         self.audio: list[Track] = []
+        self.audio_playing = -1  # the sound libVLC chose itself (the file's default); -1: none yet
         self.subtitles: list[Track] = []
         self.chapter_list: list[tuple[int, str]] = []
         self.outputs: list[tuple[str, str]] = [("{0.1}", "Speakers"), ("{0.2}", "Headphones")]
@@ -122,6 +123,9 @@ class FakeEngine:
 
     def audio_tracks(self) -> list[Track]:
         return list(self.audio)
+
+    def audio_current(self) -> int:
+        return self.audio_playing
 
     def subtitle_tracks(self) -> list[Track]:
         return list(self.subtitles)
@@ -1708,11 +1712,67 @@ class SubtitleTests(PlayerTestCase):
         self.engine.subtitles = [Track(3, "eng", "English")]
         self.playing(window, at=1_000)
         link = "http://192.168.1.20:58762/p/token/sub/0.vtt"
-        self.stdin.feed(LoadSubtitle(path=link, language="nl", name="Dutch (forced)"))
+        self.stdin.feed(LoadSubtitle(path=link, language="nl", name="Dutch · foreign speech only", forced=True))
         self.pump(self.called("add_subtitle", link), "the subtitle loaded")
         self.engine.subtitles = [Track(3, "eng", "English"), Track(7, "", "")]
         self.pump(lambda: len(window.subtitle_tracks) == 2, "the new track")
-        self.assertEqual(window.subtitle_menu_labels()[:3], ["Off", "English", "Dutch (forced)"])
+        self.assertEqual(window.subtitle_menu_labels()[:3], ["Off", "English", "Dutch · foreign speech only"])
+
+    def test_the_find_menu_says_which_it_will_do(self) -> None:
+        window = self.start()
+        self.playing(window, play(others_ok=True, have_full=("nl",)), at=1_000)
+        labels = window.find_menu_labels()
+        self.assertIn("Dutch (find others)", labels)
+        self.assertIn("English", labels)  # no full English one: it finds one
+        self.assertNotIn("Dutch", labels)
+
+    def test_an_older_server_finds_as_before(self) -> None:
+        window = self.start()
+        self.playing(window, play(others_ok=False, have_full=("nl",)), at=1_000)
+        self.assertNotIn("Dutch (find others)", window.find_menu_labels())
+        window.find_subtitles("nl")
+        self.assertIn(FindSubtitles(language="nl"), self.sent())  # no `other`
+
+    def test_find_asks_for_others_only_where_a_full_one_is_there(self) -> None:
+        window = self.start()
+        self.playing(window, play(others_ok=True, have_full=("nl",)), at=1_000)
+        window.find_subtitles("nl")
+        window.find_subtitles("en")
+        self.assertIn(FindSubtitles(language="nl", other=True), self.sent())
+        self.assertIn(FindSubtitles(language="en"), self.sent())
+
+    def test_a_found_full_subtitle_makes_the_next_find_one_for_others(self) -> None:
+        window = self.start()
+        self.playing(window, play(others_ok=True), at=1_000)
+        window.find_subtitles("en")
+        self.stdin.feed(LoadSubtitle(path="C:\\Videos\\Lantern.en.srt", name="English"))
+        self.pump(lambda: "English (find others)" in window.find_menu_labels(), "the label")
+        window.find_subtitles("fr")
+        self.stdin.feed(LoadSubtitle(path="C:\\Videos\\Lantern.fr.srt", name="French · foreign speech only", forced=True))
+        self.wait(0.2)
+        self.assertNotIn("French (find others)", window.find_menu_labels())  # foreign speech only: not a full one
+
+    def test_two_subtitles_of_one_name_are_numbered(self) -> None:
+        window = self.start()
+        self.engine.subtitles = [Track(3, "eng", "English"), Track(4, "eng", "English"), Track(5, "dut", "Dutch")]
+        self.playing(window, at=1_000)
+        self.pump(lambda: len(window.subtitle_tracks) == 3, "the tracks")
+        self.assertEqual(window.subtitle_menu_labels()[:4], ["Off", "English", "English 2", "Dutch"])
+
+    def test_forced_never_shows_as_a_word(self) -> None:
+        window = self.start()
+        self.engine.subtitles = [
+            Track(3, "eng", "English [Forced]"),
+            Track(4, "dut", "Forced"),
+            Track(5, "", "Forced"),
+            Track(6, "fre", "French"),
+        ]
+        self.playing(window, at=1_000)
+        self.pump(lambda: len(window.subtitle_tracks) == 4, "the tracks")
+        self.assertEqual(
+            window.subtitle_menu_labels()[1:5],
+            ["English · foreign speech only", "Dutch · foreign speech only", "Foreign speech only", "French"],
+        )
 
     def test_a_loaded_subtitle_without_a_name_is_numbered_as_before(self) -> None:
         window = self.start()
@@ -1729,6 +1789,81 @@ class SubtitleTests(PlayerTestCase):
         labels = window.subtitle_menu_labels()
         self.assertNotIn("Find subtitles…", labels)
         self.assertIn("Always pick: The video's own", labels)
+
+    ITALIAN = Track(1, "Italian", "Track 1 - [Italian]")
+    ENGLISH = Track(2, "English", "Track 2 - [English]")
+
+    def start_in_english(self, window: Any, **changes: Any) -> None:
+        self.engine.audio = [self.ITALIAN, self.ENGLISH]
+        self.engine.audio_playing = 1
+        self.playing(window, play(start_prefer=("en",), start_fine=("en", "nl"), **changes), at=1_000)
+
+    def test_a_video_starting_in_another_language_starts_in_english(self) -> None:
+        window = self.start()
+        self.start_in_english(window)
+        self.pump(self.called("set_audio", 2), "English sound")
+        entries = window.audio_menu_entries()
+        self.assertEqual([e.label for e in entries if e.checked], ["Track 2 - [English]"])  # the one playing
+
+    def test_it_is_not_kept_as_the_persons_choice(self) -> None:
+        window = self.start()
+        self.start_in_english(window)
+        self.pump(self.called("set_audio", 2), "English sound")
+        self.wait(0.3)
+        self.assertFalse(any(isinstance(m, Tracks) for m in self.sent()))  # nothing carried to the next episode
+        self.assertIn("Always pick: The video's own", window.audio_menu_labels())  # and Always pick stays unticked
+
+    def own_choice_stands(self, **changes: Any) -> None:
+        window = self.start()
+        self.start_in_english(window, **changes)
+        self.wait(0.4)
+        self.assertNotIn(("set_audio", 2), self.engine.calls)
+
+    def test_the_persons_always_pick_comes_first(self) -> None:
+        self.own_choice_stands(always_audio="it")
+
+    def test_a_carried_pick_comes_first(self) -> None:
+        self.own_choice_stands(carry_audio="it")
+
+    def test_a_rule_the_file_cant_follow_still_stands(self) -> None:
+        self.own_choice_stands(always_audio="fr")  # the file's own sound, not the start sound
+
+    def test_a_sound_picked_by_hand_is_not_overruled(self) -> None:
+        window = self.start()
+        self.engine.audio_playing = 1
+        self.playing(window, play(start_prefer=("en",), start_fine=("en",)), at=1_000)  # no sounds listed yet
+        window.choose_audio(1)  # before the list arrives: the person's own
+        self.engine.audio = [self.ITALIAN, self.ENGLISH]
+        self.wait(0.4)
+        self.assertNotIn(("set_audio", 2), self.engine.calls)
+
+    def test_a_player_told_nothing_keeps_the_files_own_sound(self) -> None:
+        window = self.start()  # a PC or an app that sends no start_audio
+        self.engine.audio = [self.ITALIAN, self.ENGLISH]
+        self.engine.audio_playing = 1
+        self.playing(window, play(), at=1_000)
+        self.wait(0.4)
+        self.assertFalse(any(call[0] == "set_audio" for call in self.engine.calls))
+
+    def test_the_file_own_english_is_left_alone(self) -> None:
+        window = self.start()
+        self.engine.audio = [self.ENGLISH, self.ITALIAN]
+        self.engine.audio_playing = 2
+        self.playing(window, play(start_prefer=("en",), start_fine=("en",)), at=1_000)
+        self.wait(0.4)
+        self.assertFalse(any(call[0] == "set_audio" for call in self.engine.calls))
+
+    def test_the_worker_asks_quickly_until_the_sound_is_known(self) -> None:
+        engine = FakeEngine()
+        events: queue.Queue[Event] = queue.Queue()
+        worker = EngineWorker(engine, events)
+        self.assertEqual(worker.poll_after(), media_player.POLL_S)  # nothing watched: the quiet pace
+        worker._generation = 1
+        worker._quick = media_player.QUICK_POLLS
+        self.assertEqual(worker.poll_after(), media_player.QUICK_POLL_S)
+        engine.audio = [self.ITALIAN, self.ENGLISH]
+        worker._poll()
+        self.assertEqual(worker.poll_after(), media_player.POLL_S)  # the sounds are in: back to the quiet pace
 
     def test_always_pick_sends_the_choice(self) -> None:
         window = self.start()

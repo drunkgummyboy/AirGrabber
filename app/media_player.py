@@ -71,6 +71,8 @@ EXIT_CODES = {
 
 SETTINGS_FILE = "media-player.json"  # in the data folder: {"geometry": [x, y, w, h], "on_top": …}
 POLL_S = 0.25  # how often the engine thread asks libVLC where it is
+QUICK_POLL_S = 0.05  # ... while a new video's sound tracks aren't in yet: the start sound is chosen as soon as they are
+QUICK_POLLS = 60  # the most quick polls (3 s) of one video
 SIZE_WAIT_POLLS = 12  # polls without a picture size before it is called sound alone (the mini player's shape)
 OUTPUT_TRIES = 4  # polls (≈1 s) the chosen sound output is said again once a video plays
 OUTPUT_CHECK_POLLS = 20  # every this many polls (≈5 s) a chosen sound output is checked to be still there
@@ -111,6 +113,9 @@ TEXTS: Mapping[str, str] = MappingProxyType(
         "subtitles": N_("Subtitles"),
         "subtitles_off": N_("Off"),
         "find_subtitles": N_("Find subtitles…"),
+        "find_others": N_("{language} (find others)"),
+        "foreign_lines": N_("{label} · foreign speech only"),
+        "only_foreign": N_("Foreign speech only"),
         "looking": N_("Looking for subtitles…"),
         "always_pick": N_("Always pick: {language}"),
         "video_default": N_("The video's own"),
@@ -349,6 +354,10 @@ class EngineSeam(Protocol):
 
     def audio_tracks(self) -> list[Track]: ...
 
+    def audio_current(self) -> int:
+        """The sound track libVLC plays (what the file asks for, else its first); -1 when it plays none yet."""
+        ...
+
     def subtitle_tracks(self) -> list[Track]:
         """The subtitle tracks (not "off": that is SUBTITLES_OFF)."""
         ...
@@ -540,6 +549,9 @@ class VlcEngine:
 
     def audio_tracks(self) -> list[Track]:
         return self._tracks(self._player.audio_get_track_description())
+
+    def audio_current(self) -> int:
+        return int(self._player.audio_get_track())
 
     def subtitle_tracks(self) -> list[Track]:
         return self._tracks(self._player.video_get_spu_description())
@@ -805,6 +817,7 @@ class TrackLists:
     audio: tuple[Track, ...]
     subtitles: tuple[Track, ...]
     chapters: tuple[Chapter, ...] = ()
+    audio_playing: int = -1  # the sound track libVLC started with (the file's own choice); -1: not known
 
 
 @dataclass(frozen=True, slots=True)
@@ -905,10 +918,12 @@ class EngineWorker:
         self._submitted = 0
         self._done = 0
         self._polls = 0
+        self._quick = 0  # quick polls left for this video (until its sound tracks are in)
         self._generation = 0  # the video being watched; 0: none
         self._lists: (
             tuple[tuple[Track, ...], tuple[Track, ...], tuple[Chapter, ...]] | None
         ) = None
+        self._playing = -1  # the sound track told last
         self._size = (0, 0)  # the picture's size last told
         self._unknown = 0  # polls of this video that found no picture
         self._thread = threading.Thread(target=self._run, name="media-engine", daemon=True)
@@ -932,10 +947,18 @@ class EngineWorker:
         def job(_engine: EngineSeam) -> None:
             self._generation = generation
             self._lists = None
+            self._playing = -1
             self._size = (0, 0)
             self._unknown = 0
+            self._quick = QUICK_POLLS if generation else 0
 
         self.submit(job)
+
+    def poll_after(self) -> float:
+        """Seconds between polls now: quick while a watched video's sound tracks aren't known yet."""
+        if self._generation and self._quick > 0:
+            return min(self._poll_s, QUICK_POLL_S)
+        return self._poll_s
 
     @property
     def generation(self) -> int:
@@ -956,7 +979,7 @@ class EngineWorker:
     def _run(self) -> None:
         last = 0.0
         while True:
-            wait = max(0.0, last + self._poll_s - time.monotonic())
+            wait = max(0.0, last + self.poll_after() - time.monotonic())
             try:
                 job = self._jobs.get(timeout=wait)
             except queue.Empty:
@@ -970,7 +993,7 @@ class EngineWorker:
                     pass  # libVLC refused: the window carries on
                 if job is not _RELEASE:
                     self._done += 1
-            if time.monotonic() - last >= self._poll_s:
+            if time.monotonic() - last >= self.poll_after():
                 last = time.monotonic()
                 self._poll()
 
@@ -996,10 +1019,16 @@ class EngineWorker:
         except Exception:
             chapters = ()  # no chapters, never no position
         lists = (audio, subtitles, chapters)
+        try:
+            playing = self.engine.audio_current() if audio else -1
+        except Exception:
+            playing = -1  # the file's own choice isn't known: the window takes the first sound
+        if self._quick > 0:
+            self._quick = 0 if audio else self._quick - 1
         self._events.put(Tick(generation, ms, duration, self._done))
-        if lists != self._lists:
-            self._lists = lists
-            self._events.put(TrackLists(generation, *lists))
+        if (lists, playing) != (self._lists, self._playing):
+            self._lists, self._playing = lists, playing
+            self._events.put(TrackLists(generation, *lists, audio_playing=playing))
         try:
             size = self.engine.video_size()
         except Exception:

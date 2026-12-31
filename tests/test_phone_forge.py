@@ -677,6 +677,24 @@ class TakenNameTest(ForgeOverPhoneCase):
     def copies(self) -> list[Path]:
         return [p for p in self.folders.series.rglob("*") if "(1)" in p.name]
 
+    async def test_a_swap_that_said_no_with_a_reason_is_the_reason_in_the_list(self) -> None:
+        """The existing text field carries it (`reason`): no app has to change."""
+        self.taken()
+        [item] = await self.watched(SHOW_NAME)
+        await self.choose(item)
+        item.swap_why = "no_english"
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertEqual(
+            entry["reason"], t("The one you picked has no English sound. The one you have does.")
+        )
+        self.assertTrue(entry["can_replace"])  # the button is there as before
+        item.swap_why = "unreadable"
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertEqual(entry["reason"], t("The one you picked can't be read."))
+        item.swap_why = ""
+        [entry] = (await self.listing())["elsewhere"]
+        self.assertEqual(entry["reason"], t("Already in the library."))
+
     async def test_a_name_in_the_library_holds_the_file(self) -> None:
         there = self.taken()
         [item] = await self.watched(SHOW_NAME)

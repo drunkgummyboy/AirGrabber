@@ -254,6 +254,11 @@ class DeleteService:
         self._tasks: set[asyncio.Task[None]] = set()
 
     @property
+    def working(self) -> bool:
+        """A delete is starting or under way."""
+        return self._starting or self._book.running() is not None
+
+    @property
     def available(self) -> bool:
         """MediaForge runs: the apps may offer Delete…."""
         return self._engine() is not None

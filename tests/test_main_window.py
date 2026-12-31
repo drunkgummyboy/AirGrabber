@@ -91,6 +91,7 @@ OFF_PAGE_CHANGES: dict[str, Any] = {
     "prowlarr_api_key": "0123456789abcdef0123456789abcdef",
     "prowlarr_own_only": True,
     "prowlarr_auto_switched": True,
+    "prowlarr_own_by_click": True,
     "prowlarr_previous_url": "http://localhost:9696",
     "prowlarr_previous_key": "fedcba9876543210fedcba9876543210",
     "prowlarr_seeded_url": "http://127.0.0.1:9696",

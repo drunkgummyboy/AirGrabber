@@ -5,8 +5,9 @@ its sound starts; the download journey flags the download it came from (Download
 `MovedTo.other_audio`), and "keep it" forgets it. Kept KEPT_DAYS in `<data>/audio-flags.json` (this
 PC's, no database, never in a backup), at most MOST of them, by a hash of the video's path: the
 file holds no name or path. "Choose another…" on a flagged video also marks it (`ask_swap`, for
-SWAP_HOURS): app/services/english_swap.py reads that mark. Stdlib only; logs nothing but a failure's
-type.
+SWAP_HOURS, 14 days: a slow download must not bring the question back): app/services/english_swap.py reads
+that mark. A flag with English in it shows no card and tells nobody (owner 2026-12-29: a file with English
+in it plays in English). Stdlib only; logs nothing but a failure's type.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ log = logging.getLogger(__name__)
 AUDIO_FLAGS_FILE = "audio-flags.json"  # in <data>
 KEPT_DAYS = 30  # the Downloads page's own reach
 MOST = 500
-SWAP_HOURS = 72  # how long a "choose another" waits for its new copy to be sorted
+SWAP_HOURS = 14 * 24  # how long a "choose another" waits for its new copy to be sorted (like by_hand)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +59,12 @@ class AudioFlags:
             return None
         return flag
 
+    def card_of(self, key: str) -> AudioFlag | None:
+        """The flag that asks the person something: one with English in it asks nothing (the file
+        plays in English; owner 2026-12-29), however old."""
+        flag = self.of(key)
+        return None if flag is None or flag.english else flag
+
     def heard(self, video: Path, language: str | None, english: bool) -> None:
         """`video` was read: its sound starts in `language` (None: nothing wrong)."""
         key = self.key(video)
@@ -65,10 +72,19 @@ class AudioFlags:
             self.forget(key)
             return
         old = self.of(key)
-        if old is not None and (old.language, old.english) == (language, english):
+        asked = old is not None and old.swap_at is not None  # the person picked this one's replacement
+        if asked and english:
+            # The new video has English in it: the person has just answered that question.
+            self.forget(key)
             return
-        self._flags[key] = AudioFlag(language, english, self._now())
-        self._changed()
+        if old is not None and (old.language, old.english) == (language, english):
+            if asked:  # read again after the pick: `replaced` must keep it
+                self._flags[key] = replace(old, at=self._now())
+                self._save()
+            return
+        swap_at = old.swap_at if old is not None else None  # `replaced` tells the new one by it
+        self._flags[key] = AudioFlag(language, english, self._now(), swap_at)
+        self._changed(visible=not english or (old is not None and not old.english))
 
     def ask_swap(self, keys: Iterable[str]) -> None:
         """The person chose another release for these flagged videos: the new copy may take the
@@ -95,17 +111,32 @@ class AudioFlags:
             self._save()
 
     def forget(self, key: str) -> bool:
-        if self._flags.pop(key, None) is None:
+        gone = self._flags.pop(key, None)
+        if gone is None:
             return False
-        self._changed()
+        self._changed(visible=not gone.english)
         return True
+
+    def replaced(self, key: str) -> bool:
+        """The video under `key` was moved aside for its replacement. A flag the replacement itself
+        made (read after the pick: the new video mostly has the old one's path) stays, its mark used
+        up; any other is forgotten. True when something was forgotten."""
+        flag = self.of(key)
+        if flag is not None and flag.swap_at is not None and flag.at > flag.swap_at:
+            self._flags[key] = replace(flag, swap_at=None)
+            self._save()
+            return False
+        return self.forget(key)
 
     def subscribe(self, listener: Callable[[], object]) -> None:
         """Call `listener` whenever what is known changes."""
         self._listeners.append(listener)
 
-    def _changed(self) -> None:
+    def _changed(self, *, visible: bool = True) -> None:
+        """`visible`: a card comes or goes (a flag with English in it shows none: nobody is told)."""
         self._save()
+        if not visible:
+            return
         for listener in list(self._listeners):
             listener()
 

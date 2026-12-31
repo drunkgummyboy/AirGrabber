@@ -50,6 +50,23 @@ class ScriptTests(unittest.TestCase):
         text = script(("-NoQBittorrent", "-NoProwlarr"))
         self.assertTrue(text.rstrip().endswith("-NoQBittorrent -NoProwlarr }"))
 
+    def test_a_beta_copy_asks_the_beta_installer_first_and_the_releases_when_that_is_not_there(self) -> None:
+        text = script(("-NoProwlarr", "-Beta"))
+        beta = f"https://raw.githubusercontent.com/{GITHUB_REPO}/beta/install.ps1"
+        main = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{BRANCH}/install.ps1"
+        self.assertIn(f"try {{ irm '{beta}' }} catch {{ irm '{main}' }}", text)
+        self.assertTrue(text.rstrip().endswith("-NoProwlarr -Beta }"))
+        self.assertNotIn('"', text)
+        self.assertNotIn("\n", text)
+        text.encode("ascii")
+        self.assertIsNone(re.search(r"(?<![\w$-])exit\b", text))
+
+    def test_without_beta_nothing_of_it_is_in_the_command(self) -> None:
+        text = script(("-NoProwlarr",))
+        self.assertNotIn("/beta/", text)
+        self.assertNotIn("-Beta", text)
+        self.assertNotIn("catch { irm", text)
+
     def test_it_is_windows_powershell_5_1_text_with_no_user_data(self) -> None:
         text = script(("-NoProwlarr",))
         text.encode("ascii")
@@ -75,6 +92,13 @@ class SwitchTests(unittest.TestCase):
     def test_no_prowlarr_of_its_own_stays_off(self) -> None:
         self.assertEqual(switches(settings_of(prowlarr_builtin=False)), ("-NoProwlarr",))
 
+    def test_a_copy_that_chose_beta_stays_beta(self) -> None:
+        self.assertEqual(switches(settings_of(), beta=True), ("-Beta",))
+        self.assertEqual(
+            switches(settings_of(prowlarr_builtin=False), beta=True), ("-NoProwlarr", "-Beta")
+        )  # always last
+        self.assertEqual(switches(settings_of(), beta=False), ())
+
     def test_both_and_never_vlc(self) -> None:
         chosen = switches(settings_of(download_mode=DownloadMode.REMOTE, prowlarr_builtin=False))
         self.assertEqual(chosen, ("-NoQBittorrent", "-NoProwlarr"))
@@ -87,6 +111,8 @@ class InstallCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.folder.cleanup)
         self.install = Path(self.folder.name) / "Programs" / "AirGrabber"
         self.install.mkdir(parents=True)
+        self.data = Path(self.folder.name) / "data"
+        self.data.mkdir()
         self.started: list[tuple[list[str], str]] = []
         self.stopped = 0
         self.stop_works = True
@@ -123,6 +149,7 @@ class InstallCase(unittest.IsolatedAsyncioTestCase):
             install_dir=self.install,
             windows=lambda: self.windows,
             player_open=lambda: self.player,
+            data_dir=self.data,
         )
 
 
@@ -199,6 +226,17 @@ class BeginTests(InstallCase):
         service = self.make(settings_of(download_mode=DownloadMode.REMOTE, prowlarr_builtin=False))
         await service.begin()
         self.assertTrue(self.started[0][0][3].rstrip().endswith("-NoQBittorrent -NoProwlarr }"))
+
+    async def test_a_copy_that_chose_beta_installs_the_beta_again(self) -> None:
+        from app import update_channel
+
+        update_channel.write(self.data, "beta")
+        await self.service.begin()
+        self.assertTrue(self.started[0][0][3].rstrip().endswith("-Beta }"))
+        update_channel.write(self.data, "release")
+        self.started.clear()
+        await self.service.begin()
+        self.assertNotIn("-Beta", self.started[0][0][3])
 
     async def test_a_window_quits_itself_after_the_answer(self) -> None:
         self.stop_works = False

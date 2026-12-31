@@ -134,7 +134,7 @@ class UpgradeTests(UpgradeCase):
         self.assertEqual(
             set(items[0]) - {"reason"},  # Upgrade is /v1/releases: the same item, plus its quality
             {"ref", "title", "source", "size_bytes", "seeders", "leechers", "published_at", "recommended",
-             "quality"},
+             "quality", "site", "version", "speed", "tags", "warnings", "had"},  # facts: 2026-12-29
         )
 
     async def test_the_hidden_ones_too_are_1080p_or_4k(self) -> None:

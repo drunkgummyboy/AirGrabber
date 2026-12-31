@@ -174,6 +174,7 @@ class FakeProwlarr:
         self.progress_seen: list[str] = []
         self.switched = 0
         self.went_back = 0
+        self.install_problem = ""  # why Install said at once that nothing would start
 
     async def status(self) -> ProwlarrStatus:
         self.reads += 1
@@ -393,6 +394,28 @@ class ProwlarrPanelDialogTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertEqual(prowlarr.went_back, 1)
         self.assertFalse(panel._use_old_row.winfo_manager())
+
+    async def test_the_way_back_says_what_is_true(self) -> None:
+        note = "AirGrabber now uses its own Prowlarr. Your old one is still on this PC."
+        prowlarr = FakeProwlarr(
+            ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, address=BASE, use_old=True, use_old_note=note)
+        )
+        dialog, _settings = await self.dialog(prowlarr)
+        panel = dialog._prowlarr_panel
+        self.assertEqual(panel._use_old_label.cget("text"), note)
+
+    async def test_an_install_that_says_at_once_why_it_will_not_start(self) -> None:
+        prowlarr = FakeProwlarr(status(ProwlarrState.NOT_INSTALLED))
+        prowlarr.installed = False
+        prowlarr.install_problem = "This PC passes its work on to another computer, so AirGrabber's own Prowlarr isn't started here."
+        dialog, _settings = await self.dialog(prowlarr)
+        panel = dialog._prowlarr_panel
+        panel._install_button.invoke()
+        task = panel._install_task
+        assert task is not None
+        await task
+        self.assertEqual(panel._label.cget("text"), prowlarr.install_problem)
+        self.assertFalse(panel._get_link.winfo_manager())  # prowlarr.com can't help here
 
     async def test_a_failed_install(self) -> None:
         prowlarr = FakeProwlarr(status(ProwlarrState.NOT_INSTALLED))

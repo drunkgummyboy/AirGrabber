@@ -73,8 +73,8 @@ class AudioFlagsTests(unittest.TestCase):
         flags.subscribe(lambda: heard.append(1))
         flags.heard(self.video, None, False)  # nothing known and nothing wrong: no change
         self.assertEqual(heard, [])
-        flags.heard(self.video, "it", True)
-        flags.heard(self.video, "it", True)
+        flags.heard(self.video, "it", False)
+        flags.heard(self.video, "it", False)
         self.assertEqual(len(heard), 1)
         flags.forget(flags.key(self.video))
         self.assertEqual(len(heard), 2)
@@ -90,6 +90,57 @@ class AudioFlagsTests(unittest.TestCase):
         self.assertFalse(flags.swap_asked("unknown"))  # only a flagged video can be swapped
         self.now = NOW + timedelta(hours=SWAP_HOURS + 1)
         self.assertFalse(self.flags().swap_asked(key))
+
+    def test_a_replacement_waits_fourteen_days_and_survives_a_restart(self) -> None:
+        flags = self.flags()
+        key = flags.key(self.video)
+        flags.heard(self.video, "it", False)
+        flags.ask_swap([key])
+        self.assertEqual(SWAP_HOURS, 14 * 24)
+        self.now = NOW + timedelta(days=13)
+        self.assertTrue(self.flags().swap_asked(key))  # a slow download must not bring the question back
+        self.now = NOW + timedelta(days=15)
+        self.assertFalse(self.flags().swap_asked(key))
+
+    def test_a_flag_with_english_asks_nothing_however_old(self) -> None:
+        flags = self.flags()
+        key = flags.key(self.video)
+        self.file.write_text(json.dumps({key: ["it", True, NOW.isoformat()]}), encoding="utf-8")
+        old = self.flags()
+        self.assertIsNotNone(old.of(key))  # still known (the swap's guard reads it) ...
+        self.assertIsNone(old.card_of(key))  # ... but it is no card
+        old.heard(self.video, "it", False)
+        self.assertIsNotNone(old.card_of(key))
+
+    def test_the_replacement_that_was_read_after_the_pick_keeps_its_flag_and_uses_up_the_mark(self) -> None:
+        flags = self.flags()
+        key = flags.key(self.video)
+        flags.heard(self.video, "it", False)
+        flags.ask_swap([key])
+        self.now = NOW + timedelta(minutes=5)
+        flags.heard(self.video, "cs", False)  # the new video, the same path
+        self.assertFalse(flags.replaced(key))
+        flag = flags.of(key)
+        assert flag is not None
+        self.assertEqual((flag.language, flag.swap_at), ("cs", None))
+        self.assertFalse(self.flags().swap_asked(key))
+
+    def test_an_old_flag_that_was_not_read_again_is_forgotten_when_replaced(self) -> None:
+        flags = self.flags()
+        key = flags.key(self.video)
+        flags.heard(self.video, "it", False)
+        flags.ask_swap([key])
+        self.assertTrue(flags.replaced(key))
+        self.assertIsNone(flags.of(key))
+
+    def test_a_flag_with_english_tells_nobody(self) -> None:
+        flags = self.flags()
+        heard: list[int] = []
+        flags.subscribe(lambda: heard.append(1))
+        flags.heard(self.video, "it", True)
+        self.assertEqual(heard, [])  # no card, so no notice
+        flags.heard(self.video, "it", False)
+        self.assertEqual(len(heard), 1)
 
     def test_a_replacement_can_be_called_off(self) -> None:
         flags = self.flags()
@@ -111,9 +162,9 @@ class AudioFlagsTests(unittest.TestCase):
     def test_hearing_the_same_flag_again_keeps_the_asked_replacement(self) -> None:
         flags = self.flags()
         key = flags.key(self.video)
-        flags.heard(self.video, "it", True)
+        flags.heard(self.video, "it", False)
         flags.ask_swap([key])
-        flags.heard(self.video, "it", True)
+        flags.heard(self.video, "it", False)
         self.assertTrue(flags.swap_asked(key))
 
     def test_an_older_file_without_the_mark_still_loads(self) -> None:

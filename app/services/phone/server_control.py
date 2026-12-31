@@ -6,7 +6,11 @@ The owner's choice (2026-11-29): the server on a Windows PC has no tray icon of 
 desktop app is the one AirGrabber icon and shows the server: running, pause, stop. So:
 
 - `POST /v1/server/stop`: the server ends (as Ctrl+C would), after answering 202 {};
-- `POST /v1/server/restart`: the server ends and starts again (a ready update is installed then).
+- `POST /v1/server/restart`: the server ends and starts again (a ready update is installed then);
+- `POST /v1/server/retire` (the one Windows app, docs/companion/2026-12-31-one-windows-app-contract.md §4): the server
+  ends for good because AirGrabber now runs elsewhere. 202 `{"stopping": true}`, or 409 `busy` with `"busy": ["move" |
+  "delete" | "sort", …]` while a Move to…, a Delete files or a MediaForge sorting run is under way (nothing changed: ask
+  again later). The app has written `RunsOn` first, so no start brings the server back.
 
 Only on a Windows PC's hidden server (`main.py --server`, never in the Docker image, where the
 container's restart policy owns it, and never the window: `attach` is called by
@@ -45,6 +49,7 @@ INSTALL_DIR = Path(__file__).resolve().parents[3]
 
 NOT_LOCAL_TEXT = N_("Only the AirGrabber app on this PC can stop or restart its server.")
 NOT_OFFERED_TEXT = N_("This AirGrabber can't be stopped or restarted from the app.")
+BUSY_TEXT = N_("AirGrabber on this PC is still moving or sorting files. Try again in a minute.")
 
 
 def start_command(install_dir: Path = INSTALL_DIR, python: Path | None = None) -> dict[str, Any]:
@@ -68,7 +73,11 @@ class ServerControl:
         *,
         player_open: Callable[[], bool] | None = None,
         player_poll_s: float = PLAYER_POLL_S,
+        busy_with: Callable[[], list[str]] | None = None,
     ) -> None:
+        """`busy_with`: what is under way that a retiring server must not end in the middle of ("move", "delete",
+        "sort"; set by the wiring)."""
+        self._busy_with = busy_with
         self._stop: Callable[[bool], None] | None = None
         self._player_open = player_open or (lambda: update_guard.player_open(INSTALL_DIR))
         self._player_poll_s = player_poll_s
@@ -126,6 +135,14 @@ class ServerControl:
         log.info("The player has closed: the server restarts")
         stop(True)
 
+    def busy(self) -> list[str]:
+        """What is in the middle of its work now (a move, a delete, a sorting run); empty when nothing is."""
+        return list(self._busy_with()) if self._busy_with is not None else []
+
+    def retire_hello(self) -> dict[str, Any] | None:
+        """Hello's `retire`: {} where `POST /v1/server/retire` is offered (as `server_control`)."""
+        return self.hello()
+
     def hello(self) -> dict[str, Any] | None:
         """Hello's `server_control`: {} where stop and restart are offered (no start command: see the
         module's docstring), None where they aren't."""
@@ -135,6 +152,7 @@ class ServerControl:
         return {
             ("POST", "/v1/server/stop"): manager_only(self._stop_server),
             ("POST", "/v1/server/restart"): manager_only(self._restart_server),
+            ("POST", "/v1/server/retire"): manager_only(self._retire_server),
         }
 
     async def _stop_server(self, request: Request) -> Reply:
@@ -142,6 +160,22 @@ class ServerControl:
 
     async def _restart_server(self, request: Request) -> Reply:
         return self._end(request, restart=True)
+
+    async def _retire_server(self, request: Request) -> Reply:
+        stop = self._stop
+        if stop is None:
+            return error_reply(409, "failed", t(NOT_OFFERED_TEXT))
+        if not is_loopback(request.peer_address):
+            log.info("A device asked to retire the server from elsewhere: refused")
+            return error_reply(403, "not_local", t(NOT_LOCAL_TEXT))
+        busy = self.busy()
+        if busy:
+            log.info("The server is not retired now: it is busy (%d kinds of work)", len(busy))
+            reply = error_reply(409, "busy", t(BUSY_TEXT))
+            return Reply(reply.status, {**reply.body, "busy": busy})
+        log.info("The server is retired: AirGrabber runs elsewhere now")
+        asyncio.get_running_loop().call_later(STOP_DELAY_S, stop, False)
+        return Reply(202, {"stopping": True})
 
     def _end(self, request: Request, *, restart: bool) -> Reply:
         stop = self._stop

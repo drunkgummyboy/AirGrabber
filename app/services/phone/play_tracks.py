@@ -13,6 +13,7 @@ from app.i18n import t
 from app.language_codes import base_language
 from app.models.plex import PlexTrack, PlexTracks
 from app.models.settings import SUBTITLE_LANGUAGES
+from app.services.phone.start_audio import starting_sound
 
 OFF = "off"  # Settings' "always_subtitles": no subtitles
 
@@ -58,6 +59,7 @@ def plays(
     subtitles: list[dict[str, Any]],
     always_audio: str,
     always_subtitles: str,
+    start: dict[str, list[str]] | None = None,
 ) -> dict[str, str | None]:
     """The languages that start playing, as the player does it (`media_player_logic.pick_track`): Settings'
     Always-pick rule when the copy has a track for it, else what the file itself marks as default. Sound: the
@@ -70,6 +72,8 @@ def plays(
         languages = [one["language"] for one in audio]
         if wanted and wanted in languages:
             sound = wanted
+        elif start is not None:  # nothing asked for by hand: the shared start rule (start_audio.py)
+            sound = starting_sound(audio, start["prefer"], start["fine"])
         else:
             sound = next((one["language"] for one in audio if one["default"]), languages[0])
     text: str | None = None

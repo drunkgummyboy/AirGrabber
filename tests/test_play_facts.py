@@ -104,7 +104,7 @@ class ExtrasTests(TestCase):
 
     def gather(self, **options: object) -> problem_report.Extras:
         return problem_report.gather_extras(
-            self.logs, environ=self.environ, install_dir=INSTALL, facts=lambda _install: ("Beam engine: ok",), **options
+            self.logs, environ=self.environ, install_dir=INSTALL, facts=lambda _install: ("Beam engine: ok",), live=lambda: (), **options
         )
 
     def test_the_players_and_the_desktop_apps_logs(self) -> None:

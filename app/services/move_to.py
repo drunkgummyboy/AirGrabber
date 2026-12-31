@@ -207,6 +207,11 @@ class MoveToService:
         self._book = JobBook(ledger, name="Move to", closed_text=lambda: t(CLOSED_TEXT))
         self._starting = False
 
+    @property
+    def working(self) -> bool:
+        """A move is starting or under way."""
+        return self._starting or self._book.running() is not None
+
     # -- looking -----------------------------------------------------------------------------------------------
 
     async def look(self, what: What, place_id: int, *, person: int) -> Look:

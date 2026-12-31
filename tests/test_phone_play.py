@@ -20,6 +20,7 @@ from app.services.phone.server import Reply, Request
 from app.services.playback import Located, PlayOutcome, PlayProblem
 from app.services.playing_now import PlayingNow
 from app.services.plex import PlexPlayItem, PlexUnreachable
+from tests.forge.core.test_subtitle_shape import srt
 
 NOW = datetime(2026, 11, 29, 13, 0, tzinfo=UTC)
 PERSON = 4
@@ -371,22 +372,38 @@ class ProgressTests(PlayCase):
 
 
 class FakeFinder:
+    can_find_other = True  # MediaForge's ForgeSubtitles says so (`GET /v1/play/{key}`'s `other_subtitles`)
+    available = True
+
     def __init__(self, outcome: str, folder: Path | None = None) -> None:
         self.outcome = outcome
         self.folder = folder
         self.asked: list[tuple[str, list[str], Any]] = []
         self.full: list[bool] = []  # whether each try wanted a full (not a forced-only) subtitle
+        self.other: list[bool] = []  # whether each try asked for another one of a language that is there
         self.quota = SimpleNamespace(reset_at=datetime(2026, 12, 1, 0, 0, tzinfo=UTC))
 
     async def fetch(
-        self, video: Path, identity: Any, languages: Sequence[str], *, full: bool = False
+        self,
+        video: Path,
+        identity: Any,
+        languages: Sequence[str],
+        *,
+        full: bool = False,
+        other: bool = False,
     ) -> Any:
         from app.forge.models.subtitles import SubtitleFetch, SubtitleFetchOutcome
 
         self.asked.append((video.name, list(languages), identity))
         self.full.append(full)
+        self.other.append(other)
         if self.outcome == "saved":
-            video.with_name(f"{video.stem}.{languages[0]}.srt").write_text("1")
+            target = video.with_name(f"{video.stem}.{languages[0]}.srt")
+            serial = 2
+            while other and target.exists():  # the next free place, as MediaForge's
+                target = video.with_name(f"{video.stem}.{languages[0]}.{serial}.srt")
+                serial += 1
+            target.write_text("1")
         return SubtitleFetch(outcome=SubtitleFetchOutcome(self.outcome))
 
 
@@ -429,6 +446,33 @@ class SubtitleBesideTests(unittest.TestCase):
     def test_a_language_in_the_middle_of_another_name_is_not_a_match(self) -> None:
         self.put("Film 2.nl.srt", "Film.nld.srt")
         self.assertIsNone(subtitle_beside(self.video, "nl"))
+
+    def test_the_newest_of_a_language_is_the_one(self) -> None:
+        """Find other subtitles saves "Film.nl.2.srt" … beside the first: the last one asked for starts next time."""
+        self.put("Film.nl.srt", "Film.nl.2.srt", "Film.nl.3.srt", "Film.nl.sdh.srt")
+        self.assertEqual(subtitle_beside(self.video, "nl"), self.tmp / "Film.nl.3.srt")
+        (self.tmp / "Film.nl.3.srt").unlink()
+        self.assertEqual(subtitle_beside(self.video, "nl"), self.tmp / "Film.nl.2.srt")
+
+    def test_a_numbered_one_alone_is_still_the_language(self) -> None:
+        self.put("Film.nl.2.srt")
+        self.assertEqual(subtitle_beside(self.video, "nl"), self.tmp / "Film.nl.2.srt")
+
+    def test_a_forced_numbered_one_does_not_beat_a_plain_one(self) -> None:
+        self.put("Film.nl.srt", "Film.nl.forced.2.srt")
+        self.assertEqual(subtitle_beside(self.video, "nl"), self.tmp / "Film.nl.srt")
+
+    def test_a_file_with_only_the_foreign_lines_is_not_the_plain_one(self) -> None:
+        """The measured case: 93 lines in 81 minutes beside a Dutch one of 1100; the full English one is the newer."""
+        (self.tmp / "Film.en.srt").write_text(srt(93, 81, begins=31 * 60))
+        (self.tmp / "Film.nl.srt").write_text(srt(1100, 115))
+        self.assertEqual(subtitle_beside(self.video, "nl"), self.tmp / "Film.nl.srt")
+        self.assertEqual(subtitle_beside(self.video, "en"), self.tmp / "Film.en.srt")  # nothing else: still choosable
+        (self.tmp / "Film.en.2.srt").write_text(srt(1000, 110))
+        self.assertEqual(subtitle_beside(self.video, "en"), self.tmp / "Film.en.2.srt")
+        (self.tmp / "Film.en.2.srt").unlink()
+        (self.tmp / "Film.en.sdh.srt").write_text(srt(1000, 110))
+        self.assertEqual(subtitle_beside(self.video, "en"), self.tmp / "Film.en.sdh.srt")
 
 
 class SubtitleTests(PlayCase):
@@ -491,6 +535,89 @@ class SubtitleTests(PlayCase):
         self.assertEqual(body["outcome"], "saved")
         self.assertIs(body["subtitle"]["forced"], False)
         self.assertEqual(body["path"], str(self.tmp / "Severance S02E03.nl.srt"))
+
+    async def find_other(self, language: str = "nl", other: object = True, *, peer: str = HOME) -> Reply:
+        handler = self.routes[("POST", "/v1/play/{key}/subtitles")]
+        return await handler(
+            Request("POST", "/v1/play/{key}/subtitles", {"key": "plex:123"},
+                    {"language": language, "other": other}, phone(), local_address=HOME, peer_address=peer)
+        )
+
+    async def test_other_asks_for_another_and_answers_with_the_new_one(self) -> None:
+        self.plex_episode()
+        finder = FakeFinder("saved")  # "Severance S02E03.nl.srt" is there
+        self.use(finder)
+        body = (await self.find_other("nl", peer="127.0.0.1")).body
+        self.assertEqual((finder.other, finder.full), ([True], [True]))
+        self.assertEqual(body["outcome"], "saved")
+        self.assertEqual(body["path"], str(self.tmp / "Severance S02E03.nl.2.srt"))
+        self.assertEqual((body["subtitle"]["language"], body["subtitle"]["forced"]), ("nl", False))
+        self.assertTrue(body["subtitle"]["url"].endswith("/sub/0.vtt"))
+
+    async def test_without_other_the_finder_is_not_told(self) -> None:
+        self.plex_episode()
+        finder = FakeFinder("already")
+        self.use(finder)
+        await self.find("nl")
+        await self.find_other("nl", False)
+        self.assertEqual(finder.other, [False, False])
+
+    async def test_other_is_true_or_false_only(self) -> None:
+        self.plex_episode()
+        finder = FakeFinder("saved")
+        self.use(finder)
+        for bad in ("yes", 1, None, [True]):
+            self.assertEqual((await self.find_other("nl", bad)).status, 400, bad)
+        self.assertEqual(finder.asked, [])
+
+    async def test_no_more_is_an_answer_of_its_own(self) -> None:
+        self.plex_episode()
+        self.use(FakeFinder("no_more"))
+        body = (await self.find_other("nl")).body
+        self.assertEqual((body["outcome"], body["subtitle"], body["path"], body["reset_at"]), ("no_more", None, None, None))
+
+    async def test_the_play_answer_says_when_the_pc_can_find_others(self) -> None:
+        self.plex_episode()
+        for finder, expected in (
+            (FakeFinder("saved"), True),
+            (None, False),  # MediaForge isn't running
+            (cast(Any, SimpleNamespace()), False),  # a finder from before
+        ):
+            self.use(finder)
+            self.assertIs((await self.get("plex:123")).body["other_subtitles"], expected)
+        unconfigured = FakeFinder("saved")
+        unconfigured.available = False  # no OpenSubtitles key in this version
+        self.use(unconfigured)
+        self.assertIs((await self.get("plex:123")).body["other_subtitles"], False)
+
+    async def test_a_find_for_a_full_one_never_answers_with_a_file_that_has_only_the_foreign_lines(self) -> None:
+        (self.tmp / "Severance S02E03.nl.srt").write_text(srt(1100, 115))
+        (self.tmp / "Severance S02E03.en.srt").write_text(srt(93, 81, begins=31 * 60))
+        self.plex_episode()
+        self.use(FakeFinder("already"))  # what the PC says when it counts that file
+        body = (await self.find("en", peer="127.0.0.1")).body
+        self.assertEqual((body["outcome"], body["subtitle"], body["path"]), ("not_found", None, None))
+
+    async def test_the_subtitles_list_marks_what_is_in_the_file_and_puts_the_newest_first(self) -> None:
+        (self.tmp / "Severance S02E03.nl.srt").write_text(srt(1100, 115))
+        (self.tmp / "Severance S02E03.en.srt").write_text(srt(93, 81, begins=31 * 60))
+        (self.tmp / "Severance S02E03.en.2.srt").write_text(srt(1000, 110))
+        self.plex_episode()
+        made: list[list[Path]] = []
+        real = self.links.make
+
+        def spy(path: Path, subtitles: Sequence[Path] = ()) -> Any:
+            made.append(list(subtitles))
+            return real(path, subtitles)
+
+        self.links.make = spy  # type: ignore[method-assign,assignment]
+        body = (await self.get("plex:123")).body
+        order = [one.name.removeprefix("Severance S02E03.") for one in made[-1]]
+        self.assertEqual(order, ["en.2.srt", "en.srt", "nl.srt"])
+        self.assertEqual(
+            [(one["id"], one["language"], one["forced"]) for one in body["subtitles"]],
+            [("0", "en", False), ("1", "en", True), ("2", "nl", False)],  # an id is its file's place in the link
+        )
 
     async def test_the_other_outcomes_are_kinds(self) -> None:
         self.plex_episode()
@@ -565,6 +692,20 @@ class FileSubtitleTests(PlayCase):
             (body["outcome"], body["path"]),
             ("saved", str(self.tmp / "Dune.2021.1080p.WEB.x264-GROUP.en.srt")),
         )
+
+    async def test_other_in_file_mode(self) -> None:
+        assert self.finder is not None
+        (self.tmp / "Dune.2021.1080p.WEB.x264-GROUP.en.srt").write_text("1")
+        body = (await self.ask({"path": str(self.film), "language": "en", "other": True})).body
+        self.assertEqual(self.finder.other, [True])
+        self.assertEqual(
+            (body["outcome"], body["path"]), ("saved", str(self.tmp / "Dune.2021.1080p.WEB.x264-GROUP.en.2.srt"))
+        )
+        self.assertEqual((await self.ask({"path": str(self.film), "language": "en", "other": "yes"})).status, 400)
+        self.assertEqual(len(self.finder.other), 1)
+        self.finder.outcome = "no_more"
+        body = (await self.ask({"path": str(self.film), "language": "en", "other": True})).body
+        self.assertEqual((body["outcome"], body["subtitle"], body["path"]), ("no_more", None, None))
 
     async def test_only_this_pcs_player_with_the_secret(self) -> None:
         for peer, secret in (("192.168.1.9", self.SECRET), ("127.0.0.1", None), ("127.0.0.1", "wrong")):

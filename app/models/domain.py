@@ -833,9 +833,11 @@ class ProwlarrStatus(DomainModel):
     built_in: bool = False  # the Prowlarr is AirGrabber's own (app/services/builtin_prowlarr.py)
     fraction: float | None = Field(default=None, ge=0, le=1)  # GETTING: how far the download is
     note: str = ""  # translated: why its own Prowlarr isn't running (blocked, couldn't be fetched)
-    # The other Prowlarr on this PC hasn't answered for an hour: "Use AirGrabber's own" is offered
+    # The other Prowlarr on this PC isn't answering: "Use AirGrabber's own" is offered
     # (BuiltInProwlarr.offer / use_own).
     use_own: bool = False
     # AirGrabber switched to its own by itself (a day without an answer): "Use the old one again".
     use_old: bool = False
+    # Translated: why that switch happened (by itself after a day, after a move, or on the person's click); "" without use_old.
+    use_old_note: str = ""
     built_in_possible: bool = False  # "Install Prowlarr" can bring AirGrabber's own

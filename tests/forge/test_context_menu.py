@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
-from app import i18n
+from app import i18n, runs_on
 from app.config import AppPaths
 from app.forge import context_menu
 from app.forge.context_menu import (
@@ -401,6 +401,63 @@ class MenuActionTests(ForgeAsyncTestCase):
         self.registry.put(menu_of(INSTALLED))
         self.assertEqual(await self.action("off"), EXIT_OK)
         self.assertEqual(self.registry.keys, {})
+
+    async def elsewhere_action(self, action: str, *, elsewhere: bool) -> int:
+        return await context_menu.menu_action(
+            self.paths, action, self.registry, python=self.python, main_py=INSTALLED, elsewhere=elsewhere
+        )
+
+    async def test_away_takes_this_copys_menu_and_remembers_it(self) -> None:
+        self.registry.put(menu_of(INSTALLED))
+        self.assertEqual(await self.elsewhere_action("away", elsewhere=True), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})
+        self.assertTrue(runs_on.menu_is_away(self.paths.root))
+
+    async def test_away_with_no_menu_of_ours_remembers_nothing(self) -> None:
+        self.assertEqual(await self.elsewhere_action("away", elsewhere=True), EXIT_OK)
+        self.assertFalse(runs_on.menu_is_away(self.paths.root))
+        self.registry.put(menu_of(DEV_COPY))  # another copy's menu stays, and is not "ours" to bring back
+        before = dict(self.registry.keys)
+        self.assertEqual(await self.elsewhere_action("away", elsewhere=True), EXIT_OK)
+        self.assertEqual(self.registry.keys, before)
+        self.assertFalse(runs_on.menu_is_away(self.paths.root))
+
+    async def test_back_puts_the_menu_back_once_here_again(self) -> None:
+        runs_on.note_menu_away(self.paths.root)
+        self.assertEqual(await self.elsewhere_action("back", elsewhere=False), EXIT_OK)
+        self.assertEqual(len(self.registry.commands()), 2 * len(DEFAULT_PRESETS))
+        self.assertFalse(runs_on.menu_is_away(self.paths.root))
+
+    async def test_back_without_the_note_changes_nothing(self) -> None:
+        self.assertEqual(await self.elsewhere_action("back", elsewhere=False), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})  # the person had no menu: none appears
+
+    async def test_back_while_still_elsewhere_waits(self) -> None:
+        runs_on.note_menu_away(self.paths.root)
+        self.assertEqual(await self.elsewhere_action("back", elsewhere=True), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})
+        self.assertTrue(runs_on.menu_is_away(self.paths.root))
+
+    async def test_on_while_elsewhere_only_says_it_is_wanted(self) -> None:
+        self.assertEqual(await self.elsewhere_action("on", elsewhere=True), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})
+        self.assertTrue(runs_on.menu_is_away(self.paths.root))
+        self.assertEqual(await self.elsewhere_action("back", elsewhere=False), EXIT_OK)  # and it comes with here
+        self.assertEqual(len(self.registry.commands()), 2 * len(DEFAULT_PRESETS))
+
+    async def test_off_is_the_persons_own_choice_and_forgets_the_note(self) -> None:
+        self.registry.put(menu_of(INSTALLED))
+        runs_on.note_menu_away(self.paths.root)
+        self.assertEqual(await self.elsewhere_action("off", elsewhere=True), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})
+        self.assertFalse(runs_on.menu_is_away(self.paths.root))
+        self.assertEqual(await self.elsewhere_action("back", elsewhere=False), EXIT_OK)
+        self.assertEqual(self.registry.keys, {})  # off stays off
+
+    async def test_the_old_words_work_as_before_when_here(self) -> None:
+        self.assertEqual(await self.elsewhere_action("on", elsewhere=False), EXIT_OK)
+        self.assertEqual(len(self.registry.commands()), 2 * len(DEFAULT_PRESETS))
+        self.assertFalse(runs_on.menu_is_away(self.paths.root))
 
     async def test_a_failure_and_a_bad_word(self) -> None:
         self.registry.fail_writes = True

@@ -26,6 +26,8 @@ from app.services.phone.invites import (
     MAX_WRONG,
     InviteCode,
     device_proof,
+    finder_hint,
+    first_code,
     server_proof,
     fingerprint_short,
     normalised,
@@ -407,6 +409,240 @@ class PairingFileTests(DevicesCase):
         with in_the_image(False):
             await self.service.set_on(True)
         self.assertFalse((self.root / PAIRING_FILE).exists())
+
+
+FIRST = "AB3DE-FGH7J-KMNPQ-RSTVW"  # 20 characters: 100 bits, as the app makes them
+FIRST_NORMAL = "AB3DEFGH7JKMNPQRSTVW"
+
+
+class FirstCodeUnitTests(unittest.TestCase):
+    """AIRGRABBER_FIRST_CODE (contract 2026-12-31 §5): at least 80 bits of the invites' own alphabet."""
+
+    def test_what_is_a_first_code(self) -> None:
+        for good in (FIRST, FIRST.lower(), f"  {FIRST} ", FIRST_NORMAL, "0123456789ABCDEF", "Z" * 64, "A B-C" + "D" * 13):
+            with self.subTest(good=good):
+                self.assertIsNotNone(first_code(good))
+        self.assertEqual(first_code(FIRST.lower()), FIRST_NORMAL)  # normalised as the invites are
+        for bad in (None, "", "   ", "-", "ABCDEFGHJKMNPQR", "Z" * 65, "ILOU" * 5, FIRST + "!", FIRST + "U", 123):
+            with self.subTest(bad=bad):
+                self.assertIsNone(first_code(bad))
+
+    def test_the_one_alphabet(self) -> None:
+        self.assertEqual(len(ALPHABET), 32)
+        self.assertGreaterEqual(16 * 5, 80)  # the shortest first code is 80 bits
+
+    def test_wrong_tries_never_cancel_it(self) -> None:
+        invites = InviteCode(Clock())
+        invites.arm_first(FIRST_NORMAL)
+        self.assertTrue(invites.lasting)
+        for _ in range(MAX_WRONG * 3):
+            self.assertIsNone(invites.take_proof("0" * 64, "a" * 64))
+        self.assertTrue(invites.alive)
+        self.assertEqual(invites.first_code, FIRST_NORMAL)
+        self.assertEqual(invites.take_proof(device_proof(FIRST, "a" * 64), "a" * 64), FIRST_NORMAL)
+        self.assertFalse(invites.alive)
+        self.assertIsNone(invites.first_code)
+
+    def test_a_new_invite_replaces_it_and_is_an_ordinary_one(self) -> None:
+        invites = InviteCode(Clock())
+        invites.arm_first(FIRST_NORMAL)
+        invites.new()
+        self.assertIsNone(invites.first_code)
+        for _ in range(MAX_WRONG):
+            invites.take_proof("0" * 64, "a" * 64)
+        self.assertFalse(invites.alive)  # an ordinary invite still dies after its wrong tries
+
+    def test_the_finders_hint(self) -> None:
+        fingerprint = "3F2A91BC0D4E77A1" + "0" * 48
+        hint = hmac.new(FIRST_NORMAL.encode(), b"finder:" + fingerprint.lower().encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(finder_hint(FIRST, fingerprint), hint)
+        self.assertNotEqual(finder_hint(FIRST, fingerprint), device_proof(FIRST, fingerprint))
+        self.assertNotEqual(finder_hint(FIRST, fingerprint), server_proof(FIRST, fingerprint))
+        self.assertNotEqual(finder_hint(FIRST, fingerprint), finder_hint(FIRST, "b" * 64))
+
+
+class FirstCodeTests(DevicesCase):
+    """The image's first code from the setup (AIRGRABBER_FIRST_CODE): the first device's invite, with nothing in a file."""
+
+    @contextlib.contextmanager
+    def setup(self, code: str | None = FIRST) -> Iterator[None]:
+        with in_the_image():
+            env = dict(os.environ)
+            env.pop("AIRGRABBER_FIRST_CODE", None)
+            if code is not None:
+                env["AIRGRABBER_FIRST_CODE"] = code
+            with mock.patch.dict(os.environ, env, clear=True):
+                yield
+
+    def spent_note(self) -> str:
+        return (self.root / "first-code.spent").read_text(encoding="utf-8")
+
+    async def test_it_pairs_the_first_device_as_a_manager_and_writes_no_file(self) -> None:
+        with self.setup(), self.assertLogs("app", logging.DEBUG) as logs:
+            await self.service.set_on(True)
+            self.assertFalse((self.root / PAIRING_FILE).exists())
+            status, body = await self.pair_invite(FIRST, "Windows app")
+            self.assertEqual(status, 200)
+            self.assertIs(body["manager"], True)
+            self.assertEqual(body["fingerprint_proof"], server_proof(FIRST_NORMAL, self.fingerprint()))
+        said = "\n".join(logs.output)
+        for secret in (FIRST, FIRST_NORMAL, FIRST.lower(), "Windows app"):
+            self.assertNotIn(secret, said)
+
+    async def test_it_works_once_and_a_stale_proof_never_does(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 200)
+            self.assertEqual((await self.pair_invite(FIRST, "Again"))[0], 401)
+
+    async def test_it_outlives_five_minutes(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            self.clock.now = NOW + timedelta(days=3)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 200)
+
+    async def test_what_is_not_a_first_code_is_as_absent(self) -> None:
+        for bad in ("TOOSHORT", "A" * 15, FIRST + "!", "Z" * 65, "", "   "):
+            with self.subTest(bad=bad), self.setup(bad):
+                await self.service.set_on(True)
+                lines = (self.root / PAIRING_FILE).read_text(encoding="utf-8").splitlines()
+                self.assertRegex(lines[0], CODE_SHAPE)  # today's lasting invite
+                self.assertEqual((await self.pair_invite(bad.strip() or "x", "Nope"))[0], 401)
+                self.assertEqual((await self.pair_invite(lines[0]))[0], 200)
+                await self.service.set_on(False)
+                await self.settings.update(phone_devices=())  # the next case starts with no device paired
+                for name in ("first-code.spent", PAIRING_FILE):
+                    (self.root / name).unlink(missing_ok=True)
+
+    async def test_nothing_in_the_log_for_a_bad_one(self) -> None:
+        with self.setup("NOT-A-GOOD-CODE!"), self.assertLogs("app", logging.DEBUG) as logs:
+            await self.service.set_on(True)
+        self.assertNotIn("NOT-A-GOOD-CODE", "\n".join(logs.output))
+
+    async def test_not_outside_the_image(self) -> None:
+        with in_the_image(False), mock.patch.dict(os.environ, {"AIRGRABBER_FIRST_CODE": FIRST}):
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 401)
+
+    async def test_once_a_device_has_paired_it_is_worth_nothing_after_a_restart(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 200)
+            await self.service.set_on(False)
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST, "Again"))[0], 401)
+            self.assertFalse((self.root / PAIRING_FILE).exists())  # a device is paired: no file either
+
+    async def test_nor_after_the_device_is_removed(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            _, body = await self.pair_invite(FIRST)
+            await self.service.disconnect(body["phone_id"])
+            self.assertEqual(self.service.phones(), ())
+            await self.service.set_on(False)
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST, "Again"))[0], 401)
+            # With no device the server is reachable the way it always was: a fresh code in the file.
+            file_code = (self.root / PAIRING_FILE).read_text(encoding="utf-8").splitlines()[0]
+            self.assertRegex(file_code, CODE_SHAPE)
+
+    async def test_the_note_names_the_code_by_its_hash_never_the_code(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            await self.pair_invite(FIRST)
+        self.assertEqual(self.spent_note().strip(), hashlib.sha256(FIRST_NORMAL.encode()).hexdigest())
+        self.assertNotIn(FIRST_NORMAL, self.spent_note())
+
+    async def test_a_qr_pairing_spends_it_at_once(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            await self.pair_by_qr("Sam's phone")
+            self.assertEqual((await self.pair_invite(FIRST))[0], 401)  # no restart needed
+            self.assertTrue((self.root / "first-code.spent").exists())
+
+    async def test_a_typed_invite_of_a_manager_spends_it_too(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            manager = await self.pair_by_qr("Sam's phone")
+            code = (await self.invite(manager["token"]))["code"]
+            self.assertEqual((await self.pair_invite(FIRST))[0], 401)
+            self.assertEqual((await self.pair_invite(code, "Desk"))[0], 200)
+
+    async def test_the_note_is_there_before_the_device_is(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            seen: list[bool] = []
+
+            async def failing(*_a: Any, **_k: Any) -> Any:
+                seen.append((self.root / "first-code.spent").exists())
+                raise RuntimeError("no device")
+
+            with mock.patch.object(self.service._devices, "add", failing), self.assertLogs("app", logging.DEBUG):
+                with contextlib.suppress(Exception):
+                    await self.pair_invite(FIRST)
+            self.assertEqual(seen, [True])
+
+    async def test_a_note_that_cannot_be_written_never_stops_the_pairing(self) -> None:
+        with self.setup(), self.assertLogs("app", logging.DEBUG) as logs:
+            await self.service.set_on(True)
+            (self.root / "first-code.spent").mkdir()  # a folder where the note goes: writing fails
+            self.assertEqual((await self.pair_invite(FIRST))[0], 200)
+            self.assertEqual((await self.pair_invite(FIRST, "Again"))[0], 401)  # still spent in memory
+        said = "\n".join(logs.output)
+        self.assertIn("first code", said.lower())
+        self.assertNotIn(FIRST_NORMAL, said)
+
+    async def test_a_new_code_in_the_setup_works_when_no_device_is_paired(self) -> None:
+        other = "ZYXWVTSRQPNMKJHGFEDC"
+        (self.root / "first-code.spent").write_text(hashlib.sha256(FIRST_NORMAL.encode()).hexdigest(), encoding="utf-8")
+        with self.setup(other):
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(other))[0], 200)
+        with self.setup(FIRST):  # and the old one stays dead
+            self.assertEqual((await self.pair_invite(FIRST, "Old"))[0], 401)
+
+    async def test_with_a_device_already_paired_it_never_arms_and_a_stale_file_goes(self) -> None:
+        await self.service.set_on(True)
+        await self.pair_by_qr("Sam's phone")
+        await self.service.set_on(False)
+        (self.root / PAIRING_FILE).write_text("OLD0-CODE\n", encoding="utf-8")
+        with self.setup():
+            await self.service.set_on(True)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 401)
+        self.assertFalse((self.root / PAIRING_FILE).exists())
+
+    async def test_wrong_proofs_never_kill_it(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            for _ in range(MAX_WRONG * 2):
+                self.assertEqual((await self.pair_invite(WRONG, "Thief"))[0], 401)
+            self.assertEqual((await self.pair_invite(FIRST))[0], 200)
+
+    async def test_the_finder_names_the_server_that_has_the_code(self) -> None:
+        with self.setup():
+            await self.service.set_on(True)
+            pc_id = self.settings.current.phone_pc_id
+            answer = await self.find(b"AGC? *")
+            assert answer is not None
+            fields = answer.decode().split(" ")
+            self.assertEqual(fields[:2], ["AGC!", pc_id])
+            self.assertEqual(len(fields), 4)
+            self.assertEqual(fields[3], finder_hint(FIRST, self.fingerprint()))
+            # What a pc id asks for gets the three fields as ever.
+            specific = await self.find(f"AGC? {pc_id}".encode())
+            assert specific is not None
+            self.assertEqual(len(specific.decode().split(" ")), 3)
+            self.assertNotIn(FIRST_NORMAL.encode(), answer)
+            # Once a device paired nothing is asked for any more.
+            await self.pair_invite(FIRST)
+            self.assertIsNone(await self.find(b"AGC? *"))
+
+    async def test_without_a_first_code_the_finder_answers_as_before(self) -> None:
+        with self.setup(None):
+            await self.service.set_on(True)
+            answer = await self.find(b"AGC? *")
+            assert answer is not None
+            self.assertEqual(len(answer.decode().split(" ")), 3)  # today's lasting invite: no hint
 
 
 class DeviceRouteTests(DevicesCase):

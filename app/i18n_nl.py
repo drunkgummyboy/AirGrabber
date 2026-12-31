@@ -32,6 +32,7 @@ NL: dict[str, str] = {
     "Finnish": "Fins",
     "Polish": "Pools",
     "Czech": "Tsjechisch",
+    "Slovak": "Slowaaks",
     "Hungarian": "Hongaars",
     "Romanian": "Roemeens",
     "Greek": "Grieks",
@@ -306,11 +307,16 @@ NL: dict[str, str] = {
     "Get Prowlarr": "Prowlarr downloaden",
     "Install Prowlarr": "Prowlarr installeren",
     "Use AirGrabber's own": "AirGrabber's eigen Prowlarr gebruiken",
-    "The Prowlarr on this PC hasn't answered for an hour. AirGrabber can use its own instead; the other one is left as it is.": "De Prowlarr op deze pc heeft een uur lang niet geantwoord. AirGrabber kan in plaats daarvan zijn eigen gebruiken; de andere blijft zoals die is.",
+    "The Prowlarr on this PC isn't answering. AirGrabber can use its own instead; the other one is left as it is.": "De Prowlarr op deze pc antwoordt niet. AirGrabber kan in plaats daarvan zijn eigen gebruiken; de andere blijft zoals die is.",
     "The other Prowlarr is answering again, so nothing was changed.": "De andere Prowlarr antwoordt weer, dus er is niets veranderd.",
     "Use the old one again": "De oude weer gebruiken",
     "There is no old Prowlarr to go back to.": "Er is geen oude Prowlarr om naar terug te gaan.",
     "Your old Prowlarr stopped answering, so AirGrabber now uses its own.": "Je oude Prowlarr antwoordde niet meer, dus AirGrabber gebruikt nu zijn eigen.",
+    "AirGrabber now uses its own Prowlarr. Your old one is still on this PC.": "AirGrabber gebruikt nu zijn eigen Prowlarr. Je oude staat nog op deze pc.",
+    "AirGrabber uses its own Prowlarr, as you chose. Your old one is left as it is.": "AirGrabber gebruikt zijn eigen Prowlarr, zoals je koos. Je oude blijft zoals die is.",
+    "AirGrabber's own Prowlarr isn't available for this system.": "AirGrabbers eigen Prowlarr is voor dit systeem niet beschikbaar.",
+    "This PC passes its work on to another computer, so AirGrabber's own Prowlarr isn't started here.": "Deze pc geeft zijn werk door aan een andere computer, dus AirGrabbers eigen Prowlarr wordt hier niet gestart.",
+    "Another Prowlarr is in use on this PC, so AirGrabber's own isn't started.": "Er wordt al een andere Prowlarr op deze pc gebruikt, dus AirGrabbers eigen wordt niet gestart.",
     "Use Prowlarr": "Prowlarr gebruiken",
     "Open Prowlarr": "Prowlarr openen",
     # app/services/library_setup.py, app/ui/library_setup_dialog.py (Set up my library)
@@ -319,7 +325,7 @@ NL: dict[str, str] = {
     "AirGrabber couldn't make the folders there, so choose another place.":
         'AirGrabber kon de mappen daar niet maken, dus kies een andere plek.',
     'Finished downloads: the Downloads folder.': 'Klaar met downloaden: de map Downloads.',
-    "Settings › Folders counts what's in Series and Movies.": 'Instellingen › Mappen telt wat er in Series en Films staat.',
+    "AirGrabber now counts what's in Series and Movies.": 'AirGrabber telt nu wat er in Series en Films staat.',
     "Series and Movies couldn't be read yet, so they aren't counted yet.":
         'Series en Films konden nog niet worden gelezen, dus ze tellen nog niet mee.',
     "MediaForge sorts what lands in Downloads: series into Series, films into Movies. What's there already waits for you on MediaForge's page.":
@@ -1457,6 +1463,19 @@ NL: dict[str, str] = {
         'AirGrabber opnieuw installeren',
     'In PowerShell, run:':
         'Voer in PowerShell uit:',
+    # What's new in 4.4.0 (app/whats_new.py)
+    "Settings is simpler: seven everyday pages, and everything else under Advanced.":
+        "Instellingen is eenvoudiger: zeven gewone pagina's, en al het andere onder Geavanceerd.",
+    "Choosing a download? The list shows which one you have, and warns about another language or subtitles in the picture.":
+        "Een download kiezen? De lijst toont welke je al hebt, en waarschuwt voor een andere taal of ondertitels in het beeld.",
+    "After Choose another…, your pick takes the old one's place without asking you a second time.":
+        "Na Een andere kiezen… neemt jouw keuze de plaats van de oude in, zonder je nog eens iets te vragen.",
+    "Beam plays in English when the file has it. A film made in another language keeps its own sound.":
+        "Beam speelt in het Engels als dat in het bestand zit. Een film in een andere taal houdt zijn eigen geluid.",
+    "Beam: subtitles not good? Look for others and keep both. Forced subtitles are now called Foreign speech only.":
+        "Beam: slechte ondertitels? Zoek andere en houd beide. Geforceerd heet nu Alleen anderstalige stukken.",
+    "Settings › This PC has a new choice: Release, or Beta to get new things first.":
+        "Instellingen › Deze pc heeft een nieuwe keuze: Release, of Beta om nieuwe dingen als eerste te krijgen.",
     # What's new in 4.3.1 (app/whats_new.py)
     "Fixed: a hidden setting could stop AirGrabber's own Prowlarr from starting. AirGrabber now switches it off itself.":
         "Opgelost: een verborgen instelling kon AirGrabbers eigen Prowlarr tegenhouden. AirGrabber zet die nu zelf uit.",
@@ -1849,8 +1868,12 @@ NL: dict[str, str] = {
     "Loading the backup didn't work.": "Het laden van de back-up is niet gelukt.",
     "Load this backup?": "Deze back-up laden?",
     "Replace": "Vervangen",
-    "Your shows, watchlist and settings become the backup's. Keys and passwords it doesn't have stay as they are.":
-        "Je series, kijklijst en instellingen worden die van de back-up. Sleutels en wachtwoorden die er niet in zitten, blijven zoals ze zijn.",
+    "Your shows, watchlist and settings become the backup's. Keys and passwords it doesn't have stay as they are, and so do things that belong to this computer: AirGrabber's own search sites, and folders that can't exist here.":
+        "Je series, kijklijst en instellingen worden die van de back-up. Sleutels en wachtwoorden die er niet in zitten, blijven zoals ze zijn, net als wat bij deze computer hoort: de eigen zoeksites van AirGrabber en mappen die hier niet kunnen bestaan.",
+    "AirGrabber's own search sites on this computer stay as they were: the backup's were on the other computer.":
+        "De eigen zoeksites van AirGrabber op deze computer blijven zoals ze waren: die van de back-up stonden op de andere computer.",
+    "Folders in the backup that can't exist on this computer weren't taken: yours stay.":
+        "Mappen uit de back-up die op deze computer niet kunnen bestaan, zijn niet overgenomen: die van jou blijven.",
     "Add to what I have": "Toevoegen aan wat ik heb",
     "The backup's shows and films join yours; where you have one already, yours stays. Your settings don't change.":
         "De series en films uit de back-up komen bij de jouwe; wat je al hebt, blijft zoals het is. Je instellingen veranderen niet.",
@@ -1861,6 +1884,8 @@ NL: dict[str, str] = {
         "Je downloads blijven naar qBittorrent op deze pc gaan.",
     "Check your folders in Settings: they may be different on this PC.":
         "Kijk je mappen na in Instellingen: die kunnen op deze pc anders zijn.",
+    "AirGrabber runs on another computer, and it sorts your files there.":
+        "AirGrabber draait op een andere computer en sorteert je bestanden daar.",
     "Keys and passwords weren't in the backup. Fill in any you need in Settings.":
         "Er zaten geen sleutels en wachtwoorden in de back-up. Vul in Instellingen in wat je nodig hebt.",
     "AirGrabber backup": "AirGrabber-back-up",
@@ -2763,7 +2788,10 @@ NL: dict[str, str] = {
     "{player} needs VLC installed (64-bit).":
         "{player} heeft VLC (64-bit) nodig.",
     "Opened in VLC.": "Geopend in VLC.",
-    "{name} (forced)": "{name} (geforceerd)",
+    "{label} · foreign speech only": "{label} · alleen anderstalige stukken",
+    "{language} (find others)": "{language} (andere zoeken)",
+    "Foreign speech only": "Alleen anderstalige stukken",
+    "There are no other subtitles in that language.": "Er zijn geen andere ondertitels in die taal.",
     "VLC isn't installed, so this plays in {player}.":
         "VLC is niet geïnstalleerd, dus dit speelt af in {player}.",
     "This video isn't on this PC, so it plays in {player}.":
@@ -2969,6 +2997,18 @@ NL: dict[str, str] = {
     # The Downloads page in the app (app/services/phone/downloads_page.py).
     "Only the AirGrabber app on this PC can stop or restart its server.":
         "Alleen de AirGrabber-app op deze pc kan de server stoppen of herstarten.",
+    "AirGrabber on this PC is still moving or sorting files. Try again in a minute.":
+        "AirGrabber op deze pc is nog bestanden aan het verplaatsen of sorteren. Probeer het over een minuut opnieuw.",
+    "Which versions do you get?": "Welke versies krijg je?",
+    "Tried by others first.": "Eerst door anderen uitgeprobeerd.",
+    "New things first, sometimes with rough edges.": "Nieuwe dingen als eerste, soms met oneffenheden.",
+    "You keep version {version} until a newer release comes out.":
+        "Je houdt versie {version} totdat er een nieuwere release uitkomt.",
+    "This AirGrabber can't change which versions it gets.": "Deze AirGrabber kan niet kiezen welke versies hij krijgt.",
+    "AirGrabber couldn't store that choice, so nothing was changed.":
+        "AirGrabber kon die keuze niet opslaan, dus er is niets veranderd.",
+    "Only the AirGrabber app on this PC can change which versions it gets.":
+        "Alleen de AirGrabber-app op deze pc kan veranderen welke versies hij krijgt.",
     "This AirGrabber can't be stopped or restarted from the app.":
         "Deze AirGrabber kan niet vanuit de app worden gestopt of herstart.",
     "Only the AirGrabber app on this PC can go back to the old window.":
@@ -3093,6 +3133,20 @@ NL: dict[str, str] = {
         "De firewallregel staat er nog. Je kunt hem verwijderen in Windows Firewall: hij heet “AirGrabber phone connection (Tailscale only)”.",
     "Casting to a TV only works at home.":
         "Casten naar een tv werkt alleen thuis.",
+    "AirGrabber doesn't know that TV any more, so look at the list of TVs again.":
+        "AirGrabber kent die tv niet meer, dus kijk nog eens in de lijst met tv's.",
+    "Sending to a TV only works at home.":
+        "Naar een tv sturen werkt alleen thuis.",
+    "The TV is playing something else, so choose to play this instead, or leave it.":
+        "De tv speelt iets anders af, dus kies om dit in plaats daarvan af te spelen, of laat het zo.",
+    "Open AirGrabber on the TV first, then try again.":
+        "Open eerst AirGrabber op de tv en probeer het dan nog eens.",
+    "The TV didn't answer, so check that it is on and on the same network, then try again.":
+        "De tv gaf geen antwoord, dus controleer of hij aanstaat en op hetzelfde netwerk zit en probeer het dan nog eens.",
+    "That code didn't work, so start again to get a new one from the TV.":
+        "Die code werkte niet, dus begin opnieuw om een nieuwe van de tv te krijgen.",
+    "This PC can't link to a TV, because a part AirGrabber needs for it isn't installed.":
+        "Deze pc kan geen koppeling met een tv maken, omdat een onderdeel dat AirGrabber daarvoor nodig heeft niet is geïnstalleerd.",
     "Installing qBittorrent":
         "qBittorrent installeren",
     "Setting qBittorrent up":
@@ -3188,6 +3242,7 @@ NL: dict[str, str] = {
     "MediaForge isn't sure what this is.": "MediaForge weet niet zeker wat dit is.",
     "Sort it out in MediaForge.": "Los dit op in MediaForge.",
     "{names} didn't answer": "{names} gaf geen antwoord",
+    "Didn't answer. Tried again in {minutes} min.": "Gaf geen antwoord. Over {minutes} min opnieuw geprobeerd.",
     "This AirGrabber has no phone app to hand out just now, so try again later.":
         "Deze AirGrabber heeft nu geen telefoonapp om door te geven, probeer het later opnieuw.",
     "It stopped · trying another.": "Gestopt · een andere wordt geprobeerd.",
@@ -3206,6 +3261,7 @@ NL: dict[str, str] = {
         "De oude download kon niet worden verwijderd, verwijder hem zelf.",
     "That download has finished, so it can't be replaced.":
         "Die download is klaar en kan dus niet worden vervangen.",
+    "You already have this one, so choose another.": "Je hebt deze al, kies dus een andere.",
     "{label} · replaces a stuck download": "{label} · vervangt een vastgelopen download",
     "It stopped, and no other release was found.":
         "Gestopt, en er is geen andere release gevonden.",

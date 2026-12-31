@@ -42,6 +42,9 @@ class Names:
     phone_ports: tuple[int, ...]  # tried in this order (0: a free one Windows picks)
     play_ports: tuple[int, ...]
     finder_ports: tuple[int, ...]  # UDP, each one that can be bound (app/services/phone/service.py)
+    # The scheme of the link that opens the TV app (app/services/tv_link): `<scheme>://open`. Each edition's own TV app
+    # answers its own only, so a TV with both never opens the wrong one.
+    tv_scheme: str
 
 
 def names(test_copy: bool) -> Names:
@@ -53,6 +56,7 @@ def names(test_copy: bool) -> Names:
             (58770, 47770, 0),
             (58772, 47772, 0),
             (58771, 47771),
+            "airgrabber-tv-nightwatch",
         )
     return Names(
         "AirGrabber",
@@ -61,6 +65,7 @@ def names(test_copy: bool) -> Names:
         (58760, 47760, 0),
         (58762, 47762, 0),
         (58761, 47761),
+        "airgrabber-tv",
     )
 
 

@@ -18,7 +18,7 @@ from typing import Any
 from unittest import mock
 
 import main
-from app import desktop_install
+from app import __version__, desktop_install, runs_on, update_guard
 from app.i18n import set_language
 from app.config import DATA_DIR_ENV, AppPaths
 from app.single_instance import ForgeRequest, InstanceLock, hand_over, take_requests
@@ -70,6 +70,12 @@ class ParseOptionsTests(unittest.TestCase):
             ("--moved-from-store", "C:\\Packages\\x"): Options(moved_from_store="C:\\Packages\\x"),
             ("--moved-from-store", ""): Options(moved_from_store=""),  # no library of the Store's
             ("--moved-from-store",): Options(moved_from_store=""),
+            # AirGrabber runs elsewhere: the app asks for the update to be fetched (app/services/update_fetch.py).
+            ("--fetch-update",): Options(fetch_update=True),
+            ("--update-channel", "beta"): Options(update_channel="beta"),
+            ("--update-channel",): Options(update_channel=""),  # refused by the action
+            ("--forge-menu", "away"): Options(forge_menu="away"),
+            ("--forge-menu", "back"): Options(forge_menu="back"),
         }
         for argv, expected in cases.items():
             with self.subTest(argv=argv):
@@ -561,6 +567,36 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("Alex", chr(10).join(logs.output))  # the type only
         self.run_app.assert_not_called()
 
+    # `--update-channel beta|release` (install.ps1 -Beta, the Windows app): standard library only, so no package check,
+    # no lock, no hand-over, no window; the module's own line and exit code.
+    def test_the_update_channel_needs_nothing_but_the_standard_library(self) -> None:
+        with (
+            mock.patch.object(main, "hand_over", side_effect=AssertionError("no hand-over")),
+            mock.patch.object(main, "InstanceLock", side_effect=AssertionError("no lock")),
+            mock.patch("app.update_channel.run", return_value=0) as run,
+        ):
+            self.requirements.return_value = False  # the packages are not even looked at
+            self.assertEqual(self.main("--update-channel", "beta"), 0)
+            self.assertEqual(run.call_args.args[2], "beta")
+            self.assertEqual(self.main("--update-channel"), 0)  # the module says what is wrong with ""
+            self.assertEqual(run.call_args.args[2], "")
+        self.requirements.assert_not_called()
+        self.run_app.assert_not_called()
+
+    def test_the_update_channel_works_while_airgrabber_runs_elsewhere(self) -> None:
+        with (
+            mock.patch.object(runs_on, "elsewhere", return_value=True),
+            mock.patch("app.update_channel.run", return_value=0) as run,
+        ):
+            self.assertEqual(self.main("--update-channel", "release"), 0)
+        run.assert_called_once()
+
+    def test_a_failing_update_channel_never_raises(self) -> None:
+        with mock.patch("app.update_channel.run", side_effect=RuntimeError("secret-Alex")):
+            with self.assertLogs("airgrabber", "ERROR") as logs:
+                self.assertEqual(self.main("--update-channel", "beta"), 1)
+        self.assertNotIn("Alex", chr(10).join(logs.output))
+
     def test_fetching_the_tools_runs_after_the_package_check(self) -> None:
         fetch = mock.AsyncMock(return_value=0)
         with mock.patch("app.services.media_tools.fetch_once", fetch):
@@ -657,7 +693,7 @@ class CloseForgeTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(10)
 
         with (
-            mock.patch("app.ui.forge_link.FORGE_CLOSE_S", 0.05),
+            mock.patch("app.forge.runtime.CLOSE_S", 0.05),
             self.assertLogs("airgrabber", "WARNING"),
         ):
             await asyncio.wait_for(main._close_forge(self.services(slow)), 2.0)
@@ -761,3 +797,242 @@ class DesktopAppRoutingTests(unittest.TestCase):
             self.assertEqual(self.main("--fetch-tools"), 0)
         fetch.assert_called_once()
         self.assertEqual(self.commands(), [])
+
+
+class ElsewhereStartTests(unittest.TestCase):
+    """AirGrabber runs elsewhere (app/runs_on.py; docs/companion/2026-12-31-one-windows-app-contract.md §2): every way in
+    opens the app or says one sentence, and none starts a server, takes the instance lock or opens a database.
+    Nothing real starts."""
+
+    def patch(self, patcher: Any) -> Any:
+        started = patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def main(self, *argv: str) -> int:
+        with mock.patch.object(sys, "argv", ["main.py", *argv]):
+            return main.main()
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.data_dir = Path(tmp.name)
+        self.patch(mock.patch.dict(os.environ, {DATA_DIR_ENV: str(self.data_dir)}))
+        self.logging = self.patch(mock.patch.object(main, "configure_logging"))
+        self.app_id = self.patch(mock.patch.object(main, "set_process_app_id"))
+        self.requirements = self.patch(mock.patch.object(main, "ensure_requirements", return_value=True))
+        self.run_app = self.patch(mock.patch.object(main, "_run", side_effect=AssertionError("no app")))
+        self.run_server = self.patch(mock.patch.object(main, "_run_server", side_effect=AssertionError("no server")))
+        self.patch(mock.patch.object(runs_on, "elsewhere", return_value=True))
+        # Whatever goes wrong, never a `.use-window` in this folder (a regression once wrote one here).
+        self.fell_back = self.patch(mock.patch.object(desktop_install, "fall_back_to_window", return_value=False))
+        self.patch(mock.patch.object(desktop_install, "present", return_value=True))
+        self.swap = self.patch(mock.patch.object(desktop_install, "swap_in", return_value=None))
+        self.patch(mock.patch.object(desktop_install, "windows_language", return_value="en"))
+        self.addCleanup(set_language, "en")
+        self.started = self.patch(mock.patch.object(desktop_install, "start_detached"))
+        self.gives_up = self.patch(mock.patch.object(desktop_install, "gives_up", return_value=False))
+        self.lock = mock.MagicMock()
+        self.lock.acquire.return_value = True
+        self.instance = self.patch(mock.patch.object(main, "InstanceLock", return_value=self.lock))
+        self.before = self.patch(mock.patch.object(main, "before_start", return_value=False))
+        self.confirm = self.patch(mock.patch.object(main, "confirm_started"))
+        self.patch(mock.patch.object(main, "_apply_waiting_update", return_value=False))
+        self.relaunch = self.patch(mock.patch.object(main, "_relaunch"))
+        self.fatal = self.patch(mock.patch.object(main, "_show_fatal_error"))
+        self.tell = self.patch(mock.patch.object(runs_on, "tell"))
+        self.patch(mock.patch.object(update_guard, "previous_has", return_value=True))
+        self.install = Path(main.__file__).resolve().parent
+        self.exe = str(self.install / "desktop" / "AirGrabber.exe")
+
+    def commands(self) -> list[list[str]]:
+        return [list(call.args[0]) for call in self.started.call_args_list]
+
+    def assert_no_server_side(self) -> None:
+        self.instance.assert_not_called()  # the instance lock is never even looked at
+        self.run_server.assert_not_called()
+        self.run_app.assert_not_called()
+
+    def test_a_plain_start_opens_the_app_and_nothing_else(self) -> None:
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(self.commands(), [[self.exe]])
+        self.assert_no_server_side()
+        self.swap.assert_called_once()  # a new app version waiting is put in place while it is closed
+
+    def test_start_with_windows_opens_the_app_in_the_tray(self) -> None:
+        self.assertEqual(self.main("--tray"), 0)
+        self.assertEqual(self.commands(), [[self.exe, "--background"]])
+        self.assert_no_server_side()
+
+    def test_a_server_start_starts_nothing(self) -> None:
+        for argv in (("--server",), ("--server", "--tray")):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main(*argv), 0)
+        self.assertEqual(self.commands(), [])
+        self.assert_no_server_side()
+        self.before.assert_not_called()
+        self.confirm.assert_not_called()
+
+    def test_the_mediaforge_icon_and_explorers_menu_say_one_sentence(self) -> None:
+        for argv in (("--forge",), ("--forge", "--confirm", "--preset", "Plex", FILE)):
+            with self.subTest(argv=argv):
+                self.assertEqual(self.main(*argv), 0)
+        self.assertEqual(self.tell.call_count, 2)
+        (text,), _ = self.tell.call_args
+        self.assertEqual(text, runs_on.SORTED_ELSEWHERE_TEXT)
+        self.assertEqual(self.commands(), [])
+        self.assert_no_server_side()
+        self.requirements.assert_not_called()  # one process per file stays cheap
+
+    def test_the_sentence_is_in_the_users_language(self) -> None:
+        from app.i18n import t as translate
+
+        with mock.patch.object(desktop_install, "windows_language", return_value="nl"):
+            self.main("--forge", FILE)
+        (text,), _ = self.tell.call_args
+        self.assertEqual(text, translate(runs_on.SORTED_ELSEWHERE_TEXT))
+        self.assertNotEqual(text, runs_on.SORTED_ELSEWHERE_TEXT)  # Dutch is there
+
+    def test_open_with_goes_to_the_player_host_as_before(self) -> None:
+        self.assertEqual(self.main("--play", FILE), 0)
+        (command,) = self.commands()
+        self.assertEqual(command[:5], [sys.executable, "-m", "app.player_host", "--file", os.path.abspath(FILE)])
+        self.assert_no_server_side()
+        self.before.assert_not_called()
+
+    def test_only_an_opened_app_counts_as_a_start_that_worked(self) -> None:
+        self.assertEqual(self.main(), 0)
+        self.before.assert_called_once()
+        self.confirm.assert_called_once()
+        self.assertEqual(self.confirm.call_args.args[1], __version__)
+
+    def test_a_start_with_an_update_to_undo_goes_back_and_starts_afresh(self) -> None:
+        self.before.return_value = True
+        self.assertEqual(self.main("--tray"), 0)
+        self.relaunch.assert_called_once()
+        self.assertEqual(self.commands(), [])
+        self.confirm.assert_not_called()
+
+    def test_it_never_goes_back_to_a_version_that_doesnt_know_elsewhere(self) -> None:
+        # That version would start a server here beside the one elsewhere.
+        update_guard.previous_has.return_value = False  # type: ignore[attr-defined]
+        self.assertEqual(self.main(), 0)
+        self.before.assert_not_called()
+        self.assertEqual(self.commands(), [[self.exe]])
+
+    def test_a_waiting_update_is_applied_and_the_start_begins_again(self) -> None:
+        main._apply_waiting_update.return_value = True  # type: ignore[attr-defined]
+        with mock.patch.object(sys, "argv", ["main.py", "--tray"]):
+            self.assertEqual(main.main(), 0)
+        self.relaunch.assert_called_once_with(["--tray"])
+        self.assertEqual(self.commands(), [])  # the new files do the opening
+        self.swap.assert_not_called()
+
+    def test_an_app_that_cannot_start_never_means_the_old_window(self) -> None:
+        self.started.side_effect = OSError("no")
+        self.assertEqual(self.main(), 1)
+        self.fatal.assert_called_once()
+        self.assertEqual(len(self.commands()), 1)  # only the app was tried: no window, no server
+        self.confirm.assert_not_called()
+
+    def test_an_app_that_ends_with_an_error_never_means_the_old_window(self) -> None:
+        self.gives_up.return_value = True
+        self.assertEqual(self.main(), 1)
+        self.fatal.assert_called_once()
+        self.assertEqual(len(self.commands()), 1)
+        self.confirm.assert_not_called()
+
+    def test_the_never_reached_hello_count_is_not_asked(self) -> None:
+        with mock.patch.object(desktop_install, "failed_before", return_value="9.9") as failed:
+            self.assertEqual(self.main(), 0)
+        failed.assert_not_called()
+        self.assertEqual(self.commands(), [[self.exe]])
+
+    def test_the_old_window_cannot_be_chosen_meanwhile(self) -> None:
+        with mock.patch.object(desktop_install, "choose_window") as choose:
+            self.assertEqual(self.main("--switch-to", "window"), 1)
+        choose.assert_not_called()
+        self.assertEqual(self.commands(), [])
+
+    def test_setup_commands_still_run_while_elsewhere(self) -> None:
+        with mock.patch.object(main, "_fetch_tools", return_value=0) as fetch:
+            self.assertEqual(self.main("--fetch-tools"), 0)
+        fetch.assert_called_once()
+        self.assertEqual(self.commands(), [])
+
+
+class HereStaysAsItWasTests(DesktopAppRoutingTests):
+    """The same routing tests, with the value saying "here" explicitly: an existing install notices nothing."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.patch(mock.patch.object(runs_on, "elsewhere", return_value=False))
+        self.patch(mock.patch.object(desktop_install, "read_value", return_value="here"))
+
+
+class ApplyWaitingUpdateTests(unittest.TestCase):
+    """The update `--fetch-update` staged is swapped in by the next elsewhere start, when nothing runs from the install."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.install = Path(tmp.name) / "install"
+        (self.install / ".update").mkdir(parents=True)
+        self.paths = AppPaths(Path(tmp.name) / "data")
+        self.lock = mock.MagicMock()
+        self.lock.acquire.return_value = True
+        for patcher in (
+            mock.patch.object(main, "InstanceLock", return_value=self.lock),
+            mock.patch.object(main, "ensure_requirements", return_value=True),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.apply = mock.patch("app.services.updates.apply_staged", return_value="9.0.0")
+        self.apply_mock = self.apply.start()
+        self.addCleanup(self.apply.stop)
+        entry = mock.patch("app.services.install_info.ensure_uninstall_entry")
+        self.entry = entry.start()
+        self.addCleanup(entry.stop)
+
+    def ready(self) -> None:
+        (self.install / ".update" / "ready").write_text("9.0.0", encoding="utf-8")
+
+    def test_nothing_waiting_touches_nothing(self) -> None:
+        self.assertFalse(main._apply_waiting_update(self.paths, self.install))
+        self.apply_mock.assert_not_called()
+        self.lock.acquire.assert_not_called()
+
+    def test_a_ready_update_is_swapped_in_with_the_way_back(self) -> None:
+        self.ready()
+        self.assertTrue(main._apply_waiting_update(self.paths, self.install))
+        self.apply_mock.assert_called_once_with(self.install, databases=self.paths.databases)
+        self.entry.assert_called_once_with(self.install, "9.0.0")
+        self.lock.release.assert_called_once()
+
+    def test_a_copy_that_runs_applies_it_itself_when_it_closes(self) -> None:
+        self.ready()
+        self.lock.acquire.return_value = False
+        self.assertFalse(main._apply_waiting_update(self.paths, self.install))
+        self.apply_mock.assert_not_called()
+        self.lock.release.assert_not_called()
+
+    def test_an_update_that_was_not_installed_is_no_start_again(self) -> None:
+        self.ready()
+        self.apply_mock.return_value = None  # a player is open, say
+        self.assertFalse(main._apply_waiting_update(self.paths, self.install))
+        self.lock.release.assert_called_once()
+
+    def test_a_failure_never_raises_and_says_the_type_only(self) -> None:
+        self.ready()
+        self.apply_mock.side_effect = RuntimeError("C:\\Users\\Someone\\secret")
+        with self.assertLogs("airgrabber", "ERROR") as logs:
+            self.assertFalse(main._apply_waiting_update(self.paths, self.install))
+        self.assertNotIn("Someone", "\n".join(logs.output))
+        self.lock.release.assert_called_once()
+
+    def test_packages_that_fail_the_check_apply_nothing(self) -> None:
+        self.ready()
+        with mock.patch.object(main, "ensure_requirements", return_value=False):
+            self.assertFalse(main._apply_waiting_update(self.paths, self.install))
+        self.apply_mock.assert_not_called()
+        self.lock.release.assert_called_once()

@@ -199,8 +199,13 @@ def _elsewhere(item: QueueItem) -> bool:
 
 
 def _reason(item: QueueItem) -> str:
+    from app.forge.core.auto import held_in_library, swap_sentence
+
     if not _numbered(item):
         return t("No season or episode number in the name.")
+    # A download the person picked for the one in the library, held with the swap's reason.
+    if held_in_library(item) and (why := swap_sentence(item.swap_why)):
+        return why
     return item.message or t("Sort this out on the PC.")
 
 

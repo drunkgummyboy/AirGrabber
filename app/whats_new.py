@@ -20,6 +20,14 @@ from app.i18n import N_, t
 
 # Version -> its notes, one line each.
 NOTES: dict[str, tuple[str, ...]] = {
+    "4.4.0": (
+        N_("Settings is simpler: seven everyday pages, and everything else under Advanced."),
+        N_("Choosing a download? The list shows which one you have, and warns about another language or subtitles in the picture."),
+        N_("After Choose another…, your pick takes the old one's place without asking you a second time."),
+        N_("Beam plays in English when the file has it. A film made in another language keeps its own sound."),
+        N_("Beam: subtitles not good? Look for others and keep both. Forced subtitles are now called Foreign speech only."),
+        N_("Settings › This PC has a new choice: Release, or Beta to get new things first."),
+    ),
     "4.3.1": (
         N_("Fixed: a hidden setting could stop AirGrabber's own Prowlarr from starting. AirGrabber now switches it off itself."),
         N_("More sites and Use it away from home work again on a PC that had that setting."),

@@ -430,6 +430,13 @@ class PairedPhone(BaseModel):
     kind: Annotated[DeviceKind | None, BeforeValidator(_own_kind)] = None
     app_version: Annotated[str | None, BeforeValidator(_own_version)] = None
     last_seen: UtcDatetime | None = None
+    # Send to the TV app (app/services/phone/tv_orders.py, docs/companion/2026-12-30-send-to-tv-contract.md): a TV that
+    # ever said `tv-orders`, the home address its app last asked from, and the SHA-256 (hex) of the certificate its
+    # remote service showed when it was linked (`pin`; the key AirGrabber links with is in <data>/tv-link, never here).
+    # This PC's own like every device (`phone_devices` is in backup.MACHINE_FIELDS): never in a backup.
+    tv_orders: bool = False
+    tv_address: str | None = None
+    tv_pin: str | None = None
 
     @property
     def one_list(self) -> bool | None:
@@ -663,6 +670,9 @@ class Settings(BaseModel):
     prowlarr_auto_switched: bool = False
     prowlarr_previous_url: str = ""
     prowlarr_previous_key: StoredSecret = SecretStr("")
+    # The person's click on "Use AirGrabber's own" (not the automatic switch, and not Install): the old
+    # address and key were kept in `prowlarr_previous_*` too, so "Use the old one again" works after it.
+    prowlarr_own_by_click: bool = False
     # AirGrabber's own FlareSolverr (app/services/builtin_flaresolverr.py, owner's OK 2026-12-18): the
     # helper that solves Cloudflare's check for a few more sites in AirGrabber's own Prowlarr. Off until
     # the person switches it on (Settings › Sources, "More sites"): it is a ~380 MB download. This PC's own.

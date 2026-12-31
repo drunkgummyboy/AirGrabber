@@ -79,7 +79,7 @@ import socket
 import ssl
 import sys
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -104,7 +104,8 @@ from app.services.phone.devices import (
 from app.services.phone.tv_people import acting_phone, may_become_a_tv, named
 from app.services.phone.firewall import NetworkCheck, NetworkFacts
 from app.services.phone.invites import MAX_WRONG as MAX_WRONG_INVITES
-from app.services.phone.invites import InviteCode, fingerprint_short, server_proof
+from app.services.phone import first_code
+from app.services.phone.invites import InviteCode, finder_hint, fingerprint_short, server_proof
 from app.services.phone.library import PLEX_LIBRARY_TEXT as PLEX_LIBRARY_TEXT  # re-exported
 from app.services.phone.manage import DeviceRoutes
 from app.services.phone.play_links import PLAY_PORTS, PlayLinks
@@ -350,19 +351,29 @@ class _Finder(asyncio.DatagramProtocol):
     6a, 2026-12-02) with the same answer, but only while a typed invite works (`inviting`): a PC
     with none stays quiet, so a device's try there is never a wrong try against its invite."""
 
-    def __init__(self, pc_id: str, port: int, inviting: Callable[[], bool] = lambda: False) -> None:
+    def __init__(
+        self,
+        pc_id: str,
+        port: int,
+        inviting: Callable[[], bool] = lambda: False,
+        hint: Callable[[], str | None] = lambda: None,
+    ) -> None:
+        """`hint`: with the setup's first code armed, what `AGC? *` answers add as a fourth field (invites.finder_hint),
+        so a device that knows the code tells this server from another on the network (contract 2026-12-31 §6)."""
         self._question = f"AGC? {pc_id}".encode()
         self._answer = f"AGC! {pc_id} {port}".encode()
         self._inviting = inviting
+        self._hint = hint
         self._transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self._transport = cast(asyncio.DatagramTransport, transport)
 
     def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
-        asked = data == self._question or (data == ANY_PC_QUESTION and self._inviting())
-        if asked and is_home_address(str(addr[0])) and self._transport:
-            self._transport.sendto(self._answer, addr)
+        anyone = data == ANY_PC_QUESTION and self._inviting()
+        if (data == self._question or anyone) and is_home_address(str(addr[0])) and self._transport:
+            hint = self._hint() if anyone else None
+            self._transport.sendto(self._answer + (b" " + hint.encode() if hint else b""), addr)
 
     def error_received(self, exc: Exception) -> None:
         # Windows reports an earlier answer that found nobody home on the next read.
@@ -423,6 +434,8 @@ class PhoneService:
         self.server_control: ServerControl | None = None
         # "Install AirGrabber again" (reinstall.py; set by the wiring): hello's `reinstall` says whether it is offered.
         self.reinstall: ReinstallService | None = None
+        # Release or Beta (pc_status.py's `PUT /v1/pc/channel`; set by the wiring): hello's `update_channel` says whether it is offered.
+        self.update_channel: Callable[[], bool] = lambda: False
         self.self_check: SelfCheck | None = None  # the check after an update (self_check.py)
         # Paste a magnet link on the Downloads page (magnet_paste.py; set by the wiring): hello's `add_magnet`.
         self.magnets: MagnetPaste | None = None
@@ -449,6 +462,8 @@ class PhoneService:
         self.away_hosts: Callable[[], Sequence[str]] = tuple
         # The first-start conversation's place (app/services/phone/setup.py): hello's `setup`.
         self.setup_hello: Callable[[PairedPhone], dict[str, Any]] | None = None
+        # Told of every request of a paired device (tv_orders.py: a TV app that is there, and where it asked from).
+        self.on_asked: Callable[[PairedPhone, Mapping[str, str], str], Awaitable[None]] | None = None
         self._checking: asyncio.Task[None] | None = None
         # What was sent to each phone and what it holds (its menu in Settings).
         self.sends = sends if sends is not None else PhoneSends(settings)
@@ -469,6 +484,7 @@ class PhoneService:
         # Typed invites (invites.py), the first device's in the image too: one at a time.
         self._invites = InviteCode(clock) if clock is not None else InviteCode()
         self._pairing_file: Path | None = None  # pairing-code.txt, while this start's is there
+        self._first: str | None = None  # the setup's first code (normalised), while it can still pair a device
         self._server: PhoneServer | None = None
         self._finders: list[asyncio.DatagramTransport] = []
         self._fingerprint = ""  # of the certificate in use, once it runs
@@ -760,7 +776,8 @@ class PhoneService:
         }
         routes = {**others, **self._library_free_routes(), **self._own_routes()}
         server = PhoneServer(
-            routes, self._devices, cert, key, rights_of=self.rights_of, acting=self.acting_phone
+            routes, self._devices, cert, key, rights_of=self.rights_of, acting=self.acting_phone,
+            heard=self._asked,
         )
         remembered = self._settings.current.phone_port
         ports = self._ports
@@ -816,7 +833,7 @@ class PhoneService:
         for port in self._finder_ports:
             try:
                 transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(
-                    lambda: _Finder(pc_id, server_port, lambda: self._invites.alive),
+                    lambda: _Finder(pc_id, server_port, lambda: self._invites.alive, self._finder_hint),
                     local_addr=("0.0.0.0", port),
                 )
             except OSError as exc:
@@ -901,6 +918,18 @@ class PhoneService:
             separators=(",", ":"),
         )
 
+    async def _asked(self, phone: PairedPhone, headers: Mapping[str, str], peer: str) -> None:
+        if self.on_asked is not None:
+            await self.on_asked(phone, headers, peer)
+
+    async def remember_tv(self, id: str, *, address: str | None) -> None:
+        """A TV app said `tv-orders` (and from which home address): kept with the device (devices.py)."""
+        await self._devices.remember_tv(id, address=address)
+
+    async def set_tv_pin(self, id: str, pin: str | None) -> bool:
+        """The certificate (SHA-256, hex) a TV's remote service showed when it was linked; None: unlinked."""
+        return await self._devices.set_tv_pin(id, pin)
+
     def rights_of(self, phone: PairedPhone) -> Rights:
         """What a paired device may do now (devices.py)."""
         return rights_of(phone, self._profiles)
@@ -977,11 +1006,52 @@ class PhoneService:
         fingerprint's short form."""
         return self._invites.new(person=profile_id), fingerprint_short(self._fingerprint)
 
+    def _finder_hint(self) -> str | None:
+        """What the finder adds to its `AGC? *` answer: only while the setup's first code is armed."""
+        code = self._invites.first_code
+        return finder_hint(code, self._fingerprint) if code is not None and self._first == code else None
+
+    async def _arm_first_code(self) -> bool:
+        """The setup's first code (`first_code.py`) as the first device's lasting invite, written nowhere. True when it is
+        armed; a code that isn't one, or was used up, leaves everything as without it. A device already paired (or one that
+        paired and was removed) spends it for good: that is how a later start knows."""
+        self._first = None
+        code = first_code.from_setup()
+        if code is None:
+            return False
+        if self._settings.current.phone_devices:
+            await self._spend_first_code(code)
+            return False
+        if await asyncio.to_thread(first_code.is_spent, self._paths.root, code):
+            return False
+        self._invites.arm_first(code)
+        self._first = code
+        log.info("A first code from the setup is waiting for the first device")
+        return True
+
+    async def _spend_first_code(self, code: str | None = None) -> None:
+        """Written before the device that used (or passed) it is added; the memory goes first, so nothing waits on a disk.
+        A note that can't be written is said (no code in it); this start still takes the code away."""
+        code = code or self._first
+        if code is None:
+            return
+        self._first = None
+        if self._invites.first_code == code:
+            self._invites.cancel()
+        try:
+            await asyncio.to_thread(first_code.spend, self._paths.root, code)
+        except OSError as exc:
+            log.warning("The first code's used-up note couldn't be written: %s", type(exc).__name__)
+
     async def _first_device_code(self) -> None:
-        """In the Docker image, with no device paired: a lasting invite in pairing-code.txt in
-        the data folder (with one paired, a file left from before goes). Never the code in the
-        log."""
+        """In the Docker image, with no device paired: the setup's first code (nothing is written), else a lasting
+        invite in pairing-code.txt in the data folder (with one paired, a file left from before goes). Never the code in
+        the log."""
         if not in_image():
+            return
+        armed = await self._arm_first_code()
+        if armed:
+            await self._drop_pairing_file(left_from_before=True)  # an earlier start's file would show another code
             return
         if self._settings.current.phone_devices:
             await self._drop_pairing_file(left_from_before=True)
@@ -1052,6 +1122,7 @@ class PhoneService:
             return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
         if not self._code.take(code, datetime.now(UTC)) or self._gone(self._code.person):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        await self._spend_first_code()  # any device that pairs ends the setup's first code, before it is added
         phone, token = await self._add_device(name, self._code.person, request)
         # Someone is using this certificate now: the note about the earlier one has done its work.
         await self._settings.update(phone_fingerprint=self._fingerprint)
@@ -1080,6 +1151,7 @@ class PhoneService:
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
         if self._gone(self._invites.person):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        await self._spend_first_code()
         phone, token = await self._add_device(name, self._invites.person, request)
         await self._settings.update(phone_fingerprint=self._fingerprint)
         await self._drop_pairing_file()
@@ -1098,6 +1170,7 @@ class PhoneService:
             return error_reply(400, "bad_request", t(BAD_PAIRING_TEXT))
         if not is_loopback(request.peer_address) or not await self._this_pc.take(code):
             return error_reply(401, "not_paired", t(CODE_REFUSED_TEXT))
+        await self._spend_first_code()
         phone, token = await self._devices.add(
             t(THIS_PC_NAME_TEXT), self._profiles.current_id, manager=True, this_pc=True,
             kind="pc", app_version=_said(request)[1],
@@ -1198,6 +1271,15 @@ class PhoneService:
             "report_health": True,
             # `/v1/now-playing` (now_playing.py): what plays on a TV, to reopen its remote from any app
             "now_playing": True,
+            # `GET /v1/play/{key}/who`: who was mentioned (whos_who.py, 2026-12-29); the app says
+            # `X-Companion-Can: whos-who` to have the lines read ahead and the TV app's playing listed
+            "whos_who": True,
+            # `GET /v1/tvs`, `POST /v1/tvs/{id}/play`, `GET /v1/tvs/orders/{order}`, the link's routes and, for the TV
+            # app, notice `tv_order` and `POST /v1/tv/order/take` (tv_orders.py, 2026-12-30). A TV app says
+            # `X-Companion-Can: tv-orders`.
+            "tv_orders": True,
+            # The "Which versions do you get?" row is offered (docs/companion/2026-12-31-release-and-beta-contract.md).
+            "update_channel": self.update_channel(),
             "tracking": True,  # `/v1/shows…` (shows.py): the tablet's My shows
             # The calendar, search, title pages and Download answer without a library too.
             "browse_without_library": True,
@@ -1234,6 +1316,13 @@ class PhoneService:
             # `POST /v1/releases` with `early: true` answers without waiting for a slow source, then
             # `search_id` asks for the rest (downloads.py)
             "releases_early": True,
+            # Every release of `POST /v1/releases` also has `site`, `version`, `speed`, `tags` and
+            # `warnings` (release_facts.py)
+            "release_facts": True,
+            # Every release of `POST /v1/releases` also has `had` ("now" / "before" / null), the
+            # request may carry `replaces`, and `/v1/grab` refuses the release being replaced
+            # (had_release.py)
+            "release_had": True,
             "bell": True,  # `/v1/bell…` (bell.py): notices kept 7 days, "needs you"
             "downloads_page": True,  # `/v1/downloads…` (downloads_page.py): the PC's Downloads page
             # `GET /v1/downloads/count`, notice `downloads_count`: the ⬇ badge (downloads_page.py)
@@ -1374,6 +1463,7 @@ class PhoneService:
         control = self.server_control.hello() if self.server_control is not None else None
         if control is not None:  # a Windows PC's hidden server only
             about["server_control"] = control
+            about["retire"] = control  # `POST /v1/server/retire` (server_control.py): AirGrabber moves elsewhere
         if self.away_hello is not None:  # "Use it away from home" (app/services/phone/away.py)
             away = self.away_hello(phone)
             links = self._play_links

@@ -39,6 +39,10 @@ and runs it quietly in the background, so nothing is asked or installed here. A 
 already installed is used instead. -NoProwlarr keeps AirGrabber from bringing one (-Prowlarr does
 nothing any more). When the install fails, a window says so as well as the console.
 
+-Beta takes the beta branch's files instead of the release's (when there is no beta yet, the release's) and has AirGrabber
+store the choice (main.py --update-channel beta), so it keeps following the beta; without it nothing about that choice changes.
+The command to paste is in README.md ("Release or beta").
+
 Written for Windows PowerShell 5.1 (what a new PC has): no &&, ternaries or ?? operators. ASCII only,
 so a copy run with -File (no BOM) reads the same.
 #>
@@ -51,12 +55,14 @@ param(
     [switch]$Prowlarr,
     [switch]$NoProwlarr,
     [switch]$NoQBittorrent,
-    [switch]$NoVLC
+    [switch]$NoVLC,
+    [switch]$Beta          # the beta branch's files, and the choice stored (docs/companion/2026-12-31-release-and-beta-contract.md)
 )
 
 $Repo = 'drunkgummyboy/AirGrabber'
 $Branch = 'main'
 $ArchiveUrl = "https://codeload.github.com/$Repo/zip/refs/heads/$Branch"
+$BetaArchiveUrl = "https://codeload.github.com/$Repo/zip/refs/heads/beta"
 $AppEntries = @('main.py', 'requirements.txt', 'app')  # keep in step with app/services/updates.py
 $IconPath = 'app\assets\airgrabber.ico'                # keep in step with app/ui/branding.py
 $AppId = 'drunkgummyboy.AirGrabber'                    # keep in step with app/identity.py (APP_USER_MODEL_ID)
@@ -290,6 +296,20 @@ function Copy-StoreData([string]$Local) {
     return $true
 }
 
+function Get-AppArchive([string]$Path) {
+    # The release's files (the main branch); with -Beta the beta branch's, and the release's when there is none yet.
+    if ($Beta) {
+        try {
+            Invoke-WebRequest -Uri $BetaArchiveUrl -OutFile $Path -UseBasicParsing
+            return
+        } catch {
+            Write-Host '    There is no beta version to download yet, so the release is installed.' -ForegroundColor Yellow
+            Remove-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Invoke-WebRequest -Uri $ArchiveUrl -OutFile $Path -UseBasicParsing
+}
+
 function Install-App {
     $work = Join-Path ([IO.Path]::GetTempPath()) ('airgrabber-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $work | Out-Null
@@ -299,7 +319,7 @@ function Install-App {
         } else {
             Write-Step 'Downloading AirGrabber'
             $zip = Join-Path $work 'airgrabber.zip'
-            Invoke-WebRequest -Uri $ArchiveUrl -OutFile $zip -UseBasicParsing
+            Get-AppArchive $zip
         }
         $unpacked = Join-Path $work 'unpacked'
         Expand-Archive -LiteralPath $zip -DestinationPath $unpacked -Force
@@ -659,6 +679,23 @@ function Show-FailureDialog([Exception]$Exception) {
     }
 }
 
+function Set-UpdateChannelChoice([string]$Python) {
+    # -Beta: AirGrabber stores that this copy follows the beta (main.py --update-channel beta, app/update_channel.py: exit code
+    # 0 = stored). Without -Beta nothing is read or written: a copy that chose the beta keeps it. Never fails the install.
+    $ErrorActionPreference = 'Continue'  # see Test-Python
+    if (-not $Beta) { return }
+    $code = 1
+    try {
+        & $Python (Join-Path $InstallDir 'main.py') --update-channel beta 2>$null | Out-Host
+        $code = $LASTEXITCODE
+    } catch {
+        $code = 1
+    }
+    if ($code -ne 0) {
+        Write-Host '    AirGrabber could not note that you chose the beta, so it follows the release until you choose it in Settings.' -ForegroundColor Yellow
+    }
+}
+
 function Set-ProwlarrChoice([string]$Python) {
     # AirGrabber brings its own Prowlarr (more torrent sites; app/services/builtin_prowlarr.py): it
     # fetches it by itself after it starts, so nothing is asked or installed here. -NoProwlarr is
@@ -1000,6 +1037,7 @@ function Install-AirGrabber {
 
     Install-QBittorrentIfNeeded $python
     Install-VlcIfNeeded
+    Set-UpdateChannelChoice $python
     Set-ProwlarrChoice $python
     Install-VideoTools $python
     Install-DesktopApp $python
