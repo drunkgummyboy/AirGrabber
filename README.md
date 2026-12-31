@@ -9,8 +9,10 @@
 
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
-  <a href="#what-it-does">What it does</a> ·
+  <a href="#follow-find-and-download">Follow and download</a> ·
   <a href="#mediaforge">MediaForge</a> ·
+  <a href="#your-library">Library</a> ·
+  <a href="#watch-it-anywhere">Watch</a> ·
   <a href="#everyone-at-home">Everyone at home</a> ·
   <a href="#good-to-know">Good to know</a> ·
   <a href="#something-wrong">Something wrong?</a>
@@ -62,45 +64,12 @@ To leave something out, add `-NoQBittorrent`, `-NoProwlarr` or `-NoVLC`, like th
 
 </details>
 
-## What it does
+## Follow, find and download
 
-**Follow your series and films.** The calendar shows what comes out this week: new episodes, streaming
-shows and the films on your ★ Watchlist. A band at the top brings news about what you follow.
+Follow your series and films, and AirGrabber shows when they come out, finds them and downloads them. You can
+also paste a magnet link. The **Downloads** page shows each step, and says so when it needs you.
 
-<p align="center"><img src="screenshots/calendar.png" width="800" alt="The calendar with this week's episodes and films"></p>
-
-**Discover something new.** Series and Movies show what's trending and new, by genre or streaming
-service. Open a show or film for its cast, trailer, seasons and what's missing.
-
-<p align="center"><img src="screenshots/series.png" width="800" alt="Series: trending shows and new this season"></p>
-
-<p align="center"><img src="screenshots/title.png" width="800" alt="A show's page with its cast, seasons and episodes"></p>
-
-**Find it and download it.** AirGrabber searches several torrent websites for you and sends your choice
-to qBittorrent, Transmission or Synology Download Station. You can also paste a magnet link. The
-**Downloads** page shows each step (**Found → Downloading → Sorted → Ready**), and says so when it needs
-you.
-
-<p align="center"><img src="screenshots/downloads.png" width="800" alt="The Downloads page: each download's steps from found to ready"></p>
-
-**Let MediaForge do the tidying.** It turns a finished download into a proper part of your library: named,
-filed, with its poster, trailer and subtitles. [See everything it does](#mediaforge)
-
-**Keep your library in order.** See what you have, from Plex or from your own folders. Filter by quality,
-year, length, rating or what you haven't watched. Right-click to move something to another folder or to
-delete it; you can put deleted files back for 30 days.
-
-<p align="center"><img src="screenshots/library.png" width="800" alt="The Library page with its filters open"></p>
-
-**Watch it.** AirGrabber's own player, Beam, carries on where you stopped, can skip the intro and starts
-the next episode. Or send it to a Chromecast or another Cast TV.
-
-**On your phone and tablet too.** With the free Android app you can browse, watch, search, and copy films
-onto the phone for later. Switch it on in Settings › **Phone connection**; your PC then gives the phone
-its app and keeps it up to date. It works on your home network, and away from home with a free
-[Tailscale](https://tailscale.com) account.
-
-<p align="center"><img src="screenshots/phone.png" width="800" alt="The Android app: home, a title's page and the downloads"></p>
+<p align="center"><img src="screenshots/follow-overview.png" width="800" alt="A week in the calendar with new episodes and a film. Follow: new episodes and films in one calendar, news about what you follow, trending and new for each streaming service. Find: searches many torrent sites at once, prefers downloads in English, refuses downloads with a program hidden in them. Download: new episodes by themselves if you want, with qBittorrent, Transmission or Synology, and tries another one when it stands still. Each download goes from Found to Downloading, Sorted and Ready."></p>
 
 ## MediaForge
 
@@ -108,8 +77,6 @@ MediaForge turns a messy download into a tidy part of your library. It works for
 whole seasons, and you can see every new name before anything changes.
 
 <p align="center"><img src="screenshots/mediaforge-overview.png" width="800" alt="What MediaForge does. The file Avatar.2009.1080p.BluRay.x264.mkv becomes Avatar (2009).mkv: it finds the official name, uses your own naming style, checks the language and the picture, asks when it isn't sure, clears away the rubbish, and adds posters, a trailer, subtitles and info for Kodi and Jellyfin. It can also work by itself with your rules, find duplicates, fix your whole library, swap in a better version you picked, and undo every run."></p>
-
-<p align="center"><img src="screenshots/mediaforge.png" width="800" alt="MediaForge's queue with the new names of the files"></p>
 
 <details>
 <summary><b>How to use it</b></summary>
@@ -128,14 +95,43 @@ whole seasons, and you can see every new name before anything changes.
 
 </details>
 
+## Your library
+
+See what you have and what's missing, from Plex or from your own folders. You don't need Plex.
+
+<p align="center"><img src="screenshots/library-overview.png" width="800" alt="A shelf of films with one missing. All in one place, from Plex, your own folders or a NAS; filters for quality, year, length, rating and what you haven't watched; what's missing per season; move a film or show by right-clicking it; delete safely, with 30 days to put it back."></p>
+
+## Watch it anywhere
+
+AirGrabber has its own player for Windows, Beam, and a free Android app. Switch the app on in Settings ›
+**Phone connection**; your PC then gives the phone its app and keeps it up to date. Away from home it works
+through a free [Tailscale](https://tailscale.com) account.
+
+<p align="center"><img src="screenshots/watch-overview.png" width="800" alt="On your PC: carries on where you stopped, starts the next episode and skips the intro if Plex knows it, finds subtitles while you watch. On your TV: send it to a Chromecast or another Cast TV from your PC or phone, and it changes the sound if your TV can't play it. On your phone or tablet: browse, search and download from the couch, copy films and episodes to take with you, and use it away from home with free Tailscale."></p>
+
 ## Everyone at home
 
-Everyone gets their own list. You decide, per person, who may download, follow series or change the
-settings. Choose **Ask first**, and their request shows up in your bell 🔔 with **Allow** and **No**.
+Everyone gets their own list, and you decide what each person may do. Choose **Ask first**, and their request
+shows up in your bell 🔔.
 
-<p align="center"><img src="screenshots/people.png" width="800" alt="People & devices: a card for each person, with their devices"></p>
+<p align="center"><img src="screenshots/home-overview.png" width="800" alt="An example with three people: Sam may do everything, Alex asks first to download, Noor asks first to follow a series. Alex asks for a film and you choose Allow or No, on your PC or phone. Everyone has their own list, there is one shared list called Tonight's picks, and each phone or tablet belongs to a person."></p>
 
-<p align="center"><img src="screenshots/requests.png" width="800" alt="Requests in the bell, each with Allow and No"></p>
+## What it looks like
+
+<table>
+<tr>
+<td width="50%" align="center"><img src="screenshots/calendar.png" alt="The calendar with this week's episodes and films"><br>The calendar</td>
+<td width="50%" align="center"><img src="screenshots/title.png" alt="A show's page with its cast, seasons and episodes"><br>A show's page</td>
+</tr>
+<tr>
+<td width="50%" align="center"><img src="screenshots/downloads.png" alt="The Downloads page: each download's steps from found to ready"><br>Downloads</td>
+<td width="50%" align="center"><img src="screenshots/mediaforge.png" alt="MediaForge's queue with the new names of the files"><br>MediaForge</td>
+</tr>
+<tr>
+<td width="50%" align="center"><img src="screenshots/library.png" alt="The Library page with its filters open"><br>The library</td>
+<td width="50%" align="center"><img src="screenshots/phone.png" alt="The Android app: home, a title's page and the downloads"><br>The Android app</td>
+</tr>
+</table>
 
 ## Good to know
 
