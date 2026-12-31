@@ -1,0 +1,66 @@
+# The Docker image's first builds and runs, tried on GitHub's machines (docs/docker/2026-11-22-server-plan.md,
+# stage 2). It lives here until the hub copies it to .github/workflows/ on the branch `docker-try`, the
+# only branch it runs for. It publishes nothing: no registry, no sign-in, no secrets.
+name: Try the Docker image
+
+on:
+  push:
+    branches: [docker-try]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: try-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: image (${{ matrix.arch }})
+    strategy:
+      fail-fast: false # one kind of processor failing says nothing about the other
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm # a real ARM machine, nothing emulated
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build the image
+        id: build
+        run: |
+          set -o pipefail
+          code=0
+          docker build --progress=plain --provenance=false -f docker/Dockerfile -t airgrabber:try . 2>&1 | tee build.log || code=$?
+          if [ "$code" -ne 0 ]; then
+            grep -E 'ERROR|[Ee]rror:|^E: ' build.log | tail -n 8 |
+              while IFS= read -r line; do echo "::error title=The build::${line:0:240}"; done
+          fi
+          exit $code
+      - name: Its size
+        run: |
+          size=$(docker image inspect --format '{{.Size}}' airgrabber:try)
+          echo "::notice title=Size (${{ matrix.arch }})::$((size / 1000000)) MB, as Docker counts it"
+          docker history --format '{{.Size}}\t{{.CreatedBy}}' airgrabber:try | cut -c1-120
+      # tools/image_check.py says ok / FAILED / skipped per check, and annotates what failed.
+      - name: Start it and check it
+        run: python3 -m tools.image_check airgrabber:try
+      # For a try on a NAS (`docker load`, or Container Manager > Image > Import), also when a check
+      # failed. The repository is public: anyone signed in to GitHub can download it these days.
+      - name: Pack the image
+        id: pack
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.arch == 'amd64' }}
+        run: docker save airgrabber:try | gzip > airgrabber-try-amd64.tar.gz
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        with:
+          path: airgrabber-try-amd64.tar.gz
+          archive: false # it is one compressed file already
+          if-no-files-found: error
+          retention-days: 3

@@ -1,5 +1,7 @@
 # AirGrabber's server on a NAS: copy this file, change the folders on the left of each volume
 # to the NAS's own, then `docker compose up -d` (or add it in the NAS's Container Manager).
+# The first device pairs with the code in pairing-code.txt in the data folder, or:
+#   docker compose exec airgrabber cat /data/pairing-code.txt
 services:
   airgrabber:
     image: ghcr.io/drunkgummyboy/airgrabber:latest
@@ -7,8 +9,16 @@ services:
     # are answered: the container shares the NAS's network for both to work.
     network_mode: host
     restart: unless-stopped
+    stop_grace_period: 1m  # time to finish the file it is moving and close its databases
+    security_opt:
+      - no-new-privileges:true
     environment:
-      TZ: Etc/UTC  # your time zone (e.g. Europe/Brussels): a ready update installs at 04:00
+      TZ: Etc/UTC  # your time zone (e.g. Europe/Brussels): when the calendar's days start
+      # AirGrabber never runs as root: it runs as the user the data folder belongs to (make that
+      # folder yourself, as the user the films and series belong to). Another user, by number
+      # (`id` on the NAS says them):
+      # PUID: "1026"
+      # PGID: "100"
     volumes:
       - ./airgrabber-data:/data            # the databases, settings, posters, yt-dlp, Prowlarr
       - /volume1/video/series:/media/series
@@ -17,8 +27,6 @@ services:
     # Intel / AMD graphics for the phone-sized copies (faster than the processor):
     # devices:
     #   - /dev/dri:/dev/dri
-    # Folders that belong to another user on the NAS: that user's ids.
-    # user: "1026:100"
 
   # Optional: a torrent program of its own (AirGrabber talks to it over its Web UI; in
   # AirGrabber's Settings choose qBittorrent at http://<the NAS's address>:8080).

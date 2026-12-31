@@ -9,12 +9,13 @@ import gc
 import inspect
 import subprocess
 import sys
+import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app.health import RECORD
 from app.models import (
@@ -596,6 +597,72 @@ class ServerModeTests(unittest.IsolatedAsyncioTestCase):
         server.stop()
         self.assertIs(await running, End.QUIT)
         self.assertEqual(services.notices.after(0), [])
+
+
+class InTheImageTests(ServerModeTests):
+    """What the server does more in the Docker image; all the rest is the same."""
+
+    def setUp(self) -> None:
+        patcher = patch("app.server_mode.in_image", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.alive = Path(folder.name) / "alive"
+
+    def _server(self, services: SimpleNamespace, requests: Requests, **kwargs: Any) -> ServerMode:
+        services.phone.running = getattr(services.phone, "running", True)
+        if not hasattr(services.settings.current, "phone_connection_on"):
+            services.settings.current.phone_connection_on = True
+        return super()._server(services, requests, alive_file=self.alive, alive_every_s=0.001, **kwargs)
+
+    async def _run_for_a_moment(self, services: SimpleNamespace) -> None:
+        server = self._server(services, Requests())
+        running = asyncio.create_task(server.run())
+        await asyncio.sleep(0.02)
+        server.stop()
+        await asyncio.wait_for(running, 1.0)
+
+    async def test_the_phone_connection_goes_on_before_anything_starts(self) -> None:
+        """Off is the default, and there is no window to switch it on in: no device could pair."""
+        started: list[str] = []
+        services = _fake_services(started=started)
+        services.settings.current.phone_connection_on = False
+        changes: list[tuple[dict[str, Any], list[str]]] = []
+
+        async def update(**values: Any) -> None:
+            changes.append((values, list(started)))
+
+        services.settings.update = update
+        await self._run_for_a_moment(services)
+        self.assertEqual(changes, [({"phone_connection_on": True}, [])])
+
+    async def test_the_sign_of_life_is_there_only_while_devices_can_connect(self) -> None:
+        services = _fake_services()
+        services.phone.running = False
+        await self._run_for_a_moment(services)
+        self.assertFalse(self.alive.exists())
+        services.phone.running = True
+        await self._run_for_a_moment(services)
+        self.assertTrue(self.alive.exists())
+
+
+class NotInTheImageTests(ServerModeTests):
+    async def test_the_phone_connection_and_the_disk_are_left_alone(self) -> None:
+        """A Windows PC's server: whether phones may connect is Settings' own choice there."""
+        services = _fake_services()
+        services.settings.current.phone_connection_on = False
+        services.settings.update = AsyncMock()
+        services.phone.running = True
+        with tempfile.TemporaryDirectory() as folder:
+            alive = Path(folder) / "alive"
+            server = self._server(services, Requests(), alive_file=alive, alive_every_s=0.001)
+            running = asyncio.create_task(server.run())
+            await asyncio.sleep(0.02)
+            server.stop()
+            await asyncio.wait_for(running, 1.0)
+            self.assertFalse(alive.exists())
+        services.settings.update.assert_not_called()
 
 
 class SecondsUntilTests(unittest.TestCase):
