@@ -47,6 +47,7 @@ STOP_LIMIT_S = 10.0  # what `docker stop` gives by itself
 CODE_FILE = "/data/pairing-code.txt"
 SAID = "image check: a window's package was asked for:"  # image_probe/sitecustomize.py
 STOPPED = "AirGrabber stopped (server mode)"
+FORGE_STARTED = "MediaForge started"  # app/forge/runtime.py
 CANNOT_START = "AirGrabber can't start:"  # docker/entrypoint.py
 NO_SERVER = "the server didn't come up"
 
@@ -472,13 +473,15 @@ class Check:
             return "Docker says healthy"
 
         def forge() -> str:
+            # Its own word for it: the folder is there earlier, made for the video tools.
             until = time.monotonic() + 60
-            while "forge" not in server.look("names")["data"]:
+            while FORGE_STARTED not in server.log():
                 if time.monotonic() > until:
-                    raise Failed("no forge folder in the data folder after a minute")
+                    raise Failed("it didn't say it started within a minute")
                 time.sleep(2)
-            time.sleep(3)  # its database's first tables
-            return "its database is there"
+            if server.inside("test", "-f", "/data/forge/forge.db").returncode != 0:
+                raise Failed("it started, but its database isn't in the data folder")
+            return "it says so, and its database is there"
 
         def no_window() -> str:
             asked = sorted({line.split(SAID, 1)[1].strip() for line in server.log().splitlines() if SAID in line})

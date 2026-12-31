@@ -61,6 +61,12 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_the_log_lines_it_waits_for_are_the_apps(self) -> None:
+        root = Path(image_check.__file__).resolve().parents[1]
+        said = (root / "app" / "forge" / "runtime.py").read_text(encoding="utf-8")
+        self.assertIn(f'log.info("{image_check.FORGE_STARTED}")', said)
+        self.assertIn(image_check.STOPPED, (root / "main.py").read_text(encoding="utf-8"))
+
     async def test_the_older_and_the_newer_database_are_what_the_guard_looks_for(self) -> None:
         logging.disable(logging.CRITICAL)
         self.addCleanup(logging.disable, logging.NOTSET)
