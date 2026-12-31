@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -81,6 +82,12 @@ class ShapeTests(unittest.TestCase):
             shape = shape_of(data)
             assert shape is not None
             self.assertEqual(shape.lines, 80)
+
+    def test_a_file_made_to_keep_it_busy_is_read_at_once(self) -> None:
+        began = time.perf_counter()
+        for text in ("\n" * 400_000, "Dialogue:" * 40_000, "Dialogue:\n" * 40_000, "Dialogue: 0," + " " * 400_000):
+            self.assertIsNone(module.shape_of(text.encode()))
+        self.assertLess(time.perf_counter() - began, 10)  # it was minutes; now well under a second
 
     def test_a_text_without_any_cue_has_no_shape(self) -> None:
         for data in (b"", b"subtitle 2", b"\x00\x01\x02" * 50, "just words".encode("utf-16")):

@@ -38,7 +38,7 @@ import contextlib
 import logging
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol
@@ -264,7 +264,9 @@ class WhosWho:
         video.seen = self._clock()
         await self._prepare(video, knows_whos_who(request) and not video.stopped)
         lines = request.query.get("lines") == "1"
-        body = self._answer(video, lines)
+        # Off the loop: a long subtitle with a big cast takes a while. The lines may grow meanwhile: a copy.
+        mentions = await asyncio.to_thread(find_mentions, tuple(video.cues), self._characters(video))
+        body = self._answer(video, lines, mentions)
         log.info(
             "Who's who: %d people, %d mentioned, %d lines (%s)",
             len(body["people"]),
@@ -289,11 +291,13 @@ class WhosWho:
         reading = any(one.state == "reading" for one in inside)
         return "inside", max(best.heard_to, best.start_ms), not reading
 
-    def _answer(self, video: _Video, lines: bool) -> dict[str, Any]:
+    @staticmethod
+    def _characters(video: _Video) -> list[Character]:
+        return [Character(member.id if member.id is not None else index, member.character)
+                for index, member in enumerate(video.people or [])]
+
+    def _answer(self, video: _Video, lines: bool, mentions: Mapping[Hashable, list[int]]) -> dict[str, Any]:
         people = video.people or []
-        characters = [Character(member.id if member.id is not None else index, member.character)
-                      for index, member in enumerate(people)]
-        mentions = find_mentions(video.cues, characters)
         source, heard_to, ready = self._where(video)
         body: dict[str, Any] = {
             "people": [
@@ -391,7 +395,7 @@ class WhosWho:
             data = await self._read_file(one.path)
             if data is None:
                 continue
-            cues = parse_cues(subtitle_text(data), one.format)
+            cues = await asyncio.to_thread(parse_cues, subtitle_text(data), one.format)
             if cues:
                 return cues
         return None

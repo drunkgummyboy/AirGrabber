@@ -278,8 +278,11 @@ _TEXT_FORMATS = frozenset({".srt", ".ass", ".ssa", ".vtt"})  # what shape_of can
 _CUE = re.compile(
     r"(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})"
 )
+# Within one line and bounded: a downloaded file must not be able to keep the search busy (a regex holds
+# up the whole program, whatever thread it runs in).
 _DIALOGUE = re.compile(
-    r"^\s*Dialogue:\s*[^,]*,\s*(\d+):(\d{2}):(\d{2})[.:](\d{2,3})\s*,\s*(\d+):(\d{2}):(\d{2})[.:](\d{2,3})",
+    r"^[ \t]{0,20}Dialogue:[^,\n]{0,40},[ \t]{0,20}(\d{1,3}):(\d{2}):(\d{2})[.:](\d{2,3})[ \t]{0,20},"
+    r"[ \t]{0,20}(\d{1,3}):(\d{2}):(\d{2})[.:](\d{2,3})",
     re.MULTILINE,
 )
 
@@ -574,6 +577,8 @@ def _is_no_use(video: Path, language: str, content: bytes, names: Sequence[str])
             continue
         if len(there) <= MOST_COMPARED and _same_text(there, content):
             return "the same as a file there"
+    if len(content) > BIG_FILE:  # full, like a big file on disk
+        return None
     shape = shape_of(content)
     if shape is None:
         return None

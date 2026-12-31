@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 from typing import Any
 
@@ -134,6 +135,22 @@ class ReadingTests(unittest.TestCase):
             "Dialogue: 0,0:00:05.50,0:00:07.00,Default,,0,0,0,,{\\i1}Hi, there{\\i0}\\Nfriend\n"
         )
         self.assertEqual(parse_cues(ass, "ass"), [Cue(5500, "Hi, there friend")])
+
+    def test_a_format_line_without_a_text_field_is_no_lines(self) -> None:
+        self.assertEqual(parse_cues("Format: Start, Subtext\nDialogue: 0:00:01.00,Hello", "ass"), [])
+
+    def test_a_file_made_to_keep_it_busy_is_read_at_once(self) -> None:
+        many = 200_000
+        nasty = ["<" * many, "{" * many, "<a" * many, "1" * many, '" ' * many + "Grace", "Neil " * many, "." * many]
+        cast = [Character(1, "Grace"), Character(2, "(" * many), Character(3, " " * many + "Neil")]
+        began = time.perf_counter()
+        for text in nasty:
+            for fmt, whole in (
+                ("srt", f"1\n00:00:01,000 --> 00:00:02,000\n{text}\n\n{text}"),
+                ("ass", f"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{text}\n{text}"),
+            ):
+                find_mentions(parse_cues(whole, fmt), cast)
+        self.assertLess(time.perf_counter() - began, 10)  # it was hours; now well under a second
 
     def test_garbage_is_no_lines(self) -> None:
         self.assertEqual(parse_cues("nothing here", "srt"), [])

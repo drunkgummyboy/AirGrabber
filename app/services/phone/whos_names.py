@@ -30,6 +30,12 @@ from app.text_fold import fold_letters
 
 MOST_MENTIONS = 400  # per person
 SHORTEST_ALONE = 3
+# Subtitles are other people's files: every pattern below takes time in proportion to the text, and these keep
+# one endless line from costing more than a normal one.
+MOST_RAW = 8000  # of a cue as written, tags and all
+MOST_CUE = 1000  # of its text
+MOST_NAME = 200  # of a character's name
+_LOOK_BACK = 40  # before a word, for the start of a sentence
 
 # Words that are also first names; English and Dutch, as they are folded.
 EVERYDAY = frozenset(
@@ -57,12 +63,12 @@ AGES = frozenset(
     "young old older little teen teenage adult additional various unnamed uncredited extra".split()
 )
 
-_PAREN = re.compile(r"\([^)]*\)|\[[^\]]*\]")
+_PAREN = re.compile(r"\([^)]*\)|\[[^\]]*\]")  # on MOST_NAME characters at most
 _SPLIT = re.compile(r"\s*(?:/|&|;|\band\b|\bor\b)\s*", re.IGNORECASE)
 _WORD = re.compile(r"[^\W\d_]+")
-_TAGS = re.compile(r"<[^>]*>|\{[^}]*\}")
-_SENTENCE_END = re.compile(r"""(?:^|[.!?…:;\-–—])\s*["'“”‘’«»(\[¿¡\-–—\s]*$""")
-_STAMP = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})")
+_TAGS = re.compile(r"<[^<>]*>|\{[^{}]*\}")  # no opener inside, so each is looked at once
+_SENTENCE_END = re.compile(r"""(?:^|[.!?…:;\-–—])["'“”‘’«»(\[¿¡\-–—\s]*$""")
+_STAMP = re.compile(r"(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})")
 _TIMING = re.compile(rf"({_STAMP.pattern})\s*-->\s*{_STAMP.pattern}")
 
 
@@ -87,7 +93,7 @@ def _ms(hours: str | None, minutes: str, seconds: str, fraction: str) -> int:
 
 
 def _clean(text: str) -> str:
-    return " ".join(_TAGS.sub("", text).replace("\\N", " ").replace("\\n", " ").split())
+    return " ".join(_TAGS.sub("", text[:MOST_RAW]).replace("\\N", " ").replace("\\n", " ").split())[:MOST_CUE]
 
 
 def parse_cues(text: str, fmt: str) -> list[Cue]:
@@ -122,7 +128,7 @@ def _ass(text: str) -> list[Cue]:
             fields = [part.strip().lower() for part in stripped.split(":", 1)[1].split(",")]
         elif lowered.startswith("dialogue:"):
             parts = stripped.split(":", 1)[1].split(",", len(fields) - 1)
-            if len(parts) < len(fields) or "start" not in fields:
+            if len(parts) < len(fields) or "start" not in fields or "text" not in fields:
                 continue
             start = _STAMP.fullmatch(parts[fields.index("start")].strip())
             said = _clean(parts[fields.index("text")])
@@ -138,7 +144,7 @@ def _names_of(raw: str) -> list[list[str]]:
     """The names a character is called by: each as its folded words, titles, ages and marks left out;
     nothing for a part that has no name."""
     names: list[list[str]] = []
-    for alternative in _SPLIT.split(_PAREN.sub(" ", raw)):
+    for alternative in _SPLIT.split(_PAREN.sub(" ", raw[:MOST_NAME])):
         words = [fold_letters(word).casefold() for word in _WORD.findall(alternative)]
         words = [word for word in words if word not in TITLES and word not in AGES]
         if words and all(word in GENERIC for word in words):
@@ -197,7 +203,10 @@ def _in_capitals(line: str) -> bool:
 
 
 def _at_sentence_start(line: str, start: int) -> bool:
-    return _SENTENCE_END.search(line[:start]) is not None
+    before = line[max(0, start - _LOOK_BACK) : start]
+    if start > _LOOK_BACK:
+        before = "x" + before  # cut off: its beginning is not the line's
+    return _SENTENCE_END.search(before) is not None
 
 
 def find_mentions(cues: Sequence[Cue], characters: Sequence[Character]) -> dict[Hashable, list[int]]:
