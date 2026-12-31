@@ -219,7 +219,6 @@ python -m mypy                                  # strict type check
 ```
 
 The app is in `app/`, its tests in `tests/`. A checkout (anything with a `tests` folder) never updates
-itself. `docker/` is unfinished work on a version for a NAS. `airgrabber.py` and `logo.png` belong to the
-old 1.x version, kept so old copies can still update.
+itself. `docker/` is unfinished work on a version for a NAS.
 
 </details>
