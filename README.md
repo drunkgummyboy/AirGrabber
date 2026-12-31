@@ -10,6 +10,7 @@
 <p align="center">
   <a href="#install"><b>Install</b></a> ·
   <a href="#what-it-does">What it does</a> ·
+  <a href="#mediaforge">MediaForge</a> ·
   <a href="#everyone-at-home">Everyone at home</a> ·
   <a href="#good-to-know">Good to know</a> ·
   <a href="#something-wrong">Something wrong?</a>
@@ -82,11 +83,8 @@ you.
 
 <p align="center"><img src="screenshots/downloads.png" width="800" alt="The Downloads page: each download's steps from found to ready"></p>
 
-**Have it named and filed: MediaForge.** The built-in renamer gives your files their official names, adds
-posters and subtitles, and puts them in the right folder. You see every new name first, and you can undo
-any run later. [More about MediaForge](#mediaforge)
-
-<p align="center"><img src="screenshots/mediaforge.png" width="800" alt="MediaForge's queue with the new names of the files"></p>
+**Let MediaForge do the tidying.** It turns a finished download into a proper part of your library: named,
+filed, with its poster, trailer and subtitles. [See everything it does](#mediaforge)
 
 **Keep your library in order.** See what you have, from Plex or from your own folders. Filter by quality,
 year, length, rating or what you haven't watched. Right-click to move something to another folder or to
@@ -103,6 +101,58 @@ its app and keeps it up to date. It works on your home network, and away from ho
 [Tailscale](https://tailscale.com) account.
 
 <p align="center"><img src="screenshots/phone.png" width="800" alt="The Android app: home, a title's page and the downloads"></p>
+
+## MediaForge
+
+MediaForge is AirGrabber's workshop. `Avatar.2009.1080p.BluRay.x264.mkv` goes in, and out comes `Avatar (2009).mkv`
+in its own folder, with its poster and trailer. It works for films, single episodes and whole seasons.
+
+<p align="center"><img src="screenshots/mediaforge.png" width="800" alt="MediaForge's queue with the new names of the files"></p>
+
+**It names and files**
+- Reads messy download names and looks up the official title, year and episode name on TMDB.
+- Names everything your way: use a ready-made style or build your own, with the quality in the name if you like.
+- Makes the folders and moves each film or episode to the right place, also on a NAS.
+
+**It completes**
+- Posters for films, shows and seasons, and background pictures.
+- Trailers, saved next to the film.
+- Subtitles in the languages you choose, from OpenSubtitles.
+- Info files for Kodi and Jellyfin.
+
+**It checks**
+- Warns when a video isn't in a language you understand, or when "1080p" turns out to be less.
+- Asks you when it isn't sure which film or show it is.
+- Tells you when you already have something. If you picked a better version yourself, it takes the old one's place.
+
+**It cleans up**
+- Clears away sample files, leftovers and empty folders that came with a download.
+- **Find duplicates…** shows what you have twice, and **Fix my library** puts an existing collection in order.
+
+**It works by itself, if you want**
+- Watches your download folders and handles new files with your own rules, for example 4K films to another folder.
+- Tells Plex when something new is there.
+
+**You stay in charge**
+- You can see every new name before anything changes, and choose what gets done by itself.
+- History keeps every run, and you can undo it. Replaced and double videos go to a Duplicates folder, not in the bin.
+
+<details>
+<summary><b>How to use it</b></summary>
+<br>
+
+- **Open it** with the **MediaForge** button at the top of AirGrabber, or from the Start menu. Drag files
+  or folders onto the window to add them.
+- **From Explorer:** right-click files or folders and choose **MediaForge → Forge: …** (on Windows 11 first
+  **Show more options**). A small window shows the new names; nothing changes until you click **Rename**.
+- **By itself:** under Settings › **Sorting**, choose your Series and Movies folders and set up **Rules**
+  for the folders to watch. The first rule that fits a file takes it, and a file that fits none is left
+  alone. An **Automatic** rule does the work by itself; a **Manual** one waits for your click.
+- **Extras** such as posters, trailers, subtitles and cleaning up are ticks in each naming style, so you decide
+  what you get.
+- **One thing can't be undone:** sample files and leftovers that MediaForge cleaned up are really gone.
+
+</details>
 
 ## Everyone at home
 
@@ -152,25 +202,6 @@ Open Windows **Settings → Apps → Installed apps**, find **AirGrabber** and c
 asks whether to **also delete your library and settings**. Answer **No** to keep them for a next time.
 
 Python, qBittorrent and VLC stay installed; remove them the same way if you no longer need them.
-
-## MediaForge
-
-MediaForge gives episodes and films their official names from TMDB and moves them into your Series and
-Movies folders. For example, `Avatar.2009.1080p.BluRay.x264.mkv` becomes `Avatar (2009).mkv`.
-
-<details>
-<summary><b>How to use it</b></summary>
-<br>
-
-- **Open it** with the **MediaForge** button at the top of AirGrabber, or from the Start menu. Drag files
-  or folders onto the window to add them. **History** shows every run, and each one can be undone.
-- **From Explorer:** right-click files or folders and choose **MediaForge → Forge: …** (on Windows 11 first
-  **Show more options**). A small window shows the new names; nothing changes until you click **Rename**.
-- **By itself:** under Settings › **Sorting**, choose your Series and Movies folders and set up **Rules**
-  for the folders to watch. The first rule that fits a file takes it, and a file that fits none is left
-  alone. An **Automatic** rule does the work by itself; a **Manual** one waits for your click.
-
-</details>
 
 ## Credits and licences
 
