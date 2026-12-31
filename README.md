@@ -104,38 +104,12 @@ its app and keeps it up to date. It works on your home network, and away from ho
 
 ## MediaForge
 
-MediaForge is AirGrabber's workshop. `Avatar.2009.1080p.BluRay.x264.mkv` goes in, and out comes `Avatar (2009).mkv`
-in its own folder, with its poster and trailer. It works for films, single episodes and whole seasons.
+MediaForge turns a messy download into a tidy part of your library. It works for films, single episodes and
+whole seasons, and you can see every new name before anything changes.
+
+<p align="center"><img src="screenshots/mediaforge-overview.png" width="800" alt="What MediaForge does. The file Avatar.2009.1080p.BluRay.x264.mkv becomes Avatar (2009).mkv: it finds the official name, uses your own naming style, checks the language and the picture, asks when it isn't sure, clears away the rubbish, and adds posters, a trailer, subtitles and info for Kodi and Jellyfin. It can also work by itself with your rules, find duplicates, fix your whole library, swap in a better version you picked, and undo every run."></p>
 
 <p align="center"><img src="screenshots/mediaforge.png" width="800" alt="MediaForge's queue with the new names of the files"></p>
-
-**It names and files**
-- Reads messy download names and looks up the official title, year and episode name on TMDB.
-- Names everything your way: use a ready-made style or build your own, with the quality in the name if you like.
-- Makes the folders and moves each film or episode to the right place, also on a NAS.
-
-**It completes**
-- Posters for films, shows and seasons, and background pictures.
-- Trailers, saved next to the film.
-- Subtitles in the languages you choose, from OpenSubtitles.
-- Info files for Kodi and Jellyfin.
-
-**It checks**
-- Warns when a video isn't in a language you understand, or when "1080p" turns out to be less.
-- Asks you when it isn't sure which film or show it is.
-- Tells you when you already have something. If you picked a better version yourself, it takes the old one's place.
-
-**It cleans up**
-- Clears away sample files, leftovers and empty folders that came with a download.
-- **Find duplicates…** shows what you have twice, and **Fix my library** puts an existing collection in order.
-
-**It works by itself, if you want**
-- Watches your download folders and handles new files with your own rules, for example 4K films to another folder.
-- Tells Plex when something new is there.
-
-**You stay in charge**
-- You can see every new name before anything changes, and choose what gets done by itself.
-- History keeps every run, and you can undo it. Replaced and double videos go to a Duplicates folder, not in the bin.
 
 <details>
 <summary><b>How to use it</b></summary>
