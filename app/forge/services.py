@@ -70,6 +70,7 @@ from app.forge.core.naming_page import NamingService
 from app.forge.core.owner_waits import OwnerWaits
 from app.forge.core.rules_page import RulesPageService
 from app.forge.core.sorting_boxes import SortingBoxes
+from app.forge.core.subtitle_picks import PICKS_FILE, SubtitlePicks
 from app.forge.core.parser import parse_filename
 from app.forge.core.presets_service import PresetService
 from app.forge.core.queue import Queue, QueueEvent
@@ -262,6 +263,9 @@ class ForgeServices:
             airgrabber_settings,
             history_repo,
             own_key=lambda: bool(_own_key(airgrabber_settings)),
+            # Which OpenSubtitles files were fetched for each video ("find other subtitles" never takes
+            # the same one twice): this PC's, `<data>/subtitle-picks.json`, never in a backup.
+            picks=SubtitlePicks(paths.root / PICKS_FILE),
         )
         # Each renamed video read with the trailer tools' ffprobe: audio the user doesn't
         # understand (English or a Settings › Subtitles language), a smaller picture. AirGrabber

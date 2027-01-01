@@ -87,6 +87,19 @@ def video_names(folder: str) -> list[str]:
         return []
 
 
+def subtitle_names(folder: str) -> list[str]:
+    """The subtitle files in `folder` by name, sorted; none when it can't be read. Blocking."""
+    try:
+        with os.scandir(folder) as entries:
+            return sorted(
+                entry.name
+                for entry in entries
+                if os.path.splitext(entry.name)[1].casefold() in SUBTITLE_SUFFIXES and entry.is_file()
+            )
+    except OSError:
+        return []
+
+
 def _key(path: str) -> str:
     return hashlib.sha256(ntpath.normcase(ntpath.abspath(path)).encode("utf-8")).hexdigest()
 

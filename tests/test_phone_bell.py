@@ -50,6 +50,7 @@ class BellCase(unittest.IsolatedAsyncioTestCase):
         self.requests: list[ApprovalRequest] = []
         self.sorting: list[Sorting] = []
         self.resting: tuple[str, ...] = ()
+        self.built_in = 4
         self.prowlarr = ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)
         self.prowlarr_asked = 0
 
@@ -65,6 +66,7 @@ class BellCase(unittest.IsolatedAsyncioTestCase):
             waiting=waiting,
             sorting=lambda: tuple(self.sorting),
             resting=lambda: self.resting,
+            built_in=lambda: self.built_in,
             prowlarr=prowlarr,
             post=self.notices.post,
             now=self.clock,
@@ -201,15 +203,42 @@ class NeedsYouTests(BellCase):
     async def test_sites_that_keep_failing(self) -> None:
         self.resting = ("Bitsearch",)
         self.prowlarr = ProwlarrStatus(
-            state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=1
+            state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=4
         )
         (one,) = (await self.get())["needs_you"]
         self.assertEqual(
             one,
-            {"type": "sites", "names": ["Bitsearch"], "failing": 1, "total": 5,
-             "text": "Bitsearch didn't answer · 4 of 5 sites working"},
+            {"type": "sites", "names": ["Bitsearch"], "failing": 4, "total": 5,
+             "text": "Bitsearch didn't answer · 1 of 5 sites working"},
         )
         self.assertEqual((await self.get(rights=Rights()))["needs_you"], [])
+
+    async def told(self, resting: tuple[str, ...], status: ProwlarrStatus, built_in: int = 4) -> bool:
+        self.resting, self.prowlarr, self.built_in = resting, status, built_in
+        self.clock.now += timedelta(minutes=6)
+        return bool((await self.get())["needs_you"])
+
+    async def test_a_site_or_two_that_fail_are_no_message_while_most_still_answer(self) -> None:
+        """The owner's NAS, 2026-12-31: Bitsearch's own site was down, the others found 50 downloads."""
+        five = ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=0)
+        self.assertFalse(await self.told(("Bitsearch",), five))
+        self.assertFalse(await self.told(("Bitsearch", "YTS"), five.model_copy(update={"sites_failing": 2})))
+        self.assertFalse(await self.told(("Bitsearch",), ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)))
+        self.assertFalse(await self.told((), five.model_copy(update={"sites_failing": 4})))
+
+    async def test_most_of_them_failing_is_told(self) -> None:
+        none = ProwlarrStatus(state=ProwlarrState.NOT_INSTALLED)
+        self.assertFalse(await self.told(("Bitsearch", "YTS"), none))  # half still answer
+        self.assertTrue(await self.told(("Bitsearch", "YTS", "EZTV"), none))
+        self.assertTrue(await self.told(("Bitsearch",), none, built_in=1))
+        five = ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=5)
+        self.assertTrue(await self.told((), five))  # 5 of 9
+        self.assertTrue(await self.told((), five.model_copy(update={"sites_failing": 3}), built_in=0))
+
+    async def test_prowlarr_itself_not_answering_is_always_told(self) -> None:
+        """Most of the searching goes through it."""
+        for state in (ProwlarrState.NOT_CONNECTED, ProwlarrState.NOT_RUNNING, ProwlarrState.CONNECTED_REMOTE):
+            self.assertTrue(await self.told(("Prowlarr",), ProwlarrStatus(state=state)))
 
     async def test_prowlarr_is_asked_at_most_every_five_minutes(self) -> None:
         await self.get()
@@ -220,7 +249,7 @@ class NeedsYouTests(BellCase):
         self.assertEqual(self.prowlarr_asked, 2)
 
     async def test_a_prowlarr_that_is_still_starting_is_no_warning_and_is_asked_again_soon(self) -> None:
-        answers: list[BaseException | ProwlarrStatus] = [TimeoutError(), ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=1)]
+        answers: list[BaseException | ProwlarrStatus] = [TimeoutError(), ProwlarrStatus(state=ProwlarrState.CONNECTED_LOCAL, sites=5, sites_failing=5)]
 
         async def starting() -> ProwlarrStatus:
             answer = answers.pop(0)
@@ -233,7 +262,7 @@ class NeedsYouTests(BellCase):
             self.assertEqual((await self.get())["needs_you"], [])  # the bell answers without it
         self.clock.now += timedelta(seconds=40)  # not the five minutes of a settled answer
         (one,) = (await self.get())["needs_you"]
-        self.assertEqual(one["failing"], 1)
+        self.assertEqual(one["failing"], 5)
 
     async def test_any_other_failure_of_prowlarr_is_still_a_warning_and_waits_five_minutes(self) -> None:
         asked = []

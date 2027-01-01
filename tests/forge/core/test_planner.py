@@ -11,6 +11,7 @@ from app.forge.core.planner import (
     build_plan,
     describe,
     subtitle_moves,
+    subtitle_of,
 )
 from app.forge.models.media import MatchState, MediaKind, ParsedMedia, ResolvedMedia
 from app.forge.models.plan import PlanInput
@@ -425,6 +426,29 @@ class SubtitleMovesTest(ForgeTestCase):
                 ("dune.part.two.2024.1080p.NL.forced.srt", "Dune Part Two (2024).NL.forced.srt"),
             ],
         )
+
+    def test_the_other_subtitles_of_a_language_follow_too(self) -> None:
+        """Find other subtitles saves "<stem>.en.2.srt" … ".5.srt" beside the first: a rename (and Undo) takes them along."""
+        names = [
+            "Dune.Part.Two.2024.1080p.en.srt",
+            "Dune.Part.Two.2024.1080p.en.2.srt",
+            "Dune.Part.Two.2024.1080p.en.5.srt",
+            "Dune.Part.Two.2024.1080p.nl.forced.3.srt",
+            "Dune.Part.Two.2024.1080p.2.srt",  # no language: not one of ours
+            "Dune.Part.Two.2024.1080p.en.12.srt",  # not a number of ours
+            "Dune.Part.Two.2024.1080p.en.2.ass",
+        ]
+        self.assertEqual(
+            self.moves(names),
+            [
+                ("Dune.Part.Two.2024.1080p.en.2.srt", "Dune Part Two (2024).en.2.srt"),
+                ("Dune.Part.Two.2024.1080p.en.5.srt", "Dune Part Two (2024).en.5.srt"),
+                ("Dune.Part.Two.2024.1080p.en.srt", "Dune Part Two (2024).en.srt"),
+                ("Dune.Part.Two.2024.1080p.nl.forced.3.srt", "Dune Part Two (2024).nl.forced.3.srt"),
+            ],
+        )
+        self.assertTrue(subtitle_of(self.SRC, self.SRC.with_name("Dune.Part.Two.2024.1080p.en.2.srt")))
+        self.assertFalse(subtitle_of(self.SRC, self.SRC.with_name("Dune.Part.Two.2024.1080p.en.12.srt")))
 
     def test_other_files_stay(self) -> None:
         names = [

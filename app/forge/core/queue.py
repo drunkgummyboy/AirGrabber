@@ -73,6 +73,10 @@ class QueueItem:
     # While HELD as in the library: the copies there (where they are, which library folder), for
     # "Use this one instead" and the question that names the folder (app/forge/core/upgrade.py).
     old_copies: tuple[OldCopy, ...] = ()
+    # While HELD as in the library: the person picked this download for it ("Choose another…"), the
+    # English swap said no and why (`no_english` / `unreadable`, auto.py's `SwapAnswer`): the band
+    # and the phone's row say it. "" for every other held download.
+    swap_why: str = ""
     rule: Rule | None = None  # the rule for watched folders that took it, as it was then
     manual: bool = False  # taken as Manual once (a fresh rule's or an un-pause's first look)
     rule_changed: bool = False  # its rule was edited or deleted since it took the file
@@ -382,6 +386,8 @@ class Queue:
         item.message = reason
         item.match_problem = match_problem
         item.in_library = in_library
+        if not in_library:
+            item.swap_why = ""
         self._on_change(QueueEvent(kind="updated", ids=(item_id,)))
 
     def mark_rule_changed(self, ids: Sequence[int]) -> None:

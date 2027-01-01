@@ -198,6 +198,7 @@ _OFF_PAGE_SETTINGS = frozenset(
         "prowlarr_auto_switched",
         "prowlarr_previous_url",
         "prowlarr_previous_key",
+        "prowlarr_own_by_click",
         "flaresolverr_on",
         "flaresolverr_seeded_set",
         "flaresolverr_added",

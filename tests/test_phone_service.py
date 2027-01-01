@@ -260,6 +260,8 @@ class PairingTests(ServiceCase):
                 "invites": True,  # typed invite codes (invites.py)
                 "device_facts": True,  # kind, app_version, last_seen, update_waiting (devices.py)
                 "tv_people": True,  # X-Companion-Person, tv_person (tv_people.py, 2026-12-27)
+                "tv_orders": True,  # Send to the TV app (tv_orders.py, 2026-12-30)
+                "update_channel": False,  # Release or Beta (docs/companion/2026-12-31-release-and-beta-contract.md): not offered here
                 "card_details": True,  # `details=1` on the cards (card_details.py)
                 "age_mark": True,  # `age` / `age_country` on /v1/title
                 "play_tracks": True,  # GET /v1/play/{key}/tracks
@@ -276,6 +278,7 @@ class PairingTests(ServiceCase):
                 "missing_runs": True,  # how far Download missing is, and Stop (shows.py)
                 "fix_show_match": True,  # a show matched to the wrong one (find.py)
                 "now_playing": True,  # what plays on a TV (`/v1/now-playing`, now_playing.py)
+                "whos_who": True,  # `GET /v1/play/{key}/who` (whos_who.py)
                 "tracking": True,  # the tablet's My shows (`/v1/shows`, shows.py)
                 "browse_without_library": True,  # the calendar, search and Download without one
                 "plex_setup": True,  # Settings in the app: Plex (`/v1/plex…`, plex_setup.py)
@@ -291,6 +294,8 @@ class PairingTests(ServiceCase):
                 "journey": True,  # `/v1/downloads/journey` (journey.py)
                 "journey_release": True,  # `release` on a journey title and its downloads
                 "releases_early": True,  # `/v1/releases` `early` / `search_id`, answers' `searching`
+                "release_facts": True,  # releases' `site`, `version`, `speed`, `tags`, `warnings`
+                "release_had": True,  # releases' `had`, `replaces` on `/v1/releases`
                 "stop_looking": True,  # `DELETE /v1/downloads/looking/{key}`, titles' `stop_looking`
                 "other_audio": True,  # titles' `other_audio`, `DELETE /v1/downloads/audio/{row}`
                 "replace_download": True,  # `/v1/grab`'s `replaces`, titles' `downloads`, DELETE /v1/downloads/{row}
@@ -475,6 +480,35 @@ class PairingTests(ServiceCase):
         self.assertEqual(paired["plex"]["token"], "fake-shared-server-token")
         _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
         self.assertEqual(hello["plex"]["token"], "fake-shared-server-token")
+
+    async def test_hello_says_retire_is_offered_where_stopping_is(self) -> None:
+        from app.services.phone import server_control
+        from app.services.phone.server_control import ServerControl
+
+        _, paired = await self.pair()
+        self.assertNotIn("retire", paired)  # no hidden server here: nothing to retire
+        control = ServerControl()
+        self.service.server_control = control
+        with (
+            mock.patch.object(sys, "platform", "win32"),
+            mock.patch.object(server_control, "in_image", return_value=False),
+        ):
+            control.attach(lambda _restart: None)
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertEqual((hello["server_control"], hello["retire"]), ({}, {}))
+        control.detach()
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertNotIn("retire", hello)
+
+    async def test_hello_says_the_release_or_beta_choice_is_offered(self) -> None:
+        _, paired = await self.pair()
+        self.assertIs(paired["update_channel"], False)  # nothing wired: not offered
+        self.service.update_channel = lambda: True
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["update_channel"], True)
+        self.service.update_channel = lambda: False
+        _, hello = await self.ask("GET", "/v1/hello", token=paired["token"])
+        self.assertIs(hello["update_channel"], False)
 
     async def test_hello_needs_a_paired_phone(self) -> None:
         status, _ = await self.ask("GET", "/v1/hello")

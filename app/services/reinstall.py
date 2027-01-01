@@ -10,7 +10,8 @@ What a click does is what a person would do by hand (README.md's install command
    each process whose program or command line is inside the install folder), for WAIT_LIMIT_S at most;
 3. it runs `irm <install.ps1 of the branch the updater reads> | iex` with the switches that keep the person's choices
    (`switches`): `-NoQBittorrent` when downloads go to a program on a NAS or another PC, `-NoProwlarr` when
-   AirGrabber's own Prowlarr is off. VLC is installed when missing (that is what the click is for). install.ps1
+   AirGrabber's own Prowlarr is off, `-Beta` when they chose the beta versions (then the beta branch's installer is
+   asked first, the main branch's when there is none). VLC is installed when missing (that is what the click is for). install.ps1
    starts AirGrabber again at its end, and never touches the data folder.
 
 Then AirGrabber ends itself (the server stops, the window quits; the desktop app closes on its side after the
@@ -35,7 +36,7 @@ from collections.abc import Callable
 from enum import StrEnum
 from pathlib import Path, PureWindowsPath
 
-from app import identity, update_guard
+from app import identity, update_channel, update_guard
 from app.config import in_image
 from app.i18n import N_
 from app.models import DownloadMode
@@ -45,6 +46,8 @@ from app.services.updates import BRANCH, GITHUB_REPO, INSTALL_DIR, UpdateService
 log = logging.getLogger(__name__)
 
 INSTALLER_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{BRANCH}/install.ps1"
+BETA_INSTALLER_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{update_channel.BETA_BRANCH}/install.ps1"
+BETA_SWITCH = "-Beta"  # install.ps1's: the beta branch's files, and the choice stored (docs/companion/2026-12-31-release-and-beta-contract.md §5)
 WAIT_LIMIT_S = 180  # the window waits this long for AirGrabber to close
 QUIT_DELAY_S = 0.5  # the answer leaves before AirGrabber quits
 WINDOW_TITLE = "Install AirGrabber again"
@@ -93,16 +96,27 @@ def powershell_exe(environ: dict[str, str] | None = None) -> str:
     return str(PureWindowsPath(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"))
 
 
-def switches(settings: SettingsService) -> tuple[str, ...]:
+def switches(settings: SettingsService, *, beta: bool = False) -> tuple[str, ...]:
     """install.ps1's switches that keep this person's choices: no local qBittorrent when downloads go to a
-    program on a NAS or another PC, no Prowlarr of its own when it is switched off. Never `-NoVLC`."""
+    program on a NAS or another PC, no Prowlarr of its own when it is switched off, `-Beta` (always last) when they
+    chose the beta versions. Never `-NoVLC`."""
     current = settings.current
     chosen: list[str] = []
     if current.download_mode is DownloadMode.REMOTE:
         chosen.append("-NoQBittorrent")
     if not current.prowlarr_builtin:
         chosen.append("-NoProwlarr")
+    if beta:
+        chosen.append(BETA_SWITCH)
     return tuple(chosen)
+
+
+def _installer(beta: bool) -> str:
+    """The expression that fetches install.ps1: the beta branch's first for a beta copy (the main branch's when there is
+    none yet), else the one the updater reads."""
+    if beta:
+        return f"try {{ irm '{BETA_INSTALLER_URL}' }} catch {{ irm '{INSTALLER_URL}' }}"
+    return f"irm '{INSTALLER_URL}'"
 
 
 def script(chosen: tuple[str, ...]) -> str:
@@ -130,7 +144,7 @@ def script(chosen: tuple[str, ...]) -> str:
         "-ForegroundColor Yellow; "
         "$null = Read-Host 'Press Enter to close' "
         "} else { "
-        f"& ([scriptblock]::Create((irm '{INSTALLER_URL}'))){''.join(' ' + s for s in chosen)} "
+        f"& ([scriptblock]::Create(({_installer(BETA_SWITCH in chosen)}))){''.join(' ' + s for s in chosen)} "
         "}"
     )
 
@@ -160,6 +174,7 @@ class ReinstallService:
         install_dir: Path = INSTALL_DIR,
         windows: Callable[[], bool] = lambda: sys.platform == "win32",
         player_open: Callable[[], bool] | None = None,
+        data_dir: Path | None = None,
     ) -> None:
         """`stop` ends AirGrabber once the answer has left (the hidden server's) and `stop_offered` says whether it
         can; the window's own quit is attached by the window (`attach_window`)."""
@@ -168,6 +183,7 @@ class ReinstallService:
         self._stop = stop
         self._stop_offered = stop_offered
         self._dir = install_dir
+        self._data_dir = data_dir  # where the Release / Beta choice's file is
         self._windows = windows
         self._player_open = player_open or (lambda: update_guard.player_open(install_dir))
         self._window_quit: Callable[[], None] | None = None
@@ -200,7 +216,7 @@ class ReinstallService:
             powershell_exe(),
             "-NoProfile",
             "-Command",
-            script(switches(self._settings)),
+            script(switches(self._settings, beta=update_channel.is_beta(self._data_dir))),
         ]
         try:
             start_window(argv, _system_folder())

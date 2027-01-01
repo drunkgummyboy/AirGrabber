@@ -28,6 +28,12 @@ A note ends when:
 
 A note is kept for at most MAX_NOTES TVs; the oldest update goes first.
 
+What the TV *app* plays (2026-12-29, docs/companion/2026-12-29-whos-who-contract.md): the app reports its own playing
+in its progress reports (`POST /v1/play/{key}/progress`, from a device that says it is a TV), and an asker that says
+`X-Companion-Can: whos-who` gets each as one more item, `"player": "app"` with `key`, `title`, `device`,
+`position_s`, `paused` (a cast item carries none of these and no `player`), so that an older phone never offers a
+remote that can't work. Such a note ends with a `stopped` report or when nothing came for APP_TTL_S; never stored.
+
 Notice `now_playing_changed {count}` on `/v1/events` when a note appears, ends, or changes what the screen
 shows (the film, its title, the TV's name, paused): not for the position alone, which only drifts. Each app
 reads the list again.
@@ -47,11 +53,12 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from app.services.phone.server import Reply, Request, bad_request
+from app.services.phone.server import Reply, Request, bad_request, knows_whos_who
 
 log = logging.getLogger(__name__)
 
 TTL_S = 120.0  # a note nobody refreshed ends this long after its last PUT
+APP_TTL_S = 90.0  # a TV app's note nobody reported on ends this long after its last report
 GRACE_S = 20.0  # a note whose last cast sound stream closed ends this long after, unless refreshed
 MAX_NOTES = 20  # TVs at once
 MAX_TEXT = 200  # a title, a TV's name, a video key
@@ -100,6 +107,29 @@ class Note:
         }
 
 
+@dataclass(frozen=True, slots=True)
+class AppNote:
+    """What a TV app plays, as its own progress reports say it."""
+
+    device_id: str
+    device: str  # the device's name ("Living room TV")
+    key: str
+    title: str
+    position_s: float
+    paused: bool
+    updated_at: datetime
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "player": "app",
+            "key": self.key,
+            "title": self.title,
+            "device": self.device,
+            "position_s": self.position_s,
+            "paused": self.paused,
+        }
+
+
 class NowPlaying:
     """The notes of this run. `post(count)`: tells the notices. `now`: tests' own clock."""
 
@@ -113,6 +143,7 @@ class NowPlaying:
         self._now = now
         self._notes: dict[str, Note] = {}
         self._streams: dict[str, int] = {}  # cast sound streams open, by video key
+        self._apps: dict[str, AppNote] = {}  # the TV apps' own playing, by device id
         self._timer: asyncio.TimerHandle | None = None
 
     def routes(self) -> dict[tuple[str, str], Route]:
@@ -142,13 +173,43 @@ class NowPlaying:
     async def _list(self, request: Request) -> Reply:
         notes = self.items()
         self._arm()
-        return Reply(
-            200,
-            {
-                "items": [note.as_json() for note in notes],
-                "now": self._now().isoformat(timespec="seconds"),
-            },
+        items = [note.as_json() for note in notes]
+        if knows_whos_who(request):
+            items += [note.as_json() for note in self.app_items()]
+        return Reply(200, {"items": items, "now": self._now().isoformat(timespec="seconds")})
+
+    # -- the TV apps' own playing (progress reports) ---------------------------------------------
+
+    def app_items(self) -> list[AppNote]:
+        """What TV apps play now, the newest report first."""
+        self.sweep(quietly=True)
+        return sorted(self._apps.values(), key=lambda note: note.updated_at, reverse=True)
+
+    def app_started(self, device_id: str, device: str, key: str, title: str) -> None:
+        """A TV app started `key` (`GET /v1/play/{key}`)."""
+        before = self._apps.get(device_id)
+        note = AppNote(device_id, device[:MAX_TEXT], key, title[:MAX_TEXT], 0.0, False, self._now())
+        self._apps[device_id] = note
+        if before is None or (before.key, before.title, before.device) != (note.key, note.title, note.device):
+            self._changed()
+        self._arm()
+
+    def app_progress(self, device_id: str, device: str, key: str, state: str, position_ms: int) -> None:
+        """A TV app's progress report: `stopped` ends its note; anything else keeps it and moves it."""
+        before = self._apps.get(device_id)
+        if state == "stopped":
+            if before is not None and before.key == key:
+                del self._apps[device_id]
+                self._changed()
+            return
+        title = before.title if before is not None and before.key == key else ""
+        note = AppNote(
+            device_id, device[:MAX_TEXT], key, title, position_ms / 1000, state == "paused", self._now()
         )
+        self._apps[device_id] = note
+        if before is None or (before.key, before.paused, before.device) != (note.key, note.paused, note.device):
+            self._changed()
+        self._arm()
 
     async def _put(self, request: Request) -> Reply:
         body = request.body
@@ -236,12 +297,19 @@ class NowPlaying:
         ]
         for tv_id in gone:
             del self._notes[tv_id]
-        if gone and not quietly:
+        ended_apps = [
+            device_id
+            for device_id, app in self._apps.items()
+            if (now - app.updated_at).total_seconds() >= APP_TTL_S
+        ]
+        for device_id in ended_apps:
+            del self._apps[device_id]
+        if (gone or ended_apps) and not quietly:
             self._changed()
-        return bool(gone)
+        return bool(gone or ended_apps)
 
     def _changed(self) -> None:
-        count = len(self._notes)
+        count = len(self._notes) + len(self._apps)
         log.info("Now playing: %d TV%s", count, "" if count == 1 else "s")
         self._post(count)
 
@@ -259,6 +327,8 @@ class NowPlaying:
             (note.alive_until - self._now()).total_seconds()
             for note in self._notes.values()
             if note.streams == 0
+        ] + [
+            APP_TTL_S - (self._now() - app.updated_at).total_seconds() for app in self._apps.values()
         ]
         if waits:
             self._timer = loop.call_later(max(0.0, min(waits)) + 0.05, self._wake)
@@ -271,6 +341,7 @@ class NowPlaying:
     def forget(self) -> None:
         """Every note goes, quietly (the phone server stopped)."""
         self._notes.clear()
+        self._apps.clear()
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None

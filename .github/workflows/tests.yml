@@ -1,5 +1,5 @@
 # Every release goes to the `candidate` branch first: users' copies only ever read `main`, so a red run
-# here stops a bad version before anyone gets it (the release steps are in CLAUDE.md).
+# here stops a bad version before anyone gets it.
 name: Tests
 
 on:

@@ -9,5 +9,4 @@ tests
 tools
 screenshots
 *.html
-airgrabber.py
 install.ps1

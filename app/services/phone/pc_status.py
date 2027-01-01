@@ -14,7 +14,10 @@ last check, "Update automatically", "Go back to version …") and its What's new
   guard's own way back; that version is then skipped), at the next start, or at once on a
   Windows PC's hidden server. When that version is from before the desktop app, the answer says
   `"opens_window": true` (its window comes back: the app closes), and Start with Windows is the tray again;
-- `PUT /v1/pc/auto-update` {on} (managers): "Update automatically".
+- `PUT /v1/pc/auto-update` {on} (managers): "Update automatically";
+- `PUT /v1/pc/channel` {"channel": "release" | "beta"} (a manager's device on this PC only): "Which versions do you get?"
+  (docs/companion/2026-12-31-release-and-beta-contract.md): the choice is stored, then a check runs straight after (both
+  branches for a beta); `GET /v1/pc`'s `channel` says where it stands and the sentence a beta copy back on Release shows.
 
 Installing and going back only ever happen on a manager's tap. Logs: versions and the device's id.
 """
@@ -36,6 +39,7 @@ from app.services.phone.server import (
     Request,
     bad_request,
     error_reply,
+    is_loopback,
     manager_only,
 )
 from app.services.phone.server_control import ServerControl
@@ -52,6 +56,13 @@ NOT_INSTALLABLE_TEXT = N_(
 NOTHING_NEWER_TEXT = N_("There's no newer AirGrabber to install.")
 NO_WAY_BACK_TEXT = N_("There's no earlier version to go back to.")
 GO_BACK_FAILED_TEXT = N_("AirGrabber couldn't note that it should go back, so try again.")
+CHANNEL_TITLE = N_("Which versions do you get?")
+CHANNEL_RELEASE_TEXT = N_("Tried by others first.")
+CHANNEL_BETA_TEXT = N_("New things first, sometimes with rough edges.")
+CHANNEL_KEEPS_TEXT = N_("You keep version {version} until a newer release comes out.")
+CHANNEL_NOT_OFFERED_TEXT = N_("This AirGrabber can't change which versions it gets.")
+CHANNEL_FAILED_TEXT = N_("AirGrabber couldn't store that choice, so nothing was changed.")
+CHANNEL_NOT_LOCAL_TEXT = N_("Only the AirGrabber app on this PC can change which versions it gets.")
 
 
 class Updates(Protocol):
@@ -66,6 +77,17 @@ class Updates(Protocol):
 
     @property
     def returns_to_window(self) -> bool: ...
+
+    @property
+    def channel(self) -> str: ...
+
+    @property
+    def channel_offered(self) -> bool: ...
+
+    @property
+    def keeps(self) -> str | None: ...
+
+    async def set_channel(self, word: str) -> bool: ...
 
     async def check(self) -> UpdateInfo: ...
 
@@ -122,6 +144,7 @@ class PhonePc:
             ("POST", "/v1/pc/install-update"): manager_only(self._install),
             ("POST", "/v1/pc/go-back"): manager_only(self._go_back),
             ("PUT", "/v1/pc/auto-update"): manager_only(self._auto_update),
+            ("PUT", "/v1/pc/channel"): manager_only(self._channel_here_only),
         }
 
     def _page(self) -> dict[str, Any]:
@@ -140,6 +163,20 @@ class PhonePc:
                 else None
             ),
             "whats_new": whats_new_now(self._updates.current),
+            "channel": self._channel_box(),
+        }
+
+    def _channel_box(self) -> dict[str, Any]:
+        """Settings › Updates & backup's "Which versions do you get?" (contract 2026-12-31 §4): the words come from the PC."""
+        keeps = self._updates.keeps
+        return {
+            "offered": self._updates.channel_offered,
+            "value": self._updates.channel if self._updates.channel_offered else "release",
+            "keeps": keeps,
+            "title": t(CHANNEL_TITLE),
+            "release_text": t(CHANNEL_RELEASE_TEXT),
+            "beta_text": t(CHANNEL_BETA_TEXT),
+            "keeps_text": t(CHANNEL_KEEPS_TEXT, version=keeps) if keeps is not None else None,
         }
 
     async def _read(self, request: Request) -> Reply:
@@ -199,6 +236,33 @@ class PhonePc:
             202 if now else 200,
             {**body, "restarts_now": now, "waits_for_player": waits, **self._page()},
         )
+
+    async def _channel_here_only(self, request: Request) -> Reply:
+        """A manager's device on this PC (a loopback peer) only: the choice also decides what the phones are offered."""
+        if not is_loopback(request.peer_address):
+            log.info("A device asked to change which versions are fetched from elsewhere: refused")
+            return error_reply(403, "not_local", t(CHANNEL_NOT_LOCAL_TEXT))
+        return await self._set_channel(request)
+
+    async def _set_channel(self, request: Request) -> Reply:
+        word = request.body.get("channel")
+        if request.body.keys() != {"channel"} or word not in ("release", "beta"):
+            return bad_request()
+        if not self._updates.channel_offered:
+            return error_reply(409, "failed", t(CHANNEL_NOT_OFFERED_TEXT))
+        if word == self._updates.channel:
+            return Reply(200, self._page())
+        if not await self._updates.set_channel(word):
+            return error_reply(409, "failed", t(CHANNEL_FAILED_TEXT))
+        log.info("Device %s chose the %s versions", _device(request), word)
+        body: dict[str, Any] = {}
+        try:  # "To Beta: it looks for a newer version at once"; a check that fails never undoes the choice
+            self._last = await self._updates.check()
+        except UpdateError:
+            log.info("The check after the choice: GitHub couldn't tell")
+            self._last = None
+            body["check_failed"] = True
+        return Reply(200, {**self._page(), **body})
 
     async def _auto_update(self, request: Request) -> Reply:
         on = request.body.get("on")

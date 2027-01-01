@@ -60,6 +60,7 @@ from app.models.downloads import QueueState
 from app.models.plex import PlexFilms
 from app.models.settings import SUBTITLE_LANGUAGES
 from app.services.audio_flags import AudioFlags
+from app.services.original_language import OriginalLanguages
 from app.services.auto_download import RUN_INTERVAL_S
 from app.services.download_status import episode_title
 from app.services.journey_dismissed import JourneyDismissed
@@ -236,11 +237,13 @@ class Journey:
         stuck: StuckWatch | None = None,  # the swappers' own
         swap_hours: Callable[[], int] = lambda: 0,
         audio: AudioFlags | None = None,
+        originals: OriginalLanguages | None = None,  # a title's own language: a video that starts in it asks nothing
         dismissed: JourneyDismissed | None = None,  # refused cards sent away
         posters: Callable[[int], str | None] | None = None,  # a film's poster by TMDB id, at once
     ) -> None:
         self._posters = posters
         self._audio = audio
+        self._originals = originals
         self._dismissed = dismissed
         self._stuck = stuck
         self._swap_hours = swap_hours
@@ -330,6 +333,7 @@ class Journey:
             for entry in sorted(overview.entries, key=lambda e: e.listed_at, reverse=True)
             if entry.listed_at >= since or entry.state.in_progress or self.flagged(entry)
         ]
+        await self._load_originals(listed)
         several = _several(listed)
         for entry in listed:
             title = await self._grab(entry, now, films, library, sorting)
@@ -443,10 +447,28 @@ class Journey:
 
     # -- another language --------------------------------------------------------------------
 
+    async def _load_originals(self, entries: Sequence[DownloadEntry]) -> None:
+        """The own language of the titles that have a flag worth a card, asked for before they are read."""
+        if self._originals is None or self._audio is None:
+            return
+        flagged = [
+            entry
+            for entry in entries
+            if entry.moved_to is not None and any(self._audio.card_of(key) for key in entry.moved_to.videos)
+        ]
+        await self._originals.load(flagged)
+
     def _other_audio(self, entry: DownloadEntry) -> OtherAudio | None:
+        """What asks the person something (owner 2026-12-29): a video with no English sound that doesn't
+        start in the title's own language. English in the file, or the original language, asks nothing."""
         if self._audio is None or entry.moved_to is None:
             return None
-        found = [flag for key in entry.moved_to.videos if (flag := self._audio.of(key))]
+        own = self._originals.for_entry(entry) if self._originals is not None else None
+        found = [
+            flag
+            for key in entry.moved_to.videos
+            if (flag := self._audio.card_of(key)) and flag.language != own
+        ]
         if not found:
             return None
         first = found[0]

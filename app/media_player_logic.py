@@ -98,6 +98,33 @@ _LANGUAGES: tuple[tuple[str, ...], ...] = (
     ("ko", "kor", "korean", "koreaans"),
     ("zh", "chi", "zho", "chinese", "chinees", "mandarin", "cantonese"),
     ("ar", "ara", "arabic", "arabisch"),
+    ("hi", "hin", "hindi"),
+    ("he", "heb", "iw", "hebrew", "ivrit"),
+    ("th", "tha", "thai"),
+    ("uk", "ukr", "ukrainian", "oekraïens"),
+    ("cs", "ces", "cze", "czech", "čeština", "tsjechisch"),
+    ("fa", "fas", "per", "persian", "farsi"),
+    ("tl", "fil", "tgl", "filipino", "tagalog"),
+    ("id", "ind", "indonesian", "bahasa"),
+    ("ms", "msa", "may", "malay"),
+    ("hu", "hun", "hungarian", "magyar", "hongaars"),
+    ("ro", "ron", "rum", "romanian", "română", "roemeens"),
+    ("el", "ell", "gre", "greek", "ελληνικά", "grieks"),
+    ("bg", "bul", "bulgarian", "bulgaars"),
+    ("hr", "hrv", "croatian", "hrvatski", "kroatisch"),
+    ("sr", "srp", "serbian", "srpski", "servisch"),
+    ("sk", "slk", "slo", "slovak", "slovenčina", "slowaaks"),
+    ("sl", "slv", "slovenian", "slovenščina", "sloveens"),
+    ("vi", "vie", "vietnamese", "vietnamees"),
+    ("bn", "ben", "bengali", "bangla"),
+    ("ta", "tam", "tamil"),
+    ("te", "tel", "telugu"),
+    ("ur", "urd", "urdu"),
+    ("ca", "cat", "catalan", "català", "catalaans"),
+    ("is", "isl", "ice", "icelandic", "íslenska", "ijslands"),
+    ("et", "est", "estonian", "eesti", "estisch"),
+    ("lv", "lav", "latvian", "latviešu", "lets"),
+    ("lt", "lit", "lithuanian", "lietuvių", "litouws"),
 )
 _ALIASES: Mapping[str, str] = {name: names[0] for names in _LANGUAGES for name in names}
 _UNKNOWN = frozenset(("", "und", "unknown", "mis", "zxx", "mul"))
@@ -156,6 +183,59 @@ def pick_track(
         found = _find(tracks, language, subtitles)
         if found is not None:
             return found
+    return None
+
+
+# -- the sound a video starts in ---------------------------------------------------------------------
+
+# A track that is no sound track for watching: the director's / cast's commentary, audio description for the blind
+# (libVLC's names carry whatever title the file's maker gave the track).
+_EXTRA_SOUND = re.compile(
+    r"comment|kommentar|descri|beschrijving|\bad\b|visually|impaired|blind|narrat|isolated|karaoke", re.IGNORECASE
+)
+
+
+def track_language(track: Track) -> str:
+    """The language `track` is in as one key ("en"), from its own language, else the end of its name
+    ("Track 2 - [English]"), else a language's full name among its words; "" when nothing names it."""
+    own = language_key(track.language)
+    if own:
+        return own
+    name = track.name.lower()
+    bracket = _BRACKET.search(name)
+    if bracket:
+        found = language_key(bracket.group(1))
+        if found:
+            return found
+        name = bracket.group(1)
+    for word in _WORD.findall(name):
+        if word in _NAMES:
+            return _NAMES[word]
+    return ""
+
+
+def pick_start_audio(
+    tracks: Sequence[Track], current: int | None, prefer: Sequence[str], fine: Sequence[str]
+) -> int | None:
+    """The sound track to switch to before anything was chosen, or None to keep the file's own.
+
+    `current` is the track libVLC started with (the file's default, else its first; None: not known, the first
+    of `tracks`). It stays when its language isn't named, is one of `fine` (what the person understands) or is
+    `prefer`'s first (the title's own language). Else the first of `prefer` the file has, never a commentary or
+    an audio description track; none of them in the file: the file's own."""
+    wanted = [key for key in (language_key(code) for code in prefer) if key]
+    if not wanted or not tracks:
+        return None
+    own = next((track for track in tracks if track.id == current), tracks[0])
+    language = track_language(own)
+    if language == wanted[0] or language in {language_key(code) for code in fine}:
+        return None
+    if language not in _ALIASES.values():
+        return None  # not named, or a language this player has no name for: the file's own sound
+    for key in wanted:
+        for track in tracks:
+            if track_language(track) == key and not _EXTRA_SOUND.search(track.name):
+                return None if track.id == own.id else track.id
     return None
 
 

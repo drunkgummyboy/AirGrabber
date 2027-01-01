@@ -16,6 +16,7 @@ from app.config import AppPaths
 from app.indexers.base import BaseIndexer
 from app.models import (
     CalendarEntry,
+    DownloadEntry,
     DownloadRecord,
     DownloadsOverview,
     DownloadState,
@@ -60,6 +61,7 @@ class DownloadsCase(PhoneCase):
         await super().asyncSetUp()
         self.grabs.grab = mock.AsyncMock(return_value=SENT)
         self.grabs.grabbed_since = mock.AsyncMock(return_value=False)  # nothing made just now
+        self.grabs.grabs_of = mock.AsyncMock(return_value=[])  # the history has nothing of the title
         self.suggestions: Any = mock.Mock(spec=Suggestions)  # nothing was suggested
         self.suggestions.film = mock.AsyncMock(return_value=None)
         self.suggestions.season_one = mock.AsyncMock(return_value=None)
@@ -69,6 +71,11 @@ class DownloadsCase(PhoneCase):
         self.use_sources(self.good())
         self.addAsyncCleanup(self.stop_searches)
         await self.follow(episode(1, TODAY))
+
+    def page_entries(self) -> tuple[DownloadEntry, ...]:
+        """What the Downloads page lists now (`self.status.latest`)."""
+        latest = self.status.latest
+        return tuple(latest.entries) if latest is not None else ()
 
     async def stop_searches(self) -> None:
         await self.service.aclose()
@@ -103,6 +110,7 @@ class DownloadsCase(PhoneCase):
             self.suggestions,
             find=self.find,
             replacer=self.replacer,
+            page=self.page_entries,
             timeout=timeout,
             early_grace=early_grace,
             more_wait=more_wait,
@@ -391,7 +399,12 @@ class ChoosingTests(DownloadsCase):
         for item in reply.body["releases"]:
             self.assertEqual(
                 set(item) - {"reason"},  # the ★ one also says why (2026-12-01)
-                {"ref", "title", "source", "size_bytes", "seeders", "leechers", "published_at", "recommended"},
+                {
+                    "ref", "title", "source", "size_bytes", "seeders", "leechers", "published_at",
+                    "recommended",
+                    "site", "version", "speed", "tags", "warnings",  # 2026-12-29 (release_facts)
+                    "had",  # 2026-12-29 (release_had)
+                },
             )
 
     async def test_they_come_in_pick_best_order_best_first(self) -> None:
@@ -719,6 +732,116 @@ class ChoosingTests(DownloadsCase):
         self.assertNotIn("SECRET", text)
         self.assertNotIn(GOOD, text)
         self.assertIn("Severance S02E01", text)
+
+
+class ReleaseFactsTests(DownloadsCase):
+    """2026-12-29 (hello's `release_facts`): each release says its site, version, speed, tags and
+    warnings, only from its name; today's fields stay what they were."""
+
+    ITALIAN = "Severance.S02E01.1080p.WEB.ITA.x264-ITAGRP"
+    DOLBY = "Severance.S02E01.2160p.WEB-DL.DV.HDR10.DDP5.1.Atmos.H265-GROUP"
+
+    async def test_a_listed_release_carries_its_facts(self) -> None:
+        self.use_sources(
+            self.good(self.DOLBY, h=1, seeders=40, source="prowlarr:LimeTorrents"),
+            self.good(self.ITALIAN, h=2, seeders=3, source="apibay"),
+        )
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        by_title = {item["title"]: item for item in reply.body["releases"]}
+        dolby, italian = by_title[self.DOLBY], by_title[self.ITALIAN]
+        self.assertEqual(
+            {key: dolby[key] for key in ("site", "version", "speed", "tags", "warnings")},
+            {
+                "site": "LimeTorrents",
+                "version": "4K",
+                "speed": "fast",
+                "tags": ["dolby_vision", "hdr", "atmos", "x265"],
+                "warnings": [],
+            },
+        )
+        self.assertEqual(
+            {key: italian[key] for key in ("site", "version", "speed", "tags", "warnings")},
+            {
+                "site": "The Pirate Bay",
+                "version": "1080p",
+                "speed": "slower",
+                "tags": [],
+                "warnings": [{"kind": "other_audio", "language": "Italian"}],
+            },
+        )
+
+    async def test_todays_fields_keep_their_values(self) -> None:
+        self.use_sources(self.good(h=1, seeders=50, leechers=7, source="prowlarr:LimeTorrents"))
+        (item,) = (await self.post("/v1/releases", EPISODE_BODY)).body["releases"]
+        self.assertEqual(item["source"], "prowlarr:LimeTorrents")  # `site` is beside it, not instead
+        self.assertEqual((item["recommended"], item["leechers"]), (True, 7))
+        self.assertEqual(item["reason"], "1080p, lots of seeders")
+        self.assertNotIn("quality", item)
+
+    async def test_a_hidden_release_carries_them_too(self) -> None:
+        cam = self.good("Severance.S02E01.HDCAM.HC.x264-GROUP", h=3, seeders=400)
+        self.use_sources(self.good(h=1), cam)
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        (hidden,) = reply.body["hidden"]
+        self.assertEqual(hidden["title"], cam.title)
+        self.assertEqual(
+            hidden["warnings"], [{"kind": "burned_subtitles"}, {"kind": "cinema_copy"}]
+        )
+        self.assertEqual(hidden["site"], "The Pirate Bay")
+
+    async def test_an_early_answer_and_the_rest_of_the_search_carry_them_alike(self) -> None:
+        gate = asyncio.Event()
+        slow = self.good(self.ITALIAN, h=2, source="prowlarr:LimeTorrents")
+        self.use_indexers(fake("quick", result=[self.good(h=1)]), fake("slow", result=[slow], gate=gate))
+        early = await self.post("/v1/releases", {**EPISODE_BODY, "early": True})
+        (first,) = early.body["releases"]
+        self.assertEqual((first["site"], first["version"], first["warnings"]), ("The Pirate Bay", "1080p", []))
+        gate.set()
+        more = await self.post(
+            "/v1/releases", {**EPISODE_BODY, "search_id": early.body["search_id"]}
+        )
+        by_title = {item["title"]: item for item in more.body["releases"]}
+        self.assertEqual(set(by_title[GOOD]), set(first))
+        self.assertEqual(by_title[GOOD]["site"], "The Pirate Bay")
+        self.assertEqual(by_title[slow.title]["site"], "LimeTorrents")
+        self.assertEqual(
+            by_title[slow.title]["warnings"], [{"kind": "other_audio", "language": "Italian"}]
+        )
+
+    async def test_things_to_avoid_are_recommended_last_and_say_why(self) -> None:
+        # Owner, 2026-12-29: DUAL, MULTi, HC and a dub sink below clean releases whatever their quality.
+        hc = "Severance.S02E01.HC.2160p.WEB-DL.H265-DUDU"
+        multi = "Severance.S02E01.MULTi.VF2.1080p.WEB.H264-GRP"
+        dual = "Severance.S02E01.1080p.WEB-DL.DUAL.H264-GRP"
+        clean = "Severance.S02E01.480p.WEB.h264-GRP"
+        self.use_sources(
+            self.good(hc, h=1, seeders=2045), self.good(multi, h=2, seeders=300),
+            self.good(dual, h=3, seeders=200), self.good(clean, h=4, seeders=30),
+        )
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        by_title = {item["title"]: item for item in reply.body["releases"]}
+        self.assertEqual(
+            [item["title"] for item in reply.body["releases"] if item.get("recommended")], [clean]
+        )
+        self.assertEqual(by_title[clean]["warnings"], [])
+        self.assertEqual(by_title[hc]["warnings"], [{"kind": "burned_subtitles"}])
+        self.assertEqual(by_title[multi]["warnings"], [{"kind": "other_audio", "language": "French"}])
+        self.assertEqual(by_title[dual]["warnings"], [{"kind": "several_languages"}])
+        self.assertFalse(by_title[hc]["recommended"])
+
+    async def test_when_only_avoided_releases_exist_the_best_is_still_recommended(self) -> None:
+        hc = "Severance.S02E01.HC.1080p.WEB-DL.H264-DUDU"
+        hindi = "Severance.S02E01.1080p.WEB-DL.Hindi.Dubbed.H264-GRP"
+        self.use_sources(self.good(hindi, h=1, seeders=900), self.good(hc, h=2, seeders=20))
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        (chosen,) = [item for item in reply.body["releases"] if item.get("recommended")]
+        self.assertEqual(chosen["title"], hc)
+        self.assertEqual(chosen["warnings"], [{"kind": "burned_subtitles"}])  # the reason's words aren't all
+
+    async def test_a_site_chip_names_the_site_as_its_releases_do(self) -> None:
+        reply = await self.post("/v1/releases", EPISODE_BODY)
+        (site,) = reply.body["sites"]
+        self.assertEqual(site["site"], "one")  # a source we do not know keeps its own name
 
 
 class RequestShapeTests(DownloadsCase):

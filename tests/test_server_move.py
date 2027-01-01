@@ -212,6 +212,17 @@ class BundleTests(BundleCase):
             {"phone/certificate.pem", "phone/key.pem"},
         )
 
+    async def test_the_tv_links_key_never_goes_with_it(self) -> None:
+        # Send to the TV app: our own key for the TVs' remote service is this PC's alone (tv_link/keys.py).
+        folder = self.paths.root / "tv-link"
+        folder.mkdir()
+        (folder / "client-key.pem").write_text("made-up key", encoding="utf-8")
+        (folder / "client.pem").write_text("made-up certificate", encoding="utf-8")
+        self.phone("certificate.pem")
+        self.phone("key.pem")
+        path = await self.make()
+        self.assertFalse({n for n in self.names(path) if "tv-link" in n or "client" in n})
+
     async def test_posters_only_when_asked(self) -> None:
         self.posters()
         path = await self.make(posters=False)

@@ -1,0 +1,31 @@
+name: Something is wrong
+description: AirGrabber does something strange, or doesn't do what you expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for telling me! Everyone can read this page, so leave out passwords, keys and private folder names.
+        You can also send a private report from AirGrabber itself: Settings › Updates & backup › Send to the developer…
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong?
+      description: What did you do, what happened, and what did you expect? A picture helps.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Which version of AirGrabber?
+      description: You find it in Settings › Updates & backup.
+      placeholder: "4.3.1"
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where?
+      options:
+        - Windows app
+        - Android phone or tablet
+        - Installing or updating
+        - Somewhere else

@@ -35,7 +35,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
-from app import identity
+from app import identity, runs_on
 from app.i18n import N_, t
 
 if TYPE_CHECKING:
@@ -495,20 +495,42 @@ async def menu_action(
     *,
     python: Path | None = None,
     main_py: Path = MAIN_PY,
+    elsewhere: bool | None = None,
 ) -> int:
-    """`main.py --forge-menu on|off` (no window): turn this copy's menu on (every preset, or
+    """`main.py --forge-menu on|off|away|back` (no window): turn this copy's menu on (every preset, or
     the ones chosen in Settings) or off. A menu that starts another copy or the old MediaForge
-    is left alone either way. Returns one of the EXIT_ codes; never raises."""
-    if action not in ("on", "off"):
-        log.error("--forge-menu takes on or off")
+    is left alone either way. Returns one of the EXIT_ codes; never raises.
+
+    AirGrabber running elsewhere (app/runs_on.py; contract 2026-12-31): `away` takes this copy's menu away and notes
+    that it was there; `back`, once "here" again, puts it back only when that note exists; `on` while elsewhere only
+    writes the note; `off` is the person's own choice and forgets the note. `elsewhere`: None = read it."""
+    if action not in ("on", "off", "away", "back"):
+        log.error("--forge-menu takes on, off, away or back")
         return EXIT_USAGE
     reg = _registry(registry)
+    if elsewhere is None:
+        elsewhere = runs_on.elsewhere(main_py.parent)
     try:
         state = await asyncio.to_thread(menu_state, reg, python=python, main_py=main_py)
         if action == "off":
+            runs_on.forget_menu_away(paths.root)
             if state.ours:
                 await asyncio.to_thread(remove_own, reg, main_py=main_py)
                 log.info("Right-click menu removed")
+            return EXIT_OK
+        if action == "away":
+            if state.ours:
+                runs_on.note_menu_away(paths.root)
+                await asyncio.to_thread(remove_own, reg, main_py=main_py)
+                log.info("Right-click menu taken away: AirGrabber runs elsewhere")
+            return EXIT_OK
+        if action == "back":
+            if elsewhere or not runs_on.menu_is_away(paths.root):
+                return EXIT_OK
+            runs_on.forget_menu_away(paths.root)
+        elif elsewhere:  # "on" (install.ps1): wanted, and it comes back with "here"
+            runs_on.note_menu_away(paths.root)
+            log.info("Right-click menu left off: AirGrabber runs elsewhere")
             return EXIT_OK
         if state in (MenuState.OTHER_COPY, MenuState.OLD_MEDIAFORGE):
             log.info("Right-click menu left alone: it starts another program (%s)", state)

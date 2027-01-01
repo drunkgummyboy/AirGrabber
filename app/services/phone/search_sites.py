@@ -34,7 +34,7 @@ Logs: the device's id and the names of the fields, never an address, key, word o
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 
@@ -75,6 +75,7 @@ log = logging.getLogger(__name__)
 BUILT_IN_SITES: tuple[tuple[str, str], ...] = tuple(
     (cls.name, cls.label) for cls in (ApibayIndexer, EztvIndexer, BitsearchIndexer, YtsIndexer)
 )
+RESTING_TEXT = N_("Didn't answer. Tried again in {minutes} min.")
 _SITE_IDS = frozenset(name for name, _label in BUILT_IN_SITES)
 _KNOWN = _SITE_IDS | {ProwlarrIndexer.name}
 _LISTS = {
@@ -146,6 +147,11 @@ class ProwlarrPanel(Protocol):
 
     async def use_old(self) -> bool: ...
 
+    def own_problem(self) -> str: ...
+
+    @property
+    def install_problem(self) -> str: ...
+
 
 def _open_url(address: str) -> str | None:
     """"Open Prowlarr"'s address: its scheme, host and port only (never a user or a password)."""
@@ -165,12 +171,15 @@ class PhoneSearchSites:
         prowlarr: ProwlarrPanel | None = None,
         *,
         windows: Callable[[], bool] = on_windows,
+        resting: Callable[[], Mapping[str, int]] = dict,
     ) -> None:
-        """`prowlarr`: the panel's status and Install (ProwlarrSetupService; None: no panel)."""
+        """`prowlarr`: the panel's status and Install (ProwlarrSetupService; None: no panel). `resting`: the sites
+        that didn't answer, by name, with the minutes until each is asked again (`note` beside its switch)."""
         self._settings = settings
         self._search = search
         self._prowlarr = prowlarr
         self._windows = windows
+        self._resting = resting
         self._installing: str | None = None  # an install's progress words while it runs
         self._install_failed = False
         self.jobs = _Jobs()
@@ -211,13 +220,14 @@ class PhoneSearchSites:
         status = await self._prowlarr.status()
         words = prowlarr_words(status)
         if self._install_failed and status.state is ProwlarrState.NOT_INSTALLED:
-            text, tone, install = t(INSTALL_FAILED_TEXT), "warn", True
+            # An Install that said at once why nothing would start (`install_problem`) says that.
+            text, tone, install = self._prowlarr.install_problem or t(INSTALL_FAILED_TEXT), "warn", True
         else:
             # The offer below, for an app that doesn't know `use_own` (4.2.x): its "Install Prowlarr"
             # does the same (`ProwlarrSetupService._clear_dead_old`).
             text, tone = words.text, words.tone
             install = words.install_button or self._prowlarr.offered
-        return {
+        body = {
             "state": status.state.value,
             "text": text,
             "tone": tone,
@@ -231,32 +241,39 @@ class PhoneSearchSites:
             # is fetched (state "getting") how far the download is (0 to 1; null when not known).
             "built_in": status.built_in,
             "progress": status.fraction,
-            # Added 2026-12-28: the other Prowlarr on this PC has been silent for an hour, so
-            # "Use AirGrabber's own" (POST …/prowlarr-use-own) is offered.
+            # Added 2026-12-28: the other Prowlarr on this PC isn't answering (every try refused for
+            # about five minutes, or no good answer for an hour), so "Use AirGrabber's own"
+            # (POST …/prowlarr-use-own) is offered.
             "use_own": self._prowlarr.offered,
-            # Added 2026-12-28: AirGrabber switched to its own by itself after a day without an
-            # answer (the same sentence as its notice, `prowlarr_setup.AUTO_TOLD_TEXT`):
-            # POST …/prowlarr-use-old brings the old address and key back.
+            # Added 2026-12-28: AirGrabber switched to its own, by itself after a day without an
+            # answer (the same sentence as its notice, `prowlarr_setup.AUTO_TOLD_TEXT`) or on the
+            # person's click: POST …/prowlarr-use-old brings the old address and key back.
             "use_old": status.use_old,
         }
+        if status.use_old:
+            # Added 2026-12-29: the true sentence beside "Use the old one again" (translated; absent without `use_old`).
+            body["use_old_note"] = status.use_old_note
+        return body
 
     async def _panel(self, request: Request) -> Reply:
         return Reply(200, await self._panel_body())
 
     async def _use_own(self, request: Request) -> Reply:
         """The offer's click: this PC uses AirGrabber's own Prowlarr (202 and the panel's answer),
-        or 409 `no_offer` when the other one answers again or was never silent for an hour."""
+        or 409 `no_offer` when the other one answers again or was never offered."""
         assert self._prowlarr is not None
         device = request.phone.id if request.phone is not None else "?"
         if not await self._prowlarr.use_own():
             log.info("Prowlarr: no offer to take up (device %s)", device)
-            return error_reply(409, "no_offer", t(NO_OFFER_TEXT))
+            # Said as it is: this PC can't run AirGrabber's own (no build, or its work goes to another computer),
+            # else the other one answers again.
+            return error_reply(409, "no_offer", self._prowlarr.own_problem() or t(NO_OFFER_TEXT))
         log.info("Prowlarr: AirGrabber's own chosen from device %s", device)
         return Reply(202, await self._panel_body())
 
     async def _use_old(self, request: Request) -> Reply:
         """"Use the old one again": 202 and the panel's answer, or 409 `no_offer` when AirGrabber
-        did not switch by itself (or it was already put back)."""
+        did not switch to its own (or it was already put back)."""
         assert self._prowlarr is not None
         device = request.phone.id if request.phone is not None else "?"
         if not await self._prowlarr.use_old():
@@ -293,11 +310,13 @@ class PhoneSearchSites:
     def _page(self) -> Reply:
         current = self._settings.current
         disabled = set(current.disabled_indexers)
+        resting = self._resting()
         return Reply(
             200,
             {
                 "sites": [
                     {"id": name, "name": label, "on": name not in disabled}
+                    | ({"note": t(RESTING_TEXT, minutes=resting[name])} if name in resting and name not in disabled else {})
                     for name, label in BUILT_IN_SITES
                 ],
                 "prowlarr": {

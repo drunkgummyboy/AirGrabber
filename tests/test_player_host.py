@@ -216,6 +216,7 @@ class HostCase(IsolatedAsyncioTestCase):
         self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.places = LocalPlaces(self.data / "played-files.json")
         self.names: dict[str, list[str]] = {}
+        self.sub_names: dict[str, list[str]] = {}  # the subtitle files beside a file from Explorer
         self.opened: list[str] = []  # what the fallback opened in another player (never a real one)
         self.opener_error: OSError | None = None
         self.host = StandaloneHost(
@@ -229,6 +230,7 @@ class HostCase(IsolatedAsyncioTestCase):
             is_file=lambda path: path in self.files,
             places=self.places,
             names_in=lambda folder: self.names.get(folder, []),
+            subtitle_names_in=lambda folder: self.sub_names.get(folder, []),
             opener=self.open_elsewhere,
         )
         self.logs = self.enterContext(self.assertLogs("app.player_host", logging.DEBUG))
@@ -715,7 +717,7 @@ class SubtitleTests(HostCase):
         process = await self.play("42")
         self.assertEqual(process.plays()[0].file, LINK)
         await self.find(process)
-        self.assertEqual(self.loaded(process), [LoadSubtitle(path=SUB_LINK)])
+        self.assertEqual(self.loaded(process), [LoadSubtitle(path=SUB_LINK, name="Dutch")])
 
     async def test_a_path_only_answer_for_a_linked_video_says_so(self) -> None:
         self.files.clear()
@@ -755,8 +757,90 @@ class SubtitleTests(HostCase):
         process = await self.play("3001")
         self.assertEqual(
             self.loaded(process),
-            [LoadSubtitle(path=LINK + ".forced.vtt", language="nl", name="Dutch (forced)")],
+            [LoadSubtitle(path=LINK + ".forced.vtt", language="nl", name="Dutch · foreign speech only", forced=True)],
         )
+
+    OTHER_SAVED = {
+        "outcome": "saved",
+        "path": None,
+        "subtitle": {"id": "2", "language": "nl", "label": "Dutch", "forced": False, "url": LINK + ".2.vtt"},
+    }
+
+    def other_dune(self, *subtitles: dict[str, Any], other: bool = True) -> None:
+        self.dune_with(*subtitles)
+        self.fake.answers["3001"] = {**self.fake.answers["3001"], **({"other_subtitles": True} if other else {})}
+
+    async def test_the_play_line_says_where_find_looks_for_others(self) -> None:
+        self.other_dune(self.FORCED, self.PLAIN)
+        process = await self.play("3001")
+        play = process.plays()[-1]
+        self.assertTrue(play.others_ok)
+        self.assertEqual(play.have_full, ("nl",))  # the forced file alone doesn't make a language full
+
+    async def test_the_start_sound_goes_into_the_play_line(self) -> None:
+        self.other_dune(self.PLAIN)
+        self.fake.answers["3001"] = {
+            **self.fake.answers["3001"], "start_audio": {"prefer": ["ko", "EN"], "fine": ["en", "nl"]}
+        }
+        process = await self.play("3001")
+        play = process.plays()[-1]
+        self.assertEqual((play.start_prefer, play.start_fine), (("ko", "en"), ("en", "nl")))
+        self.assertEqual(play.always_audio, "")  # never the person's own rule
+
+    async def test_an_older_server_or_a_odd_start_sound_means_none(self) -> None:
+        odd: list[Any] = [None, "en", {"prefer": "en"}, {"prefer": [1, None, ""], "fine": {"x": 1}}, [], {}]
+        for answer in odd:
+            with self.subTest(answer):
+                self.other_dune(self.PLAIN)
+                if answer is not None:
+                    self.fake.answers["3001"] = {**self.fake.answers["3001"], "start_audio": answer}
+                process = await self.play("3001")
+                play = process.plays()[-1]
+                self.assertEqual((play.start_prefer, play.start_fine), ((), ()))
+
+    async def test_an_older_server_says_nothing_about_others(self) -> None:
+        self.other_dune(self.PLAIN, other=False)
+        process = await self.play("3001")
+        self.assertFalse(process.plays()[-1].others_ok)
+
+    async def test_find_others_asks_the_server_for_other_ones(self) -> None:
+        self.other_dune(self.PLAIN)
+        self.fake.subtitle_answers["3001"] = self.OTHER_SAVED
+        process = await self.play("3001")
+        process.say(FindSubtitles(language="nl", other=True))
+        await until(lambda: bool(self.fake.subtitle_asks))
+        await self.host.settled()
+        self.assertEqual(self.fake.subtitle_asks, [("3001", {"language": "nl", "other": True})])
+        self.assertEqual(
+            self.loaded(process)[-1], LoadSubtitle(path=LINK + ".2.vtt", name="Dutch", forced=False)
+        )
+
+    async def test_other_is_never_sent_to_a_server_that_didnt_say_it_can(self) -> None:
+        self.other_dune(self.PLAIN, other=False)
+        process = await self.play("3001")
+        process.say(FindSubtitles(language="nl", other=True))  # a window that was told otherwise
+        await self.host.settled()
+        await until(lambda: self.loaded(process)[-1].path == LINK + ".plain.vtt")
+        self.assertEqual(self.fake.subtitle_asks, [])  # the file beside, as before
+
+    async def test_no_more_other_subtitles_in_words(self) -> None:
+        self.other_dune(self.PLAIN)
+        self.fake.subtitle_answers["3001"] = {"outcome": "no_more", "path": None, "subtitle": None}
+        process = await self.play("3001")
+        process.say(FindSubtitles(language="nl", other=True))
+        await until(lambda: "There are no other subtitles in that language." in self.notices(process))
+
+    async def test_a_found_forced_file_is_named_in_new_words(self) -> None:
+        self.other_dune(self.PLAIN)
+        self.fake.subtitle_answers["3001"] = {
+            "outcome": "saved", "path": None,
+            "subtitle": {"id": "3", "language": "nl", "label": "Dutch", "forced": True, "url": LINK + ".3.vtt"},
+        }
+        process = await self.play("3001")
+        process.say(FindSubtitles(language="nl", other=True))
+        await until(lambda: self.loaded(process)[-1].path == LINK + ".3.vtt")
+        self.assertEqual(self.loaded(process)[-1].name, "Dutch · foreign speech only")
+        self.assertTrue(self.loaded(process)[-1].forced)
 
     async def test_a_subtitle_without_the_flag_is_a_plain_one(self) -> None:
         older = {"id": "0", "language": "nl", "label": "Dutch", "url": LINK + ".old.vtt"}
@@ -1311,13 +1395,15 @@ class FakeFileSubtitles:
     def __init__(self, *, there: bool = True) -> None:
         self.there = there
         self.asked: list[tuple[str, str]] = []
+        self.others: list[bool] = []
         self.answer: Any = None  # a FoundSubtitle, or a ServerProblem to raise
 
     def available(self) -> bool:
         return self.there
 
-    async def fetch(self, path: str, language: str) -> Any:
+    async def fetch(self, path: str, language: str, *, other: bool = False) -> Any:
         self.asked.append((path, language))
+        self.others.append(other)
         if isinstance(self.answer, ServerProblem):
             raise self.answer
         return self.answer
@@ -1353,6 +1439,37 @@ class FileSubtitleHostTests(HostCase):
         self.assertEqual(self.finder.asked, [(FILE_1, "nl")])
         self.assertEqual(process.sent()[-1], LoadSubtitle(path=srt))
         self.assertEqual(self.fake.asked, [])  # never the device's own routes
+
+    async def test_the_play_line_names_the_full_languages_beside_the_file(self) -> None:
+        self.sub_names[FILES] = [
+            "The.Ark.S01E01.nl.srt", "The.Ark.S01E01.en.forced.srt", "The.Ark.S01E01.fr.2.srt", "The.Ark.S01E02.de.srt",
+        ]
+        process = await self.open()
+        play = process.plays()[0]
+        self.assertTrue(play.others_ok)
+        self.assertEqual(play.have_full, ("fr", "nl"))  # another video's, and a forced one alone, don't count
+
+    async def test_find_others_for_a_file_sends_other_and_loads_the_new_file(self) -> None:
+        from app.player_host.client import FoundSubtitle
+
+        srt = FILE_1.replace(".mkv", ".nl.2.srt")
+        self.finder.answer = FoundSubtitle(outcome="saved", path=srt)
+        process = await self.open()
+        process.say(FindSubtitles(language="nl", other=True))
+        await until(lambda: bool(self.finder.asked))
+        await self.host.settled()
+        self.assertEqual(self.finder.others, [True])
+        self.assertEqual(process.sent()[-1], LoadSubtitle(path=srt))
+
+    async def test_an_older_server_answering_already_to_other_says_no_more(self) -> None:
+        from app.player_host.client import FoundSubtitle
+
+        self.finder.answer = FoundSubtitle(outcome="already", path=FILE_1.replace(".mkv", ".nl.srt"))
+        process = await self.open()
+        process.say(FindSubtitles(language="nl", other=True))
+        await until(lambda: bool(self.finder.asked))
+        await self.host.settled()
+        self.assertEqual(process.sent()[-1], Notice(text="There are no other subtitles in that language."))
 
     async def test_no_server_here_no_find_subtitles(self) -> None:
         self.finder.there = False
@@ -1407,6 +1524,26 @@ class FileSubtitlesClientTests(IsolatedAsyncioTestCase):
         self.assertEqual(last.url.path, "/v1/play/file/subtitles")
         self.assertNotIn("authorization", last.headers)
         self.assertEqual(json.loads(last.content), {"path": FILE_1, "language": "nl"})
+
+    async def test_other_goes_in_the_body_only_when_asked(self) -> None:
+        from app.player_host.file_subtitles import FileSubtitles, ThisPc
+
+        bodies: list[Any] = []
+
+        def reply(request: httpx.Request) -> httpx.Response:
+            bodies.append(json.loads(request.content))
+            return httpx.Response(200, json={"outcome": "no_more", "path": None, "subtitle": None})
+
+        async def pin(_url: str, _fingerprint: str) -> Any:
+            return True
+
+        finder = FileSubtitles(
+            read=lambda: ThisPc(port=1, fingerprint="ab", secret="s"), pin=pin, transport=httpx.MockTransport(reply)
+        )
+        found = await finder.fetch(FILE_1, "nl", other=True)
+        await finder.fetch(FILE_1, "nl")
+        self.assertEqual(found.outcome, "no_more")
+        self.assertEqual(bodies, [{"path": FILE_1, "language": "nl", "other": True}, {"path": FILE_1, "language": "nl"}])
 
     async def test_problems_by_kind(self) -> None:
         from app.player_host.file_subtitles import FileSubtitles, ThisPc

@@ -154,6 +154,38 @@ class DeviceStore:
                     phone_devices=tuple(changed if phone.id == id else phone for phone in phones)
                 )
 
+    async def remember_tv(self, id: str, *, address: str | None) -> None:
+        """A TV app said `tv-orders` (tv_orders.py), asking from `address` (a home address; None: unknown): both are kept
+        with the device. Nothing is written when nothing changed."""
+        async with self._lock:
+            phones = self._settings.current.phone_devices
+            found = next((phone for phone in phones if phone.id == id), None)
+            if found is None:
+                return
+            changes: dict[str, object] = {"tv_orders": True}
+            if address is not None:
+                changes["tv_address"] = address
+            changed = found.model_copy(update=changes)
+            if changed != found:
+                await self._settings.update(
+                    phone_devices=tuple(changed if phone.id == id else phone for phone in phones)
+                )
+
+    async def set_tv_pin(self, id: str, pin: str | None) -> bool:
+        """Keep (or, with None, forget) the certificate a TV's remote service showed when it was linked. False for an
+        unknown device."""
+        async with self._lock:
+            phones = self._settings.current.phone_devices
+            found = next((phone for phone in phones if phone.id == id), None)
+            if found is None:
+                return False
+            changed = found.model_copy(update={"tv_pin": pin})
+            if changed != found:
+                await self._settings.update(
+                    phone_devices=tuple(changed if phone.id == id else phone for phone in phones)
+                )
+            return True
+
     def last_seen(self, phone: PairedPhone) -> datetime | None:
         """When this device last asked something: this run's memory, else what was saved."""
         return self._seen.get(phone.id) or phone.last_seen

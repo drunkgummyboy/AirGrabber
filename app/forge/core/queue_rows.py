@@ -52,7 +52,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, NamedTuple
 
-from app.forge.core.auto import held_in_library
+from app.forge.core.auto import held_in_library, swap_sentence
 from app.forge.core.formatter import name_file
 from app.forge.core.list_row import Row
 from app.forge.core.name_diff import name_changes
@@ -417,7 +417,10 @@ def _have(group: Sequence[QueueItem], episodes: bool, facts: ReplaceFacts | None
     if episodes and len(held) > 1:
         ask = t(HAVE_EPISODES, n=number(len(held)))
     else:
-        ask = t(HAVE_EPISODE if episodes else HAVE_FILM)
+        # Picked for it and still held: why (`QueueItem.swap_why`), else the question of before.
+        ask = (swap_sentence(held[0].swap_why) if len(held) == 1 else "") or t(
+            HAVE_EPISODE if episodes else HAVE_FILM
+        )
         if len(held) == 1 and facts is not None:
             more = facts_text(facts)
     return _Band(

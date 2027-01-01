@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 
 import httpx
 
-from app import __version__, desktop_install, identity
+from app import __version__, desktop_install, identity, update_channel
 from app.bootstrap import version_tuple
 from app.config import in_image
 from app.i18n import t
@@ -68,8 +68,11 @@ log = logging.getLogger(__name__)
 
 GITHUB_REPO = "drunkgummyboy/AirGrabber"
 BRANCH = "main"
+BETA_BRANCH = update_channel.BETA_BRANCH  # the Beta choice also reads this one (docs/companion/2026-12-31-release-and-beta-contract.md)
 VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{BRANCH}/app/__init__.py"
 ARCHIVE_URL = f"https://codeload.github.com/{GITHUB_REPO}/zip/refs/heads/{BRANCH}"
+BETA_VERSION_URL = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{BETA_BRANCH}/app/__init__.py"
+BETA_ARCHIVE_URL = f"https://codeload.github.com/{GITHUB_REPO}/zip/refs/heads/{BETA_BRANCH}"
 
 INSTALL_DIR = Path(__file__).resolve().parents[2]
 MAX_ARCHIVE_BYTES = 100 * 1024 * 1024
@@ -82,7 +85,12 @@ _STAGING_WAIT_S = 120.0
 
 
 class UpdateError(Exception):
-    """An update check or install that failed; the message is shown in the UI."""
+    """An update check or install that failed; the message is shown in the UI. `kind` says what failed in one word
+    (`--fetch-update`'s result line, app/services/update_fetch.py): network, download, desktop, unpack or other."""
+
+    def __init__(self, message: str = "", kind: str = "other") -> None:
+        super().__init__(message)
+        self.kind = kind
 
 
 def is_newer(latest: str, current: str) -> bool:
@@ -99,8 +107,13 @@ class UpdateService:
         current: str = __version__,
         registry: Registry | None = None,
         databases: Sequence[Path] = (),
+        data_dir: Path | None = None,
     ) -> None:
+        """`data_dir`: where the Release / Beta choice's file is (`app/update_channel.py`); none: always release."""
         self._http = http
+        self._data_dir = data_dir
+        self._won: str | None = None  # the branch whose version won the last Beta check (None: not decided this run)
+        self._release_version: str | None = None  # `main`'s version at the last check
         self._dir = install_dir
         self._current = current
         self._registry = registry  # None: the real Windows registry
@@ -125,6 +138,48 @@ class UpdateService:
         return not identity.TEST_COPY and not in_image() and not is_development_copy(self._dir)
 
     @property
+    def channel(self) -> str:
+        """"release" or "beta": which versions this copy gets (the choice's file, read each time)."""
+        return update_channel.read(self._data_dir)
+
+    @property
+    def channel_offered(self) -> bool:
+        """The choice is offered where the copy can update itself, and has a place to keep it."""
+        return self.installable and self._data_dir is not None
+
+    @property
+    def release_version(self) -> str | None:
+        """`main`'s version as the last check saw it (also while a beta won)."""
+        return self._release_version
+
+    @property
+    def keeps(self) -> str | None:
+        """Back on Release while running a version above the newest release: that version ("You keep version X until a newer
+        release comes out"); None otherwise, and before a check has seen the release."""
+        released = self._release_version
+        if self.channel != update_channel.RELEASE or released is None or not is_newer(self._current, released):
+            return None
+        return self._current
+
+    async def set_channel(self, word: str) -> bool:
+        """Store the choice. Release drops a downloaded beta that waits (and the badge for it); a changed choice forgets which
+        branch won. False for another word, a copy that can't update itself, or a file that can't be written."""
+        if not self.channel_offered or self._data_dir is None:
+            return False
+        if not await asyncio.to_thread(update_channel.write, self._data_dir, word):
+            return False
+        self._won = None
+        if word == update_channel.RELEASE:
+            dropped = await asyncio.to_thread(self._drop_staged_beta)
+            if dropped:
+                self.ready_version = None
+        return True
+
+    def _drop_staged_beta(self) -> bool:
+        with _STAGING_LOCK:  # a download being unpacked finishes first
+            return update_channel.drop_staged_beta(self._dir)
+
+    @property
     def previous_version(self) -> str | None:
         """The version this copy can go back to (app/update_guard.py)."""
         return previous_version(self._dir)
@@ -142,19 +197,47 @@ class UpdateService:
         """Go back at the next start: the caller restarts. False when that can't be noted."""
         return await asyncio.to_thread(_ask_to_go_back, self._dir)
 
-    async def check(self) -> UpdateInfo:
-        """The newest version on GitHub. Raises UpdateError when GitHub can't tell."""
+    async def _version_at(self, url: str) -> str:
+        """The version a branch's app/__init__.py names. Raises UpdateError when GitHub can't tell."""
         try:
-            response = await self._http.get(VERSION_URL, headers={"Cache-Control": "no-cache"})
+            response = await self._http.get(url, headers={"Cache-Control": "no-cache"})
         except httpx.HTTPError as exc:
-            raise UpdateError(t("Could not reach GitHub.")) from exc
+            raise UpdateError(t("Could not reach GitHub."), kind="network") from exc
         if response.status_code == 404:
-            raise UpdateError(t("GitHub doesn't have an AirGrabber 2 version yet."))
+            raise UpdateError(t("GitHub doesn't have an AirGrabber 2 version yet."), kind="network")
         if response.status_code != 200:
-            raise UpdateError(t("GitHub answered HTTP {status}.", status=response.status_code))
+            raise UpdateError(t("GitHub answered HTTP {status}.", status=response.status_code), kind="network")
         latest = parse_version(response.text)
         if latest is None:
-            raise UpdateError(t("GitHub doesn't have an AirGrabber 2 version yet."))
+            raise UpdateError(t("GitHub doesn't have an AirGrabber 2 version yet."), kind="network")
+        return latest
+
+    async def _decide(self) -> str:
+        """The newest version to offer, and which branch it comes from (`self._won`). Release: `main`'s. Beta: both branches', the
+        higher wins, equal: main; a beta branch that isn't there (or doesn't answer) is main only. An error of `main` is the
+        check's error, even if beta answered."""
+        if self.channel != update_channel.BETA:
+            self._won = None
+            latest = await self._version_at(VERSION_URL)
+            self._release_version = latest
+            return latest
+        main, beta = await asyncio.gather(
+            self._version_at(VERSION_URL), self._version_at(BETA_VERSION_URL), return_exceptions=True
+        )
+        if isinstance(main, BaseException):
+            raise main
+        self._release_version = main
+        if isinstance(beta, str) and is_newer(beta, main):
+            self._won = update_channel.BETA_BRANCH
+            return beta
+        if isinstance(beta, BaseException) and not isinstance(beta, UpdateError):
+            raise beta  # not an answer problem: a bug or a cancelled run
+        self._won = update_channel.MAIN_BRANCH
+        return main
+
+    async def check(self) -> UpdateInfo:
+        """The newest version on GitHub (with the Beta choice: on either branch). Raises UpdateError when GitHub can't tell."""
+        latest = await self._decide()
         newer = is_newer(latest, self._current)
         skipped = newer and skipped_version(self._dir) == latest
         self.last_check = UpdateInfo(
@@ -177,7 +260,7 @@ class UpdateService:
             raise UpdateError(t("This is a development copy; it is never overwritten by an update."))
         report = progress or (lambda _text: None)
         report(t("Downloading update…"))
-        data = await self._download()
+        data, _branch = await self._download()
         await self._with_desktop_app(data)
         report(t("Installing update…"))
         version = await asyncio.to_thread(
@@ -194,15 +277,18 @@ class UpdateService:
         """
         if not self.installable:
             raise UpdateError(t("This is a development copy; it is never overwritten by an update."))
-        data = await self._download()
+        data, branch = await self._download()
         await self._with_desktop_app(data)
         try:
             version = await asyncio.to_thread(
-                stage_archive, data, self._dir, newer_than=self._current
+                stage_archive, data, self._dir, newer_than=self._current, branch=branch
             )
         except OSError as exc:
             log.warning("Could not unpack the update: %r", exc)
-            raise UpdateError(t("Could not unpack the update.")) from exc
+            raise UpdateError(t("Could not unpack the update."), kind="unpack") from exc
+        except UpdateError as exc:
+            exc.kind = "unpack"  # a download that isn't a good archive, or isn't newer
+            raise
         log.info("Update %s is ready; it is installed when AirGrabber closes", version)
         self.ready_version = version
         return version
@@ -215,7 +301,8 @@ class UpdateService:
         except Exception as exc:  # DesktopFetchError's message is a plain sentence
             log.warning("The update's desktop app couldn't be fetched (%s)", type(exc).__name__)
             raise UpdateError(
-                t("The update's AirGrabber app couldn't be downloaded, so it is tried again later.")
+                t("The update's AirGrabber app couldn't be downloaded, so it is tried again later."),
+                kind="desktop",
             ) from exc
 
     async def register_install(self) -> None:
@@ -225,21 +312,36 @@ class UpdateService:
                 ensure_uninstall_entry, self._dir, self._current, registry=self._registry
             )
 
-    async def _download(self) -> bytes:
+    async def _branch_to_fetch(self) -> str:
+        """The branch the archive comes from: `main` for Release; for Beta the one that won the last check, decided now when
+        none was made this run (a restart, `--fetch-update`)."""
+        if self.channel != update_channel.BETA:
+            return update_channel.MAIN_BRANCH
+        if self._won is None:
+            await self._decide()
+        return self._won or update_channel.MAIN_BRANCH
+
+    async def _download(self) -> tuple[bytes, str]:
+        branch = await self._branch_to_fetch()
+        url = BETA_ARCHIVE_URL if branch == update_channel.BETA_BRANCH else ARCHIVE_URL
+        return await self._fetch_archive(url), branch
+
+    async def _fetch_archive(self, url: str) -> bytes:
         try:
-            async with self._http.stream("GET", ARCHIVE_URL, timeout=httpx.Timeout(30.0)) as response:
+            async with self._http.stream("GET", url, timeout=httpx.Timeout(30.0)) as response:
                 if response.status_code != 200:
                     raise UpdateError(
-                        t("Download failed: GitHub answered HTTP {status}.", status=response.status_code)
+                        t("Download failed: GitHub answered HTTP {status}.", status=response.status_code),
+                        kind="download",
                     )
                 body = bytearray()
                 async for chunk in response.aiter_bytes():
                     body += chunk
                     if len(body) > MAX_ARCHIVE_BYTES:
-                        raise UpdateError(t("Download failed: the archive is unexpectedly large."))
+                        raise UpdateError(t("Download failed: the archive is unexpectedly large."), kind="download")
                 return bytes(body)
         except httpx.HTTPError as exc:
-            raise UpdateError(t("Download failed: could not reach GitHub.")) from exc
+            raise UpdateError(t("Download failed: could not reach GitHub."), kind="download") from exc
 
 
 # Everything below is plain, blocking file-system work on its arguments: it runs in a worker
@@ -269,7 +371,9 @@ def install_archive(data: bytes, install_dir: Path, *, databases: Sequence[Path]
         return version
 
 
-def stage_archive(data: bytes, install_dir: Path, *, newer_than: str | None = None) -> str:
+def stage_archive(
+    data: bytes, install_dir: Path, *, newer_than: str | None = None, branch: str = update_channel.MAIN_BRANCH
+) -> str:
     """Unpack and validate a GitHub branch archive into `<install>/.update/new` without swapping
     it in (that is `apply_staged`'s job). Returns the staged version.
 
@@ -288,6 +392,7 @@ def stage_archive(data: bytes, install_dir: Path, *, newer_than: str | None = No
                         current=newer_than,
                     )
                 )
+            (staging / update_channel.BRANCH_FILE).write_text(branch, encoding="utf-8")
             (staging / READY_FILE).write_text(version, encoding="utf-8")
         except BaseException:
             remove_tree(staging)

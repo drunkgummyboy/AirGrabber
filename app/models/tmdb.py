@@ -424,6 +424,26 @@ class TMDBCredits(_Wire):
         return [member for item in self.cast if (member := item.to_member()) is not None]
 
 
+class TMDBEpisodeCredits(_Wire):
+    """/tv/{id}/season/{s}/episode/{e}/credits: the episode's regulars, then its guest stars."""
+
+    cast: list[TMDBCastCredit] = Field(default_factory=list)
+    guest_stars: list[TMDBCastCredit] = Field(default_factory=list)
+
+    def to_cast(self) -> list[CastMember]:
+        """Regulars first, then guests, each person once (by TMDB id; the first part kept)."""
+        seen: set[int] = set()
+        members: list[CastMember] = []
+        for item in (*self.cast, *self.guest_stars):
+            member = item.to_member()
+            if member is None or (member.id is not None and member.id in seen):
+                continue
+            if member.id is not None:
+                seen.add(member.id)
+            members.append(member)
+        return members
+
+
 class TMDBRole(_Wire):
     character: str | None = None
     episode_count: int | None = None

@@ -99,6 +99,20 @@ class ReadTests(SitesCase):
         self.assertNotIn(KEY, repr(body))
 
 
+class RestingTests(SitesCase):
+    async def test_a_site_that_is_down_says_so_beside_its_switch(self) -> None:
+        resting = {"bitsearch": 12, "prowlarr": 3}
+        self.routes = PhoneSearchSites(self.settings, self.search, resting=lambda: resting).routes()
+        sites = {site["id"]: site for site in (await self.ask("GET", "/v1/search-sites", {})).body["sites"]}
+        self.assertEqual(sites["bitsearch"]["note"], "Didn't answer. Tried again in 12 min.")
+        self.assertNotIn("note", sites["apibay"])
+
+    async def test_one_that_is_switched_off_says_nothing(self) -> None:
+        await self.settings.update(disabled_indexers=("bitsearch",))
+        self.routes = PhoneSearchSites(self.settings, self.search, resting=lambda: {"bitsearch": 12}).routes()
+        self.assertFalse([s for s in (await self.ask("GET", "/v1/search-sites", {})).body["sites"] if "note" in s])
+
+
 class ChangeTests(SitesCase):
     async def test_sites_and_prowlarr_switch_are_one_setting_keeping_unknown_ids(self) -> None:
         await self.settings.update(disabled_indexers=("yts", "newsite"))
@@ -230,6 +244,11 @@ class FakeProwlarr:
         self.switched = 0
         self.went_back = 0
         self.by_itself = False  # AirGrabber switched to its own by itself
+        self.problem = ""  # what own_problem says (why its own can't start here)
+        self.install_problem = ""
+
+    def own_problem(self) -> str:
+        return self.problem
 
     async def use_old(self) -> bool:
         if not self.by_itself:

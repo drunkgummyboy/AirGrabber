@@ -459,6 +459,107 @@ foreach ($code in @(0, 1, 'throw')) {
 
 
 @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
+class InstallerBetaTests(unittest.TestCase):
+    """-Beta (docs/companion/2026-12-31-release-and-beta-contract.md §5): the beta branch's files (the release's when there
+    is no beta yet) and the choice stored by AirGrabber itself (main.py --update-channel beta); without it nothing changes."""
+
+    def _archive(self, beta: bool) -> Any:
+        script = _load_installer(("Get-AppArchive",), ("$Repo", "$Branch", "$ArchiveUrl", "$BetaArchiveUrl")) + f"""
+$Beta = [switch]::new({"$true" if beta else "$false"})
+$global:Asked = New-Object System.Collections.Generic.List[string]
+$global:BetaThere = $env:AG_BETA_THERE -eq '1'
+function Invoke-WebRequest {{
+    param([string]$Uri, [string]$OutFile, [switch]$UseBasicParsing)
+    $global:Asked.Add($Uri)
+    if ($Uri -like '*/beta' -and -not $global:BetaThere) {{ throw 'The remote server returned an error: (404) Not Found.' }}
+    Set-Content -LiteralPath $OutFile -Value 'zip' -Encoding ASCII
+}}
+$target = Join-Path $env:AG_INSTALL_DIR 'airgrabber.zip'
+$records = @(Get-AppArchive $target 6>&1)
+$result = [pscustomobject]@{{
+    asked = [string[]]$global:Asked.ToArray()
+    host = [string[]]@($records | Where-Object {{ $_ -is [System.Management.Automation.InformationRecord] }} | ForEach-Object {{ [string]$_.MessageData }})
+    there = (Test-Path -LiteralPath $target)
+}}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $result -Depth 4 -Compress))
+"""
+        return script
+
+    def _run(self, beta: bool, beta_there: bool) -> Any:
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"AG_INSTALLER": str(INSTALLER), "AG_INSTALL_DIR": folder, "AG_BETA_THERE": "1" if beta_there else "0"}
+            return _json_line(_powershell(self._archive(beta), env))
+
+    def test_without_beta_the_releases_files(self) -> None:
+        result = self._run(False, True)
+        self.assertEqual(result["asked"], ["https://codeload.github.com/drunkgummyboy/AirGrabber/zip/refs/heads/main"])
+        self.assertEqual((result["host"], result["there"]), ([], True))
+
+    def test_beta_takes_the_beta_branch(self) -> None:
+        result = self._run(True, True)
+        self.assertEqual(result["asked"], ["https://codeload.github.com/drunkgummyboy/AirGrabber/zip/refs/heads/beta"])
+        self.assertEqual((result["host"], result["there"]), ([], True))
+
+    def test_no_beta_branch_yet_means_the_release_and_a_line(self) -> None:
+        result = self._run(True, False)
+        self.assertEqual(
+            result["asked"],
+            [
+                "https://codeload.github.com/drunkgummyboy/AirGrabber/zip/refs/heads/beta",
+                "https://codeload.github.com/drunkgummyboy/AirGrabber/zip/refs/heads/main",
+            ],
+        )
+        self.assertEqual(result["host"], ["    There is no beta version to download yet, so the release is installed."])
+        self.assertTrue(result["there"])
+
+    def _store(self, beta: bool) -> Any:
+        script = _load_installer(("Set-UpdateChannelChoice",)) + f"""
+$InstallDir = $env:AG_INSTALL_DIR
+$Beta = [switch]::new({"$true" if beta else "$false"})
+function Fake-Python {{
+    $global:AgLog.Add('python ' + ($args -join ' '))
+    if ($global:AgCode -eq 'throw') {{ throw 'no python' }}
+    $global:LASTEXITCODE = $global:AgCode
+}}
+$results = New-Object System.Collections.Generic.List[object]
+foreach ($code in @(0, 1, 'throw')) {{
+    $global:AgCode = $code
+    $global:AgLog = New-Object System.Collections.Generic.List[string]
+    $records = @(Set-UpdateChannelChoice 'Fake-Python' 6>&1)
+    $results.Add([pscustomobject]@{{
+        host = [string[]]@($records | Where-Object {{ $_ -is [System.Management.Automation.InformationRecord] }} |
+            ForEach-Object {{ [string]$_.MessageData }})
+        log = [string[]]$global:AgLog.ToArray()
+    }})
+}}
+'JSON:' + (Out-Base64 (ConvertTo-Json -InputObject $results.ToArray() -Depth 4 -Compress))
+"""
+        return _json_line(_powershell(script, {"AG_INSTALLER": str(INSTALLER), "AG_INSTALL_DIR": _INSTALL_DIR}))
+
+    def test_nothing_happens_without_beta(self) -> None:
+        for result in self._store(False):
+            self.assertEqual(result, {"host": [], "log": []})
+
+    def test_beta_is_stored_by_the_app_and_a_failure_goes_on(self) -> None:
+        results = self._store(True)
+        failed = "    AirGrabber could not note that you chose the beta, so it follows the release until you choose it in Settings."
+        for result in results:
+            self.assertEqual(result["log"], [rf"python {_INSTALL_DIR}\main.py --update-channel beta"])
+        self.assertEqual([result["host"] for result in results], [[], [failed], [failed]])
+
+    def test_the_switch_the_order_and_the_rules(self) -> None:
+        source = INSTALLER.read_text(encoding="ascii")
+        self.assertIn("[switch]$Beta", source)
+        body = source[source.index("function Install-AirGrabber {") :]
+        call = "    Set-UpdateChannelChoice $python\n"
+        self.assertEqual(body.count(call), 1)
+        self.assertLess(body.index("    Install-App\n"), body.index(call))  # the files are in place
+        self.assertLess(body.index(call), body.index("    Install-VideoTools $python"))
+        self.assertIn("main.py --update-channel beta", source)
+        self.assertNotIn("update-channel release", source)  # the installer never takes a choice away
+
+
+@unittest.skipUnless(sys.platform == "win32", "Windows PowerShell is Windows-only")
 class InstallerProwlarrTests(unittest.TestCase):
     """AirGrabber brings its own Prowlarr (app/services/builtin_prowlarr.py): the install asks
     nothing and installs nothing; only -NoProwlarr does something, it stores the choice

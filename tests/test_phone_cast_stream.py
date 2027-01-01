@@ -37,6 +37,7 @@ from app.services.phone.play_links import PLAY_LINK_HOURS, PLAY_PORT, PlayLinks,
 from app.services.phone.server import Reply, Request
 from app.services.phone.service import PhoneService
 from app.services.playback import LibraryFolders, Located, PlaybackService, PlayOutcome, PlayProblem
+from tests.forge.core.test_subtitle_shape import srt
 from tests.test_phone_service import HOME, PLEX, ServiceCase
 from tests.test_play_links import _free_port, fetch
 from tests.test_plex import LOCAL_HTTPS, FakePlex, PlexTestCase, fixture
@@ -700,6 +701,28 @@ class PlexLinkTests(PlexTestCase):
         vtt = await fetch(port, "GET", urlsplit(english["url"]).path)
         self.assertEqual(vtt.status, 200)
         self.assertTrue(vtt.body.startswith(b"WEBVTT"))
+
+    async def test_the_links_subtitles_are_a_languages_newest_first_and_forced_by_what_is_in_them(self) -> None:
+        """Find other subtitles: ".en.2.srt" is English too and comes first; a file with only the foreign lines
+        (93 lines in 81 minutes beside one of 1100) is `forced`. A subtitle's id is its place in the link."""
+        video = self.root / "Film (2023).mkv"
+        video.write_bytes(bytes(range(40)))
+        (self.root / "Film (2023).en.srt").write_text(srt(93, 81, begins=31 * 60), encoding="utf-8")
+        (self.root / "Film (2023).en.2.srt").write_text(srt(1000, 110), encoding="utf-8")
+        (self.root / "Film (2023).en.3.srt").write_text(srt(900, 110), encoding="utf-8")
+        (self.root / "Film (2023).nl.srt").write_text(srt(1100, 115), encoding="utf-8")
+        self.own[FOLDER_FILM_KEY] = video
+        cast, _links, port = await self.linked()
+        reply = await self.ask_link({"video": FOLDER_FILM_KEY}, cast)
+        self.assertEqual(reply.status, 200, reply.body)
+        listed = reply.body["subtitles"]
+        self.assertEqual(
+            [(one["id"], one["language"], one["forced"]) for one in listed],
+            [("0", "en", False), ("1", "en", False), ("2", "en", True), ("3", "nl", False)],
+        )
+        for number, cues in ((0, 900), (1, 1000), (2, 93)):  # the newest first: id 0 is ".en.3.srt"
+            got = await fetch(port, "GET", urlsplit(listed[number]["url"]).path)
+            self.assertEqual(got.body.count(b"-->"), cues)
 
     async def test_a_link_for_the_phones_part_and_an_episode(self) -> None:
         cast, links, _port = await self.linked()

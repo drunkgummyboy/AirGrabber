@@ -67,7 +67,7 @@ MOVIES_NAME = N_("Movies")
 FOLDERS_DONE = N_("The Downloads, Series and Movies folders are there.")
 FOLDERS_FAILED = N_("AirGrabber couldn't make the folders there, so choose another place.")
 FINISHED_DONE = N_("Finished downloads: the Downloads folder.")
-LIBRARY_DONE = N_("Settings › Folders counts what's in Series and Movies.")
+LIBRARY_DONE = N_("AirGrabber now counts what's in Series and Movies.")
 LIBRARY_FAILED = N_("Series and Movies couldn't be read yet, so they aren't counted yet.")
 FORGE_DONE = N_(
     "MediaForge sorts what lands in Downloads: series into Series, films into Movies. What's "

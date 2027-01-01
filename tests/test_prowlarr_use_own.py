@@ -1,7 +1,9 @@
-"""A Prowlarr on this PC that no longer answers no longer blocks AirGrabber's own: after an hour
-of not answering (counted across tries) the person is offered "Use AirGrabber's own", a lasting
-choice of this PC (`Settings.prowlarr_own_only`) that the old address, the old key and an
-installed Prowlarr's config.xml no longer override. Over fakes and MockTransport."""
+"""A Prowlarr on this PC that no longer answers no longer blocks AirGrabber's own: after about
+five minutes in which every try was refused (or an hour of not answering well, counted across
+tries) the person is offered "Use AirGrabber's own", a lasting choice of this PC
+(`Settings.prowlarr_own_only`) that the old address, the old key and an installed Prowlarr's
+config.xml no longer override, and that "Use the old one again" takes back. Over fakes and
+MockTransport."""
 
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from app.services.builtin_prowlarr import (
     AUTO_PROVE_S,
     FOREIGN_DEAD_S,
     FOREIGN_FILE,
+    FOREIGN_REFUSED_S,
     BuiltInProwlarr,
 )
 from app.services.prowlarr_setup import ProwlarrSetupService
@@ -48,6 +51,10 @@ class UseOwnCase(ServiceCase):
     async def old_address(self) -> None:
         await self.configure(prowlarr_url=OLD, prowlarr_api_key=KEY)
 
+    def old_is(self, mode: str) -> None:
+        """What the other Prowlarr's /ping does: ok, refused, error (an error page) or slow."""
+        self.github.ping_on[9696] = mode
+
     async def hours(self, service: BuiltInProwlarr, seconds: float, step: float = 60.0) -> None:
         """Look at the other Prowlarr every `step` seconds for `seconds`."""
         for _ in range(int(seconds // step) + 1):
@@ -60,9 +67,9 @@ class UseOwnCase(ServiceCase):
 
 
 class OfferTests(UseOwnCase):
-    async def test_a_dead_address_on_this_pc_is_offered_after_an_hour(self) -> None:
+    async def test_an_address_that_answers_badly_is_offered_after_an_hour(self) -> None:
         await self.old_address()
-        self.github.ping_ok = False
+        self.old_is("error")  # connected, but an error page: the hour's rule, not the five minutes'
         await self.hours(self.service, FOREIGN_DEAD_S - 600)
         self.assertFalse(self.service.offer)
         await self.hours(self.service, 900)
@@ -75,11 +82,11 @@ class OfferTests(UseOwnCase):
 
     async def test_an_answer_starts_the_count_again(self) -> None:
         await self.old_address()
-        self.github.ping_ok = False
+        self.old_is("error")
         await self.hours(self.service, FOREIGN_DEAD_S - 300)
-        self.github.ping_ok = True
+        self.old_is("ok")
         await self.hours(self.service, 120)
-        self.github.ping_ok = False
+        self.old_is("error")
         await self.hours(self.service, 900)
         self.assertFalse(self.service.offer)
 
@@ -91,7 +98,7 @@ class OfferTests(UseOwnCase):
 
     async def test_a_pc_that_was_off_does_not_count(self) -> None:
         await self.old_address()
-        self.github.ping_ok = False
+        self.old_is("error")
         await self.hours(self.service, 1200)
         self.wall[0] += 10 * FOREIGN_DEAD_S  # switched off for ten hours
         await self.hours(self.service, 600)
@@ -99,7 +106,7 @@ class OfferTests(UseOwnCase):
 
     async def test_the_count_goes_on_after_a_restart(self) -> None:
         await self.old_address()
-        self.github.ping_ok = False
+        self.old_is("error")
         await self.hours(self.service, 2400)
         self.assertTrue(self.state_file.is_file())
         again = self.make()
@@ -112,7 +119,7 @@ class OfferTests(UseOwnCase):
         self.github.ping_ok = False
         await self.hours(self.service, 600)
         text = self.state_file.read_text(encoding="utf-8")
-        self.assertEqual(set(json.loads(text)), {"for", "dead_s", "at", "first", "hours", "pending"})
+        self.assertEqual(set(json.loads(text)), {"for", "dead_s", "at", "first", "hours", "pending", "kind", "refused_s", "refused_last"})
         self.assertNotIn("127.0.0.1", text)
         self.assertNotIn(KEY, text)
 
@@ -144,6 +151,254 @@ class OfferTests(UseOwnCase):
         self.github.ping_ok = False
         await self.hours(self.service, 2 * FOREIGN_DEAD_S)
         self.assertFalse(self.service.offer)
+
+
+class ShortOfferTests(UseOwnCase):
+    """Every try refused for about five minutes (FOREIGN_REFUSED_S): the offer comes, not after an hour."""
+
+    async def test_five_minutes_of_refused_tries_offer_its_own_everywhere(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        setup = ProwlarrSetupService(self.http, self.settings, config_path=self.installed)
+        setup.attach_builtin(self.service)
+        await self.hours(self.service, FOREIGN_REFUSED_S)
+        self.assertTrue(self.service.offer)
+        self.assertTrue(setup.offered)  # the older apps' "Install Prowlarr" shows through this
+        self.assertTrue((await setup.status()).use_own)
+
+    async def test_four_minutes_do_not(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        setup = ProwlarrSetupService(self.http, self.settings, config_path=self.installed)
+        setup.attach_builtin(self.service)
+        await self.hours(self.service, FOREIGN_REFUSED_S - 60)
+        self.assertFalse(self.service.offer)
+        self.assertFalse(setup.offered)
+        self.assertFalse((await setup.status()).use_own)
+
+    async def test_a_slow_answer_or_an_error_page_is_not_a_refusal(self) -> None:
+        for mode in ("slow", "error"):
+            with self.subTest(mode=mode):
+                self.wall[0] += 100 * FOREIGN_DEAD_S
+                self.state_file.unlink(missing_ok=True)  # the last mode's count is not this one's
+                service = self.make()
+                self.addAsyncCleanup(service.aclose)
+                await self.old_address()
+                self.old_is(mode)
+                await self.hours(service, 40 * 60)  # the hour's rule still has 20 minutes to go
+                self.assertFalse(service.offer)
+
+    async def test_an_answer_starts_the_five_minutes_again(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 240)
+        self.old_is("ok")
+        await self.hours(self.service, 60)
+        self.old_is("refused")
+        await self.hours(self.service, 240)
+        self.assertFalse(self.service.offer)
+
+    async def test_an_error_page_in_between_starts_the_five_minutes_again_too(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 240)
+        self.old_is("error")
+        await self.hours(self.service, 60)
+        self.old_is("refused")
+        await self.hours(self.service, 240)
+        self.assertFalse(self.service.offer)
+
+    async def test_a_prowlarr_that_starts_slowly_with_windows_is_never_offered_away(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 4 * 60)  # Windows is still starting it
+        self.old_is("ok")
+        await self.hours(self.service, 2 * FOREIGN_DEAD_S)
+        self.assertFalse(self.service.offer)
+        self.assertFalse(self.settings.current.prowlarr_own_only)
+
+    async def test_a_restart_within_three_minutes_keeps_the_count(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 180)
+        again = self.make()
+        self.addAsyncCleanup(again.aclose)
+        await self.hours(again, 60)  # the restart took one minute: 180 + 60 + 60 seconds of refusals
+        self.assertTrue(again.offer)
+
+    async def test_a_gap_of_more_than_three_minutes_is_not_counted(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 180)
+        self.wall[0] += 3600  # the PC was off for an hour
+        await self.hours(self.service, 60)  # the next tries: two, not an hour of them
+        self.assertFalse(self.service.offer)
+        await self.hours(self.service, 240)
+        self.assertTrue(self.service.offer)
+
+    async def test_another_address_starts_the_five_minutes_again(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 240)
+        self.github.ping_on[9697] = "refused"
+        await self.configure(prowlarr_url="http://127.0.0.1:9697")  # a different one on this PC
+        await self.hours(self.service, 60)
+        self.assertFalse(self.service.offer)  # nothing of the old address's count is carried over
+        await self.hours(self.service, 240)
+        self.assertTrue(self.service.offer)
+
+    async def test_it_comes_back_the_other_runs_again_and_the_offer_goes(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, FOREIGN_REFUSED_S)
+        self.assertTrue(self.service.offer)
+        self.old_is("ok")
+        await self.service._look_at_foreign()
+        self.assertFalse(self.service.offer)
+
+    async def test_one_on_another_computer_or_none_to_run_is_never_offered(self) -> None:
+        await self.configure(prowlarr_url="http://192.168.1.50:9696", prowlarr_api_key=KEY)
+        self.github.ping_ok = False
+        await self.hours(self.service, 3600)
+        self.assertFalse(self.service.offer)
+        await self.configure(prowlarr_url=OLD, prowlarr_builtin=False)
+        self.old_is("refused")
+        await self.hours(self.service, 3600)
+        self.assertFalse(self.service.offer)
+
+    async def test_nothing_is_switched_by_itself_before_a_day(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, 6 * 3600)
+        self.assertTrue(self.service.offer)
+        current = self.settings.current
+        self.assertEqual(current.prowlarr_url, OLD)
+        self.assertFalse(current.prowlarr_own_only or current.prowlarr_auto_switched)
+        self.assertFalse(self.service.wanted())
+
+    async def test_the_click_looks_once_more(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, FOREIGN_REFUSED_S)
+        self.old_is("error")  # it came back (badly) just now: an answer
+        self.assertFalse(await self.service.use_own())
+        self.assertEqual(self.settings.current.prowlarr_url, OLD)
+        self.assertFalse(self.service.offer)
+        self.assertFalse(self.settings.current.prowlarr_own_only)
+
+    async def test_the_click_on_the_hours_offer_goes_through_while_it_answers_badly(self) -> None:
+        await self.old_address()
+        self.old_is("error")
+        await self.hours(self.service, FOREIGN_DEAD_S + 120)
+        self.assertTrue(self.service.offer)
+        self.assertTrue(await self.service.use_own())
+
+    async def test_the_offer_is_said_once_when_it_starts_and_once_when_it_ends_and_names_nothing(self) -> None:
+        await self.old_address()
+        self.old_is("refused")
+        with self.assertLogs("app.services.builtin_prowlarr", "INFO") as logs:
+            await self.hours(self.service, 3 * FOREIGN_REFUSED_S)  # long past the five minutes
+            self.old_is("ok")
+            await self.service._look_at_foreign()
+            await self.service._look_at_foreign()
+        offer = [line for line in logs.output if "offer" in line.lower()]
+        self.assertEqual(len(offer), 2, logs.output)
+        self.assertTrue(offer[0].count("is offered") and "no longer" in offer[1])
+        text = "\n".join(logs.output)
+        for secret in ("127.0.0.1", "9696", KEY):
+            self.assertNotIn(secret, text)
+
+
+class ClickIsUndoableTests(UseOwnCase):
+    """The click keeps the old address and key, so "Use the old one again" works after it too."""
+
+    async def offered(self) -> None:
+        self.install_config()
+        await self.old_address()
+        self.old_is("refused")
+        await self.hours(self.service, FOREIGN_REFUSED_S)
+        self.assertTrue(self.service.offer)
+
+    async def test_the_click_keeps_the_old_address_and_key_and_is_not_the_automatic_switch(self) -> None:
+        await self.offered()
+        self.assertFalse(self.service.can_use_old)
+        self.assertTrue(await self.service.use_own())
+        current = self.settings.current
+        self.assertEqual((current.prowlarr_url, current.prowlarr_api_key.get_secret_value()), ("", ""))
+        self.assertEqual((current.prowlarr_previous_url, current.prowlarr_previous_key.get_secret_value()), (OLD, KEY))
+        self.assertFalse(current.prowlarr_auto_switched)  # a click is not the one automatic switch
+        self.assertTrue(self.service.can_use_old)
+        self.assertNotIn(KEY, repr(current))
+
+    async def test_use_the_old_one_again_after_a_click(self) -> None:
+        await self.offered()
+        await self.service.use_own()
+        self.assertTrue(await self.service.use_old())
+        current = self.settings.current
+        self.assertEqual((current.prowlarr_url, current.prowlarr_api_key.get_secret_value()), (OLD, KEY))
+        self.assertFalse(current.prowlarr_own_only)
+        self.assertEqual((current.prowlarr_previous_url, current.prowlarr_previous_key.get_secret_value()), ("", ""))
+        self.assertFalse(self.service.can_use_old)
+        self.assertFalse(await self.service.use_old())  # nothing left to go back to
+        self.assertFalse(self.service.wanted())  # the old one wins again
+
+    async def test_the_person_who_went_back_is_not_switched_by_itself_after_a_day(self) -> None:
+        await self.offered()
+        await self.service.use_own()
+        await self.service.use_old()
+        self.wall[0] += 100 * 3600
+        for _ in range(3 * 24 * 2 + 1):
+            await self.service._look_at_foreign()
+            self.wall[0] += 1800
+        self.assertEqual(self.settings.current.prowlarr_url, OLD)
+        self.assertFalse(self.settings.current.prowlarr_own_only)
+
+    async def test_with_only_an_installed_config_the_way_back_works_too(self) -> None:
+        self.install_config()  # nothing in Settings: its config.xml alone wins
+        self.old_is("refused")
+        await self.hours(self.service, FOREIGN_REFUSED_S)
+        self.assertTrue(await self.service.use_own())
+        self.assertTrue(self.service.can_use_old)
+        self.assertFalse(self.service.foreign())
+        self.assertTrue(await self.service.use_old())
+        self.assertTrue(self.service.foreign())  # the installed one wins again
+        self.assertFalse(self.service.can_use_old)
+
+    async def test_the_way_back_is_still_there_after_a_restart(self) -> None:
+        await self.offered()
+        await self.service.use_own()
+        restarted = self.make()
+        self.addAsyncCleanup(restarted.aclose)
+        self.assertTrue(restarted.can_use_old)
+        self.assertTrue(await restarted.use_old())
+
+    async def test_an_address_the_person_types_ends_the_way_back(self) -> None:
+        await self.offered()
+        await self.service.use_own()
+        await self.configure(prowlarr_url="http://192.168.1.50:9696", prowlarr_api_key=KEY)
+        await self.service._end_choice_if_overridden()
+        current = self.settings.current
+        self.assertFalse(current.prowlarr_own_only)
+        self.assertFalse(current.prowlarr_own_by_click)
+        self.assertFalse(self.service.can_use_old)
+        self.assertEqual((current.prowlarr_previous_url, current.prowlarr_previous_key.get_secret_value()), ("", ""))
+
+    async def test_ours_chosen_with_install_or_by_itself_is_not_a_click(self) -> None:
+        self.install_config()
+        await self.service.switch_to_own()  # what Install does
+        self.assertFalse(self.settings.current.prowlarr_own_by_click)
+        self.assertFalse(self.service.can_use_old)
+
+    async def test_the_way_back_through_the_apps_status(self) -> None:
+        await self.offered()
+        setup = ProwlarrSetupService(self.http, self.settings, config_path=self.installed)
+        setup.attach_builtin(self.service)
+        self.assertTrue(await setup.use_own())
+        status = await setup.status()
+        self.assertTrue(status.use_old)
+        self.assertFalse(status.use_own)
+        self.assertTrue(await setup.use_old())
+        self.assertFalse((await setup.status()).use_old)
 
 
 class SwitchTests(UseOwnCase):

@@ -35,6 +35,7 @@ from app.services.phone.library import PLEX_LIBRARY_TEXT, PhoneLibrary, video_js
 from app.services.phone.server import DataReply, FileReply, PhoneServer, Reply, Request
 from app.services.settings import SettingsService
 from app.services.tmdb import TMDBError
+from tests.forge.core.test_subtitle_shape import srt
 from tests.plex_link import TOKEN
 
 NOW = datetime(2026, 11, 16, 20, 0, tzinfo=UTC)
@@ -734,6 +735,26 @@ class SubtitleTests(LibraryCase):
             gone = await self.subtitle(unknown)
             assert isinstance(gone, Reply), (unknown, gone)
             self.assertEqual((gone.status, gone.body["error"]), (404, "no_longer_there"), unknown)
+
+    async def test_the_newest_of_a_language_comes_first_and_a_file_with_only_the_foreign_lines_is_forced(self) -> None:
+        """Find other subtitles: "Film.nl.2.srt" is Dutch too, the list's id is its file's place in it, and the
+        file's own lines say whether it is a full subtitle (93 lines in 81 minutes beside one of 1100 is not)."""
+        (self.root / "Film.eng.ass").unlink()
+        (self.root / "Film.nl.srt").write_text(srt(1100, 115), encoding="utf-8")
+        (self.root / "Film.en.srt").write_text(srt(93, 81, begins=31 * 60), encoding="utf-8")
+        (self.root / "Film.en.2.srt").write_text(srt(1000, 110), encoding="utf-8")
+        (self.root / "Film.en.3.srt").write_text(srt(900, 110), encoding="utf-8")
+        reply = await self.ask(SUBTITLES, key="movie:438631")
+        found = reply.body["subtitles"]
+        self.assertEqual(len(found), 4)
+        english = [one for one in found if one["language"] == "en"]
+        self.assertEqual([one["forced"] for one in english], [False, False, True])
+        self.assertEqual([int(one["id"]) for one in english], sorted(int(one["id"]) for one in english))
+        self.assertEqual(next(one for one in found if one["language"] == "nl")["forced"], False)
+        # An id is that file's place: the newest English one is the full one.
+        data = await self.subtitle(english[0]["id"])
+        assert isinstance(data, DataReply), data
+        self.assertEqual(data.data.count(b"-->"), 900)  # ".en.3.srt": the newest first, not the folder's order
 
     async def test_a_subtitle_over_the_limit_is_refused(self) -> None:
         srt_id = await self.srt_id()

@@ -30,7 +30,11 @@ history is added either way. A key or password the file doesn't hold keeps its v
 Where downloads go (LOCAL_DOWNLOAD_FIELDS) stays as it is on this PC when either PC sends its
 downloads to its own qBittorrent, the one AirGrabber set up (app/services/qbittorrent_local.py):
 that one's port and password only work on its own PC (`kept_downloads`). A NAS or another
-computer the user chose carries over. Listeners (`subscribe`) hear every load, so the pages
+computer the user chose carries over. Two more things belong to the machine a backup is loaded on (2026-12-31):
+AirGrabber's own Prowlarr (its address is 127.0.0.1 and a port only that machine knows: a backup never holds it,
+`own_prowlarr`, and an old one that does never replaces what this machine uses, `_prowlarr_changes`; address and key
+always go together), and a folder of another kind of machine (a Windows path on Linux and the other way round,
+`foreign_folder`; whether it exists is never asked). Listeners (`subscribe`) hear every load, so the pages
 reload.
 
 Log hygiene: only counts and outcomes are logged; never paths, settings or secrets.
@@ -43,12 +47,16 @@ import contextlib
 import json
 import logging
 import os
+import ntpath
 import re
+import sys
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from pydantic import SecretStr, ValidationError
 
@@ -115,6 +123,7 @@ MACHINE_FIELDS: frozenset[str] = frozenset(
         "prowlarr_own_only",  # …and not the one an old install left behind
         "prowlarr_auto_switched",  # …it switched there by itself once, never again
         "prowlarr_previous_url",  # …the address and key it replaced (the key is in MACHINE_SECRETS)
+        "prowlarr_own_by_click",  # …and whether the person's click did it (the way back)
         "flaresolverr_on",  # whether this PC runs AirGrabber's own FlareSolverr
         "flaresolverr_seeded_set",  # …and which list of its sites our Prowlarr got
         "flaresolverr_added",  # …which of those are in it
@@ -169,6 +178,9 @@ LOCAL_DOWNLOAD_FIELDS: frozenset[str] = frozenset(
         "remote_destination",
     }
 )
+# Where this machine's own folders are, as a person typed them: of another kind of machine they can't be one here.
+FOLDER_FIELDS: tuple[str, ...] = ("download_dir", "movie_download_dir", "subtitles_folder")
+PROWLARR_FIELDS: frozenset[str] = frozenset({"prowlarr_url", "prowlarr_api_key"})
 MAX_FILE_BYTES = 256 * 1024 * 1024  # a bigger file isn't a backup
 
 
@@ -206,12 +218,54 @@ def _filled(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def settings_for_backup(settings: Settings, *, include_secrets: bool) -> dict[str, Any]:
+def _same_address(one: str, other: str) -> bool:
+    return bool(one.strip()) and one.strip().rstrip("/").casefold() == other.strip().rstrip("/").casefold()
+
+
+def is_loopback_address(url: str) -> bool:
+    """The address is this very machine (127.x, localhost, ::1, 0.0.0.0): a Prowlarr there is the machine's own, and no other
+    machine can reach it."""
+    text = url.strip()
+    if not text:
+        return False
+    try:
+        host = urlsplit(text if "://" in text else f"http://{text}").hostname
+    except ValueError:
+        return False
+    if host is None:
+        return False
+    host = host.lower()
+    return host in ("localhost", "::1", "0.0.0.0") or host.startswith("127.")
+
+
+def _windows_machine() -> bool:
+    return sys.platform == "win32"
+
+
+def foreign_folder(text: str) -> bool:
+    """A folder written the way the other kind of machine writes them: on Windows one that starts with a slash and has no
+    drive or share (\\media\\x, /media/x); elsewhere one with a drive letter or a share (D:\\x, \\\\nas\\x). Pure: nothing is
+    looked up, so a share that is asleep keeps its setting."""
+    path = text.strip()
+    if not path:
+        return False
+    drive = ntpath.splitdrive(path)[0]
+    if _windows_machine():
+        return not drive and path[0] in "/\\"
+    return bool(drive)
+
+
+def settings_for_backup(
+    settings: Settings, *, include_secrets: bool, own_prowlarr: str | None = None
+) -> dict[str, Any]:
     """The settings as a backup holds them: as stored (JSON values), without MACHINE_FIELDS
-    and, unless `include_secrets`, without any of SECRET_FIELDS (empty ones never)."""
+    and, unless `include_secrets`, without any of SECRET_FIELDS (empty ones never). `own_prowlarr`:
+    the address of this machine's own built-in Prowlarr; when the settings point at it, its address and key
+    (this machine's, like `prowlarr_seeded_url`) stay out."""
     kept: dict[str, Any] = {}
+    own = own_prowlarr is not None and _same_address(settings.prowlarr_url, own_prowlarr)
     for name, value in settings.model_dump(mode="json").items():
-        if name in MACHINE_FIELDS:
+        if name in MACHINE_FIELDS or (own and name in PROWLARR_FIELDS):
             continue
         if name in SECRET_FIELDS and not (include_secrets and _filled(value)):
             continue
@@ -222,6 +276,11 @@ def settings_for_backup(settings: Settings, *, include_secrets: bool) -> dict[st
 def has_secrets(stored: Mapping[str, Any]) -> bool:
     """Whether a backup's settings hold a key or password."""
     return any(_filled(stored.get(name)) for name in SECRET_FIELDS)
+
+
+def secrets_taken(loaded: Settings, kept: frozenset[str]) -> bool:
+    """Whether a key or password of the backup (`loaded`) was taken: one it holds that REPLACE didn't leave as it is here."""
+    return any(_filled(getattr(loaded, name)) for name in SECRET_FIELDS if name not in kept)
 
 
 def valid_settings(stored: Mapping[str, Any]) -> Settings:
@@ -252,15 +311,58 @@ def kept_downloads(loaded: Settings, current: Settings) -> KeptDownloads:
     return KeptDownloads.NONE
 
 
-def replace_changes(loaded: Settings, current: Settings) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class ReplacePlan:
+    """What REPLACE does with a backup's settings: `changes` to store; `kept`, the settings it leaves as they are here
+    that it would otherwise have taken (secrets among them: the result says whether any was taken); `prowlarr_kept`: the
+    backup's Prowlarr was left (it is another machine's own, or would go beside the wrong key); `folders_kept`: a folder of
+    another kind of machine was left."""
+
+    changes: dict[str, Any]
+    kept: frozenset[str]
+    prowlarr_kept: bool = False
+    folders_kept: bool = False
+
+
+def _prowlarr_taken(loaded: Settings, current: Settings) -> bool:
+    """Whether the backup's Prowlarr (address and key, always together) replaces this machine's.
+
+    - No address in the file: an address and key here stay; where there is no address here, the key alone comes as ever.
+    - A loopback address (the file's machine's own Prowlarr: nobody else can reach it): never over a machine that has one
+      (an address or key here) or uses its own built-in one; only where there is nothing and AirGrabber's own is off.
+    - Another address (a NAS, another PC) carries over, with its key; without a key only where nothing is here to mismatch
+      (the key here would otherwise go to the new address)."""
+    url = loaded.prowlarr_url.strip()
+    here = bool(current.prowlarr_url.strip()) or _filled(current.prowlarr_api_key)
+    if not url:
+        return not current.prowlarr_url.strip()
+    if is_loopback_address(url):
+        return not (here or (current.prowlarr_builtin and not current.client_only))
+    return _filled(loaded.prowlarr_api_key) or not here
+
+
+def replace_plan(loaded: Settings, current: Settings) -> ReplacePlan:
     """What REPLACE stores of a backup's settings (`loaded`, see `valid_settings`): every
     setting as the backup has it (one it lacks: the default), except this PC's own
-    (MACHINE_FIELDS), a key or password the backup doesn't hold (left out or empty), and where
-    downloads go when either PC uses its own qBittorrent (`kept_downloads`); those keep their
-    current values."""
-    kept = MACHINE_FIELDS
+    (MACHINE_FIELDS), a key or password the backup doesn't hold (left out or empty), where
+    downloads go when either PC uses its own qBittorrent (`kept_downloads`), the Prowlarr
+    when it isn't one for this machine (`_prowlarr_taken`) and a folder of another kind of
+    machine (`foreign_folder`); those keep their current values."""
+    kept = set(MACHINE_FIELDS)
     if kept_downloads(loaded, current) is not KeptDownloads.NONE:
-        kept = kept | LOCAL_DOWNLOAD_FIELDS
+        kept |= LOCAL_DOWNLOAD_FIELDS
+    prowlarr_kept = False
+    if not _prowlarr_taken(loaded, current):
+        kept |= PROWLARR_FIELDS
+        prowlarr_kept = any(getattr(loaded, name) != getattr(current, name) for name in PROWLARR_FIELDS) and (
+            bool(loaded.prowlarr_url.strip()) or _filled(loaded.prowlarr_api_key)
+        )
+    folders_kept = False
+    for name in FOLDER_FIELDS:
+        value = getattr(loaded, name)
+        if value is not None and foreign_folder(str(value)):
+            kept.add(name)
+            folders_kept = True
     changes: dict[str, Any] = {}
     for name in Settings.model_fields:
         if name in kept:
@@ -270,7 +372,12 @@ def replace_changes(loaded: Settings, current: Settings) -> dict[str, Any]:
             continue
         if value != getattr(current, name):
             changes[name] = value
-    return changes
+    return ReplacePlan(changes, frozenset(kept), prowlarr_kept, folders_kept)
+
+
+def replace_changes(loaded: Settings, current: Settings) -> dict[str, Any]:
+    """`replace_plan`'s changes."""
+    return replace_plan(loaded, current).changes
 
 
 def summarize(backup: BackupFile) -> BackupSummary:
@@ -381,14 +488,17 @@ class BackupService:
         *,
         app_version: str = __version__,
         clock: Callable[[], datetime] = _utc_now,
+        own_prowlarr: Callable[[], str | None] | None = None,
     ) -> None:
         """`profiles`: read again after a load (people may come or go; the selected person's
-        watchlist is kept in memory). `clock`: the current UTC instant (tests)."""
+        watchlist is kept in memory). `clock`: the current UTC instant (tests). `own_prowlarr`: the address of
+        this machine's own built-in Prowlarr (None before its first start): a backup leaves it and its key out."""
         self._repository = repository
         self._settings = settings
         self._profiles = profiles
         self._app_version = app_version
         self._clock = clock
+        self._own_prowlarr = own_prowlarr
         self._listeners: list[BackupListener] = []
 
     def subscribe(self, listener: BackupListener) -> Callable[[], None]:
@@ -421,7 +531,11 @@ class BackupService:
             shows=data.shows,
             watchlist=data.films,
             history=data.grabs,
-            settings=settings_for_backup(self._settings.current, include_secrets=include_secrets),
+            settings=settings_for_backup(
+                self._settings.current,
+                include_secrets=include_secrets,
+                own_prowlarr=self._own_prowlarr() if self._own_prowlarr is not None else None,
+            ),
         )
 
     async def save(self, path: Path, *, include_secrets: bool) -> BackupSummary:
@@ -459,10 +573,14 @@ class BackupService:
         settings_replaced = replace and bool(backup.settings)
         changes: dict[str, Any] = {}
         downloads_kept = KeptDownloads.NONE
+        plan = ReplacePlan({}, MACHINE_FIELDS)
+        secrets_loaded = False
         if settings_replaced:
             loaded = valid_settings(backup.settings)
-            changes = replace_changes(loaded, current)
+            plan = replace_plan(loaded, current)
+            changes = plan.changes
             downloads_kept = kept_downloads(loaded, current)
+            secrets_loaded = secrets_taken(loaded, plan.kept)
         if changes:  # would they store? Checked before anything changes.
             Settings.model_validate({**current.model_dump(), **changes})
         counts = await self._repository.restore(
@@ -476,17 +594,20 @@ class BackupService:
         log.info(
             "Loaded a backup (%s): %d people added, %d removed; %d shows added, %d removed; "
             "%d films added, %d removed; %d grabs added; settings %s; download connection "
-            "kept: %s",
+            "kept: %s; the machine's own Prowlarr kept: %s, folders of another kind kept: %s",
             mode.value, counts.people_added, counts.people_removed, counts.shows_added,
             counts.shows_removed, counts.films_added, counts.films_removed, counts.grabs_added,
             "replaced" if settings_replaced else "kept", downloads_kept.value,
+            "yes" if plan.prowlarr_kept else "no", "yes" if plan.folders_kept else "no",
         )
         return BackupLoadResult(
             mode=mode,
             counts=counts,
             settings_replaced=settings_replaced,
-            secrets_loaded=settings_replaced and has_secrets(backup.settings),
+            secrets_loaded=secrets_loaded,
             language=updated.language,
             accent=updated.accent,
             downloads_kept=downloads_kept,
+            prowlarr_kept=plan.prowlarr_kept,
+            folders_kept=plan.folders_kept,
         )

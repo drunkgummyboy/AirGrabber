@@ -20,6 +20,12 @@ timeline (Continue watching), watched once at WATCHED_SHARE or when the host say
 next-episode countdown moved on); a folder video's place and mark for the device's person
 (`FolderPlaying.report` / `mark_watched`). A Plex failure is 502 `plex_unreachable`.
 
+`POST /v1/play/{key}/subtitles` and `POST /v1/play/file/subtitles` take an optional `"other": true` (2026-12-29,
+docs/companion/2026-12-29-other-subtitles-contract.md): another subtitle for a language that is there, saved beside
+the old one as `<stem>.<lang>.2.srt` …; the answer is as before, with `no_more` when there are no others. `GET
+/v1/play/{key}` says `"other_subtitles": true` when MediaForge can do it. A subtitle with only the foreign lines
+is `forced` by what is in the file too (MediaForge's `foreign_names`), and each language's newest file comes first.
+
 `POST /v1/play/file/subtitles {"path", "language"}` (added 2026-12-01, the hub's (A)): the standalone player's
 Find subtitles for a file it opened from Explorer (file mode: no device token). Only from a loopback TCP peer
 (`Request.peer_address`) that sends this run's file-mode secret (this-pc.json's `file_secret`) in
@@ -48,7 +54,7 @@ from typing import Any, Literal, Protocol, cast
 from urllib.parse import quote
 
 from app.i18n import N_, t
-from app.models import Settings
+from app.models import MediaType, PairedPhone, Settings
 from app.models.plex import PlexTitle, PlexTracks, PlexVideo
 from app.models.settings import SUBTITLE_LANGUAGES
 from app.services.folder_library.playing import (
@@ -61,9 +67,11 @@ from app.services.folder_library.playing import (
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.local_files import VIDEO_SUFFIXES
 from app.services.subtitle_identity import file_identity
-from app.services.folder_library.sidecars import Sidecar, sidecars
+from app.services.folder_library.sidecars import CONTENT_TIMEOUT_S, Sidecar, judged, sidecars
 from app.services.phone.play_links import Addresses, PlayLinks, link_host, no_addresses
 from app.services.phone.play_tracks import merged_subtitles, plays, sound_list
+from app.services.phone.start_audio import start_audio
+from app.services.phone.whos_who import WhoContext, WhosWho
 from app.services.playing_now import PlayingNow
 from app.services.phone.track_book import TrackBook
 from app.services.phone.server import (
@@ -150,6 +158,8 @@ class Locate(Protocol):
     async def __call__(self, title: PlexTitle, video: PlexVideo) -> Located | PlayOutcome: ...
 
 
+OriginalOf = Callable[[MediaType, int | None], Awaitable[str | None]]
+"""A title's original language by its TMDB id (a show's for an episode); None: unknown, never an error."""
 OwnFile = Callable[[str], Awaitable[Path | TimedOut | None]]
 FileLength = Callable[[Path], Awaitable[int | None]]
 """A video file's length in milliseconds as ffprobe says it; None when it can't say."""
@@ -159,6 +169,20 @@ class _Refused(Exception):
     def __init__(self, reply: Reply) -> None:
         super().__init__(reply.status)
         self.reply = reply
+
+
+def _who_context(body: dict[str, Any], path: Path | None, tmdb_id: int | None) -> WhoContext:
+    """A play answer's body as whos_who.py wants the video."""
+    return WhoContext(
+        key=body["key"],
+        kind=body["kind"],
+        title=body["title"],
+        tmdb_id=tmdb_id,
+        season=body["season"],
+        episode=body["episode"],
+        path=path,
+        duration_ms=body["duration_ms"],
+    )
 
 
 def _not_there() -> _Refused:
@@ -206,8 +230,10 @@ class PhonePlay:
         length_of: FileLength | None = None,
         track_book: TrackBook | None = None,
         playing: PlayingNow | None = None,
+        original_language: OriginalOf | None = None,
     ) -> None:
-        """`playing`: told which video is playing, paused or stopped (app/services/playing_now.py: "Move to …"
+        """`original_language`: for `start_audio` (none: the answer says nothing and the apps play as before).
+        `playing`: told which video is playing, paused or stopped (app/services/playing_now.py: "Move to …"
         never moves a file from under a player). `length_of`: a folder file's length (none: no intro / credits from Plex's twin).
         `settings`: the current settings (Always pick). `locate`: PlaybackService's.
         `own_file`: a folder video's best file that is there now (TIMED_OUT: a share didn't
@@ -216,6 +242,11 @@ class PhonePlay:
         # Told when a folder video's file isn't there although its folder answered (library_check.py: the folders
         # are read again).
         self.on_file_gone: Callable[[], None] | None = None
+        # Who's who (whos_who.py): told when a video starts and at each progress report (set once it exists: it
+        # asks this page what a video is, `who_context`).
+        self.whos_who: WhosWho | None = None
+        # Send to the TV app (tv_orders.py): told what a TV app's progress reports say, to know that an order plays.
+        self.tv_orders: TvProgress | None = None
         self._settings = settings
         self._plex = plex
         self._folders = folders
@@ -233,6 +264,7 @@ class PhonePlay:
         self._length_of = length_of
         self._track_book = track_book  # a folder file's own tracks, read in the background (None: not read)
         self._playing = playing
+        self._original_language = original_language
         self._file_asks: deque[float] = deque()  # the file mode's asks of the last minute
 
     def routes(self) -> dict[tuple[str, str], Handler]:
@@ -265,13 +297,66 @@ class PhonePlay:
             body = await self._video_body(request)
             if isinstance(body, Reply):
                 return body
-            body.pop("_tmdb_id")
-            body["source"] = await self._source(request, body.pop("_path"), body)
+            tmdb_id = body.pop("_tmdb_id")
+            path = body.pop("_path")
+            body["source"] = await self._source(request, path, body)
         except _Refused as refused:
             return refused.reply
+        if self.whos_who is not None:  # in the background: Play never waits for it
+            self.whos_who.started(request, _who_context(body, path, tmdb_id), body["position_ms"] or 0)
+        start = await self._start_audio(MediaType.MOVIE if body["kind"] == "movie" else MediaType.TV, tmdb_id)
+        if start is not None:
+            body["start_audio"] = start
+        body["other_subtitles"] = self._can_find_other()
         self._tell_playing(request.query.get("key", ""), "playing")
         log.info("Play: a %s for a device", body["kind"])
         return Reply(200, body)
+
+    async def _start_audio(self, kind: MediaType, tmdb_id: int | None) -> dict[str, list[str]] | None:
+        """Which sound a video starts with (start_audio.py): the title's original language from what is known,
+        else asked of TMDB within a short limit (original_language.py); never delays Play, never raises."""
+        if self._original_language is None:
+            return None
+        try:
+            original = await self._original_language(kind, tmdb_id)
+        except Exception as exc:  # noqa: BLE001 - Play goes on without it
+            log.info("Play: the original language wasn't read (%s)", type(exc).__name__)
+            original = None
+        return start_audio(original, self._settings().subtitle_languages)
+
+    async def can_play(self, request: Request) -> tuple[str, str, str, int | None] | Reply:
+        """Whether the video the request's `key` names can be played for its device's person, as `GET /v1/play/{key}` says it: the
+        key in its one spelling, the title, the kind ("movie" | "episode") and the TMDB id (the series' for an episode; None when
+        unknown), or the answer that route would give (Send to the TV app, tv_orders.py)."""
+        try:
+            body = await self._video_body(request)
+        except _Refused as refused:
+            return refused.reply
+        if isinstance(body, Reply):
+            return body
+        return body["key"], body["title"], body["kind"], body["_tmdb_id"]
+
+    async def sidecars_beside(self, path: Path) -> list[Sidecar]:
+        """The subtitle files beside a video, with the foreign-only ones marked forced (who's who reads them)."""
+        return await self._sidecars_of(path)
+
+    async def who_context(self, request: Request) -> WhoContext | Reply:
+        """What `GET /v1/play/{key}/who` needs to know of the video asked about (whos_who.py), or the answer
+        that says why not (a video that isn't there any more, a Plex that doesn't answer)."""
+        try:
+            body = await self._video_body(request)
+        except _Refused as refused:
+            return refused.reply
+        if isinstance(body, Reply):
+            return body
+        return _who_context(body, body["_path"], body["_tmdb_id"])
+
+    def _can_find_other(self) -> bool:
+        """MediaForge can fetch another subtitle for a language that is there (an older one says nothing)."""
+        finder = self._subtitles()
+        return finder is not None and bool(getattr(finder, "available", True)) and bool(
+            getattr(finder, "can_find_other", False)
+        )
 
     def _tell_playing(self, key: str, state: str) -> None:
         """The player's word on `key` for the book of what plays now (a key that doesn't read: nothing)."""
@@ -304,7 +389,15 @@ class PhonePlay:
         except _Refused as refused:
             return refused.reply
         current = self._settings()
-        body["plays"] = plays(body["audio"], body["subtitles"], current.always_audio, current.always_subtitles)
+        parsed = None if key.startswith(PLEX_PREFIX) else parse_item(canonical_item(key) or "")
+        start = (
+            await self._start_audio(MediaType.MOVIE if parsed[0] == "movie" else MediaType.TV, parsed[1])
+            if parsed is not None
+            else await self._start_audio(MediaType.MOVIE, None)
+        )
+        body["plays"] = plays(
+            body["audio"], body["subtitles"], current.always_audio, current.always_subtitles, start
+        )
         log.info(
             "Play: tracks (%s): %d sound, %d subtitles",
             body["from"], len(body["audio"] or ()), len(body["subtitles"]),
@@ -715,7 +808,7 @@ class PhonePlay:
         except (OSError, TimeoutError, ValueError) as exc:
             log.info("Play: a video's folder can't be listed: %s", type(exc).__name__)
             return []
-        return sidecars(path, names)
+        return await judged(sidecars(path, names))
 
     # -- POST file/subtitles (the standalone player's file mode) ----------------------------------
 
@@ -753,6 +846,9 @@ class PhonePlay:
             or "\x00" in raw
         ):
             return bad_request()
+        other = request.body.get("other", False)
+        if not isinstance(other, bool):
+            return bad_request()
         path = Path(raw)
         if not path.is_absolute() or path.suffix.lower() not in VIDEO_SUFFIXES:
             return bad_request()
@@ -767,19 +863,19 @@ class PhonePlay:
             return error_reply(409, "failed", t(FILE_NO_FORGE_TEXT))
         identity = await file_identity(str(path))
         try:
-            fetched = await finder.fetch(path, identity, [language], full=True)
+            fetched = await finder.fetch(path, identity, [language], full=True, **_other_args(other))
         except Exception as exc:  # it never raises for OpenSubtitles or the folder
             log.warning("Play: a file's subtitles failed (%s)", type(exc).__name__)
             return Reply(200, _found("failed"))
         outcome = str(getattr(fetched.outcome, "value", fetched.outcome))
-        log.info("Play: subtitles for a file from Explorer: %s", outcome)
+        log.info("Play: subtitles for a file from Explorer: %s%s", outcome, " (other)" if other else "")
         if outcome == "quota":
             reset = getattr(getattr(finder, "quota", None), "reset_at", None)
             return Reply(200, {**_found("quota"), "reset_at": _utc(reset)})
         if outcome not in ("saved", "partly", "already"):
             return Reply(200, _found(outcome if outcome in _KINDS else "failed"))
         found = await asyncio.to_thread(self._subtitle_beside, path, language)
-        if found is None or _forced(found):  # asked for a full one: a forced file is not the answer
+        if found is None or await _forced(path, found):  # asked for a full one: a forced file is not the answer
             return Reply(200, _found("not_found"))
         return Reply(
             200,
@@ -801,6 +897,9 @@ class PhonePlay:
 
         language = request.body.get("language")
         if not isinstance(language, str) or language not in SUBTITLE_LANGUAGES:
+            return bad_request()
+        other = request.body.get("other", False)
+        if not isinstance(other, bool):
             return bad_request()
         try:
             body = await self._video_body(request)
@@ -825,12 +924,12 @@ class PhonePlay:
             release=path.name,
         )
         try:
-            fetched = await finder.fetch(path, identity, [language], full=True)
+            fetched = await finder.fetch(path, identity, [language], full=True, **_other_args(other))
         except Exception as exc:  # it never raises for OpenSubtitles or the folder
             log.warning("Play: subtitles failed (%s)", type(exc).__name__)
             return Reply(200, _found("failed"))
         outcome = str(getattr(fetched.outcome, "value", fetched.outcome))
-        log.info("Play: subtitles for a device's %s: %s", body["kind"], outcome)
+        log.info("Play: subtitles for a device's %s: %s%s", body["kind"], outcome, " (other)" if other else "")
         if outcome == "quota":
             reset = getattr(getattr(finder, "quota", None), "reset_at", None)
             return Reply(200, {**_found("quota"), "reset_at": _utc(reset)})
@@ -838,7 +937,7 @@ class PhonePlay:
             kind = outcome if outcome in _KINDS else "failed"
             return Reply(200, _found(kind))
         found = await asyncio.to_thread(self._subtitle_beside, path, language)
-        if found is None or _forced(found):  # asked for a full one: a forced file is not the answer
+        if found is None or await _forced(path, found):  # asked for a full one: a forced file is not the answer
             return Reply(200, _found("not_found"))
         return Reply(
             200,
@@ -892,6 +991,12 @@ class PhonePlay:
         length = duration if isinstance(duration, int) else None
         person = request.phone.profile_id if request.phone is not None else 0
         self._tell_playing(key, state)
+        noted = key if key.startswith(PLEX_PREFIX) else canonical_item(key)
+        if noted is not None:
+            if self.whos_who is not None:
+                self.whos_who.progressed(request, noted, state, position)
+            if self.tv_orders is not None:
+                self.tv_orders.progress(request.phone, noted, state)
         if key.startswith(PLEX_PREFIX):
             rating_key = key.removeprefix(PLEX_PREFIX)
             if not (rating_key.isascii() and rating_key.isdigit()):
@@ -933,14 +1038,20 @@ class PhonePlay:
         return _DONE
 
 
-_KINDS = frozenset({"not_found", "no_video", "unavailable"})
+_KINDS = frozenset({"not_found", "no_video", "unavailable", "no_more"})
+
+
+class TvProgress(Protocol):
+    """tv_orders.py's `TvOrders` as this page uses it."""
+
+    def progress(self, phone: PairedPhone | None, key: str, state: str) -> None: ...
 
 
 class SubtitleFinder(Protocol):
     """MediaForge's subtitle service (ForgeSubtitles) as this page uses it."""
 
     async def fetch(
-        self, video: Path, identity: Any, languages: Sequence[str], *, full: bool = False
+        self, video: Path, identity: Any, languages: Sequence[str], *, full: bool = False, other: bool = False
     ) -> Any: ...
 
 
@@ -952,10 +1063,23 @@ def _utc(moment: datetime | None) -> str | None:
     return None if moment is None else moment.astimezone(UTC).isoformat(timespec="seconds")
 
 
-def _forced(subtitle: Path) -> bool:
-    from app.forge.core.subtitles import is_forced_name
+def _other_args(other: bool) -> dict[str, bool]:
+    """`other` only when it is asked for: a finder from before knows no such word."""
+    return {"other": True} if other else {}
 
-    return is_forced_name(subtitle.name)
+
+async def _forced(video: Path, subtitle: Path) -> bool:
+    """A forced subtitle: by its name, or by what is in the file (only the foreign lines). Read in a
+    thread under a time limit; a share that doesn't answer leaves the name's word."""
+    from app.forge.core.subtitles import is_forced_file, is_forced_name
+
+    if is_forced_name(subtitle.name):
+        return True
+    try:
+        async with asyncio.timeout(CONTENT_TIMEOUT_S):
+            return await asyncio.to_thread(is_forced_file, video, subtitle)
+    except (TimeoutError, OSError):
+        return False
 
 
 def subtitle_beside(video: Path, language: str) -> Path | None:
@@ -963,22 +1087,36 @@ def subtitle_beside(video: Path, language: str) -> Path | None:
     else a variant such as "<stem>.<lang>.sdh.srt" / ".<lang>.ass"; a forced one ("<stem>.<lang>.forced.srt":
     foreign speech only) only when nothing else is there (the PC player's own rule, app/ui/media_player.py's
     `subtitle_file`); None when there is none. Blocking."""
-    from app.forge.core.subtitles import SUBTITLE_EXTENSIONS, is_forced_name
+    from app.forge.core.subtitles import (
+        SUBTITLE_EXTENSIONS,
+        foreign_names,
+        is_forced_name,
+        subtitle_serial,
+    )
 
     exact = video.with_name(f"{video.stem}.{language}.srt")
-    if exact.is_file():
-        return exact
-    prefix = f"{video.stem}.{language}.".casefold()
     try:
         names = sorted(os.listdir(video.parent))
     except OSError:
-        return None
+        return exact if exact.is_file() else None
+    prefix = f"{video.stem}.{language}.".casefold()
     variants = [
         name for name in names
         if name.casefold().startswith(prefix) and Path(name).suffix.casefold() in SUBTITLE_EXTENSIONS
     ]
-    plain = [name for name in variants if not is_forced_name(name)]
-    chosen = plain or variants
+    if not variants and exact.is_file():
+        return exact
+    try:
+        foreign = foreign_names(video, names)  # only the foreign lines, by what is in the file
+    except OSError:
+        foreign = set()
+    # The newest one of a language first (Find other subtitles: ".2.srt" …), the plain "<stem>.<lang>.srt"
+    # before another variant of the same number.
+    def rank(name: str) -> tuple[int, bool, str]:
+        return (-subtitle_serial(name), name != exact.name, name)
+
+    plain = sorted((name for name in variants if not is_forced_name(name) and name not in foreign), key=rank)
+    chosen = plain or sorted(variants, key=rank)
     return video.parent / chosen[0] if chosen else None
 
 

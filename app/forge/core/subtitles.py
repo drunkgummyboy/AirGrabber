@@ -20,6 +20,13 @@ The settings live in AirGrabber's `Settings` (`subtitle_languages`, `subtitles_h
 `opensubtitles_*`). The user's own free OpenSubtitles account is optional: signed in, the downloads
 count against it (20 a day for a free account), without one against this PC's address (5 a day).
 
+Other subtitles (docs/companion/2026-12-29-other-subtitles-contract.md): a full find (`full`) for a
+language whose only file has only the foreign lines (known by what is in it: `shape_of`, `ShapeBook`)
+saves beside it, and `other` asks for another one of a language that is there: the best candidate not
+fetched for this video before (`SubtitlePicks`), saved as "<stem>.<lang>.2.srt" up to ".5.srt", nothing
+overwritten. A download that is the same text as a file there, or has only the foreign lines, isn't
+saved: the next candidate is taken, once.
+
 Log hygiene: ids and counts only; never a URL, key, password, token or a file's path.
 """
 
@@ -29,10 +36,12 @@ import asyncio
 import logging
 import os
 import re
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+import threading
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from datetime import UTC, datetime, timedelta
+from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeVar
+from typing import TYPE_CHECKING, NamedTuple, Protocol, TypeVar
 
 from app.forge.clients.opensubtitles import (
     KEY_REJECTED_TEXT,
@@ -45,6 +54,7 @@ from app.forge.clients.opensubtitles import (
 )
 from app.forge.core import fsops
 from app.forge.core.parser import parse_filename
+from app.forge.core.subtitle_picks import SubtitlePicks
 from app.forge.db.history import HistoryRepo
 from app.forge.models.history import OpKind
 from app.forge.models.media import MediaKind, TypeHint
@@ -75,6 +85,9 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 
 SUBTITLE_EXTENSIONS = frozenset({".srt", ".ass", ".ssa", ".sub", ".vtt"})
+SLOTS = 5  # "<stem>.<lang>.srt", then ".2.srt" … ".5.srt": the most of one language beside a video
+READ_TIMEOUT_S = 8.0  # reading a folder's small subtitle files, at most; past it they count as full
+MOST_COMPARED = 2_000_000  # a file this big is never compared with a download
 
 # Journal notes stay in English (the language can change between runs): t() them where shown.
 PROBLEM_TEXT = N_("Couldn't get subtitles")
@@ -152,13 +165,15 @@ def pick(
     language: str,
     hearing_impaired: HearingImpaired = HearingImpaired.AVOID,
     release: str = "",
+    skip: Collection[int] = (),
 ) -> SubtitleCandidate | None:
     """The best subtitle in `language`: a moviehash match first, then the hearing-impaired
     choice (AVOID: one without; PREFER: one with; EITHER: no matter), then the one made for the
     same release as `release` (the video's original name), then the most downloads.
-    (Machine- and AI-translated ones never reach this.)"""
+    (Machine- and AI-translated ones never reach this.) `skip`: file ids not to take (fetched
+    for this video before)."""
     wanted = language.lower()
-    matches = [c for c in found if c.language.lower() == wanted]
+    matches = [c for c in found if c.language.lower() == wanted and c.file_id not in skip]
     if not matches:
         return None
 
@@ -189,17 +204,226 @@ def is_forced_name(name: str) -> bool:
     return "forced" in os.path.splitext(name)[0].casefold().split(".")[1:]
 
 
-def has_subtitle(video: Path, language: str, names: Iterable[str], *, full: bool = False) -> bool:
-    """A subtitle for this language is next to the video already: "<stem>.<lang>.srt", or a
-    variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" (`names`: its folder's files).
-    `full`: one a person asked for by hand wants more than a forced one, which then doesn't count."""
+def subtitle_serial(name: str) -> int:
+    """Which of its language's files beside a video this is: "Film.en.srt" 1, "Film.en.2.srt" 2 (up to
+    9; what AirGrabber saves is up to SLOTS). The number is the last word of the name and comes after
+    at least two words ("Film.2.srt" is no number)."""
+    words = os.path.splitext(name)[0].split(".")
+    if len(words) >= 3 and len(words[-1]) == 1 and "2" <= words[-1] <= "9":
+        return int(words[-1])
+    return 1
+
+
+def slot_path(video: Path, language: str, serial: int) -> Path:
+    """The place of its language's `serial`-th file beside `video`: "<stem>.<lang>.srt" for 1, else
+    "<stem>.<lang>.<serial>.srt"."""
+    if serial <= 1:
+        return subtitle_path(video, language)
+    return video.with_name(f"{video.stem}.{language}.{serial}.srt")
+
+
+def _language_files(video: Path, language: str, names: Iterable[str]) -> list[str]:
+    """The subtitle files among `names` that are `video`'s in `language` (any variant, any number)."""
     prefix = f"{video.stem}.{language}.".casefold()
-    return any(
-        name.casefold().startswith(prefix)
-        and os.path.splitext(name)[1].lower() in SUBTITLE_EXTENSIONS
-        and not (full and is_forced_name(name))
+    return [
+        name
         for name in names
+        if name.casefold().startswith(prefix)
+        and os.path.splitext(name)[1].lower() in SUBTITLE_EXTENSIONS
+    ]
+
+
+def has_subtitle(
+    video: Path,
+    language: str,
+    names: Iterable[str],
+    *,
+    full: bool = False,
+    foreign: Collection[str] = (),
+) -> bool:
+    """A subtitle for this language is next to the video already: "<stem>.<lang>.srt", or a
+    variant such as "<stem>.<lang>.forced.srt" / ".<lang>.ass" / ".<lang>.2.srt" (`names`: its
+    folder's files). `full`: one a person asked for by hand wants more than a forced one, which then
+    doesn't count; neither does a file in `foreign` (names `foreign_names` found to have only the
+    foreign lines by what is in them). A rename's own check (not `full`) keeps its rule: any file counts."""
+    skipped = {name.casefold() for name in foreign} if full else set()
+    return any(
+        not (full and is_forced_name(name)) and name.casefold() not in skipped
+        for name in _language_files(video, language, names)
     )
+
+
+def free_serials(video: Path, language: str, names: Iterable[str]) -> list[int]:
+    """The numbers (1 … SLOTS) of `language`'s files beside `video` that nothing has yet."""
+    taken = {name.casefold() for name in names}
+    return [n for n in range(1, SLOTS + 1) if slot_path(video, language, n).name.casefold() not in taken]
+
+
+# --- a subtitle with only the foreign lines, known by what is in the file -------------------------
+#
+# "Snowpiercer.en.srt" had 93 lines in 81 minutes, the Dutch one beside it 1100: it only translates the
+# Korean lines, and nothing in its name said so. A normal subtitle has 500 lines an hour or more; the
+# measured one 69. Alone, a file is foreign-only when it has under FEW_LINES lines, covers at least
+# LEAST_SPAN_S (less is too little to say anything) and has under FEW_PER_HOUR lines an hour. With another
+# text subtitle of the video beside it (its own language's other file too) the ratio decides alone: under
+# a quarter of the biggest one's lines. So a quiet film that is quiet in every language stays full. When
+# in doubt it is a full one: a file that can't be read, has no cues or is over BIG_FILE is full.
+
+FEW_PER_HOUR = 100
+FEW_LINES = 200
+LEAST_SPAN_S = 20 * 60
+BIG_FILE = 40 * 1024  # a bigger file is full without being read
+BYTES_PER_LINE = 80  # a cue's size in an SRT, for a big file's lines without reading it
+_TEXT_FORMATS = frozenset({".srt", ".ass", ".ssa", ".vtt"})  # what shape_of can read
+_CUE = re.compile(
+    r"(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})\s*-->\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{2})[,.](\d{1,3})"
+)
+# Within one line and bounded: a downloaded file must not be able to keep the search busy (a regex holds
+# up the whole program, whatever thread it runs in).
+_DIALOGUE = re.compile(
+    r"^[ \t]{0,20}Dialogue:[^,\n]{0,40},[ \t]{0,20}(\d{1,3}):(\d{2}):(\d{2})[.:](\d{2,3})[ \t]{0,20},"
+    r"[ \t]{0,20}(\d{1,3}):(\d{2}):(\d{2})[.:](\d{2,3})",
+    re.MULTILINE,
+)
+
+
+class Shape(NamedTuple):
+    lines: int  # cues in the file
+    seconds: float  # from the first cue's start to the last one's end
+
+
+def _decoded(data: bytes) -> str:
+    """UTF-16 (a BOM) or UTF-8 (a BOM or not), else Windows' Western encoding."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return data.decode("utf-16", errors="replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
+def _seconds(hours: str, minutes: str, seconds: str, fraction: str) -> float:
+    return int(hours or 0) * 3600 + int(minutes) * 60 + int(seconds) + int(fraction.ljust(3, "0")[:3]) / 1000
+
+
+def shape_of(data: bytes) -> Shape | None:
+    """How many cues a subtitle (SRT, WebVTT or ASS / SSA) has and how long it covers; None when no cue
+    is found."""
+    text = _decoded(data)
+    starts: list[float] = []
+    ends: list[float] = []
+    for found in _CUE.findall(text):
+        starts.append(_seconds(*found[:4]))
+        ends.append(_seconds(*found[4:]))
+    if not starts:
+        for found in _DIALOGUE.findall(text):
+            starts.append(_seconds(*found[:4]))
+            ends.append(_seconds(*found[4:]))
+    if not starts:
+        return None
+    return Shape(len(starts), max(0.0, max(ends) - min(starts)))
+
+
+def is_foreign(shape: Shape, siblings: Sequence[int]) -> bool:
+    """Whether a file of this `shape` has only the foreign lines; `siblings`: the lines of the video's
+    other text subtitles (see above)."""
+    if siblings:
+        return shape.lines * 4 < max(siblings)
+    return (
+        shape.lines < FEW_LINES
+        and shape.seconds >= LEAST_SPAN_S
+        and shape.lines * 3600 < FEW_PER_HOUR * shape.seconds
+    )
+
+
+def _read_head(path: Path) -> bytes:
+    """A small subtitle file's bytes (never more than BIG_FILE + 1)."""
+    with open(fsops.long_path(path), "rb") as file:
+        return file.read(BIG_FILE + 1)
+
+
+class ShapeBook:
+    """What was read of the subtitle files, by path, size and modified time (memory only)."""
+
+    MOST = 2000
+
+    def __init__(self) -> None:
+        self._seen: dict[str, tuple[int, int, int, Shape | None]] = {}
+        self._lock = threading.Lock()
+
+    def _look(self, path: Path) -> tuple[int, Shape | None] | None:
+        """(its lines: read, or from its size when it is big; its shape when read); None when the file
+        can't be read (it counts as full and as nobody's twin)."""
+        try:
+            info = os.stat(fsops.long_path(path))
+        except OSError:
+            return None
+        key = os.path.normcase(str(path))
+        with self._lock:
+            hit = self._seen.get(key)
+        if hit is not None and hit[0] == info.st_size and hit[1] == info.st_mtime_ns:
+            return hit[2], hit[3]
+        lines, shape = info.st_size // BYTES_PER_LINE, None
+        if info.st_size <= BIG_FILE:
+            try:
+                data = _read_head(path)
+            except OSError:
+                return None
+            shape = shape_of(data)
+            lines = shape.lines if shape is not None else 0
+        with self._lock:
+            if len(self._seen) >= self.MOST:
+                self._seen.clear()
+            self._seen[key] = (info.st_size, info.st_mtime_ns, lines, shape)
+        return lines, shape
+
+    def line_counts(self, paths: Iterable[Path]) -> list[int]:
+        """The lines of each readable text subtitle among `paths` (a forced one by its name is left out)."""
+        counts: list[int] = []
+        for path in paths:
+            if is_forced_name(path.name):
+                continue
+            look = self._look(path)
+            if look is not None:
+                counts.append(look[0])
+        return counts
+
+    def foreign_among(self, paths: Sequence[Path]) -> set[Path]:
+        """Which of these subtitle files of one video have only the foreign lines. Blocking (small reads)."""
+        judged = [path for path in paths if not is_forced_name(path.name)]
+        looks = {path: self._look(path) for path in judged}
+        found: set[Path] = set()
+        for path, look in looks.items():
+            if look is None or look[1] is None:
+                continue
+            siblings = [other[0] for one, other in looks.items() if one != path and other is not None]
+            if is_foreign(look[1], siblings):
+                found.add(path)
+        return found
+
+
+SHAPES = ShapeBook()
+
+
+def foreign_names(video: Path, names: Iterable[str]) -> set[str]:
+    """The names among `names` (the video's folder's files) of subtitles of `video` that have only the
+    foreign lines by what is in them (a name that says "forced" is left to `is_forced_name`). Blocking."""
+    prefix = f"{video.stem}.".casefold()
+    mine = [
+        name
+        for name in names
+        if name.casefold().startswith(prefix) and os.path.splitext(name)[1].lower() in _TEXT_FORMATS
+    ]
+    found = SHAPES.foreign_among([video.parent / name for name in mine])
+    return {name for name in mine if video.parent / name in found}
+
+
+def is_forced_file(video: Path, subtitle: Path) -> bool:
+    """Whether `subtitle` (beside `video`) is a forced one: by its name, or by what is in it. Blocking."""
+    if is_forced_name(subtitle.name):
+        return True
+    names = fsops.list_names(video.parent)
+    return subtitle.name in foreign_names(video, [*names, subtitle.name])
 
 
 def write_new_file(path: Path, content: bytes) -> tuple[int, int] | None:
@@ -325,6 +549,50 @@ def combine_fetches(results: Sequence[SubtitleFetch]) -> SubtitleFetch:
     return SubtitleFetch(outcome=outcome, saved=saved, already=already, not_found=missing)
 
 
+class _Placed(Enum):
+    SAVED = auto()
+    REFUSED = auto()  # the same text as a file there, or only the foreign lines
+    GONE = auto()  # the video left
+    FULL = auto()  # SLOTS files of this language are there
+
+
+def _same_text(a: bytes, b: bytes) -> bool:
+    """Two subtitles' text is the same (line endings, encoding and blank edges don't count)."""
+
+    def folded(data: bytes) -> str:
+        return "\n".join(line.strip() for line in _decoded(data).splitlines()).strip()
+
+    return folded(a) == folded(b)
+
+
+def _is_no_use(video: Path, language: str, content: bytes, names: Sequence[str]) -> str | None:
+    """Why a download is of no use beside the video: "the same as a file there" or "only the foreign
+    lines" (a few lines against the others'); None when it is. Blocking: reads the small files there."""
+    for name in _language_files(video, language, names):
+        path = video.parent / name
+        try:
+            with open(fsops.long_path(path), "rb") as file:
+                there = file.read(MOST_COMPARED + 1)
+        except OSError:
+            continue
+        if len(there) <= MOST_COMPARED and _same_text(there, content):
+            return "the same as a file there"
+    if len(content) > BIG_FILE:  # full, like a big file on disk
+        return None
+    shape = shape_of(content)
+    if shape is None:
+        return None
+    mine = [
+        video.parent / name
+        for name in names
+        if name.casefold().startswith(f"{video.stem}.".casefold())
+        and os.path.splitext(name)[1].lower() in _TEXT_FORMATS
+    ]
+    if is_foreign(shape, SHAPES.line_counts(mine)):
+        return "only the foreign lines"
+    return None
+
+
 class _Stop(Exception):
     """Ends a request: `outcome` with its message and English reason."""
 
@@ -354,12 +622,15 @@ class ForgeSubtitles:
         *,
         own_key: Callable[[], bool] = lambda: False,
         clock: Callable[[], datetime] = _utc_now,
+        picks: SubtitlePicks | None = None,
     ) -> None:
+        """`picks`: which files were fetched for each video (`<data>/subtitle-picks.json`; none: in memory)."""
         self._client = client
         self._settings = settings
         self._history = history
         self._own_key = own_key
         self._clock = clock
+        self._picks = picks if picks is not None else SubtitlePicks(None)
         self._quota = SubtitleQuota()
 
     # --- what can be asked ---------------------------------------------------------------------
@@ -369,6 +640,11 @@ class ForgeSubtitles:
         """This version ships an OpenSubtitles API key (or the user has one of their own):
         subtitles can be offered at all."""
         return self._client.configured
+
+    @property
+    def can_find_other(self) -> bool:
+        """`fetch(other=True)` is there (what `GET /v1/play/{key}`'s `other_subtitles` says)."""
+        return True
 
     @property
     def languages(self) -> tuple[str, ...]:
@@ -409,13 +685,29 @@ class ForgeSubtitles:
 
     # --- requests ------------------------------------------------------------------------------
 
+    async def _folder(self, video: Path, full: bool) -> tuple[list[str], frozenset[str]]:
+        """The video's folder's file names and, for a full subtitle, those of them with only the foreign
+        lines (by what is in them). Reading has a time limit: a share that doesn't answer in time says
+        nothing, so its files count as full."""
+        names = await asyncio.to_thread(fsops.list_names, video.parent)
+        foreign: frozenset[str] = frozenset()
+        if full:
+            try:
+                async with asyncio.timeout(READ_TIMEOUT_S):
+                    foreign = frozenset(await asyncio.to_thread(foreign_names, video, names))
+            except (TimeoutError, OSError):
+                log.info("Subtitles: the folder's files couldn't be read in time")
+        return names, foreign
+
     async def missing(
         self, video: Path, languages: Sequence[str] | None = None, *, full: bool = False
     ) -> tuple[str, ...]:
         """Which of `languages` (default: the chosen ones) have no subtitle next to `video`."""
         wanted = tuple(dict.fromkeys(self.languages if languages is None else languages))
-        names = await asyncio.to_thread(fsops.list_names, video.parent)
-        return tuple(code for code in wanted if not has_subtitle(video, code, names, full=full))
+        names, foreign = await self._folder(video, full)
+        return tuple(
+            code for code in wanted if not has_subtitle(video, code, names, full=full, foreign=foreign)
+        )
 
     async def fetch(
         self,
@@ -425,35 +717,60 @@ class ForgeSubtitles:
         *,
         run_id: int | None = None,
         full: bool = False,
+        other: bool = False,
     ) -> SubtitleFetch:
         """One try for `languages` (default: the chosen ones) of `video`. `run_id`: the run that
         renamed it, where a saved subtitle is journaled for Undo. `full`: a person's own Find
         (a device's, Beam's) wants more than a forced subtitle, so a forced file beside the video
-        doesn't make the language "already there" (`has_subtitle`). Never raises for OpenSubtitles
-        or the folder."""
+        (by its name or by what is in it) doesn't make the language "already there" (`has_subtitle`),
+        and a full one is saved beside it as "<stem>.<lang>.2.srt" when the first place is taken.
+        `other` (implies `full`): a language that is there isn't "already": the best candidate not
+        fetched for this video before is saved beside the old files (never over one; not journaled: a
+        person's own Find never was), and `no_more` says there is none, or SLOTS are there. Never raises
+        for OpenSubtitles or the folder."""
         wanted = tuple(dict.fromkeys(self.languages if languages is None else languages))
         if not self._client.configured or not wanted:
             return SubtitleFetch(outcome=SubtitleFetchOutcome.UNAVAILABLE)
         if not await asyncio.to_thread(fsops.exists, video):
             log.info("Subtitles: the video is gone")
             return SubtitleFetch(outcome=SubtitleFetchOutcome.NO_VIDEO, not_found=wanted)
-        needed = await self.missing(video, wanted, full=full)
-        already = tuple(code for code in wanted if code not in needed)
+        full = full or other
+        names, foreign = await self._folder(video, full)
+        if other:
+            full_up = tuple(code for code in wanted if not free_serials(video, code, names))
+            needed = tuple(code for code in wanted if code not in full_up)
+            already: tuple[str, ...] = ()
+        else:
+            needed = tuple(
+                code
+                for code in wanted
+                if not has_subtitle(video, code, names, full=full, foreign=foreign)
+            )
+            already = tuple(code for code in wanted if code not in needed)
+            full_up = ()
         if not needed:
+            if other:
+                log.info("Subtitles: no more others (%d languages)", len(full_up))
+                return SubtitleFetch(outcome=SubtitleFetchOutcome.NO_MORE, not_found=full_up)
             return SubtitleFetch(outcome=SubtitleFetchOutcome.ALREADY, already=already)
         saved: list[str] = []
         stop: _Stop | None = None
         try:
             self._check_quota()
             await self._sign_in_saved()
-            found = await self._search(video, identity, needed)
+            fetched = await asyncio.to_thread(self._picks.used, video)
+            # Not the one fetched before: for another of a language that is there, and for a full
+            # one beside a file that is there; a language with no file asks for its best again.
+            skips = {
+                code: fetched if other or _language_files(video, code, names) else frozenset()
+                for code in needed
+            }
+            found = await self._search(video, identity, needed, skips, want=2 if other else 1)
             hearing = self._settings.current.subtitles_hearing_impaired
             for code in needed:
-                choice = pick(found, code, hearing, identity.release)
-                if choice is None:
-                    continue
-                self._check_quota()
-                if await self._get(video, code, choice, run_id):
+                if await self._fetch_language(
+                    video, code, found, hearing, identity.release, run_id, skips[code], names, full, other
+                ):
                     saved.append(code)
         except _Stop as stopped:
             stop = stopped
@@ -462,7 +779,7 @@ class ForgeSubtitles:
         except OSError:
             log.warning("Subtitles: the video's folder can't be written")
             stop = _Stop(SubtitleFetchOutcome.PROBLEM, t(WRITE_FAILED_TEXT), WRITE_FAILED_TEXT)
-        missing = tuple(code for code in needed if code not in saved)
+        missing = tuple(code for code in wanted if code not in saved and code not in already)
         log.info("Subtitles: %d saved, %d not there", len(saved), len(missing))
         if stop is not None and missing:
             return SubtitleFetch(
@@ -473,12 +790,18 @@ class ForgeSubtitles:
                 message=stop.message,
                 reason=stop.reason,
             )
-        if missing:
-            outcome = (
-                SubtitleFetchOutcome.PARTLY if saved or already else SubtitleFetchOutcome.NOT_FOUND
-            )
-        else:
+        if not missing:
             outcome = SubtitleFetchOutcome.SAVED
+        elif other and not saved and all(
+            code in full_up or _language_files(video, code, names) for code in missing
+        ):
+            outcome = SubtitleFetchOutcome.NO_MORE
+        elif saved or already:
+            outcome = SubtitleFetchOutcome.PARTLY
+        else:
+            outcome = SubtitleFetchOutcome.NOT_FOUND
+        if other:
+            log.info("Subtitles: other: %d saved, %d no more", len(saved), len(missing))
         return SubtitleFetch(
             outcome=outcome, saved=tuple(saved), already=already, not_found=missing
         )
@@ -502,9 +825,16 @@ class ForgeSubtitles:
         )
 
     async def _search(
-        self, video: Path, identity: SubtitleIdentity, languages: Sequence[str]
+        self,
+        video: Path,
+        identity: SubtitleIdentity,
+        languages: Sequence[str],
+        skips: dict[str, frozenset[int]],
+        *,
+        want: int = 1,
     ) -> list[SubtitleCandidate]:
-        """Moviehash first; then the identity for the languages still missing."""
+        """Moviehash first; then the identity for the languages with fewer than `want` candidates left
+        (not counting those in `skips`)."""
         wanted = ",".join(sorted(code.lower() for code in languages))
         found: list[SubtitleCandidate] = []
         try:
@@ -515,7 +845,15 @@ class ForgeSubtitles:
             found += await self._client.search(
                 {"moviehash": digest, "languages": wanted, "ai_translated": "exclude"}
             )
-        left = [code for code in languages if pick(found, code) is None]
+
+        def usable(code: str) -> int:
+            return sum(
+                1
+                for one in found
+                if one.language.lower() == code.lower() and one.file_id not in skips[code]
+            )
+
+        left = [code for code in languages if usable(code) < want]
         if not left:
             return found
         params: dict[str, str | int] = {
@@ -542,11 +880,41 @@ class ForgeSubtitles:
             params["type"] = "movie"
         return found + await self._client.search(params)
 
-    async def _get(
-        self, video: Path, language: str, choice: SubtitleCandidate, run_id: int | None
+    async def _fetch_language(
+        self,
+        video: Path,
+        language: str,
+        found: Sequence[SubtitleCandidate],
+        hearing: HearingImpaired,
+        release: str,
+        run_id: int | None,
+        skip: frozenset[int],
+        names: Sequence[str],
+        full: bool,
+        other: bool,
     ) -> bool:
-        """Download one subtitle and save it next to the video. False when OpenSubtitles gave
-        nothing usable for this one (the request goes on)."""
+        """Download the best candidate and save it; a download that is the same text as a file there or has
+        only the foreign lines isn't saved and the next one is taken, once. True when a file was saved (or,
+        for a plain find, is there). The picks fetched are written down."""
+        rejected: set[int] = set()
+        for _try in range(2):
+            self._check_quota()
+            choice = pick(found, language, hearing, release, skip | rejected)
+            if choice is None:
+                return False
+            rejected.add(choice.file_id)
+            content = await self._download(choice)
+            if content is None:
+                return False
+            await asyncio.to_thread(self._picks.add, video, choice.file_id)
+            placed = await self._place(video, language, choice, content, run_id, names, full, other)
+            if placed is not _Placed.REFUSED:
+                return placed is _Placed.SAVED
+        return False
+
+    async def _download(self, choice: SubtitleCandidate) -> bytes | None:
+        """One subtitle's bytes. None when OpenSubtitles gave nothing usable for this one (the request
+        goes on)."""
         try:
             link = await self._client.download_link(choice.file_id)
             self._quota = SubtitleQuota(
@@ -556,22 +924,56 @@ class ForgeSubtitles:
             )
             if link.remaining is not None and link.remaining <= 0:
                 self._quota_used_up(link.reset_at)
-            content = await self._client.fetch(link.link)
+            return await self._client.fetch(link.link)
         except OpenSubtitlesError as exc:
             if isinstance(exc, QuotaExceeded) or not _is_one_off(exc):
                 raise
             log.info("Subtitles: file %d: %s", choice.file_id, type(exc).__name__)
-            return False
+            return None
+
+    async def _place(
+        self,
+        video: Path,
+        language: str,
+        choice: SubtitleCandidate,
+        content: bytes,
+        run_id: int | None,
+        names: Sequence[str],
+        full: bool,
+        other: bool,
+    ) -> _Placed:
+        """Save a download next to the video: REFUSED when it is no use (the same text as a file there, or
+        only the foreign lines: the caller takes the next candidate), GONE / FULL when it can't go there."""
         if not await asyncio.to_thread(fsops.exists, video):  # undone or moved meanwhile
             log.info("Subtitles: file %d: its video is gone", choice.file_id)
-            return False
-        return await _finish_even_if_cancelled(
-            self._save(subtitle_path(video, language), content, run_id)
-        )
+            return _Placed.GONE
+        try:
+            async with asyncio.timeout(READ_TIMEOUT_S):
+                useless = await asyncio.to_thread(_is_no_use, video, language, content, names)
+        except (TimeoutError, OSError):
+            useless = None  # the folder didn't say: it is saved, as before
+        if useless is not None:
+            log.info("Subtitles: file %d: %s", choice.file_id, useless)
+            return _Placed.REFUSED
+        if not full:
+            await _finish_even_if_cancelled(
+                self._save(subtitle_path(video, language), content, run_id)
+            )
+            return _Placed.SAVED
+        taken = {name.casefold() for name in names}
+        for serial in range(1, SLOTS + 1):
+            target = slot_path(video, language, serial)
+            if target.name.casefold() in taken:
+                continue
+            if await _finish_even_if_cancelled(
+                self._save(target, content, None if other else run_id)
+            ):
+                return _Placed.SAVED
+        return _Placed.FULL
 
     async def _save(self, target: Path, content: bytes, run_id: int | None) -> bool:
-        """Write it (journaled in `run_id` when that run is still kept). True when it is there:
-        written now, or one appeared there meanwhile (kept as it is, not journaled as ours)."""
+        """Write it (journaled in `run_id` when that run is still kept). True when written now; False
+        when one appeared there meanwhile (kept as it is, not journaled as ours)."""
         op = await self._pending(run_id, target)
         history = self._history
         try:
@@ -585,7 +987,7 @@ class ForgeSubtitles:
                 await history.mark_failed(op, "already there")
             else:
                 await history.mark_done(op, size=stamp[0], mtime_ns=stamp[1])
-        return True
+        return stamp is not None
 
     async def _pending(self, run_id: int | None, target: Path) -> int | None:
         if run_id is None or self._history is None:

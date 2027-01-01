@@ -23,7 +23,7 @@ from app.services.prowlarr_setup import (
     ProwlarrSetupService,
 )
 from tests import test_prowlarr_setup as base
-from tests.test_prowlarr_setup import BASE, FIXTURES, KEY, FakeProwlarr, OwnProwlarr, load, ok, settings_service
+from tests.test_prowlarr_setup import BASE, FIXTURES, KEY, FakeProwlarr, OwnProwlarr, kept_fields, load, ok, settings_service
 
 LOGGER = "app.services.prowlarr_setup"
 FLARE = "http://127.0.0.1:51888"
@@ -71,6 +71,7 @@ class StatefulProwlarr(FakeProwlarr):
         self.next_id = 100
         self.schema = [*load("indexer_schema.json"), eztv_entry()]
         self.unreachable = False
+        self.schema_down = False  # the list of definitions answers badly
         self.refuse_sites: set[str] = set()  # definitions whose test fails when added
         self.refuse_proxy = False
 
@@ -89,7 +90,7 @@ class StatefulProwlarr(FakeProwlarr):
         if path == "/api/v1/appprofile":
             return ok(load("appprofile.json"))
         if path == "/api/v1/indexer/schema":
-            return ok(self.schema)
+            return httpx.Response(500) if self.schema_down else ok(self.schema)
         if path == "/api/v1/tag":
             if method == "POST":
                 tag = {"id": self.new_id(), "label": body["label"]}
@@ -121,7 +122,8 @@ class StatefulProwlarr(FakeProwlarr):
             if method == "POST":
                 if body["definitionName"] in self.refuse_sites:
                     return ok([{"errorMessage": "Unable to access, blocked by CloudFlare"}], 400)
-                site = {**body, "id": self.new_id()}
+                entry = next((e for e in self.schema if e["definitionName"] == body["definitionName"]), None)
+                site = {**body, "id": self.new_id(), "fields": kept_fields(body["fields"], entry)}
                 self.sites.append(site)
                 return ok(site, 201)
             return ok(self.sites)
@@ -443,6 +445,36 @@ class DetachTests(FlareCase):
         self.assertEqual(self.stateful.proxies, [])
         self.assertEqual(self.stateful.tags, [])
         self.assert_secret_hygiene()
+
+    async def test_a_site_prowlarr_gave_its_one_address_is_still_one_of_ours(self) -> None:
+        service = self.connected()
+        await service.attach_flaresolverr(FLARE)
+        uindex = next(s for s in self.stateful.sites if s["definitionName"] == "uindex")
+        self.assertEqual({f["name"]: f["value"] for f in uindex["fields"]}["baseUrl"], "https://uindex.org/")  # as a real one keeps it
+        self.assertTrue(await service.detach_flaresolverr())
+        self.assertEqual(self.stateful.sites, [])
+        self.assertEqual(self.stateful.tags, [])
+
+    async def test_a_site_with_another_address_than_the_definitions_first_stays(self) -> None:
+        service = self.connected()
+        await service.attach_flaresolverr(FLARE)
+        for site in self.stateful.sites:
+            if site["definitionName"] == "1337x":  # five addresses: the person picked the second
+                site["fields"] = [{"name": "baseUrl", "value": "https://1337x.st/"}]
+        self.assertTrue(await service.detach_flaresolverr())
+        self.assertEqual([s["definitionName"] for s in self.stateful.sites], ["1337x"])
+
+    async def test_without_the_definitions_nothing_is_taken_out_and_it_is_asked_again(self) -> None:
+        service = self.connected()
+        await service.attach_flaresolverr(FLARE)
+        sites = len(self.stateful.sites)
+        self.stateful.schema_down = True
+        self.assertFalse(await service.detach_flaresolverr())
+        self.assertEqual(self.stateful.calls("DELETE", "/api"), [])  # nothing was judged, so nothing was taken out
+        self.assertEqual(len(self.stateful.sites), sites)
+        self.stateful.schema_down = False
+        self.assertTrue(await service.detach_flaresolverr())
+        self.assertEqual(self.stateful.sites, [])
 
     async def test_a_site_that_no_longer_looks_as_it_was_added_stays_with_its_tag(self) -> None:
         service = self.connected()

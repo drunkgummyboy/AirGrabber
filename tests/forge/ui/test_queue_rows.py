@@ -505,6 +505,42 @@ class QueueRowsTests(ForgeTestCase):
         [band] = bands(build([item]))
         self.assertTrue(band.subtitle.startswith("Waiting for you · "))
 
+    def test_a_swap_that_said_no_with_a_reason_says_it_instead_of_the_question_of_before(self) -> None:
+        """The person picked this download for the one in the library (Choose another…), and the PC
+        held it: the band says why, the two buttons are the same, and facts follow."""
+        downloads = self.tmp / "dl"
+        item = movie(downloads, "Dune.2021.mkv", "Dune", 2021, watched=downloads)
+        item.status, item.message = ItemStatus.HELD, "Already in the library."
+        item.in_library = True
+        for word, text in (
+            ("no_english", "The one you picked has no English sound. The one you have does."),
+            ("unreadable", "The one you picked can't be read."),
+        ):
+            item.swap_why = word
+            [band] = bands(build([item], facts=lambda _item: ReplaceFacts(download_size=5 * 1024**2)))
+            self.assertEqual((band.state_text, band.ask), ("Already in your library", text))
+            self.assertEqual(band.ask_more, "This download: 5 MB")
+            self.assertEqual(
+                [action for action, _words in band.actions],
+                [EXPLORER_ACTION, "choose", "ignore", REPLACE_ACTION],
+            )
+        item.swap_why = "something_new"  # a word this version doesn't know: the words of before
+        [band] = bands(build([item]))
+        self.assertEqual(band.ask, "You already have this film.")
+
+    def test_a_group_of_held_episodes_keeps_its_count(self) -> None:
+        downloads = self.tmp / "dl"
+        items = [
+            episode(downloads, f"Show.S01E0{n}.mkv", "Show", 1, n, watched=downloads) for n in (1, 2)
+        ]
+        for item in items:
+            item.status, item.in_library, item.swap_why = ItemStatus.HELD, True, "unreadable"
+        [band] = bands(build(items))
+        self.assertEqual(band.ask, "You already have 2 of these episodes.")
+        del items[1]
+        [band] = bands(build(items))
+        self.assertEqual(band.ask, "The one you picked can't be read.")
+
     def test_only_a_band_already_in_the_library_offers_to_replace_it(self) -> None:
         downloads = self.tmp / "dl"
         item = movie(downloads, "Dune.2021.mkv", "Dune", 2021, watched=downloads)

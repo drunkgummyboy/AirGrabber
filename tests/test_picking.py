@@ -14,7 +14,9 @@ from app.models import (
     TorrentRelease,
 )
 from app.services.picking import (
+    is_burned_in,
     is_dual_audio,
+    is_multi_audio,
     language_rank,
     is_likely_fake,
     is_multi_episode,
@@ -276,10 +278,16 @@ class DualAudioTests(unittest.TestCase):
         plain = rel("Severance S02E01 1080p WEB h264-GRACE", seeders=20)
         self.assertEqual(rank_releases([dual, plain], EPISODE, self.settings), [plain, dual])
 
-    def test_quality_still_comes_first(self) -> None:
+    def test_a_clean_release_comes_first_whatever_the_quality(self) -> None:
+        # Turned round on 2026-12-29 (things-to-avoid contract): the owner's "avoid" outranks quality.
         dual = rel("Severance S02E01 1080p WEB DUAL-GRP", seeders=20)
         low = rel("Severance S02E01 480p WEB-GRP", seeders=900)
-        self.assertEqual(pick_best([dual, low], EPISODE, self.settings), dual)
+        self.assertEqual(pick_best([dual, low], EPISODE, self.settings), low)
+
+    def test_quality_still_comes_first_among_the_avoided(self) -> None:
+        dual = rel("Severance S02E01 1080p WEB DUAL-GRP", seeders=20)
+        low = rel("Severance S02E01 480p WEB DUAL-GRP", seeders=900)
+        self.assertEqual(rank_releases([low, dual], EPISODE, self.settings), [dual, low])
 
     def test_dual_is_still_picked_when_nothing_else_is_there(self) -> None:
         dual = rel("Severance S02E01 1080p WEB DUAL-GRP", seeders=20)
@@ -290,6 +298,171 @@ class DualAudioTests(unittest.TestCase):
         own = EPISODE.model_copy(update={"title": "Dual Survival"})
         self.assertFalse(is_dual_audio(rel("Dual Survival S02E01 1080p"), own))
         self.assertTrue(is_dual_audio(rel("Severance.S02E01.1080p.DUAL.mkv"), EPISODE))
+
+
+EBENEZER = SearchRequest(kind=SearchKind.MOVIE, title="Ebenezer", year=2026)
+UHD_MOVIES = Settings(quality_movie=QualityProfile.UHD)
+
+
+class ThingsToAvoidTests(unittest.TestCase):
+    """Owner, 2026-12-29: names with "Ukr Dub", "Hindi", "MULTi VF2", "DUAL" and "HC" are things to
+    avoid (docs/companion/2026-12-29-things-to-avoid-contract.md): below every release without
+    such a sign whatever the quality, still taken when it is all there is."""
+
+    CLEAN = "Ebenezer 2026 1080p WEB h264 Ginnungagap"
+    CLEAN_4K = "Ebenezer.2026.2160p.WEB-DL.DDP5.1.H.265-iT"
+    HC = "Ebenezer.2026.HC.1080p.WEB-DL.DDP5.1.H.264-DUDU"
+    MULTI = "Ebenezer.2026.MULTi.VF2.1080p.WEB.H264-GRP"
+    DUAL = "Ebenezer.2026.1080p.WEB-DL.DUAL.DDP5.1.H.264-GRP"
+    DUAL_4K = "Ebenezer.2026.2160p.WEB-DL.DUAL.DDP5.1.H.265-GRP"
+    UKR = "Ebenezer.2026.1080p.WEB-DL.Ukr.Dub.H.264-GRP"
+    HINDI = "Ebenezer.2026.1080p.WEB-DL.Hindi.Dubbed.H.264-GRP"
+
+    def ebenezer(self) -> dict[str, TorrentRelease]:
+        return {
+            title: rel(title, seeders=seeders, size=size)
+            for title, seeders, size in (
+                (self.CLEAN, 30, 2 * GIB),
+                (self.CLEAN_4K, 40, 8 * GIB),
+                (self.HC, 2045, 2 * GIB),
+                (self.MULTI, 300, 2 * GIB),
+                (self.DUAL, 200, 2 * GIB),
+                (self.DUAL_4K, 500, 8 * GIB),
+                (self.UKR, 900, 2 * GIB),
+                (self.HINDI, 800, 2 * GIB),
+            )
+        }
+
+    def ranked(self, settings: Settings) -> list[str]:
+        found = self.ebenezer()
+        # The most-seeded avoided ones first in the list, as the owner's screen had them.
+        ordered = [found[t] for t in (self.HC, self.UKR, self.HINDI, self.MULTI, self.DUAL_4K,
+                                      self.DUAL, self.CLEAN_4K, self.CLEAN)]
+        return titles(rank_releases(ordered, EBENEZER, settings))
+
+    def test_the_owner_s_names_in_1080p(self) -> None:
+        self.assertEqual(
+            self.ranked(DEFAULTS),
+            [self.CLEAN, self.CLEAN_4K,  # clean first, whatever their quality
+             self.HC, self.MULTI, self.DUAL, self.DUAL_4K,  # avoided: 1080p before 4K, then seeders
+             self.UKR, self.HINDI],  # another language and no English: last
+        )
+
+    def test_the_owner_s_names_in_2160p(self) -> None:
+        self.assertEqual(
+            self.ranked(UHD_MOVIES),
+            [self.CLEAN_4K, self.CLEAN,
+             self.DUAL_4K, self.HC, self.MULTI, self.DUAL,
+             self.UKR, self.HINDI],
+        )
+
+    def test_a_4k_dual_no_longer_beats_a_clean_1080p(self) -> None:
+        found = self.ebenezer()
+        both = [found[self.DUAL_4K], found[self.CLEAN]]
+        self.assertEqual(pick_best(both, EBENEZER, UHD_MOVIES), found[self.CLEAN])
+
+    def test_the_best_of_the_avoided_is_still_taken(self) -> None:
+        found = self.ebenezer()
+        avoided = [found[t] for t in (self.UKR, self.HINDI, self.HC, self.DUAL_4K, self.MULTI)]
+        self.assertEqual(pick_best(avoided, EBENEZER, DEFAULTS), found[self.HC])
+        only_other_language = [found[self.HINDI], found[self.UKR]]
+        self.assertEqual(pick_best(only_other_language, EBENEZER, DEFAULTS), found[self.UKR])
+        self.assertEqual(pick_best([found[self.HC]], EBENEZER, DEFAULTS), found[self.HC])
+
+    RANKS = (
+        (CLEAN, 0),
+        (HC, 1),
+        (MULTI, 1),  # French beside the original: not "French only"
+        (DUAL, 1),
+        (UKR, 2),
+        (HINDI, 2),
+        ("Ebenezer.2026.1080p.WEB-DL.MULTi.H264-GRP", 1),
+        ("Ebenezer.2026.1080p.WEB-DL.Multi.Audio.H264-GRP", 1),
+        ("Ebenezer.2026.1080p.WEB-DL.Dual.Audio.H264-GRP", 1),
+        ("Ebenezer.2026.MULTi.VF.1080p.WEB", 1),
+        ("Ebenezer.2026.MULTi.VFI.1080p.WEB", 1),
+        ("Ebenezer.2026.MULTi.VOF.1080p.WEB", 1),
+        ("Ebenezer.2026.MULTi.VFF.1080p.WEB", 1),
+        ("Ebenezer.2026.MULTi.VOSTFR.1080p.WEB", 1),  # French subtitles beside others
+        ("Ebenezer 2026 1080p WEB MULTi VF2 x264-GRP", 1),
+        ("Ebenezer.2026.1080p.WEB-DL.ITA.ENG.HC.H264", 1),
+        ("Ebenezer.2026.HC.1080p.WEB-DL.Hindi.H264-GRP", 2),  # HC adds nothing to 2
+        ("Ebenezer.2026.1080p.WEB-DL.Ukr.Dub.HC.H264-GRP", 2),
+        ("Ebenezer.2026.VF2.1080p.WEB", 2),  # French and nothing else
+        ("Ebenezer.2026.VFI.1080p.WEB", 2),
+        ("Ebenezer.2026.VOF.1080p.WEB", 2),
+        ("Ebenezer.2026.VF.1080p.WEB", 2),
+    )
+
+    def test_the_rank_of_each_name(self) -> None:
+        for title, expected in self.RANKS:
+            with self.subTest(title):
+                self.assertEqual(language_rank(rel(title), EBENEZER), expected)
+
+    def test_when_the_name_leaves_doubt_there_is_no_mark(self) -> None:
+        for title in (
+            "Ebenezer.2026.1080p.WEB-DL.Multi.Subs.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.MULTI-SUB.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.MultiSub.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.MULTI-SUB",  # "SUB" would read as the group
+            "Ebenezer.2026.1080p.WEB-DL.Multi.Subtitles.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.ENG.SUB.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.VOSTFR.H264-GRP",  # French subtitles: not sound
+            "Ebenezer.2026.1080p.WEB-DL.HCRip.H264-GRP",  # not the word HC
+            "Ebenezer.2026.1080p.WEB-DL.Dualist.H264-GRP",
+            "Ebenezer.2026.1080p.WEB-DL.Multiverse.H264-GRP",
+            "Ebenezer.Multi.2026.1080p.WEB-DL.H264-GRP",  # a word before the year is the title's
+            "Ebenezer.Dual.2026.1080p.WEB-DL.H264-GRP",
+            "Ebenezer.HC.2026.1080p.WEB-DL.H264-GRP",
+        ):
+            with self.subTest(title):
+                self.assertEqual(language_rank(rel(title), EBENEZER), 0)
+
+    def test_a_release_group_with_the_word_is_not_a_mark(self) -> None:
+        for group in ("HC", "DUAL", "MULTi", "HARDSUB"):
+            with self.subTest(group):
+                title = f"Ebenezer.2026.1080p.WEB-DL.H264-{group}"
+                self.assertEqual(language_rank(rel(title), EBENEZER), 0)
+
+    def test_the_films_own_word_is_not_a_mark(self) -> None:
+        for name, title in (
+            ("Dual", "Dual.2026.1080p.WEB-DL.H264-GRP"),
+            ("Dual", "Dual 2026 1080p WEB DL"),
+            ("Multi", "Multi.2026.1080p.WEB-DL.H264-GRP"),
+            ("HC", "HC.2026.1080p.WEB-DL.H264-GRP"),
+            ("Multi Dual HC", "Multi.Dual.HC.2026.1080p.WEB-DL.H264-GRP"),
+        ):
+            with self.subTest(title):
+                own = SearchRequest(kind=SearchKind.MOVIE, title=name, year=2026)
+                self.assertEqual(language_rank(rel(title), own), 0)
+        # The film's own word again after the year is still its own word: doubt, no mark.
+        own = SearchRequest(kind=SearchKind.MOVIE, title="Dual", year=2026)
+        self.assertEqual(language_rank(rel("Dual.2026.1080p.WEB-DL.DUAL.H264-GRP"), own), 0)
+        hc = SearchRequest(kind=SearchKind.MOVIE, title="HC", year=2026)
+        self.assertEqual(language_rank(rel("HC.2026.1080p.WEB-DL.HC.H264-GRP"), hc), 0)
+        multi = SearchRequest(kind=SearchKind.MOVIE, title="Multi", year=2026)
+        self.assertEqual(language_rank(rel("Multi.2026.1080p.WEB-DL.MULTi.H264-GRP"), multi), 0)
+
+    def test_a_language_in_an_episode_title_is_not_the_sound(self) -> None:
+        episode = rel("Severance.S02E01.The.Hindi.Wedding.1080p.WEB-DL.x264-GRP")
+        self.assertEqual(language_rank(episode, EPISODE), 0)
+        self.assertEqual(language_rank(rel("Severance.S02E01.Ukr.Dub.1080p.WEB"), EPISODE), 2)
+
+    def test_the_words_behind_the_ranks(self) -> None:
+        for title, multi, burned in (
+            (self.MULTI, True, False),
+            (self.HC, False, True),
+            (self.DUAL, False, False),
+            (self.CLEAN, False, False),
+            ("Ebenezer.2026.1080p.WEB-DL.Multi.Subs", False, False),
+            ("Ebenezer.2026.1080p.WEB-DL.H264-HC", False, False),
+        ):
+            with self.subTest(title):
+                self.assertEqual(is_multi_audio(rel(title), EBENEZER), multi)
+                self.assertEqual(is_burned_in(rel(title), EBENEZER), burned)
+        self.assertTrue(is_dual_audio(rel(self.DUAL), EBENEZER))
+        # A "DUAL" before the year is the film's own word.
+        self.assertFalse(is_dual_audio(rel("Dual.2026.1080p.WEB"), EBENEZER.model_copy(update={"title": "Dual"})))
 
 
 class EnglishFirstTests(unittest.TestCase):

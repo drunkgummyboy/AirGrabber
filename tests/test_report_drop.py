@@ -71,6 +71,18 @@ class ScrubTests(unittest.TestCase):
             self.assertIn("AirGrabber 3.33.0", archive.read("about.txt").decode())
 
 
+    def test_the_sent_report_says_release_or_beta_too(self) -> None:
+        from app import update_channel
+
+        with tempfile.TemporaryDirectory() as folder:
+            data_dir = Path(folder)
+            logs = data_dir / "logs"
+            logs.mkdir()
+            update_channel.write(data_dir, "beta")
+            data = report_drop.build(logs, version="4.4.0", now=NOW)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertIn("Versions: beta\n", archive.read("about.txt").decode())
+
     def test_the_note_is_scrubbed_trimmed_and_cut(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             logs = Path(folder)

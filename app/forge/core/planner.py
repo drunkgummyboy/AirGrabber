@@ -33,9 +33,10 @@ type PosterKind = Literal["movie", "series", "season", "backdrop"]
 
 # What follows a video's stem in the name of a subtitle that goes with it: ".<lang>.srt",
 # ".<lang>.forced.srt", ".<lang>.sdh.srt" (AirGrabber saves "<stem>.<lang>.srt", the language
-# as OpenSubtitles spells it: "en", "pt-BR").
+# as OpenSubtitles spells it: "en", "pt-BR"), and the other ones of a language that Find other
+# subtitles saves beside the first: ".<lang>.2.srt" … (subtitles.py's `subtitle_serial`).
 _SUBTITLE_TAIL = re.compile(
-    r"\.[a-z]{2,3}(?:-[a-z0-9]{2,4})?(?:\.(?:forced|sdh))?\.srt", re.IGNORECASE
+    r"\.[a-z]{2,3}(?:-[a-z0-9]{2,4})?(?:\.(?:forced|sdh))?(?:\.[2-9])?\.srt", re.IGNORECASE
 )
 
 
@@ -57,7 +58,7 @@ def _free_target(
 
 
 def subtitle_of(video: Path, other: Path) -> bool:
-    """Whether `other` is `video`'s subtitle: beside it, "<its stem>.<lang>[.forced|.sdh].srt"."""
+    """Whether `other` is `video`'s subtitle: beside it, "<its stem>.<lang>[.forced|.sdh][.2-.9].srt"."""
     stem = video.stem
     name = other.name
     return (
@@ -87,8 +88,8 @@ def subtitle_moves(
     exists: Callable[[Path], bool] = fsops.exists,
 ) -> list[tuple[Path, Path]]:
     """The subtitles beside `source` that go along when it becomes `target`, each with its new
-    name beside `target`: "<stem>.<lang>.srt" (also ".<lang>.forced.srt" / ".<lang>.sdh.srt",
-    the stem compared without case) → "<target stem>.<lang>….srt". `names`: the file names in
+    name beside `target`: "<stem>.<lang>.srt" (also ".<lang>.forced.srt" / ".<lang>.sdh.srt" and
+    the numbered ".<lang>.2.srt", the stem compared without case) → "<target stem>.<lang>….srt". `names`: the file names in
     `source`'s folder. Left where they are: "<another video's stem>.srt" (that video's own
     subtitle, e.g. "Film.en.srt" beside "Film.en.mkv"), and one whose new name something else
     has already (`exists`; a change of case only is no clash)."""

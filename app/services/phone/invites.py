@@ -17,6 +17,11 @@ The first device on a fresh server in the Docker image gets a `lasting` one, wri
 `pairing-code.txt` in the data folder (service.py): good until it is used or the server starts
 again. Its wrong tries cancel it too, and the service then writes a new one.
 
+A first code from the setup (`AIRGRABBER_FIRST_CODE`, the Docker image only; docs/companion/2026-12-31-one-windows-app-contract.md
+§5, §6): 16 to 64 characters of the same alphabet (80 bits and more), spaces, dashes and case ignored. It is the first
+device's lasting invite, but wrong tries never cancel it (80 bits can't be guessed, and a stranger's five tries must not
+kill the person's one code). `finder_hint` is what the finder adds to its `AGC? *` answer while it is armed.
+
 Never log a code.
 """
 
@@ -32,6 +37,8 @@ ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford's base32: no I, L, O,
 LENGTH = 8  # 40 bits
 LIFETIME = timedelta(minutes=5)
 MAX_WRONG = 5  # wrong tries before the invite is cancelled
+FIRST_MIN = 16  # characters of a first code: 16 x 5 bits = 80 bits
+FIRST_MAX = 64
 
 
 def _now() -> datetime:
@@ -41,6 +48,17 @@ def _now() -> datetime:
 def normalised(typed: str) -> str:
     """The code as it is compared: spaces around it and the dash gone, upper case."""
     return typed.strip().replace("-", "").upper()
+
+
+def first_code(text: object) -> str | None:
+    """A first code as it is compared (every space and dash gone, upper case), or None when `text` isn't one: not text, too
+    short for 80 bits, too long, or a character outside the alphabet. Never logged either way."""
+    if not isinstance(text, str):
+        return None
+    code = "".join(text.split()).replace("-", "").upper()
+    if not FIRST_MIN <= len(code) <= FIRST_MAX or any(char not in ALPHABET for char in code):
+        return None
+    return code
 
 
 def shown(code: str) -> str:
@@ -66,6 +84,13 @@ def device_proof(code: str, fingerprint: str) -> str:
     return _proof(code, b"device:", fingerprint)
 
 
+def finder_hint(code: str, fingerprint: str) -> str:
+    """What the finder adds to its `AGC? *` answer while a first code is armed: the same HMAC over "finder:" + the
+    certificate fingerprint. The device reads the certificate it sees and compares: only the server that was given the code,
+    with that very certificate, matches; a keyed hash of public data tells a sniffer nothing."""
+    return _proof(code, b"finder:", fingerprint)
+
+
 def server_proof(code: str, fingerprint: str) -> str:
     """What the server answers: the same over "server:" + its own fingerprint (never what the
     device sent, so it can't just be echoed back)."""
@@ -80,6 +105,7 @@ class InviteCode:
         self._code: str | None = None  # normalised; None: no invite works now
         self._expires: datetime | None = None  # None with a code: until used (`lasting`)
         self._wrong = 0
+        self._first = False  # the code is the setup's first code: wrong tries never cancel it
         self.person: int | None = None  # who the invite alive (or just taken) was made for
 
     @property
@@ -97,6 +123,19 @@ class InviteCode:
         """The invite alive is the first device's (no time limit)."""
         return self.alive and self._expires is None
 
+    @property
+    def first_code(self) -> str | None:
+        """The setup's first code while it is armed and nothing has used it up (or replaced it)."""
+        return self._code if self._first and self.alive else None
+
+    def arm_first(self, code: str) -> None:
+        """The setup's first code (`first_code`'s result) as the lasting invite: no device has paired."""
+        self.person = None
+        self._code = code
+        self._expires = None
+        self._wrong = 0
+        self._first = True
+
     def new(self, *, lasting: bool = False, person: int | None = None) -> str:
         """A new invite, as shown (`XXXX-XXXX`); it cancels the one before. `lasting`: good
         until used or replaced, not LIFETIME."""
@@ -104,6 +143,7 @@ class InviteCode:
         self._code = "".join(secrets.choice(ALPHABET) for _ in range(LENGTH))
         self._expires = None if lasting else self._clock() + LIFETIME
         self._wrong = 0
+        self._first = False
         return shown(self._code)
 
     def take_proof(self, proof: str, fingerprint: str) -> str | None:
@@ -119,13 +159,14 @@ class InviteCode:
             self.cancel()
             return code
         self._wrong += 1
-        if self._wrong >= MAX_WRONG:
+        if self._wrong >= MAX_WRONG and not self._first:
             self.cancel()
         return None
 
     def cancel(self) -> None:
         self._code = self._expires = None
         self._wrong = 0
+        self._first = False
 
     def take(self, typed: str) -> str | None:
         """The code (normalised) when `typed` is the invite alive, which is then used up; None
@@ -139,6 +180,6 @@ class InviteCode:
             self.cancel()
             return code
         self._wrong += 1
-        if self._wrong >= MAX_WRONG:
+        if self._wrong >= MAX_WRONG and not self._first:
             self.cancel()
         return None

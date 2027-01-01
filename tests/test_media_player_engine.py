@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from app.media_player import OUTPUT_TRIES, VlcEngine
+from app.media_player_logic import Track
 
 
 class _Node:
@@ -40,6 +41,12 @@ class _FakePlayer:
 
     def get_state(self) -> str:
         return self.state
+
+    def audio_get_track_description(self) -> list[tuple[int, bytes]]:
+        return [(-1, b"Disable"), (1, b"Track 1 - [Italian]"), (2, b"Track 2 - [English]")]
+
+    def audio_get_track(self) -> int:
+        return 2
 
     def get_time(self) -> int:
         return 0
@@ -76,6 +83,16 @@ def _engine(outputs: list[tuple[bytes | None, bytes | None]]) -> tuple[VlcEngine
 
 SPEAKERS = (b"{0.0.0.1}.{aaa}", b"Speakers (Realtek)")
 HEADPHONES = (b"{0.0.0.1}.{bbb}", b"Headphones")
+
+
+class SoundTrackTests(unittest.TestCase):
+    def test_the_tracks_carry_their_language_and_libvlc_says_which_one_plays(self) -> None:
+        engine, _player, _released = _engine([])
+        self.assertEqual(
+            engine.audio_tracks(),
+            [Track(1, "Italian", "Track 1 - [Italian]"), Track(2, "English", "Track 2 - [English]")],
+        )  # without "Disable"
+        self.assertEqual(engine.audio_current(), 2)
 
 
 class SoundOutputTests(unittest.TestCase):

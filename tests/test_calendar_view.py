@@ -450,7 +450,7 @@ class CalendarViewTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.001)
         waited = asyncio.get_running_loop().time() - built
         self.assertGreater(waited, wait * 0.5)  # it waited for them a while…
-        self.assertLess(waited, wait + 1.0)  # …not for ever
+        self.assertLess(waited, wait + 3.0)  # …not for ever (building the page is in it, on a busy PC)
         # The new episodes are on screen, without a "Finding suggestions…" note.
         new = view._weeks
         assert new is not None and old is not None

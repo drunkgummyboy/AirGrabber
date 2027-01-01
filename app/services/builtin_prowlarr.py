@@ -82,7 +82,11 @@ from app.services.process_job import EndWithUs
 from app.services.prowlarr_setup import (
     AUTO_TOLD_TEXT,
     CONFIG_PATH,
+    CURATED_SET,
+    MOVED_TEXT,
+    USE_OLD_CLICK_NOTE,
     LocalProwlarr,
+    OldReport,
     on_this_pc,
     read_local_config,
 )
@@ -118,10 +122,17 @@ CREATE_NO_WINDOW = 0x08000000
 # Another Prowlarr on this PC that blocks ours (`foreign`) and no longer answers: asked every
 # FOREIGN_PROBE_S; the time it was seen silent is added up (a gap over FOREIGN_GAP_S means this
 # PC was off, and isn't counted) and kept across restarts in FOREIGN_FILE (a hash of the address
-# and numbers); at FOREIGN_DEAD_S the person is offered ours (`offer`).
+# and numbers); at FOREIGN_DEAD_S the person is offered ours (`offer`). Every try refused
+# (nothing to connect to) for FOREIGN_REFUSED_S offers it sooner (a Windows start gives a slow
+# Prowlarr a few minutes); one answer of any kind starts that count again.
 FOREIGN_PROBE_S = 60.0
+# A page that shows Prowlarr's state is open (`opened`): two refused tries QUICK_GAP_S apart offer AirGrabber's own at once,
+# whatever the stored count says; a look isn't started again within QUICK_REST_S of the last one.
+QUICK_GAP_S = 10.0
+QUICK_REST_S = 10.0
 FOREIGN_GAP_S = 180.0
 FOREIGN_DEAD_S = 3600.0
+FOREIGN_REFUSED_S = 300.0
 FOREIGN_FILE = "prowlarr-foreign.json"
 # By itself (owner 2026-12-28, "Yes, by itself"): the other Prowlarr on this PC refused every try
 # to connect for AUTO_DEAD_S, counted from the first failed try, and tries really were made: in at
@@ -135,6 +146,21 @@ AUTO_HOURS = 3
 AUTO_TOTAL = 8
 AUTO_KEEP_HOURS = 168  # the hours of tries kept: a week
 AUTO_PROVE_S = 1800.0
+# Moving a Prowlarr that works (owner 2026-12-28, "Yes, switch them"; docs/companion/2026-12-28-prowlarr-use-own-contract.md):
+# its address answers, this PC is to run ours, and it holds only AirGrabber's own sites (`audit_old`: read-only calls).
+# The first look MOVE_FIRST_S after the loop started; ours is then fetched, started and given its sites while
+# searches still go to the old one (MOVE_PREPARE_S at most), and only then the address changes, in one write.
+# What it found is kept in MOVE_FILE: a Prowlarr with things of the person's is looked at again after
+# MOVE_LEFT_S, one that didn't answer or couldn't be read after MOVE_DOUBT_S, a step that failed after MOVE_RETRY_S.
+MOVE_FIRST_S = 600.0
+MOVE_PREPARE_S = 1800.0
+MOVE_SETTLE_S = 3.0
+MOVE_RETRY_S = 3 * 86400.0
+MOVE_LEFT_S = 7 * 86400.0
+MOVE_DOUBT_S = 86400.0
+MOVE_FILE = "prowlarr-move.json"
+_MOVE_DOUBT = frozenset({"no_answer", "key", "unreadable"})
+_MOVE_STEPS = frozenset({"prepare_failed", "sites", "site_missing", "carry_off", "changed"})
 
 NEEDS_MAINS_TEXT = N_("Prowlarr is fetched once the laptop is plugged in.")
 FETCH_FAILED_TEXT = N_("AirGrabber couldn't get Prowlarr. It tries again by itself.")
@@ -661,6 +687,29 @@ def _destination(url: str) -> tuple[str, int] | None:
     return (host, port) if host else None
 
 
+def _write_whole(path: Path, text: str) -> None:
+    """The file is there whole or as before: a stop in the middle leaves the old one, never half of a new one."""
+    part = path.with_name(path.name + ".part")
+    part.write_text(text, encoding="utf-8")
+    os.replace(part, path)
+
+
+_LOCAL_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", ""})
+
+
+def _same_place(address: str) -> str:
+    """The address as the counts take it: the same Prowlarr however the text is spelled (localhost / 127.0.0.1, capitals,
+    a slash at the end, the usual port left out); another port or host is another place."""
+    try:
+        parts = urlsplit(address.strip())
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if scheme == "https" else 80)
+    except ValueError:
+        return address.strip().rstrip("/").casefold()
+    return f"{scheme}|{'loopback' if host in _LOCAL_NAMES else host}|{port}|{parts.path.rstrip('/')}"
+
+
 def _port_of(base_url: str) -> int:
     """The port in a `http://127.0.0.1:port` address (0 when it has none)."""
     try:
@@ -784,6 +833,15 @@ def _program_env(folder: Path) -> dict[str, str]:
     return env
 
 
+class MoveSide(Protocol):
+    """What moving a Prowlarr that works needs of the setup (ProwlarrSetupService): its read-only look at the
+    old one, and ours given its sites."""
+
+    async def audit_old(self, base: str, key: str) -> OldReport: ...
+
+    async def prepare_own(self, base: str, key: str, old: OldReport) -> str: ...
+
+
 class BuiltInProwlarr:
     def __init__(
         self,
@@ -805,10 +863,13 @@ class BuiltInProwlarr:
         reap: Callable[[Path, Path], bool] = reap_leftover,
         wall: Callable[[], float] = time.time,
         announce: Callable[[str], object] | None = None,
+        mover: MoveSide | None = None,
+        busy: Callable[[], bool] | None = None,
     ) -> None:
         """`ready` runs once Prowlarr answers (the automatic setup); `installed_config` is where
         an installed Prowlarr keeps its config.xml (default: the installer's); `announce` says a
-        sentence to the person (a notice). The rest: for tests."""
+        sentence to the person (a notice); `mover` (the setup) and `busy` (a search runs through
+        Prowlarr) are what moving a Prowlarr that works needs. The rest: for tests."""
         self._settings = settings
         self._http = http
         self._ready = ready
@@ -827,11 +888,33 @@ class BuiltInProwlarr:
         self._wall = wall
         self._announce = announce
         self._foreign_file = self._folder.parent / FOREIGN_FILE
+        self._mover = mover
+        self._busy = busy
+        self._move_file = self._folder.parent / MOVE_FILE
+        self._move_read = False
+        self._move_next = 0.0  # wall time before which the old one isn't looked at again
+        self._move_reason = ""  # the last word said about it (a log line only when it changes)
+        self._ours_seen = False  # Settings pointed at ours once: an address typed since is the person's choice
+        self._move_never = False
+        self._preparing = False  # ours is fetched, started and given its sites, though the old one still wins
+        self._prep_began = 0.0
+        self._prep_old: OldReport | None = None
+        self._prep_ready = False  # ours holds the sites
+        self._tended_from: float | None = None
+        self._pending_kind = "dead"  # what `_pending` waits for: "dead" (a day) or "moved" (one that worked)
         self._dead_s = 0.0  # seconds the other Prowlarr on this PC was seen silent
         self._probed_at: float | None = None  # wall time of the last look at it
         self._probed_for = ""  # a hash of the address those numbers are about
         self._counts_read = False
         self._offered = False
+        self._quick_offer = False  # two refused tries made while a page was open (memory only)
+        self._quick_task: asyncio.Task[None] | None = None
+        self._quick_ended = -1e9
+        self._last_seen = ""  # what the last look at the other Prowlarr found: well, odd, refused
+        self._silent_since: float | None = None  # wall time of the first refused try of the unbroken run
+        self._how = ""  # how ours came to be in use: "moved" (a working one) or "day" (a dead one); prowlarr-move.json
+        self._refused_s = 0.0  # seconds in which every try was refused, one after the other
+        self._refused_last = False  # the last try was refused
         self._dead_first: float | None = None  # wall time of the first refused try of this silence
         self._dead_hours: list[int] = []  # the clock hours (wall // 3600) a refused try fell in
         self._pending: float | None = None  # wall time ours was switched to by itself, not yet running
@@ -888,7 +971,7 @@ class BuiltInProwlarr:
     def wanted(self) -> bool:
         """It should run: switched on, this PC does the work, and no other Prowlarr wins."""
         current = self._settings.current
-        return current.prowlarr_builtin and not current.client_only and not self.foreign()
+        return current.prowlarr_builtin and not current.client_only and (self._preparing or not self.foreign())
 
     def status(self) -> BuiltInStatus:
         return BuiltInStatus(self._state, self._fraction, self._problem)
@@ -930,20 +1013,110 @@ class BuiltInProwlarr:
 
     @property
     def offer(self) -> bool:
-        """The other Prowlarr on this PC has not answered for an hour: "Use AirGrabber's own"."""
+        """The other Prowlarr on this PC is not answering (every try refused for about five
+        minutes, or no good answer for an hour): "Use AirGrabber's own"."""
         return self._offered
+
+    def _refresh_offered(self) -> None:
+        """The offer follows the counts (five minutes of refusals, an hour without a good answer) and the quick look."""
+        self._set_offered(self._dead_s >= FOREIGN_DEAD_S or self._refused_s >= FOREIGN_REFUSED_S or self._quick_offer)
+
+    def _note_seen(self, seen: str) -> None:
+        """What a look found, for the report's words (`report_facts`): well, odd or refused, and since when."""
+        self._last_seen = seen
+        if seen != "refused":
+            self._silent_since = None
+        elif self._silent_since is None:
+            self._silent_since = self._wall()
+
+    def own_cannot(self) -> str:
+        """Why AirGrabber's own Prowlarr would not run here whatever is asked: "not_available" (no build for this system),
+        "client_only" (this PC passes its work on); "" when it can (switching it on is the caller's)."""
+        if not self.available:
+            return "not_available"
+        if self._settings.current.client_only:
+            return "client_only"
+        return ""
+
+    def opened(self) -> None:
+        """A page that shows Prowlarr's state is open (prowlarr-status asked): the other Prowlarr on this PC is looked at beside
+        the request, which never waits for it. Two refused tries QUICK_GAP_S apart offer AirGrabber's own at once (the next
+        read shows it), any answer takes the offer away, and one look runs at a time. Nothing automatic hangs on it:
+        the counts and the day's rules are the loop's own."""
+        if self._closed:
+            return
+        task = self._quick_task
+        if (task is not None and not task.done()) or self._clock() - self._quick_ended < QUICK_REST_S:
+            return
+        try:
+            self._quick_task = asyncio.get_running_loop().create_task(self._quick_look(), name="prowlarr-quick-look")
+        except RuntimeError:  # no loop: nothing to look beside
+            return
+
+    async def _quick_look(self) -> None:
+        try:
+            address = await asyncio.to_thread(self._blocker)
+            if not address:
+                if address is None and self._quick_offer:
+                    self._quick_offer = False
+                    self._refresh_offered()
+                return
+            for attempt in range(2):
+                if attempt:
+                    await self._sleep(QUICK_GAP_S)
+                    if self._closed or await asyncio.to_thread(self._blocker) != address:
+                        return
+                seen = await self._look(address)
+                self._note_seen(seen)
+                if seen != "refused":
+                    await self._took_answer(seen)
+                    return
+            self._quick_offer = True
+            self._refresh_offered()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Prowlarr: a look beside a page failed (%s)", type(exc).__name__)
+        finally:
+            self._quick_ended = self._clock()
+
+    async def _took_answer(self, seen: str) -> None:
+        """The other Prowlarr answered (well, or a bad answer): the offer the quick look or the five minutes made ends."""
+        if seen == "well":
+            self._dead_s = 0.0
+        self._refused_s, self._refused_last = 0.0, False
+        self._quick_offer = False
+        self._refresh_offered()
+        await self._save_counts()
+
+    def _set_offered(self, offered: bool) -> None:
+        """The offer starts or ends: said once, as a state only."""
+        if offered != self._offered:
+            log.info("Prowlarr: AirGrabber's own is offered" if offered else "Prowlarr: the offer of AirGrabber's own is no longer made")
+        self._offered = offered
 
     async def use_own(self) -> bool:
         """The person's click on the offer: switch to ours (`switch_to_own`) when it still holds
-        (the other one still doesn't answer, now). False, nothing changed, when it doesn't."""
+        (the other one still doesn't answer, looked at once more now). The address and key it
+        replaces are kept for "Use the old one again". False, nothing changed, when it doesn't."""
         if not self._offered:
             return False
         address = await asyncio.to_thread(self._blocker)
-        if address is None or (address and await self._answers(address)):
-            self._offered = False
-            self._dead_s = 0.0
+        seen = await self._look(address) if address else None
+        # An answer ends the offer, a bad one too, unless the hour's rule made it.
+        alive = seen == "well" or (seen == "odd" and self._dead_s < FOREIGN_DEAD_S)
+        if address is None or alive:
+            self._quick_offer = False
+            self._set_offered(False)
+            self._dead_s, self._refused_s, self._refused_last = 0.0, 0.0, False
             await self._save_counts()
             return False
+        current = self._settings.current
+        await self._settings.update(
+            prowlarr_previous_url=current.prowlarr_url,
+            prowlarr_previous_key=current.prowlarr_api_key,
+            prowlarr_own_by_click=True,
+        )
         await self.switch_to_own()
         return True
 
@@ -959,8 +1132,9 @@ class BuiltInProwlarr:
             prowlarr_builtin=True,
             prowlarr_own_only=True,
         )
-        self._offered = False
-        self._dead_s = 0.0
+        self._set_offered(False)
+        self._preparing, self._prep_old, self._prep_ready = False, None, False
+        self._dead_s, self._refused_s, self._refused_last = 0.0, 0.0, False
         self._dead_first, self._dead_hours = None, []
         await self._save_counts()
         log.info("Prowlarr: this PC uses AirGrabber's own")
@@ -968,13 +1142,25 @@ class BuiltInProwlarr:
 
     @property
     def can_use_old(self) -> bool:
-        """It switched to its own by itself and the person hasn't gone back or typed an address."""
+        """It switched to its own by itself, or on the person's click, and the person hasn't gone
+        back or typed an address."""
         current = self._settings.current
-        return current.prowlarr_auto_switched and current.prowlarr_own_only
+        return current.prowlarr_own_only and (current.prowlarr_auto_switched or current.prowlarr_own_by_click)
+
+    @property
+    def use_old_note(self) -> str:
+        """The true sentence beside "Use the old one again" ("" without it): why ours is in use, the way it came about."""
+        if not self.can_use_old:
+            return ""
+        if self._settings.current.prowlarr_own_by_click:
+            return t(USE_OLD_CLICK_NOTE)
+        self._load_move_once()
+        return t(MOVED_TEXT if self._how == "moved" else AUTO_TOLD_TEXT)
 
     async def use_old(self) -> bool:
-        """"Use the old one again": the address and key the automatic switch replaced come back, and
-        the automatic switch never happens again on this PC (`prowlarr_auto_switched` stays)."""
+        """"Use the old one again": the address and key the switch replaced (by itself or by the
+        person's click) come back, and the automatic switch never happens again on this PC
+        (`prowlarr_auto_switched` stays, and is set after a click: they chose the old one)."""
         if not self.can_use_old:
             return False
         current = self._settings.current
@@ -982,6 +1168,8 @@ class BuiltInProwlarr:
             prowlarr_url=current.prowlarr_previous_url,
             prowlarr_api_key=current.prowlarr_previous_key,
             prowlarr_own_only=False,
+            prowlarr_auto_switched=True,
+            prowlarr_own_by_click=False,
             prowlarr_previous_url="",
             prowlarr_previous_key=SecretStr(""),
         )
@@ -1001,8 +1189,11 @@ class BuiltInProwlarr:
             prowlarr_previous_key=current.prowlarr_api_key,
             prowlarr_auto_switched=True,
         )
+        await self._ensure_move()
+        self._how = "day"
+        await self._save_move()
         await self.switch_to_own()
-        self._pending = self._wall()
+        self._pending, self._pending_kind = self._wall(), "dead"
         await self._save_counts()
         log.info("Prowlarr: the other one was silent for a day; switching to AirGrabber's own")
 
@@ -1021,9 +1212,9 @@ class BuiltInProwlarr:
         if self._state == "running" and self._verified:
             self._pending = None
             await self._save_counts()
-            log.info("Prowlarr: AirGrabber's own runs in place of the silent one")
             if self._announce is not None:
-                self._announce(t(AUTO_TOLD_TEXT))
+                self._announce(t(MOVED_TEXT if self._pending_kind == "moved" else AUTO_TOLD_TEXT))
+            log.info("Prowlarr: AirGrabber's own runs in place of the %s one", "old" if self._pending_kind == "moved" else "silent")
             return
         elapsed = self._wall() - self._pending
         if elapsed < 0:  # the clock went back
@@ -1036,6 +1227,7 @@ class BuiltInProwlarr:
             prowlarr_api_key=current.prowlarr_previous_key,
             prowlarr_own_only=False,
             prowlarr_auto_switched=False,
+            prowlarr_own_by_click=False,
             prowlarr_previous_url="",
             prowlarr_previous_key=SecretStr(""),
         )
@@ -1045,12 +1237,267 @@ class BuiltInProwlarr:
         log.warning("Prowlarr: its own didn't come up; the old address and key are back")
         self.kick()
 
+    # -- moving from a Prowlarr that works ----------------------------------------------------
+
+    def _move_gate(self) -> str:
+        """Why the Prowlarr in use is not to be moved to ours now; "" when it may be looked at. Settings and
+        files only (no request). Words: off, done, chose, not_connected, own, elsewhere, dead."""
+        current = self._settings.current
+        if self._mover is None or in_image() or not self.available:
+            return "off"
+        if not current.prowlarr_builtin or current.client_only or ProwlarrIndexer.name in current.disabled_indexers:
+            return "off"
+        if current.prowlarr_own_only or current.prowlarr_auto_switched:
+            return "done"  # ours is in use, or it was switched once (also after "Use the old one again")
+        if self._move_never:
+            return "chose"
+        url = current.prowlarr_url.strip().rstrip("/")
+        if not url or not current.prowlarr_api_key.get_secret_value():
+            return "not_connected"
+        mine = self.local()
+        if mine is not None and url == mine.base_url:
+            return "own"
+        if not on_this_pc(url, read_local_config(self._installed)):
+            return "elsewhere"
+        if self._ours_seen or (mine is not None and current.prowlarr_seeded_url.strip().rstrip("/") == mine.base_url):
+            return "chose"  # Settings pointed at ours and an address was typed since: that is a choice
+        if self._offered:
+            return "dead"  # not working: the offer and the switch after a day are for it
+        return ""
+
+    # -- the problem report's words ---------------------------------------------------------
+
+    def report_facts(self) -> tuple[str, ...]:
+        """How Prowlarr stands, for a problem report's about.txt (`problem_report.set_live_facts`), words and numbers only,
+        never an address, port, key, site name or path. From what is already known: nothing is asked of the other Prowlarr,
+        and a failure here never reaches the report. Blocking (a config.xml is read): run it in a thread.
+        - `Prowlarr: own | other_answers | other_silent | other_unknown | other_computer | off`
+        - `Own Prowlarr offered: yes | no`
+        - `Silent for: N min` (only with other_silent)
+        - `Own Prowlarr not used because: <word>` (only while ours isn't in use; the words of the log's `Prowlarr move: …` and
+          not_available, client_only, builtin_off, search_off, image, went_back, nothing_connected, other_computer, waiting,
+          not_looked_at_yet)
+        - `Background work here: yes | no`"""
+        try:
+            return self._report_lines()
+        except Exception as exc:  # never delays or breaks a report
+            log.info("Prowlarr: the report's words couldn't be made (%s)", type(exc).__name__)
+            return ()
+
+    def _report_lines(self) -> tuple[str, ...]:
+        current = self._settings.current
+        mine = self.local()
+        url = current.prowlarr_url.strip().rstrip("/")
+        installed = read_local_config(self._installed)
+        ours = current.prowlarr_own_only or (mine is not None and url == mine.base_url)
+        other = bool(url) and not ours or (not url and (installed is not None or bool(current.prowlarr_api_key.get_secret_value())))
+        if ours:
+            kind = "own"
+        elif not other:
+            kind = "off"
+        elif url and not on_this_pc(url, installed):
+            kind = "other_computer"
+        elif self._last_seen == "refused":
+            kind = "other_silent"
+        elif self._last_seen in ("well", "odd"):
+            kind = "other_answers"
+        else:
+            kind = "other_unknown"
+        lines = [f"Prowlarr: {kind}", f"Own Prowlarr offered: {'yes' if self._offered else 'no'}"]
+        if kind == "other_silent" and self._silent_since is not None:
+            lines.append(f"Silent for: {max(0, round((self._wall() - self._silent_since) / 60))} min")
+        if not ours:
+            lines.append(f"Own Prowlarr not used because: {self._not_used_because(kind)}")
+        lines.append(f"Background work here: {'no' if current.client_only else 'yes'}")
+        return tuple(lines)
+
+    def _not_used_because(self, kind: str) -> str:
+        current = self._settings.current
+        if not self.available:
+            return "not_available"
+        if current.client_only:
+            return "client_only"
+        if not current.prowlarr_builtin:
+            return "builtin_off"
+        if ProwlarrIndexer.name in current.disabled_indexers:
+            return "search_off"
+        if in_image():
+            return "image"
+        if kind == "other_computer":
+            return "other_computer"
+        gate = self._move_gate() if self._mover is not None else ""
+        if gate == "done":
+            return "went_back"
+        if gate == "not_connected":
+            return "nothing_connected"
+        if gate == "dead":
+            return "waiting"  # silent: the offer, and the switch after a day
+        if gate:
+            return gate
+        return self._move_reason or "not_looked_at_yet"
+
+    async def _tend_move(self) -> None:
+        """One step towards moving a Prowlarr that works to ours; nothing changes for the person until `_move_to_own`."""
+        if self._mover is None:
+            return
+        await self._ensure_move()
+        word = await asyncio.to_thread(self._move_gate)
+        if word == "own" and not self._ours_seen:
+            self._ours_seen = True
+            await self._save_move()
+        if word == "chose" and not self._move_never:
+            self._move_never = True
+            await self._save_move()
+        if word:
+            if self._preparing:
+                await self._end_prepare()
+            await self._say_move(word)
+            return
+        now = self._wall()
+        if self._preparing:
+            await self._go_on_preparing(now)
+            return
+        if self._tended_from is None:
+            self._tended_from = self._clock()
+        if self._clock() - self._tended_from < MOVE_FIRST_S or now < self._move_next:
+            return
+        current = self._settings.current
+        report = await self._mover.audit_old(current.prowlarr_url.strip().rstrip("/"), current.prowlarr_api_key.get_secret_value())
+        if report.left_alone:
+            await self._move_over(report.left_alone)
+            return
+        self._prep_old, self._prep_ready, self._prep_began = report, False, self._clock()
+        self._preparing = True
+        await self._say_move("preparing")
+        self.kick()
+
+    async def _go_on_preparing(self, now: float) -> None:
+        """Ours is fetched and started (a state `wanted` allows now), then given its sites; the old one is looked at once
+        more, and when nothing changed and no search runs through it, the address changes."""
+        assert self._mover is not None and self._prep_old is not None
+        waited = self._clock() - self._prep_began
+        if waited > MOVE_PREPARE_S or (self._state in ("failed", "blocked", "unavailable") and waited > MOVE_SETTLE_S):
+            await self._abort_move("prepare_failed")
+            return
+        local = self.local()
+        if self._state != "running" or not self._verified or local is None:
+            return
+        if not self._prep_ready:
+            why = await self._mover.prepare_own(local.base_url, local.api_key, self._prep_old)
+            if why:
+                await self._abort_move(why)
+                return
+            self._prep_ready = True
+        if self._busy is not None and self._busy():
+            return  # a search runs through the old one: not now
+        current = self._settings.current
+        again = await self._mover.audit_old(current.prowlarr_url.strip().rstrip("/"), current.prowlarr_api_key.get_secret_value())
+        if again != self._prep_old:
+            await self._abort_move(again.left_alone or "changed")
+            return
+        await self._move_to_own(local)
+
+    async def _move_to_own(self, local: LocalProwlarr) -> None:
+        """The address and key change to ours in one write (no moment without one), the old ones kept for "Use the old
+        one again", which also ends the switches by itself for good. What `_check_pending` then watches and says once."""
+        current = self._settings.current
+        self._pending, self._pending_kind = self._wall(), "moved"
+        self._how = "moved"
+        await self._save_move()
+        await self._save_counts()
+        await self._settings.update(
+            prowlarr_previous_url=current.prowlarr_url,
+            prowlarr_previous_key=current.prowlarr_api_key,
+            prowlarr_auto_switched=True,
+            prowlarr_url=local.base_url,
+            prowlarr_api_key=SecretStr(local.api_key),
+            prowlarr_seeded_url=local.base_url,
+            prowlarr_seeded_set=CURATED_SET,
+            prowlarr_builtin=True,
+            prowlarr_own_only=True,
+        )
+        self._preparing, self._prep_old, self._prep_ready = False, None, False
+        self._set_offered(False)
+        self._dead_s, self._refused_s, self._refused_last = 0.0, 0.0, False
+        self._dead_first, self._dead_hours = None, []
+        await self._save_counts()
+        await self._say_move("moved")
+        self.kick()
+
+    async def _end_prepare(self) -> None:
+        """Nothing is moved (the person's settings changed): ours is stopped again (`wanted` says no)."""
+        self._preparing, self._prep_old, self._prep_ready = False, None, False
+        self.kick()
+
+    async def _abort_move(self, word: str) -> None:
+        """A step failed: nothing changed for the person, ours stops again, and it is tried again in days."""
+        await self._end_prepare()
+        await self._move_over(word)
+
+    async def _move_over(self, word: str) -> None:
+        """The old one is left alone for now: looked at again after a time that fits the word."""
+        delay = MOVE_RETRY_S if word in _MOVE_STEPS else MOVE_DOUBT_S if word in _MOVE_DOUBT else MOVE_LEFT_S
+        self._move_next = self._wall() + delay
+        await self._say_move(word)
+
+    async def _say_move(self, word: str) -> None:
+        """One log line when the state changes: a word and nothing else (never an address, a key or a site's name)."""
+        if word == self._move_reason:
+            return
+        self._move_reason = word
+        log.info("Prowlarr move: %s", word)
+        await self._save_move()
+
+    async def _ensure_move(self) -> None:
+        if not self._move_read:
+            self._move_read = True
+            await asyncio.to_thread(self._read_move)
+
+    def _load_move_once(self) -> None:
+        """What prowlarr-move.json holds, read once (a few bytes) when a sentence needs it before the loop has."""
+        if not self._move_read:
+            self._move_read = True
+            self._read_move()
+
+    def _read_move(self) -> None:
+        try:
+            raw = json.loads(self._move_file.read_text(encoding="utf-8"))
+            self._move_next = float(raw.get("next", 0.0))
+            self._move_reason = str(raw.get("reason", ""))
+            self._ours_seen = bool(raw.get("ours_seen", False))
+            self._move_never = bool(raw.get("never", False))
+            self._how = str(raw.get("how", ""))
+        except (OSError, ValueError, TypeError, AttributeError) as exc:
+            if not isinstance(exc, FileNotFoundError):
+                log.info("Prowlarr: what the move found couldn't be read; looking again (%s)", type(exc).__name__)
+            self._move_next, self._move_reason, self._ours_seen, self._move_never = 0.0, "", False, False
+            self._how = ""
+
+    async def _save_move(self) -> None:
+        text = json.dumps(
+            {
+                "next": self._move_next,
+                "reason": self._move_reason,
+                "ours_seen": self._ours_seen,
+                "never": self._move_never,
+                "how": self._how,
+            }
+        )
+
+        def write() -> None:
+            try:
+                _write_whole(self._move_file, text)
+            except OSError as exc:
+                log.debug("Prowlarr: what the move found wasn't kept (%s)", type(exc).__name__)
+
+        await asyncio.to_thread(write)
+
     def _blocker(self) -> str | None:
         """The address of the other Prowlarr on this PC that keeps ours from starting; "" when
         there is none to ask (a key with nothing behind it); None when nothing blocks (ours is
         the one in use, the other is on another computer, or this PC isn't to run ours)."""
         current = self._settings.current
-        if not current.prowlarr_builtin or current.client_only or current.prowlarr_own_only:
+        if not current.prowlarr_builtin or current.client_only or current.prowlarr_own_only or not self.available:
             return None
         installed = read_local_config(self._installed)
         url = current.prowlarr_url.strip().rstrip("/")
@@ -1070,26 +1517,41 @@ class BuiltInProwlarr:
         await self._ensure_counts()
         address = await asyncio.to_thread(self._blocker)
         if address is None:
-            if self._dead_s or self._offered or self._dead_first is not None:
-                self._dead_s, self._offered = 0.0, False
+            self._quick_offer, self._silent_since, self._last_seen = False, None, ""
+            if self._dead_s or self._refused_s or self._offered or self._dead_first is not None:
+                self._dead_s, self._refused_s, self._refused_last = 0.0, 0.0, False
+                self._set_offered(False)
                 self._dead_first, self._dead_hours = None, []
                 await self._save_counts()
             return
         if address == "":  # nothing can answer
-            self._offered = True
+            self._set_offered(True)
             return
-        mark = hashlib.sha256(address.encode()).hexdigest()[:16]
+        mark = hashlib.sha256(_same_place(address).encode()).hexdigest()[:16]
         now = self._wall()
         if mark != self._probed_for:
             self._probed_for, self._dead_s, self._probed_at = mark, 0.0, None
+            self._refused_s, self._refused_last = 0.0, False
             self._dead_first, self._dead_hours = None, []
+            self._quick_offer, self._silent_since, self._last_seen = False, None, ""
         if self._probed_at is not None and 0 <= now - self._probed_at < FOREIGN_PROBE_S:
             return
         seen = await self._look(address)
+        self._note_seen(seen)
+        if seen != "refused":
+            self._quick_offer = False
+        gap = now - self._probed_at if self._probed_at is not None else 0.0
+        counted = 0 < gap <= FOREIGN_GAP_S  # a longer gap means this PC was off
         if seen == "well":
             self._dead_s = 0.0
-        elif self._probed_at is not None and 0 < now - self._probed_at <= FOREIGN_GAP_S:
-            self._dead_s += now - self._probed_at
+        elif counted:
+            self._dead_s += gap
+        if seen == "refused":
+            if self._refused_last and counted:  # the try before was refused too: no answer in between
+                self._refused_s += gap
+            self._refused_last = True
+        else:  # an answer of any kind starts the five minutes again
+            self._refused_s, self._refused_last = 0.0, False
         if seen == "refused":
             if self._dead_first is None:
                 self._dead_first = now
@@ -1099,7 +1561,7 @@ class BuiltInProwlarr:
         else:  # an answer of any kind: it is alive, the day starts again
             self._dead_first, self._dead_hours = None, []
         self._probed_at = now
-        self._offered = self._dead_s >= FOREIGN_DEAD_S
+        self._refresh_offered()
         await self._save_counts()
         if self._auto_due(now):
             await self._auto_switch()
@@ -1132,11 +1594,18 @@ class BuiltInProwlarr:
             first = raw.get("first")
             self._dead_first = None if first is None else float(first)
             self._dead_hours = [int(h) for h in raw.get("hours", [])][-AUTO_KEEP_HOURS:]
+            self._refused_s = max(0.0, float(raw.get("refused_s", 0.0)))
+            self._refused_last = bool(raw.get("refused_last", False))
             pending = raw.get("pending")
             self._pending = None if pending is None else float(pending)
-        except (OSError, ValueError, KeyError, TypeError):
+            self._pending_kind = "moved" if raw.get("kind") == "moved" else "dead"
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            if not isinstance(exc, FileNotFoundError):  # cut off or damaged: a fresh start, said once
+                log.info("Prowlarr: the count of the other Prowlarr couldn't be read; counting again (%s)", type(exc).__name__)
             self._probed_for, self._dead_s, self._probed_at = "", 0.0, None
             self._dead_first, self._dead_hours, self._pending = None, [], None
+            self._refused_s, self._refused_last = 0.0, False
+            self._pending_kind = "dead"
 
     async def _save_counts(self) -> None:
         text = json.dumps(
@@ -1147,12 +1616,15 @@ class BuiltInProwlarr:
                 "first": self._dead_first,
                 "hours": self._dead_hours,
                 "pending": self._pending,
+                "kind": self._pending_kind,
+                "refused_s": self._refused_s,
+                "refused_last": self._refused_last,
             }
         )
 
         def write() -> None:
             try:
-                self._foreign_file.write_text(text, encoding="utf-8")
+                _write_whole(self._foreign_file, text)
             except OSError as exc:
                 log.debug("Prowlarr: the count wasn't kept (%s)", type(exc).__name__)
 
@@ -1171,8 +1643,14 @@ class BuiltInProwlarr:
         if mine is not None and url == mine.base_url:
             return
         await self._settings.update(
-            prowlarr_own_only=False, prowlarr_previous_url="", prowlarr_previous_key=SecretStr("")
+            prowlarr_own_only=False,
+            prowlarr_own_by_click=False,
+            prowlarr_previous_url="",
+            prowlarr_previous_key=SecretStr(""),
         )
+        await self._ensure_move()
+        self._move_never = True  # a choice: a Prowlarr that works is not moved to ours after it
+        await self._save_move()
         log.info("Prowlarr: an address of their own ends this PC's choice of AirGrabber's own")
 
     async def enable(self) -> None:
@@ -1201,6 +1679,7 @@ class BuiltInProwlarr:
                 await self._end_choice_if_overridden()
                 await self._look_at_foreign()
                 await self._check_pending()
+                await self._tend_move()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -1212,6 +1691,8 @@ class BuiltInProwlarr:
 
     async def aclose(self) -> None:
         self._closed = True
+        if self._quick_task is not None:
+            self._quick_task.cancel()
         await self._stop_process()
         self._job.close()
         self._wake.set()

@@ -108,8 +108,11 @@ class Notice:
     values: Mapping[str, NoticeValue] = field(default_factory=dict)
     for_person: int | None = None  # only that person's devices hear it
     for_managers: bool = False  # only devices whose person has the Settings right
+    for_device: str | None = None  # only that one device hears it (a TV's `tv_order`: never a title, key or person in it)
 
     def heard_by(self, request: Request) -> bool:
+        if self.for_device is not None:
+            return request.phone is not None and request.phone.id == self.for_device
         if self.for_person is not None:
             if request.phone is None or request.phone.profile_id != self.for_person:
                 return False
@@ -171,6 +174,9 @@ class Notices:
         self._last_id = 0
         self._changed = asyncio.Event()
         self._listeners: list[Callable[[Notice], None]] = []
+        # Told when a request starts waiting for a notice and when it stops (a TV app waiting here is an open TV app:
+        # app/services/phone/tv_orders.py).
+        self.watching: Callable[[Request, bool], None] | None = None
         # Tells this run's ids from the last run's: a phone holding another run's id gets all.
         self.run = secrets.token_hex(4)
 
@@ -188,9 +194,10 @@ class Notices:
         *,
         for_person: int | None = None,
         for_managers: bool = False,
+        for_device: str | None = None,
         **values: NoticeValue,
     ) -> Notice:
-        return self._add(kind, values, for_person, for_managers)
+        return self._add(kind, values, for_person, for_managers, for_device)
 
     def post_values(self, kind: str, values: Mapping[str, NoticeValue]) -> Notice:
         """`post` for values already gathered in one mapping (notice_ids.py)."""
@@ -202,10 +209,11 @@ class Notices:
         values: Mapping[str, NoticeValue],
         for_person: int | None = None,
         for_managers: bool = False,
+        for_device: str | None = None,
     ) -> Notice:
         self._last_id += 1
         notice = Notice(
-            self._last_id, self._clock(), kind, dict(values), for_person, for_managers
+            self._last_id, self._clock(), kind, dict(values), for_person, for_managers, for_device
         )
         self._kept.append(notice)
         for listener in self._listeners:
@@ -353,6 +361,11 @@ class Notices:
         TVs play now. Never a title or a TV's name: each device reads `/v1/now-playing` again."""
         self.post("now_playing_changed", count=count)
 
+    def post_tv_order(self, device_id: str) -> None:
+        """An order waits for the TV app of device `device_id` (app/services/phone/tv_orders.py): only that device
+        hears it, and there is nothing in it (no title, key or person); the app asks `POST /v1/tv/order/take`."""
+        self.post("tv_order", for_device=device_id)
+
     def post_looks_changed(self) -> None:
         """The window's look or page choices changed (app/services/phone/looks.py), from the
         window or a device. No values: each device reads `/v1/looks` again."""
@@ -441,7 +454,14 @@ class Notices:
             return bad_request()
         if request.query.get("run", self.run) != self.run:
             after_id = 0
-        found = await self.wait(after_id, min(max(wait_s, 0.0), WAIT_MAX_S))
+        waits = min(max(wait_s, 0.0), WAIT_MAX_S)
+        if self.watching is not None and waits > 0:
+            self.watching(request, True)
+        try:
+            found = await self.wait(after_id, waits)
+        finally:
+            if self.watching is not None and waits > 0:
+                self.watching(request, False)
         return Reply(
             200,
             {

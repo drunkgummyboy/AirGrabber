@@ -117,6 +117,7 @@ class ProwlarrIndexer(BaseIndexer):
         # process is confirmed to hold the port (a program that took the port would get the key).
         # Checked on the address actually used, so Settings' Test button can't get round it.
         self.trusts: Callable[[str], bool] = lambda _url: True
+        self.active = 0  # searches running now (moving to AirGrabber's own Prowlarr waits for them)
 
     def supports(self, request: SearchRequest) -> bool:
         return super().supports(request) and bool(self._base_url() and self._api_key().strip())
@@ -125,6 +126,15 @@ class ProwlarrIndexer(BaseIndexer):
         return await self.search_streaming(request, _no_report)
 
     async def search_streaming(
+        self, request: SearchRequest, report: Callable[[list[TorrentRelease]], None]
+    ) -> list[TorrentRelease]:
+        self.active += 1
+        try:
+            return await self._search_streaming(request, report)
+        finally:
+            self.active -= 1
+
+    async def _search_streaming(
         self, request: SearchRequest, report: Callable[[list[TorrentRelease]], None]
     ) -> list[TorrentRelease]:
         """Every site of Prowlarr is asked at once; `report` gets what the sites that have answered

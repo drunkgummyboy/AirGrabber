@@ -918,6 +918,21 @@ class ProwlarrSitesTests(IndexerTestCase):
         self.assertFalse(any("late 2" in event for event in events))
         self.assertEqual([r.title for r in releases], ["fast 1", "late 2", "fast 3"])
 
+    async def test_a_search_in_flight_is_counted_and_the_count_ends_with_it(self) -> None:
+        # Moving to AirGrabber's own Prowlarr waits for the searches running through the old one.
+        server = SiteServer([site(1), site(2)], {1: ok([release("A")]), 2: (0.2, ok([release("B")]))})
+        indexer = self.indexer(server)
+        seen: list[int] = []
+        self.assertEqual(indexer.active, 0)
+        await indexer.search_streaming(EPISODE, lambda found: seen.append(indexer.active))
+        self.assertEqual(seen, [1])
+        self.assertEqual(indexer.active, 0)
+        server = SiteServer([site(1)], {1: "hang"})
+        hung = self.indexer(server, budget=0.2)
+        with self.assertRaises(IndexerUnavailable):
+            await hung.search_streaming(EPISODE, lambda found: None)
+        self.assertEqual(hung.active, 0)  # also after a search that failed
+
     async def test_nothing_is_handed_on_while_nothing_has_been_found(self) -> None:
         server = SiteServer([site(1), site(2)], {1: ok([]), 2: (0.2, ok([release("late 2")]))})
         reports: list[int] = []

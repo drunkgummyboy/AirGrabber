@@ -20,6 +20,7 @@ import httpx
 
 from app.database import SettingsRepository
 from app.models import ProwlarrSetupResult, ProwlarrState, ProwlarrStatus, Settings
+from app.services import prowlarr_setup as module
 from app.services.prowlarr_setup import (
     CURATED,
     CURATED_SET,
@@ -53,6 +54,21 @@ Reply = (
 
 def load(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+def kept_fields(fields: list[dict[str, Any]], entry: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The fields of a site as a REAL Prowlarr keeps them after it was added with an empty `baseUrl`: a
+    definition that has one address gets that address by itself (seen on a real Prowlarr, 2026-12-29: Knaben,
+    TorrentsCSV); one with several keeps nothing. The fakes used to keep it empty, which no real one does."""
+    urls = (entry or {}).get("indexerUrls") or []
+    return [
+        {**field, "value": urls[0]} if field["name"] == "baseUrl" and not field.get("value") and len(urls) == 1 else field
+        for field in fields
+    ]
+
+
+def schema_entry_of(definition: str) -> dict[str, Any] | None:
+    return next((e for e in load("indexer_schema.json") if e["definitionName"].casefold() == definition.casefold()), None)
 
 
 def ok(payload: Any, status: int = 200) -> httpx.Response:
@@ -90,7 +106,7 @@ def site(
         "enable": True,
         "priority": priority,
         "tags": [],
-        "fields": [{"name": "baseUrl", "value": None}],
+        "fields": kept_fields([{"name": "baseUrl", "value": None}], schema_entry_of(definition)),
         **more,
     }
 
@@ -98,6 +114,23 @@ def site(
 def created(request: httpx.Request) -> httpx.Response:
     """POST /api/v1/indexer when Prowlarr's test passes: 201 with the saved indexer."""
     return ok({**body(request), "id": 15}, 201)
+
+
+class OneOfItsAddressesTests(unittest.TestCase):
+    """Which address of a site is the definition's own (`_first_address`): only the first of `indexerUrls`."""
+
+    def test_only_the_first_address_of_the_list_counts(self) -> None:
+        entry: dict[str, object] = {"indexerUrls": ["https://one.example/", "https://two.example/"]}
+        self.assertTrue(module._first_address("https://one.example/", entry))
+        self.assertTrue(module._first_address(" HTTPS://One.Example ", entry))
+        self.assertFalse(module._first_address("https://two.example/", entry))
+        self.assertFalse(module._first_address("https://three.example/", entry))
+
+    def test_a_definition_that_lists_nothing_has_no_address_of_its_own_to_judge_by(self) -> None:
+        entries: list[dict[str, object] | None] = [None, {}, {"indexerUrls": []}, {"indexerUrls": None}, {"indexerUrls": [None]}, {"indexerUrls": "https://one.example/"}]
+        for entry in entries:
+            with self.subTest(entry):
+                self.assertFalse(module._first_address("https://one.example/", entry))
 
 
 class FakeProwlarr:
@@ -908,6 +941,17 @@ class SeedingUpdateTests(SetupTestCase):
         self.assertEqual(await service.run(), ProwlarrSetupResult())
         self.assertEqual(len(self.server.requests), requests)
 
+    async def test_the_address_prowlarr_fills_in_by_itself_is_not_the_persons_own(self) -> None:
+        # A real Prowlarr keeps a site's one address as `baseUrl`; the fake used to keep it empty, so retiring looked fine
+        # here and never took anything out on a real one.
+        held = {s["definitionName"]: s["fields"][0]["value"] for s in self.earlier_list()}
+        self.assertEqual(held["torrentdownload"], "https://www.torrentdownload.info/")
+        self.assertEqual(held["showrss"], "https://showrss.info/")
+        self.assertEqual(held["limetorrents"], None)
+        settings = self.configured()
+        await self.builtin(settings).run()
+        self.assertEqual(self.server.paths("DELETE"), ["/api/v1/indexer/17", "/api/v1/indexer/18"])
+
     async def test_a_prowlarr_that_is_not_ours_keeps_showrss(self) -> None:
         # showRSS at 25 is also what Prowlarr's page gives a site a person adds.
         settings = self.configured()
@@ -921,6 +965,9 @@ class SeedingUpdateTests(SetupTestCase):
             "tagged": site("", "torrentdownload", 20, 17, tags=[3]),
             "an address of their own": site(
                 "", "torrentdownload", 20, 17, fields=[{"name": "baseUrl", "value": "https://x.example/"}]
+            ),
+            "the same site without its www is another address, so its own": site(
+                "", "torrentdownload", 20, 17, fields=[{"name": "baseUrl", "value": "https://torrentdownload.info/"}]
             ),
         }
         for case, torrentdownload in kept.items():
@@ -1075,6 +1122,16 @@ class OwnProwlarr:
         return None
 
     offer = False
+    use_old_note = ""
+
+    def opened(self) -> None:
+        return None
+
+    def own_cannot(self) -> str:
+        return ""
+
+    def foreign(self) -> bool:
+        return False
 
     async def switch_to_own(self) -> None:
         return None

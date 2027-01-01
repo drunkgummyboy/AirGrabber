@@ -2,7 +2,10 @@
 
 English first: a release whose name puts another language in the sound (ITA.ENG, and ENG.ITA too:
 those files started in Italian as often) ranks below every release that doesn't (`language_rank`),
-whatever the quality; it is still picked when it is all there is.
+whatever the quality; it is still picked when it is all there is. The same for the other things to
+avoid (owner, 2026-12-29; docs/companion/2026-12-29-things-to-avoid-contract.md): "DUAL" and "MULTi"
+(several sounds, the first may be a dub) and burned-in subtitles ("HC"). When a name leaves doubt there
+is no mark: a wrong one would sink a good release.
 
 `pick_best` looks only at what the search window would show for the request (relevant releases
 without an excluded keyword), drops likely fakes, pre-release copies (cam, telesync, telecine,
@@ -27,6 +30,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 
+from app.i18n import N_
 from app.models import (
     QualityProfile,
     Resolution,
@@ -43,6 +47,7 @@ from app.services.search import (
     names_the_title,
     normalize_text,
     passes_settings,
+    release_group,
 )
 
 MIB = 1024 * 1024
@@ -116,11 +121,36 @@ _OTHER_LANGUAGES = frozenset({
     "fre", "french", "fr", "vff", "vfq", "truefrench", "spa", "spanish", "castellano", "latino", "esp",
     "es", "pol", "polish", "pl", "rus", "russian", "ru", "ukr", "hun", "hungarian", "hu", "tur",
     "turkish", "hin", "hindi", "tam", "tamil", "tel", "telugu", "por", "portuguese", "dutch", "nld", "nl",
+    "ptbr", "brazilian", "portugues",  # "PT-BR" reads "pt br": joined in `_sound_words`
+    "vf", "vf2", "vfi", "vof",  # French marks beside MULTi ("VOSTFR" is French subtitles: not sound)
 })
+# What each of those words names, for the phone's download screen (`language_names`).
+LANGUAGE_NAMES: dict[str, str] = {
+    **dict.fromkeys(("ita", "italian", "it"), N_("Italian")),
+    **dict.fromkeys(("cze", "czech", "cz"), N_("Czech")),
+    **dict.fromkeys(("svk", "slovak", "sk"), N_("Slovak")),
+    **dict.fromkeys(("ger", "german", "deu", "de"), N_("German")),
+    **dict.fromkeys(("fre", "french", "fr", "vff", "vfq", "truefrench", "vf", "vf2", "vfi", "vof"), N_("French")),
+    **dict.fromkeys(("spa", "spanish", "castellano", "latino", "esp", "es"), N_("Spanish")),
+    **dict.fromkeys(("pol", "polish", "pl"), N_("Polish")),
+    **dict.fromkeys(("rus", "russian", "ru"), N_("Russian")),
+    "ukr": N_("Ukrainian"),
+    **dict.fromkeys(("hun", "hungarian", "hu"), N_("Hungarian")),
+    **dict.fromkeys(("tur", "turkish"), N_("Turkish")),
+    **dict.fromkeys(("hin", "hindi"), N_("Hindi")),
+    **dict.fromkeys(("tam", "tamil"), N_("Tamil")),
+    **dict.fromkeys(("tel", "telugu"), N_("Telugu")),
+    **dict.fromkeys(("por", "portuguese", "ptbr", "brazilian", "portugues"), N_("Portuguese")),
+    **dict.fromkeys(("dutch", "nld", "nl"), N_("Dutch")),
+}
 _WEAK = frozenset({"en", "it", "de", "es", "fr", "nl", "sk", "pl", "ru", "hu"})
 _JOINED = re.compile(r"(ita|cze|ger|fre|spa)(eng)|(eng)(ita|cze|ger|fre|spa)")  # "ITAENG"
 _AFTER_A_LANGUAGE = frozenset({"dl", "dubbed", "dub", "dabing", "audio"})
 _SUBTITLES = frozenset({"sub", "subs", "subbed", "subtitles", "subtitle"})
+# Subtitles burned into the picture: separate words only ("HCRip" is another thing).
+BURNED_IN = frozenset(
+    {"hc", "hardsub", "hardsubs", "hardsubbed", "hardcoded", "korsub", "korsubs"}
+)
 _TECHNICAL = frozenset({
     "2160p", "1080p", "720p", "480p", "4k", "uhd", "web", "webrip", "webdl", "bluray", "bdrip",
     "brrip", "hdtv", "dvdrip", "x264", "x265", "h264", "h265", "hevc",
@@ -259,25 +289,79 @@ def size_rank(
     return 0, 0.0
 
 
-def is_dual_audio(release: TorrentRelease, request: SearchRequest) -> bool:
-    """A "DUAL" release: two audio tracks, and the one that plays first may be a dub (the owner
-    got Russian ones). Unless the show or film's own title has the word."""
-    words = set(normalize_text(release.title).split())
-    return "dual" in words and "dual" not in normalize_text(request.title).split()
-
-
-def language_rank(release: TorrentRelease, request: SearchRequest) -> int:
-    """What the name says about the sound (owner, "English first"): 0 only English or nothing
-    said, 1 another language beside English (ITA.ENG, CZ.EN, ENG.ITA: the file may start in it),
-    2 another language and no English named. Only what follows the episode or year counts, as a run of
-    languages or after the quality words; a subtitle language ("ENG.SUB", "Sub.ITA") isn't sound."""
+def release_words(release: TorrentRelease, request: SearchRequest) -> tuple[list[str], int]:
+    """The release's normalized words (a joined "ITAENG" split in two, "PT-BR" joined to one) and
+    where its name ends: what follows the first episode or year marker (without one, as many words
+    as the request's title has). Words before that are the title's, never a fact about the file."""
     words: list[str] = []
     for word in normalize_text(release.title).split():
         joined = _JOINED.fullmatch(word)
         words.extend([g for g in joined.groups() if g] if joined else [word])
+    index = 0
+    while index < len(words) - 1:  # "PT-BR" is one language
+        if words[index] == "pt" and words[index + 1] == "br":
+            words[index : index + 2] = ["ptbr"]
+        index += 1
     name = normalize_text(request.title).split()
     marker = next((i for i, word in enumerate(words) if _EPISODE_OR_YEAR.fullmatch(word)), None)
-    start = len(name) if marker is None else marker + 1
+    return words, (len(name) if marker is None else marker + 1)
+
+
+def words_after_the_name(
+    release: TorrentRelease, request: SearchRequest, *, group: bool = False
+) -> list[str]:
+    """The words that say something about the file: what follows the name (`release_words`), and
+    not the release group (the text after the last "-": a group may be called "DV", "HC" or
+    "MULTi"); `group=True` keeps the group's words too."""
+    words, start = release_words(release, request)
+    words = words[start:]
+    named = release_group(release.title)
+    if named is not None and not group:
+        group_words = normalize_text(named).split()
+        if group_words and words[-len(group_words):] == group_words:
+            words = words[: -len(group_words)]
+    return words
+
+
+def _own_words(request: SearchRequest) -> set[str]:
+    return set(normalize_text(request.title).split())
+
+
+def is_dual_audio(release: TorrentRelease, request: SearchRequest) -> bool:
+    """A "DUAL" release: two audio tracks, and the one that plays first may be a dub (the owner
+    got Russian ones). Only as a word after the name, never the release group, and not when the
+    show or film's own title has the word."""
+    return "dual" in words_after_the_name(release, request) and "dual" not in _own_words(request)
+
+
+def is_multi_audio(release: TorrentRelease, request: SearchRequest) -> bool:
+    """A "MULTi" release: several languages in the sound ("MULTi VF2"). The word after the name
+    (never the release group or the film's own title), and not when a subtitle word follows
+    ("Multi Subs", "MULTI-SUB"): those are subtitles. "MultiSub" is one other word."""
+    if "multi" in _own_words(request):
+        return False
+    words = words_after_the_name(release, request)
+    whole = words_after_the_name(release, request, group=True)  # a "-SUB" is no group here
+    return any(
+        word == "multi" and (at + 1 >= len(whole) or whole[at + 1] not in _SUBTITLES)
+        for at, word in enumerate(words)
+    )
+
+
+def is_burned_in(release: TorrentRelease, request: SearchRequest) -> bool:
+    """Subtitles burned into the picture ("HC", "HARDSUB", "KORSUB"): `BURNED_IN`'s separate
+    words after the name, never the release group or a word of the film's own title."""
+    own = _own_words(request)
+    return any(
+        word in BURNED_IN and word not in own for word in words_after_the_name(release, request)
+    )
+
+
+def sound_words(release: TorrentRelease, request: SearchRequest) -> list[str]:
+    """The language words the name gives the sound (`language_rank`'s reading), in the order
+    they stand: English ones and other languages, never the show's or film's own words."""
+    words, start = release_words(release, request)
+    name = normalize_text(request.title).split()
     technical = next(
         (i for i in range(start, len(words)) if words[i] in _TECHNICAL), len(words)
     )
@@ -301,9 +385,39 @@ def language_rank(release: TorrentRelease, request: SearchRequest) -> int:
         if clear and not subtitles and (len(run) > 1 or tagged):
             sound.extend(word for word in run if word not in name)
         index = end
+    return sound
+
+
+def sound_rank(release: TorrentRelease, request: SearchRequest) -> int:
+    """What the name's language words say about the sound (owner, "English first"): 0 only English
+    or nothing said, 1 another language beside English (ITA.ENG, CZ.EN, ENG.ITA: the file may
+    start in it), 2 another language and no English named. Only what follows the episode or year
+    counts, as a run of languages or after the quality words; a subtitle language ("ENG.SUB",
+    "Sub.ITA") isn't sound."""
+    sound = sound_words(release, request)
     if all(word in _ENGLISH for word in sound):
         return 0
     return 1 if any(word in _ENGLISH for word in sound) else 2
+
+
+def language_rank(release: TorrentRelease, request: SearchRequest) -> int:
+    """How much the name says to avoid (the first thing `_sort_key` looks at; lowest first): 0 only
+    English, or nothing said; 1 the file may start in another language or carries burned-in
+    subtitles: another language beside English (`sound_rank` 1), "DUAL" or "MULTi" (several sounds:
+    "MULTi VF2" is French beside others, not French only), or "HC" and the like (`is_burned_in`);
+    2 another language and no English named (`sound_rank` 2: "Hindi Dubbed", "Ukr Dub"), also with
+    "HC"."""
+    if is_multi_audio(release, request) or is_dual_audio(release, request):
+        return 1
+    sound = sound_rank(release, request)
+    return sound if sound else int(is_burned_in(release, request))
+
+
+def other_languages(release: TorrentRelease, request: SearchRequest) -> list[str]:
+    """The other (not English) languages the name gives the sound, each once, as English names
+    ("Italian"); in the order they stand. Words picking knows but has no name for are left out."""
+    names = [LANGUAGE_NAMES[word] for word in sound_words(release, request) if word in LANGUAGE_NAMES]
+    return list(dict.fromkeys(names))
 
 
 def group_rank(release: TorrentRelease, settings: Settings) -> int:
@@ -316,11 +430,10 @@ def group_rank(release: TorrentRelease, settings: Settings) -> int:
 
 def _sort_key(
     release: TorrentRelease, request: SearchRequest, settings: Settings
-) -> tuple[int, int, bool, tuple[int, float], int, int, bool]:
+) -> tuple[int, int, tuple[int, float], int, int, bool]:
     return (
         language_rank(release, request),
         quality_rank(release, quality_profile(request.kind, settings)),
-        is_dual_audio(release, request),
         size_rank(release, request, settings),
         group_rank(release, settings),
         -release.seeders,
@@ -338,9 +451,9 @@ def rank_releases(
     `TorrentRelease.same_show`), no excluded keyword, not a likely fake, not a pre-release
     copy; and, when any of those has seeders, only the ones that have. For an EPISODE request
     the single-episode releases only, unless there are none (then the packs that hold the
-    episode). Ranked by sound language first (`language_rank`: English before a name that starts
-    with another), then quality closeness (`quality_profile` for the request's kind), single
-    audio before "DUAL" (`is_dual_audio`), the size range (`size_rank`), preferred then learned
+    episode). Ranked by what to avoid first (`language_rank`: English and clean names before a name
+    that starts in another language, says DUAL / MULTi or has burned-in subtitles), then quality
+    closeness (`quality_profile` for the request's kind), the size range (`size_rank`), preferred then learned
     group (`group_rank`), seeders (most first), known size before unknown; ties keep their order.
     """
     candidates = [

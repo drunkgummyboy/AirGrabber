@@ -173,6 +173,7 @@ from app.media_player_logic import (
     mini_most,
     mini_shape,
     next_speed,
+    pick_start_audio,
     pick_track,
     played_to_the_end,
     shape_ratio,
@@ -320,6 +321,7 @@ _SYNC_KEYS: dict[str, tuple[TrackKind, int]] = {
 _SPEED_KEYS = {"slower": -1, "faster": 1, "normal_speed": 0}
 _SYNC_LETTERS: dict[TrackKind, tuple[str, str]] = {"subtitles": ("G", "H"), "audio": ("J", "K")}
 _PICTURE_NAMES = ("picture_normal", "picture_brighter", "picture_brightest")  # BRIGHTNESS' levels
+_FORCED_WORD = re.compile(r"\bforced\b", re.IGNORECASE)  # a track named so: only the foreign lines
 _SIZE_NAMES = ("size_small", "size_normal", "size_large", "size_extra")  # SUBTITLE_SIZES'
 # The keys' list (`toggle_shortcuts`): the keys (a TEXTS name in braces: translated) and what
 # they do (TEXTS' names), in two columns.
@@ -825,6 +827,9 @@ class PlayerWindow(ctk.CTkToplevel):
         self._applied: set[TrackKind] = set()
         self._new_subtitle = False  # a found subtitle loading: it becomes the current track
         self._finding = ""  # the language Find subtitles asked for
+        self._audio_playing = -1  # the sound libVLC started with
+        self._others_ok = False  # the server can find other subtitles for a language that has full ones
+        self._have_full: set[str] = set()  # the languages that have a full subtitle (codes: "nl")
         self._countdown_at: int | None = None  # where the countdown began (video time)
         self._countdown_cancelled = False
         self._want_sent = False
@@ -1994,7 +1999,7 @@ class PlayerWindow(ctk.CTkToplevel):
         if isinstance(message, Play):
             self.play(message)
         elif isinstance(message, LoadSubtitle):
-            self._load_subtitle(message.path, message.language, message.name)
+            self._load_subtitle(message.path, message.language, message.name, message.forced)
         elif isinstance(message, Notice):
             self.show_notice(message.text)
 
@@ -2029,6 +2034,9 @@ class PlayerWindow(ctk.CTkToplevel):
         self._chapters = ()
         self._loaded_subtitle = self._loaded_id = None
         self._loaded_name = ""
+        self._audio_playing = -1
+        self._others_ok = message.others_ok
+        self._have_full = {language_key(code) for code in message.have_full} - {""}
         self._track_names.clear()
         self._loop = False  # repeating and the picture's shape are for one video, as the speed is
         if self._shape:
@@ -2517,6 +2525,7 @@ class PlayerWindow(ctk.CTkToplevel):
             return
         before = {track.id for track in self._subtitles}
         self._audio, self._subtitles = lists.audio, lists.subtitles
+        self._audio_playing = lists.audio_playing
         if lists.chapters != self._chapters:
             self._chapters = lists.chapters
             self._draw_seek()
@@ -2539,6 +2548,11 @@ class PlayerWindow(ctk.CTkToplevel):
             self._applied.add("audio")
             carried = self._picked_audio if self._picked_audio is not None else message.carry_audio
             found = pick_track(self._audio, message.always_audio, carried)
+            if not (carried or message.always_audio.strip()):
+                # Nothing of the person's own: the start sound (never kept as a choice: no hand pick, nothing carried)
+                found = pick_start_audio(
+                    self._audio, self._audio_playing, message.start_prefer, message.start_fine
+                )
             if found is not None:
                 self._set_audio(found)
         if "subtitles" not in self._applied and self._subtitles:
@@ -2632,15 +2646,20 @@ class PlayerWindow(ctk.CTkToplevel):
                 self._set_subtitle(found)
 
     def find_subtitles(self, language: str) -> None:
-        """Ask the app for subtitles in `language`; it answers LoadSubtitle or a Notice."""
-        self._say(FindSubtitles(language=language))
+        """Ask the app for subtitles in `language`; it answers LoadSubtitle or a Notice. A language that has full
+        ones already asks for other ones (when the server can)."""
+        other = self._others_ok and language_key(language) in self._have_full
+        self._say(FindSubtitles(language=language, other=True) if other else FindSubtitles(language=language))
         self._finding = language
         self.show_notice(self.look.text("looking"), seconds=LOOKING_S)
 
-    def _load_subtitle(self, path: str, language: str = "", name: str = "") -> None:
+    def _load_subtitle(self, path: str, language: str = "", name: str = "", forced: bool = False) -> None:
         self.hide_notice()
         if self._play is None:
             return
+        if not forced:  # a full subtitle: that language is looked for "others" from now on
+            self._have_full.add(language_key(language or self._finding))
+            self._have_full.discard("")
         self.worker.submit(lambda engine: engine.add_subtitle(path))
         self._loaded_subtitle = path
         self._loaded_name = name.strip()
@@ -2658,9 +2677,33 @@ class PlayerWindow(ctk.CTkToplevel):
                 return code
         return ""
 
+    def _subtitle_labels(self) -> dict[int, str]:
+        """Each subtitle track's label in the menu; two of one name are numbered: "English", "English 2"."""
+        labels: dict[int, str] = {}
+        seen: dict[str, int] = {}
+        for track in self._subtitles:
+            label = self._track_label(track)
+            seen[label] = seen.get(label, 0) + 1
+            labels[track.id] = label if seen[label] == 1 else f"{label} {seen[label]}"
+        return labels
+
+    def _foreign_lines_label(self, track: Track) -> str | None:
+        """A subtitle track flagged forced, or named "Forced" by whoever made the file: its name in plain words
+        ("English · foreign speech only"; the word "forced" is never shown). None for any other track."""
+        name = track.name.strip()
+        if not _FORCED_WORD.search(name):
+            return None
+        rest = _FORCED_WORD.sub("", name).strip(" -–·:,.()[]")
+        if not rest:
+            key = self._language_of(track)
+            rest = self._language_name(key, "subtitles") if key else ""
+        return self.look.text("foreign_lines", label=rest) if rest else self.look.text("only_foreign")
+
     def _track_label(self, track: Track) -> str:
         if track.id in self._track_names and track in self._subtitles:
             return self._track_names[track.id]
+        if track in self._subtitles and (foreign := self._foreign_lines_label(track)) is not None:
+            return foreign
         if track.name.strip():
             return track.name.strip()
         number = next((i for i, t in enumerate(self._all_tracks(track), 1) if t == track), 1)
@@ -3197,9 +3240,10 @@ class PlayerWindow(ctk.CTkToplevel):
                 checked=current == SUBTITLES_OFF,
             )
         ]
+        labels = self._subtitle_labels()
         entries += [
             MenuEntry(
-                self._track_label(track),
+                labels[track.id],
                 functools.partial(self.choose_subtitle, track.id),
                 checked=track.id == current,
             )
@@ -3280,14 +3324,21 @@ class PlayerWindow(ctk.CTkToplevel):
         anchor = self.audio_button if kind == "audio" else self.subtitles_button
         self._open_menu(anchor, entries)
 
+    def find_menu_entries(self) -> list[MenuEntry]:
+        """Find subtitles' languages; one that has full subtitles says "(find others)" (what it will do)."""
+        entries = []
+        for code in self._languages("subtitles"):
+            name = self._language_name(code, "subtitles")
+            if self._others_ok and language_key(code) in self._have_full:
+                name = self.look.text("find_others", language=name)
+            entries.append(MenuEntry(name, functools.partial(self.find_subtitles, code)))
+        return entries
+
+    def find_menu_labels(self) -> list[str]:
+        return [entry.label for entry in self.find_menu_entries()]
+
     def _open_find_menu(self) -> None:
-        entries = [
-            MenuEntry(
-                self._language_name(code, "subtitles"), functools.partial(self.find_subtitles, code)
-            )
-            for code in self._languages("subtitles")
-        ]
-        self._open_menu(self.subtitles_button, entries)
+        self._open_menu(self.subtitles_button, self.find_menu_entries())
 
     def open_audio_menu(self) -> None:
         self._menu_point = None

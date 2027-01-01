@@ -183,3 +183,7 @@ class BackupLoadResult(BackupModel):
     language: Language
     accent: Accent
     downloads_kept: KeptDownloads = KeptDownloads.NONE
+    # The backup's Prowlarr was left as it is here (it was another machine's own, or would have gone beside the wrong
+    # key), and a folder of another kind of machine (a Windows path on Linux, or the other way round) was left.
+    prowlarr_kept: bool = False
+    folders_kept: bool = False

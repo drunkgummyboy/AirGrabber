@@ -79,6 +79,8 @@ def result(
     language: Language | None = None,
     accent: Accent | None = None,
     kept: KeptDownloads = KeptDownloads.NONE,
+    prowlarr_kept: bool = False,
+    folders_kept: bool = False,
     **counts: int,
 ) -> BackupLoadResult:
     return BackupLoadResult(
@@ -89,6 +91,8 @@ def result(
         language=language if language is not None else current_language(),
         accent=accent if accent is not None else theme.current_accent(),
         downloads_kept=kept,
+        prowlarr_kept=prowlarr_kept,
+        folders_kept=folders_kept,
     )
 
 
@@ -135,6 +139,20 @@ class TextTests(unittest.TestCase):
             "other PC.",
         )
         self.assertNotIn(here[-1], result_lines(result()))
+
+    def test_what_this_computer_kept_is_said(self) -> None:
+        lines = result_lines(result(prowlarr_kept=True, folders_kept=True))
+        self.assertEqual(
+            lines[-2:],
+            [
+                "AirGrabber's own search sites on this computer stay as they were: the backup's were on the other computer.",
+                "Folders in the backup that can't exist on this computer weren't taken: yours stay.",
+            ],
+        )
+        plain = result_lines(result())
+        self.assertNotIn(lines[-1], plain)
+        self.assertNotIn(lines[-2], plain)
+        self.assertEqual(result_lines(result(prowlarr_kept=True))[-1], lines[-2])
 
     def test_the_restart_note(self) -> None:
         loaded = result(language=Language.NL, accent=Accent.OCEAN)

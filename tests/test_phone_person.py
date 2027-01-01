@@ -549,6 +549,15 @@ class PersonTests(PersonCase):
         self.tmdb.search_people.assert_not_awaited()
 
 
+class CreditInLibraryTests(PersonCase):
+    async def test_a_credit_the_library_has_says_so_for_whos_who(self) -> None:
+        """Who's who (2026-12-29): the actor's page offers what the person owns first, so each credit's
+        `state` says `in_library` for a film Plex or the folders have."""
+        await self.plex_has(films=frozenset({(ARRIVAL, None)}))
+        credits = await self.credits(tmdb_id=str(RENEE))
+        self.assertEqual({one["id"]: one["state"] for one in credits if one["kind"] == "movie"}, {ARRIVAL: "in_library"})
+
+
 class CreditTests(PersonCase):
     async def test_talk_news_and_reality_series_parts_as_themself_and_no_title_are_left_out(
         self,
