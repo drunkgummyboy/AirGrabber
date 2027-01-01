@@ -17,6 +17,8 @@ The graphics card's group (`devices: /dev/dri`) is added, so no `group_add` is n
 
 With `user:` in compose.yaml the container never is root: then nothing is changed, only checked. A
 folder that still can't be written gives one plain line that says what to do, and exit code 1.
+The films folder (`/media`) is only looked at: when that user may not write there, one warning line
+says MediaForge can't sort in it, and the server starts all the same (a read-only mount can be on purpose).
 
 tini becomes process 1: it passes `docker stop` on at any moment of the start and clears away what
 ended children leave behind. Stdlib only; nothing here says more than the folder's name in the
@@ -36,6 +38,7 @@ DEFAULT_ID = 1000  # the image's own user, `airgrabber`
 DATABASE = "airgrabber.db"
 IMPORT_DIR = "import"  # app/server_import.py
 GRAPHICS = Path("/dev/dri")
+MEDIA = Path("/media")  # compose.yaml's films folder
 INIT = "/usr/bin/tini"
 
 
@@ -57,6 +60,8 @@ class System(Protocol):
     def become(self, uid: int, gid: int, groups: Sequence[int]) -> None: ...
 
     def writable(self, folder: Path) -> bool: ...
+
+    def may_write(self, folder: Path) -> bool: ...
 
 
 class Linux:
@@ -94,6 +99,11 @@ class Linux:
             return False
         database = folder / DATABASE
         return not database.exists() or os.access(database, os.W_OK)
+
+    def may_write(self, folder: Path) -> bool:
+        """Asked of the system, nothing written in the person's films: the rights, a read-only mount
+        and a NAS's access list all show in `access`."""
+        return os.access(folder, os.W_OK | os.X_OK)
 
 
 def _number(environ: Mapping[str, str], name: str) -> int | None:
@@ -184,13 +194,28 @@ def prepare(system: System, environ: Mapping[str, str], data: Path) -> None:
         )
 
 
+def films_warning(system: System, media: Path = MEDIA) -> str | None:
+    """One line for the log when the films folder is there and the server's user may not write in it;
+    never a reason to stop, and it names no folder but the one's place in compose.yaml."""
+    if not media.is_dir() or system.may_write(media):
+        return None
+    return (
+        f"user {system.user()} may not write in the films folder (the one before `:{media}` in compose.yaml): "
+        f"MediaForge can't sort films there. Give that user read and write rights on it, or set PUID and PGID "
+        f"in compose.yaml. (Fine if the folder is read-only on purpose.)"
+    )
+
+
 def main(argv: Sequence[str]) -> NoReturn:
     data = Path(os.environ.get("AIRGRABBER_DATA_DIR") or "/data")
     try:
-        prepare(Linux(), os.environ, data)
+        system = Linux()
+        prepare(system, os.environ, data)
     except CannotStart as why:
         print(f"AirGrabber can't start: {why}", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
+    if warning := films_warning(system):
+        print(f"AirGrabber warning: {warning}", file=sys.stderr, flush=True)
     os.execv(INIT, [INIT, "--", *argv])
 
 

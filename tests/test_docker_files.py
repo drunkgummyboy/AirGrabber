@@ -116,13 +116,16 @@ def _entrypoint() -> Any:
 class FakeSystem:
     """A container: who it runs as, and whose the files are (by default the image's own user's)."""
 
-    def __init__(self, owners: dict[Path, tuple[int, int]], *, user: int = 0, writable: bool = True) -> None:
+    def __init__(
+        self, owners: dict[Path, tuple[int, int]], *, user: int = 0, writable: bool = True, films: bool = True
+    ) -> None:
         self.owners = owners
         self.now = user
         self.became: tuple[int, int, list[int]] | None = None
         self.given: dict[Path, tuple[int, int]] = {}
         self._writable = writable
         self.refuses_gifts = False
+        self.films = films
 
     def user(self) -> int:
         return self.now
@@ -144,6 +147,9 @@ class FakeSystem:
 
     def writable(self, folder: Path) -> bool:
         return self._writable
+
+    def may_write(self, folder: Path) -> bool:
+        return self.films
 
 
 class EntrypointTests(unittest.TestCase):
@@ -222,6 +228,25 @@ class EntrypointTests(unittest.TestCase):
         system = FakeSystem({self.data: (0, 0)}, user=1026)
         self.entry.prepare(system, {"PUID": "1030"}, self.data)
         self.assertEqual((system.became, system.given), (None, {}))
+
+    def test_a_films_folder_the_user_cannot_write_in_gives_one_warning_and_no_stop(self) -> None:
+        for films in (True, False):
+            system = FakeSystem({self.data: (1026, 100)}, user=1026, films=films)
+            warning = self.entry.films_warning(system, self.data)
+            with self.subTest(films=films):
+                if films:
+                    self.assertIsNone(warning)
+                    continue
+                self.assertIn("user 1026 ", warning)
+                self.assertIn("PUID", warning)
+                self.assertNotIn("\n", warning)
+                self.assertNotIn(str(self.data), warning.replace(f":{self.data}", ""))  # the person's folder is never named
+        self.assertIsNone(self.entry.films_warning(FakeSystem({}, films=False), self.data / "none"))  # not mounted: no line
+
+    def test_the_films_warning_does_not_stop_the_start(self) -> None:
+        system = FakeSystem({self.data: (1026, 100)}, films=False)
+        self._prepare(system)  # prepare never looks at the films folder
+        self.assertIsNotNone(self.entry.films_warning(system, self.data))
 
     def test_the_graphics_cards_group_comes_along(self) -> None:
         card, root = self.data / "renderD128", self.data / "card0"

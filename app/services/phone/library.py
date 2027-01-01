@@ -46,7 +46,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import os
 import re
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from datetime import datetime
@@ -70,7 +69,7 @@ from app.services.folder_library.playing import (
     ranked,
 )
 from app.services.folder_library.scan import READ_TIMEOUT_S
-from app.services.folder_library.sidecars import CONTENT_TYPES, VTT_TYPE, Sidecar, judged, sidecars
+from app.services.folder_library.sidecars import CONTENT_TYPES, VTT_TYPE, Sidecar, judged, names_in, sidecars
 from app.services.library_source import folders_on
 from app.services.phone.coming_up import safe_poster
 from app.services.phone.play_links import MAX_SUBTITLE_BYTES as MAX_SUBTITLE_BYTES
@@ -767,7 +766,7 @@ def _milliseconds(value: object) -> TypeGuard[int]:
 
 
 def _names_in(folder: Path) -> list[str]:
-    return os.listdir(folder)
+    return names_in(folder)
 
 
 def _subtitle_bytes(path: Path, *, convert: bool) -> bytes | None:

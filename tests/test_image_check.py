@@ -85,6 +85,26 @@ class DatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(image_guard.schema(self.database), now)
 
 
+class WindowsBackupTests(unittest.TestCase):
+    """The backup the check loads into the image is a file the app reads, and what it holds is what the load has to leave."""
+
+    def test_it_is_a_file_the_app_reads_with_a_windows_pcs_own_things_in_it(self) -> None:
+        from app.models import Settings
+        from app.services import backup
+
+        made = probe.windows_backup()
+        loaded = backup.decode(json.dumps(made).encode("utf-8"))
+        summary = backup.summarize(loaded)
+        self.assertEqual((summary.people, summary.shows), (2, 1))
+        with mock.patch.object(backup, "_windows_machine", return_value=False):  # the image is Linux
+            plan = backup.replace_plan(backup.valid_settings(loaded.settings), Settings())
+        self.assertTrue(plan.prowlarr_kept)
+        self.assertTrue(plan.folders_kept)
+        self.assertEqual(plan.changes["language"].value, "nl")  # what is the person's comes along
+        self.assertNotIn("download_dir", plan.changes)
+        self.assertIn("windows_backup", probe.LOOKS)
+
+
 class ProbeTests(unittest.TestCase):
     def test_only_the_containers_own_processes(self) -> None:
         found = {
@@ -172,6 +192,46 @@ class WholeRunTests(unittest.TestCase):
         made = {args[args.index("--name") + 1] for args in docker.asked if "--name" in args}
         self.assertEqual(made, {args[-1] for args in docker.asked if args[0] == "rm"} & made)
         self.assertIn(("network", "rm"), {args[:2] for args in docker.asked})
+
+
+class ArmRun(NoContainer):
+    def run(self, *args: str, timeout: float = 120.0, check: bool = True) -> subprocess.CompletedProcess[str]:
+        done = super().run(*args, timeout=timeout, check=check)
+        if args[:2] == ("image", "inspect") and "Architecture" in done.stdout:
+            return subprocess.CompletedProcess(args, 0, done.stdout.replace("amd64", "arm64"), "")
+        return done
+
+
+class ExtraChecksTests(unittest.TestCase):
+    def _run(self, docker: Docker, *arguments: str) -> str:
+        out = io.StringIO()
+        with (
+            mock.patch.object(image_check, "Docker", return_value=docker),
+            mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "", "GITHUB_STEP_SUMMARY": ""}),
+            contextlib.redirect_stdout(out),
+        ):
+            image_check.main(["airgrabber:try", "--offline", *arguments])
+        return out.getvalue()
+
+    def test_without_the_previous_image_its_checks_say_so(self) -> None:
+        said = self._run(NoContainer())
+        self.assertIn("skipped a data folder of the previous image starts on this one: no --previous image", said)
+        self.assertIn("skipped the previous image starts on it again (the way back): no --previous image", said)
+        self.assertNotIn("the image makes the file", said)  # asked for by --image-file only
+
+    def test_with_it_they_are_tried_and_a_server_that_never_comes_up_fails_them(self) -> None:
+        said = self._run(NoContainer(), "--previous", "airgrabber:previous")
+        self.assertIn("FAILED  a data folder of the previous image is made", said)
+        self.assertIn(f"skipped a data folder of the previous image starts on this one: {image_check.NO_SERVER}", said)
+        self.assertIn("FAILED  a backup made on Windows loads into the image", said)
+
+    def test_only_the_amd64_image_makes_the_file_and_the_other_two_checks_wait_for_it(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            said = self._run(ArmRun(), "--image-file", folder)
+            self.assertEqual(os.listdir(folder), [])
+        self.assertIn("skipped the image makes the file for the older Synology Docker: only the amd64 image has one", said)
+        self.assertIn(f"skipped the file loads again: {image_check.NO_SERVER}", said)
+        self.assertIn(f"skipped the loaded copy starts: {image_check.NO_SERVER}", said)
 
 
 if __name__ == "__main__":

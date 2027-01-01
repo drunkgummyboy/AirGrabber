@@ -137,6 +137,38 @@ def newer() -> Any:
     return now
 
 
+def windows_backup() -> Any:
+    """A backup as a Windows PC of 4.3.1 wrote it, for the check to load: two people, a followed show, and settings that
+    hold that PC's own folders (with drive letters), its own Prowlarr (127.0.0.1) and its own qBittorrent. Made by the
+    app's own models, so it is a file the app itself reads."""
+    from datetime import UTC, datetime
+
+    from app.models.backup import FORMAT_NAME, FORMAT_VERSION, BackupFile, BackupProfile, BackupShow
+    from app.models.domain import Show
+    from app.services.backup import encode
+
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    backup = BackupFile(
+        format=FORMAT_NAME,
+        version=FORMAT_VERSION,
+        app_version="4.3.1",
+        created=now,
+        profiles=(BackupProfile(id=1, name="Anna"), BackupProfile(id=2, name="Ben")),
+        shows=(BackupShow(profile=1, show=Show(id=82, name="A show from the backup"), tracked_at=now),),
+        settings={
+            "language": "nl",
+            "download_dir": "C:\\Users\\Anna\\Downloads",
+            "movie_download_dir": "D:\\Films",
+            "subtitles_folder": "D:\\Films",
+            "prowlarr_url": "http://127.0.0.1:9696",
+            "remote_kind": "qbittorrent",
+            "remote_url": "http://127.0.0.1:8080",
+            "remote_username": "airgrabber",
+        },
+    )
+    return json.loads(encode(backup))
+
+
 def names() -> Any:
     """What lies directly in the data folder and in `.previous`."""
     kept = DATA / ".previous"
@@ -218,7 +250,7 @@ def _starts(command: list[str]) -> bool:
 
 LOOKS: dict[str, Callable[[], Any]] = {
     look.__name__: look
-    for look in (processes, owners, databases, version, schema, older, newer, names, ytdlp, prowlarr)
+    for look in (processes, owners, databases, version, schema, older, newer, windows_backup, names, ytdlp, prowlarr)
 }
 
 

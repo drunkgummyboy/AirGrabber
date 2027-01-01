@@ -45,6 +45,12 @@ class Sidecar(NamedTuple):
     format: str  # one of FORMATS
 
 
+def names_in(folder: Path) -> list[str]:
+    """The folder's file names by name, as Windows' own disks give them: a Linux disk or a share lists them in any
+    order, and the subtitles' order is what a viewer sees and what a link counts by. Blocking."""
+    return sorted(os.listdir(folder), key=lambda name: (name.casefold(), name))
+
+
 def sidecars(video: Path, names: Iterable[str]) -> list[Sidecar]:
     """The subtitle files among `names` (the video's folder's file names, in the order found)
     that belong to `video`: "<its name>.srt" or "<its name>.<words>.<ext>", any case."""

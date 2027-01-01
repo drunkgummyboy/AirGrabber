@@ -67,7 +67,7 @@ from app.services.folder_library.playing import (
 from app.services.folder_library.scan import READ_TIMEOUT_S
 from app.services.local_files import VIDEO_SUFFIXES
 from app.services.subtitle_identity import file_identity
-from app.services.folder_library.sidecars import CONTENT_TIMEOUT_S, Sidecar, judged, sidecars
+from app.services.folder_library.sidecars import CONTENT_TIMEOUT_S, Sidecar, judged, names_in, sidecars
 from app.services.phone.play_links import Addresses, PlayLinks, link_host, no_addresses
 from app.services.phone.play_tracks import merged_subtitles, plays, sound_list
 from app.services.phone.start_audio import start_audio
@@ -198,7 +198,7 @@ def _ms(value: object) -> bool:
 
 
 def _names_in(folder: Path) -> list[str]:
-    return os.listdir(folder)
+    return names_in(folder)
 
 
 def _label(language: str | None) -> str:

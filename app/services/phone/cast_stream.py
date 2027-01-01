@@ -46,7 +46,6 @@ import contextlib
 import json
 import logging
 import math
-import os
 import re
 import secrets
 import subprocess
@@ -62,7 +61,7 @@ from app.i18n import N_, t
 from app.models.plex import LibraryKind, PlexTitle, PlexVideo
 from app.services.folder_library.playing import canonical_item, logged_key
 from app.services.folder_library.scan import READ_TIMEOUT_S
-from app.services.folder_library.sidecars import Sidecar, judged, sidecars
+from app.services.folder_library.sidecars import Sidecar, judged, names_in, sidecars
 from app.services.move_paths import same
 from app.services.media_tools import (
     FFMPEG,
@@ -587,12 +586,12 @@ class CastStreams:
         )
 
     async def _sidecars_of(self, path: Path) -> list[Sidecar]:
-        """The subtitle files next to the video, in the order its folder lists them (a language's newest
+        """The subtitle files next to the video, by name (a language's newest
         first; one with only the foreign lines is `forced`: sidecars.py); none when the folder can't be
         listed within READ_TIMEOUT_S."""
         try:
             async with asyncio.timeout(READ_TIMEOUT_S):
-                names = await asyncio.to_thread(os.listdir, path.parent)
+                names = await asyncio.to_thread(names_in, path.parent)
         except (OSError, TimeoutError, ValueError) as exc:
             log.info("Cast link: a video's folder can't be listed: %s", type(exc).__name__)
             return []

@@ -1,12 +1,18 @@
 """Starts AirGrabber's Docker image for real and looks whether it does what the server promises.
 
-    python -m tools.image_check IMAGE [--offline] [--keep]
+    python -m tools.image_check IMAGE [--offline] [--keep] [--previous IMAGE] [--image-file FOLDER]
 
 For a machine with Docker (GitHub's runners: docker/try-image.yml); standard library only. Every
 check says ok, FAILED or skipped with why; the exit code is 1 when one failed. The server runs on a
 Docker network without a way out, so it starts as on a NAS without internet and no site is asked
 anything (its own Prowlarr would try torrent sites); yt-dlp's and Prowlarr's Linux builds are
 fetched and started apart from it, given no sites (`--offline` leaves those two out).
+
+`--previous` is the image of the version before (what a NAS already runs): a data folder it made is started on this
+image (migrated, the copy kept in `.previous`, the device still paired) and then on the previous image again (the way
+back). `--image-file` makes tools/image_file.py's file for the older Synology Docker from the image, as the last thing
+(it removes the image), loads the file again the way Docker's window does and starts the loaded copy; only the amd64 image
+has one.
 
 What is looked at inside the container is tools/image_probe/probe.py's; sitecustomize.py beside it
 says in the log when anything asks for a window's package. The data folders are made for the run
@@ -20,11 +26,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import gzip
 import hashlib
 import hmac
 import http.client
 import json
 import os
+import ntpath
 import re
 import shutil
 import ssl
@@ -112,6 +120,27 @@ class Docker:
         if check and done.returncode != 0:
             raise Failed(f"`docker {args[0]}` ended with {done.returncode}: {done.stderr.strip()[-200:]}")
         return done
+
+    def load(self, archive: Path, timeout: float = 600.0) -> str:
+        """`docker load` of a .tar.gz, unpacked on the way as a NAS's Docker window does; what Docker says."""
+        with subprocess.Popen(
+            ["docker", "load"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+        ) as process:
+            assert process.stdin is not None
+            try:
+                with gzip.open(archive, "rb") as packed:
+                    while chunk := packed.read(1 << 20):
+                        process.stdin.write(chunk)
+            except (OSError, EOFError) as exc:
+                process.kill()
+                raise Failed(f"the file can't be unpacked ({type(exc).__name__})") from None
+            finally:
+                with contextlib.suppress(OSError):
+                    process.stdin.close()
+            said = process.stdout.read().decode("utf-8", "replace") if process.stdout else ""
+            if process.wait(timeout) != 0:
+                raise Failed(f"`docker load` ended with {process.returncode}: {said.strip()[-200:]}")
+            return said
 
 
 # -- a device --------------------------------------------------------------------------------------
@@ -313,11 +342,16 @@ def log_trouble(log: str) -> str | None:
 
 
 class Check:
-    def __init__(self, docker: Docker, image: str, work: Path, *, offline: bool) -> None:
+    def __init__(
+        self, docker: Docker, image: str, work: Path, *, offline: bool,
+        previous: str | None = None, image_file: Path | None = None,
+    ) -> None:
         self._docker = docker
         self._image = image
         self._work = work
         self._offline = offline
+        self._previous = previous
+        self._image_file = image_file
         self.secrets = Secrets()
         self.report = Report(self.secrets)
         self.network = f"airgrabber-check-{uuid.uuid4().hex[:8]}"
@@ -341,13 +375,17 @@ class Check:
             self.report.add("FAILED", check, f"the check ended in {type(exc).__name__}")
         return False
 
-    def server(self, folder: str, owner: str | None = None) -> Server:
+    def server(self, folder: str, owner: str | None = None, image: str | None = None) -> Server:
         """A server on a data folder: `owner` made it, or (None) nobody did, so Docker will."""
         data = self._work / folder
         if owner is not None:
             data.mkdir()
             self._as_root(data, "chown", owner, "/folder")
-        made = Server(self._docker, self._image, self.network, data, self.secrets)
+        return self.on(data, image)
+
+    def on(self, data: Path, image: str | None = None) -> Server:
+        """A server of `image` (this one's by default) on a data folder that is there."""
+        made = Server(self._docker, image or self._image, self.network, data, self.secrets)
         self.servers.append(made)
         return made
 
@@ -363,7 +401,10 @@ class Check:
         self._life()
         self._older_and_newer()
         self._whose_folder()
+        self._from_the_previous()
+        self._windows_backup()
         self._fetched()
+        self._as_a_file()  # last: it removes the image
         return self.report
 
     def clean_up(self, *, keep: bool) -> None:
@@ -626,6 +667,182 @@ class Check:
         self.one("it runs as PUID / PGID", as_told)
         self.one("a folder it may not write in gives one clear line", one_line)
 
+    # -- the image before this one --
+
+    def _from_the_previous(self) -> None:
+        if self._previous is None:
+            self.one("a data folder of the previous image starts on this one", self._no_previous)
+            self.one("the previous image starts on it again (the way back)", self._no_previous)
+            return
+        old = self.server("from-the-previous", owner=f"{NAS_USER}:{NAS_GROUP}", image=self._previous)
+        new = self.on(old.data)
+        known: list[Device] = []
+        state = {"before": 0, "after": 0, "was": ""}
+
+        def made() -> str:
+            old.start()
+            device = old.device()
+            device.pair(old.code())
+            self.secrets.add(device.token, device.id, device.fingerprint)
+            known.append(device)
+            state["was"] = str(old.look("version"))
+            old.stop()
+            return f"the previous image is {state['was']}; its device is paired"
+
+        def migrated() -> str:
+            before = new.look_stopped("databases", NAS_USER)["airgrabber.db"]
+            if before is None or not before["whole"]:
+                raise Failed(f"the folder's database was {before}")
+            state["before"] = before["schema"]
+            new.start()
+            new.device(known[0]).hello()
+            state["after"] = int(new.look("schema"))
+            names = new.look("names")
+            if state["after"] != state["before"] and f"airgrabber.db.v{state['before']}" not in names["previous"]:
+                raise Failed(f"v{state['before']} was migrated to v{state['after']} and no copy was kept")
+            log = new.log()
+            if trouble := log_trouble(log):
+                raise Failed(trouble)
+            if not new.running:
+                raise Failed("it stopped")
+            new.stop()
+            found = new.look_stopped("databases", NAS_USER)
+            if not all(one is not None and one["whole"] for one in found.values()):
+                raise Failed(f"databases: {found}")
+            moved = f"migrated v{state['before']} to v{state['after']}, the copy kept" if state["before"] != state["after"] else f"schema v{state['after']} both, nothing to migrate"
+            return f"{state['was']} to {new.look_stopped('version', NAS_USER)}: {moved}; the device is still paired"
+
+        def back() -> str:
+            old.start()
+            old.device(known[0]).hello()
+            if trouble := log_trouble(old.log()):
+                raise Failed(trouble)
+            old.stop()
+            found = old.look_stopped("databases", NAS_USER)["airgrabber.db"]
+            if found != {"whole": True, "schema": state["before"]}:
+                raise Failed(f"the database is now {found}, not v{state['before']}")
+            return f"it starts, the device is still paired, the database is v{state['before']} again"
+
+        made_ok = self.one("a data folder of the previous image is made", made)
+        migrated_ok = self.one("a data folder of the previous image starts on this one", migrated, made_ok)
+        self.one("the previous image starts on it again (the way back)", back, migrated_ok)
+
+    @staticmethod
+    def _no_previous() -> str:
+        raise Skipped("no --previous image")
+
+    # -- a backup made on Windows --
+
+    def _windows_backup(self) -> None:
+        server = self.server("windows-backup")
+        state: dict[str, Any] = {}
+
+        def loaded() -> str:
+            server.start()
+            device = server.device()
+            device.pair(server.code())
+            self.secrets.add(device.token, device.id, device.fingerprint)
+            state["device"] = device
+            backup = server.look("windows_backup")
+            status, checked = device.ask("POST", "/v1/backup/check", {"backup": backup})
+            summary = checked.get("summary") or {}
+            if status != 200 or (summary.get("people"), summary.get("shows")) != (2, 1):
+                raise Failed(f"the check was answered with {status}, it holds {summary.get('people')} people and {summary.get('shows')} shows")
+            status, answer = device.ask("POST", "/v1/backup/load", {"backup": backup, "mode": "replace"})
+            result = answer.get("result") or {}
+            if status != 200:
+                raise Failed(f"the load was answered with {status}")
+            if not result.get("settings_replaced") or result.get("counts", {}).get("shows_added") != 1:
+                raise Failed(f"the load did {result}")
+            wrong = [name for name in ("prowlarr_kept", "folders_kept") if result.get(name) is not True]
+            if wrong:
+                raise Failed("it didn't keep what belongs to the other machine: " + ", ".join(wrong))
+            return "2 people and a show came in; the Windows PC's own Prowlarr and folders were left"
+
+        def stays_right() -> str:
+            device: Device = state["device"]
+            status, saved = device.ask("GET", "/v1/backup")
+            settings = saved.get("settings") or {}
+            drives = {name: str(settings[name]) for name in ("download_dir", "movie_download_dir", "subtitles_folder") if settings.get(name)}
+            if status != 200 or len(saved.get("shows") or []) != 1 or len(saved.get("profiles") or []) != 2:
+                raise Failed(f"saving again was answered with {status}: {len(saved.get('profiles') or [])} people")
+            if any(ntpath.splitdrive(value)[0] for value in drives.values()):
+                raise Failed("a folder with a drive letter is still in the settings")
+            if "127.0.0.1:9696" in str(settings.get("prowlarr_url", "")):
+                raise Failed("the Windows PC's own Prowlarr address is in the settings")
+            return "no Windows folder and no foreign Prowlarr address in its settings; the people and the show are saved again"
+
+        def restarts() -> str:
+            server.stop()
+            server.start()
+            server.device(state["device"]).hello()
+            log = server.log()
+            if trouble := log_trouble(log):
+                raise Failed(trouble)
+            if "Ignoring invalid stored settings" in log:
+                raise Failed("it says stored settings are invalid")
+            return "after a restart it is up, the device is still paired, no invalid settings"
+
+        done = self.one("a backup made on Windows loads into the image", loaded)
+        kept = self.one("what the load left is right in the settings", stays_right, done)
+        self.one("it starts again on what the load stored", restarts, kept)
+
+    # -- the image as a file for the older Synology Docker --
+
+    def _as_a_file(self) -> None:
+        if self._image_file is None:
+            return
+        state: dict[str, Any] = {}
+
+        def made() -> str:
+            from tools import image_file  # stdlib only, like this tool
+
+            arch = json.loads(self._docker.run("image", "inspect", self._image).stdout)[0]["Architecture"]
+            if arch != image_file.ARCH:
+                raise Skipped(f"only the {image_file.ARCH} image has one, this is {arch}")
+            version = image_file.source_version()
+            if version is None:
+                raise Failed("this folder has no version")
+            out = self._image_file
+            assert out is not None
+            described = image_file.pack(self._image, version, out, image_file.RealDocker())
+            file, size = str(described["file"]), int(str(described["size"]))
+            state.update(names=image_file.names(version), path=out / file)
+            return f"{file}, {size / 1e6:.0f} MB, with its .sha256 and {image_file.INDEX}"
+
+        def loads_again() -> str:
+            for server in self.servers:
+                server.remove()
+            names = state["names"]
+            self._docker.run("image", "rm", "--force", self._image, *names)
+            if self._docker.run("image", "inspect", names[0], check=False).returncode == 0:
+                raise Failed("the image is still there: loading proves nothing")
+            said = self._docker.load(state["path"])
+            for name in names:
+                if f"Loaded image: {name}" not in said:
+                    raise Failed(f"`docker load` doesn't say it loaded {name}")
+            kinds = {json.loads(self._docker.run("image", "inspect", name).stdout)[0]["Architecture"] for name in names}
+            if kinds != {"amd64"}:
+                raise Failed(f"the loaded image is {sorted(kinds)}")
+            return "both names are back, as Docker's Add from file does it"
+
+        def starts() -> str:
+            begun = time.monotonic()
+            server = self.server("from-the-file", image=state["names"][0])
+            server.start()
+            server.code()
+            server.device()
+            until = time.monotonic() + 90
+            while (health := server.state("{{.State.Health.Status}}")) != "healthy":
+                if time.monotonic() > until:
+                    raise Failed(f"Docker says {health}")
+                time.sleep(2)
+            return f"the loaded copy is up and healthy after {time.monotonic() - begun:.0f} s"
+
+        made_ok = self.one("the image makes the file for the older Synology Docker", made)
+        loaded_ok = self.one("the file loads again", loads_again, made_ok)
+        self.one("the loaded copy starts", starts, loaded_ok)
+
     # -- what it fetches by itself --
 
     def _fetched(self) -> None:
@@ -683,12 +900,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("image")
     parser.add_argument("--offline", action="store_true", help="fetch nothing (no yt-dlp, no Prowlarr)")
     parser.add_argument("--keep", action="store_true", help="leave the data folders")
+    parser.add_argument("--previous", metavar="IMAGE", help="the image of the version before: checks the way over and back")
+    parser.add_argument("--image-file", type=Path, metavar="FOLDER", help="make tools/image_file.py's file there, load it again and start it (last)")
     args = parser.parse_args(argv)
     docker = Docker()
     about = json.loads(docker.run("image", "inspect", args.image).stdout)[0]
     size = f"{about['Architecture']}, {about['Size'] / 1e6:.0f} MB"
     print(f"Image: {size}", flush=True)
-    check = Check(docker, args.image, Path(tempfile.mkdtemp(prefix="airgrabber-check-")), offline=args.offline)
+    check = Check(
+        docker, args.image, Path(tempfile.mkdtemp(prefix="airgrabber-check-")), offline=args.offline,
+        previous=args.previous, image_file=args.image_file,
+    )
     logs: list[str] = []
     try:
         check.run()

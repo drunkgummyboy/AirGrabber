@@ -1,6 +1,8 @@
 # The Docker image's first builds and runs, tried on GitHub's machines (docs/docker/2026-11-22-server-plan.md,
 # stage 2). It lives here until the hub copies it to .github/workflows/ on the branch `docker-try`, the
-# only branch it runs for. It publishes nothing: no registry, no sign-in, no secrets.
+# only branch it runs for. It publishes nothing: no registry, no sign-in, no secrets. Its results are
+# the run's annotations and summary, and two artifacts (the amd64 image as the file the older Synology Docker
+# loads, made by tools/image_file.py, and its checksum and index), kept 3 days.
 name: Try the Docker image
 
 on:
@@ -32,6 +34,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # What the owner's NAS runs now (4.3.1 with the first Docker work, the trial's image): built from its own commit,
+      # so a data folder it made can be started on this image (tools/image_check.py --previous). Gone from the
+      # workspace once built, so the next build's context stays as it was.
+      - uses: actions/checkout@v7
+        with:
+          ref: eea53ec46b2abeaed10f5b27c8243bb3812706e5
+          path: previous
+          persist-credentials: false
+      - name: Build the previous image
+        run: |
+          docker build --progress=plain --provenance=false -f previous/docker/Dockerfile -t airgrabber:previous previous > previous.log 2>&1 || { tail -n 20 previous.log; exit 1; }
+          rm -rf previous
       - name: Build the image
         id: build
         run: |
@@ -48,19 +62,37 @@ jobs:
           size=$(docker image inspect --format '{{.Size}}' airgrabber:try)
           echo "::notice title=Size (${{ matrix.arch }})::$((size / 1000000)) MB, as Docker counts it"
           docker history --format '{{.Size}}\t{{.CreatedBy}}' airgrabber:try | cut -c1-120
-      # tools/image_check.py says ok / FAILED / skipped per check, and annotates what failed.
+      # tools/image_check.py says ok / FAILED / skipped per check, and annotates what failed. Last it makes
+      # tools/image_file.py's file of the amd64 image (dist/), removes the image, loads the file again as Docker's
+      # window does and starts the loaded copy.
       - name: Start it and check it
-        run: python3 -m tools.image_check airgrabber:try
-      # For a try on a NAS (`docker load`, or Container Manager > Image > Import), also when a check
-      # failed. The repository is public: anyone signed in to GitHub can download it these days.
-      - name: Pack the image
-        id: pack
-        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.arch == 'amd64' }}
-        run: docker save airgrabber:try | gzip > airgrabber-try-amd64.tar.gz
+        id: check
+        run: python3 -m tools.image_check airgrabber:try --previous airgrabber:previous --image-file dist
+      # For a try on a NAS (Image > Add > Add from file), also when a check failed. The repository is public:
+      # anyone signed in to GitHub can download it these days.
+      - name: Name the file
+        id: file
+        if: ${{ !cancelled() }}
+        run: |
+          file=$(ls dist/airgrabber-image-*-amd64.tar.gz 2>/dev/null | head -n 1 || true)
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          if [ -n "$file" ]; then
+            echo "::notice title=The file for the older Synology Docker::$(basename "$file"), $(( $(stat -c %s "$file") / 1000000 )) MB"
+            cat "$file.sha256"
+          fi
       - uses: actions/upload-artifact@v7
-        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.file.outputs.file != '' }}
         with:
-          path: airgrabber-try-amd64.tar.gz
+          path: ${{ steps.file.outputs.file }}
           archive: false # it is one compressed file already
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && steps.file.outputs.file != '' }}
+        with:
+          name: nas-image-index-${{ matrix.arch }}
+          path: |
+            dist/*.sha256
+            dist/nas-image.json
           if-no-files-found: error
           retention-days: 3

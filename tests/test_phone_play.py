@@ -4,6 +4,7 @@ Plex, folder library and locate, with the real play link server's `make` (never 
 from __future__ import annotations
 
 import logging
+import os
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from collections.abc import Sequence
 from typing import Any, cast
+from unittest import mock
 
 from app.models import PairedPhone, Settings
 from app.models.plex import PlexTitle, PlexTrack, PlexTracks, PlexVideo
@@ -618,6 +620,16 @@ class SubtitleTests(PlayCase):
             [(one["id"], one["language"], one["forced"]) for one in body["subtitles"]],
             [("0", "en", False), ("1", "en", True), ("2", "nl", False)],  # an id is its file's place in the link
         )
+
+    async def test_the_subtitles_come_in_one_order_however_the_disk_lists_them(self) -> None:
+        for name in ("nl", "en", "en.2"):
+            (self.tmp / f"Severance S02E03.{name}.srt").write_text(srt(1000, 110))
+        self.plex_episode()
+        real = os.listdir
+        for turned in (False, True):  # a Linux disk and a share list a folder in any order
+            with mock.patch("os.listdir", lambda folder, turned=turned: sorted(real(folder), reverse=turned)):
+                body = (await self.get("plex:123")).body
+            self.assertEqual([one["language"] for one in body["subtitles"]], ["en", "en", "nl"])
 
     async def test_the_other_outcomes_are_kinds(self) -> None:
         self.plex_episode()
