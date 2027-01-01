@@ -309,6 +309,14 @@ class Server:
             time.sleep(0.5)
         raise Failed(f"no pairing code in the data folder after {START_WAIT_S:.0f} s")
 
+    def forge_up(self) -> None:
+        """Waits for MediaForge's own word that it started (its folder is there earlier, made for the video tools)."""
+        until = time.monotonic() + 60
+        while FORGE_STARTED not in self.log():
+            if time.monotonic() > until:
+                raise Failed("it didn't say that MediaForge started within a minute")
+            time.sleep(2)
+
     def stop(self) -> tuple[float, int]:
         """`docker stop` as anyone gives it: how long it took and the exit code."""
         begun = time.monotonic()
@@ -514,12 +522,7 @@ class Check:
             return "Docker says healthy"
 
         def forge() -> str:
-            # Its own word for it: the folder is there earlier, made for the video tools.
-            until = time.monotonic() + 60
-            while FORGE_STARTED not in server.log():
-                if time.monotonic() > until:
-                    raise Failed("it didn't say it started within a minute")
-                time.sleep(2)
+            server.forge_up()
             if server.inside("test", "-f", "/data/forge/forge.db").returncode != 0:
                 raise Failed("it started, but its database isn't in the data folder")
             return "it says so, and its database is there"
@@ -685,6 +688,7 @@ class Check:
             device.pair(old.code())
             self.secrets.add(device.token, device.id, device.fingerprint)
             known.append(device)
+            old.forge_up()  # a data folder as a NAS has it: both databases
             state["was"] = str(old.look("version"))
             old.stop()
             return f"the previous image is {state['was']}; its device is paired"
@@ -697,6 +701,7 @@ class Check:
             new.start()
             new.device(known[0]).hello()
             state["after"] = int(new.look("schema"))
+            new.forge_up()
             names = new.look("names")
             if state["after"] != state["before"] and f"airgrabber.db.v{state['before']}" not in names["previous"]:
                 raise Failed(f"v{state['before']} was migrated to v{state['after']} and no copy was kept")
